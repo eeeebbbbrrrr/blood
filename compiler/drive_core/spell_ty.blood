@@ -18,16 +18,18 @@ pub struct SlotNames {
 
 pub fn slot_names_of(pres: Option<blood.Presentation>) -> SlotNames { SlotNames { pres: pres.clone(), deep: Map.new<u64, str>(), origins: Map.new<blood.NominalOrigin, str>() } }
 
-/// A slot path's packed key — 8 bits a hop, at most four hops — into `SlotNames.deep`. `None`
-/// for a one-hop path (`pres.slots` already names it) or one too wide to pack.
+/// A slot path's packed key into `SlotNames.deep`: the hop count, then the hops, which share 56
+/// bits. `None` for a one-hop path (`pres.slots` already names it), for more than four hops, and
+/// for a hop too wide for its share, which only a four-hop path can have (14 bits each).
 pub fn slot_key(slot: blood.SlotPath) -> Option<u64> {
     let n = slot.slots.len()
     if n < 2 || n > 4 { return Option<u64>.None }
+    let width = 56u64 / n
     let key: u64 = n << 56u64
     for k in 0..n {
         let i = slot.slots[k].to_u64()
-        if i > 255u64 { return Option<u64>.None }
-        key = key | (i << (8u64 * k))
+        if (i >> width) != 0u64 { return Option<u64>.None }
+        key = key | (i << (width * k))
     }
     Option<u64>.Some(key)
 }

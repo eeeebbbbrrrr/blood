@@ -54,7 +54,9 @@ pub fn write_export_frame_runtime(mut out: str, link: str, rt_mode: RtMode, targ
     let unwind_tc_clear: str = if is_emb {
         "clear_unwind:\n  %utc_cw = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 $unwind_tc_word\n  store i64 0, ptr %utc_cw, align 8\n  br label %done\n"
     } else { "" }
-    out.push("define ${link}void @__blood_export_unwind(ptr %jp) cold noinline #0 {\nentry:\n  call void @__blood_ctx_restore_unwind(ptr %jp)\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %hp = ${cell_addr(rt_mode, "@__blood_export_frame")}\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  %mdc = alloca i64, align 8\n  store i64 %md0, ptr %mdc, align 8\n${unwind_tc_set}${cont_save_clear}")
+    let rest: str = if cdylib_host_trap(rt_mode) { "  %rest = alloca $ty, align 8\n  call void @__blood_export_rest_frame(ptr %jp, ptr %rest)\n" } else { "" }
+    if cdylib_host_trap(rt_mode) { write_export_rest_frame(mut out) }
+    out.push("define ${link}void @__blood_export_unwind(ptr %jp) cold noinline #0 {\nentry:\n  call void @__blood_ctx_restore_unwind(ptr %jp)\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n${rest}  %hp = ${cell_addr(rt_mode, "@__blood_export_frame")}\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  %mdc = alloca i64, align 8\n  store i64 %md0, ptr %mdc, align 8\n${unwind_tc_set}${cont_save_clear}")
     out.push("next:\n  %f = load ptr, ptr %hp, align $pal\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %unwind_caps, label %check\ncheck:\n  %f1 = getelementptr inbounds $ty, ptr %f, i64 0, i64 1\n  %fj = load ptr, ptr %f1, align $pal\n  %mine = icmp eq ptr %fj, %jp\n  br i1 %mine, label %pop, label %unwind_caps\n")
     out.push(export_frame_pop_ir(ty, pal, rt_mode, "next"))
     out.push("unwind_caps:\n  call void @__blood_stack_cap_unwind(ptr %jp)\n${cont_write}${unwind_tc_clear}done:\n  %uitp = ${cell_addr(rt_mode, "@__blood_in_trap")}\n  store i8 0, ptr %uitp, align 1\n  ret void\n}\n\n")
@@ -91,6 +93,20 @@ pub fn write_export_frame_runtime(mut out: str, link: str, rt_mode: RtMode, targ
             out.push("define ${link}i8 @__blood_export_in_trap_swap(i8 %v) cold noinline nounwind #0 {\nentry:\n  %itp = ${cell_addr(rt_mode, "@__blood_in_trap")}\n  %old = load i8, ptr %itp, align 1\n  store i8 %v, ptr %itp, align 1\n  ret i8 %old\n}\n\n")
         }
     }
+}
+
+/// `@__blood_export_rest_frame(jp, f)` links `f` as the frame of a `--host-trap` entry that entered
+/// without one: the outermost, whose cells were all at rest (`export_host_enter_ir`). `f` holds those
+/// resting values, so the unwind pops it like a frame saved on entry. The two
+/// counters keep counting, and word 4 has it reset the arena scratch. An entry with a frame, and a leaf
+/// (mask `-1`), which changes no cell, need none.
+priv fn write_export_rest_frame(mut out: str) {
+    let ty = "[$EXPORT_FRAME_WORDS x i64]"
+    let counts = ""
+    for (k, cell) in [(7u64, "@__blood_heap_allocs"), (9u64, "@__blood_buffer_copies")] {
+        counts.push("  %n$k = load i64, ptr $cell, align 8\n  %fn$k = getelementptr inbounds $ty, ptr %f, i64 0, i64 $k\n  store i64 %n$k, ptr %fn$k, align 8\n")
+    }
+    out.push("define internal void @__blood_export_rest_frame(ptr %jp, ptr %f) cold noinline #0 {\nentry:\n  %mp = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %jp, i64 0, i64 1\n  %m = load i64, ptr %mp, align 8\n  %leaf = icmp eq i64 %m, -1\n  br i1 %leaf, label %done, label %look\nlook:\n  %top = load ptr, ptr @__blood_export_frame, align 8\n  %none = icmp eq ptr %top, null\n  br i1 %none, label %build, label %check\ncheck:\n  %tj = getelementptr inbounds $ty, ptr %top, i64 0, i64 1\n  %j = load ptr, ptr %tj, align 8\n  %mine = icmp eq ptr %j, %jp\n  br i1 %mine, label %done, label %build\nbuild:\n  store $ty [i64 0, i64 0, i64 0, i64 0, i64 $EXPORT_FRAME_ARENA_OWNED, i64 0, i64 -1, i64 0, i64 -1, i64 0, i64 -1, i64 0], ptr %f, align 8\n  store ptr %top, ptr %f, align 8\n  %fj = getelementptr inbounds $ty, ptr %f, i64 0, i64 1\n  store ptr %jp, ptr %fj, align 8\n${counts}  store ptr %f, ptr @__blood_export_frame, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
 /// Marker-bounded Darwin per-frame unwind for frames that do not own a unique `jmp_buf`

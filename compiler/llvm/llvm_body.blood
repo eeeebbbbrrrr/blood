@@ -39,10 +39,17 @@ pub fn rt_cell_global(mode: RtMode, s: RtSingleton) -> str {
 
 /// Initializer body for `rt.ll`'s strong singleton definition. `@__blood_rt_tls` lives in
 /// `.tdata` with word 0 set to `std.rt.TLS_FLAG_EXT_512` (and words 1..63 zeroed) so every thread
-/// starts with the 512-byte guard bit set while pre-patch 256-byte hosts leave it clear.
-priv fn rt_singleton_def_body(s: RtSingleton, row: RtSingletonRow) -> str {
+/// starts with the 512-byte guard bit set while pre-patch 256-byte hosts leave it clear. Under
+/// `--host-trap` the library is its own host, so the hot-lease version that `@__blood_export_enter`
+/// stamps is there from the start, for an outermost entry that does not call it.
+priv fn rt_singleton_def_body(mode: RtMode, s: RtSingleton, row: RtSingletonRow) -> str {
     if s is RtSingleton.Tls {
         let tail_words = row.bytes / 8u64 - 1u64
+        if cdylib_host_trap(mode) {
+            let at = std.hot.TLS_HOT_LEASE_UNWIND_ABI / 8u64
+            let (lo, hi) = (at - 1u64, tail_words - at)
+            return "global { i64, [$lo x i64], i64, [$hi x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [$lo x i64] zeroinitializer, i64 ${std.hot.HOT_LEASE_UNWIND_ABI}, [$hi x i64] zeroinitializer }, align ${row.align}\n"
+        }
         "global { i64, [${tail_words} x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [${tail_words} x i64] zeroinitializer }, align ${row.align}\n"
     } else {
         "global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n"
@@ -57,7 +64,7 @@ pub fn rt_singletons_defined(mode: RtMode, link: str) -> str {
     for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
         let row = rt_singleton(s)
         let tl: str = rt_singleton_tls_word(mode, LlvmTarget.X86_64Linux, row.tls)
-        out.push("${row.sym} = ${link}${tl}${rt_singleton_def_body(s, row)}")
+        out.push("${row.sym} = ${link}${tl}${rt_singleton_def_body(mode, s, row)}")
     }
     out
 }
@@ -71,7 +78,7 @@ pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) ->
         for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
             let row = rt_singleton(s)
             let tl: str = rt_singleton_tls_word(mode, target, row.tls)
-            out.push("${row.sym} = dso_local ${tl}${rt_singleton_def_body(s, row)}")
+            out.push("${row.sym} = dso_local ${tl}${rt_singleton_def_body(mode, s, row)}")
         }
         return out
     }
@@ -79,7 +86,7 @@ pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) ->
         let out: str = ""
         for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
             let row = rt_singleton(s)
-            out.push("${row.sym} = ${link}${rt_singleton_tls_word(mode, target, row.tls)}${rt_singleton_def_body(s, row)}")
+            out.push("${row.sym} = ${link}${rt_singleton_tls_word(mode, target, row.tls)}${rt_singleton_def_body(mode, s, row)}")
         }
         return out
     }

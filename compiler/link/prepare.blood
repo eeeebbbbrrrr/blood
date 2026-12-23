@@ -213,16 +213,16 @@ pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
 }
 
 /// Whether `ty` owns or drops storage that needs the export frame. Mirrors
-/// `export_ty_needs_frame` over the unit's own type table; a nominal row has no field table here,
-/// so any nominal stays conservatively in the frame cone.
-priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], ty: u32) -> bool {
+/// `export_ty_needs_frame` over the unit's own type table. A nominal row has no field table here, so
+/// `refs` and `alloc_tags` ([[unit_refs_alloc_tags]]) answer for it, and one they do not cover owns.
+priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], refs: [Option<DefRef>], alloc_tags: [(u32, u8)], ty: u32) -> bool {
     if ty.to_u64() >= types.len { return true }
     let work: Vec<u32> = match types[ty.to_u64()] {
         compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
         | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. } => return false,
         compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. }
-        | compiler.BirTypeNode.Closure { .. } | compiler.BirTypeNode.RuntimeCell { .. }
-        | compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. } => return true,
+        | compiler.BirTypeNode.Closure { .. } | compiler.BirTypeNode.RuntimeCell { .. } => return true,
+        compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => return nominal_may_own(refs, alloc_tags, def),
         compiler.BirTypeNode.Tuple { items } if items.len() == 0 => return false,
         compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Slice { elem }
         | compiler.BirTypeNode.Array { elem, .. } => [elem],
@@ -243,7 +243,7 @@ priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], ty: u32) -> bool {
             compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Slice { elem }
             | compiler.BirTypeNode.Array { elem, .. } => work.push(elem)
             compiler.BirTypeNode.Tuple { items } => for t in items { work.push(t) }
-            compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. } => return true
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => if nominal_may_own(refs, alloc_tags, def) { return true }
         }
         continue
     }
@@ -258,23 +258,23 @@ priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], ty: u32) -> bool {
 @derive(Copy)
 pub struct UnitCones { pub arena: bool, pub frame: bool }
 
-pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> UnitCones {
+pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, refs: [Option<DefRef>], alloc_tags: [(u32, u8)]) -> UnitCones {
     let arena = f.uses_arena
     let frame = arena || (f.budget is Option.Some)
-    if !frame && cone_type_owns_frame(types.view_of(), f.return_type) { frame = true }
+    if !frame && cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.return_type) { frame = true }
     if !frame {
         for pi in 0..f.params.len() {
-            if cone_type_owns_frame(types.view_of(), f.params[pi].ty) { frame = true; break }
+            if cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.params[pi].ty) { frame = true; break }
         }
     }
     if !frame {
         for si in 0..f.slots.len() {
-            if cone_type_owns_frame(types.view_of(), f.slots[si].ty) { frame = true; break }
+            if cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.slots[si].ty) { frame = true; break }
         }
     }
     if !frame {
         for ri in 0..f.reg_types.len() {
-            if cone_type_owns_frame(types.view_of(), f.reg_types[ri]) { frame = true; break }
+            if cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.reg_types[ri]) { frame = true; break }
         }
     }
     for bi in 0..f.blocks.len() {
@@ -288,7 +288,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.HostIo { .. } | compiler.BirOp.MakeFn { .. }
                 | compiler.BirOp.MakeStackFn { .. } => { arena = true; frame = true }
                 compiler.BirOp.UnwindBegin { .. } | compiler.BirOp.InterruptTake { .. } | compiler.BirOp.UnwindEnd { .. }
-                | compiler.BirOp.DropSlot { .. } | compiler.BirOp.PerfCounter { .. }
+                | compiler.BirOp.PerfCounter { .. }
                 | compiler.BirOp.StrConcat { .. } | compiler.BirOp.StrPush { .. }
                 | compiler.BirOp.StrFromChar { .. } | compiler.BirOp.StrFromUtf8Unchecked { .. }
                 | compiler.BirOp.StrSlice { .. } | compiler.BirOp.LoadConstDef { .. }
@@ -302,7 +302,6 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.RtStrFromParts { .. } | compiler.BirOp.RtBufFromParts { .. }
                 | compiler.BirOp.RtAlloc { .. } | compiler.BirOp.RtFree { .. } | compiler.BirOp.RtFreeGuarded { .. }
                 | compiler.BirOp.RtJobParts { .. } | compiler.BirOp.Park { .. }
-                | compiler.BirOp.CellLoad { .. } | compiler.BirOp.CellStore { .. }
                 | compiler.BirOp.AtomicLoad { .. } | compiler.BirOp.AtomicStore { .. }
                 | compiler.BirOp.AtomicRmw { .. } | compiler.BirOp.AtomicCmpXchg { .. }
                 | compiler.BirOp.AtomicFence { .. } | compiler.BirOp.AtomicAddr { .. }
@@ -310,6 +309,8 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.RtAtomicAddI64 { .. } | compiler.BirOp.ConstructRec { .. }
                 | compiler.BirOp.TakeRec { .. } | compiler.BirOp.StoreLe { .. }
                 | compiler.BirOp.QuoteDef { .. } | compiler.BirOp.TestCheck { .. } => frame = true
+                // Dropping a slot whose type owns nothing emits nothing; `for x in slice` writes one.
+                compiler.BirOp.DropSlot { slot, .. } => if slot.to_u64() >= f.slots.len() || cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.slots[slot.to_u64()].ty) { frame = true }
                 compiler.BirOp.RtCellAddr { cell, .. } => match cell {
                     compiler.RtCell.Tls => frame = true
                     compiler.RtCell.Root => ()
@@ -334,6 +335,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.TakeSlot { .. } | compiler.BirOp.SwapPlaces { .. }
                 | compiler.BirOp.LendPlace { .. } | compiler.BirOp.CheckBounds { .. }
                 | compiler.BirOp.VolatileZero { .. }
+                | compiler.BirOp.CellLoad { .. } | compiler.BirOp.CellStore { .. }
                 | compiler.BirOp.StrConst { .. } | compiler.BirOp.StrLen { .. }
                 | compiler.BirOp.StrEq { .. } | compiler.BirOp.StrByte { .. }
                 | compiler.BirOp.LoadLe { .. } | compiler.BirOp.SliceSub { .. }

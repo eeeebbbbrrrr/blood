@@ -257,7 +257,15 @@ test "closed-bundle cones keep fails-only values outside both cones and propagat
         args: [],
     })], Option.None)
     let ce = blood.link.unit_local_cones(extern_op, types.clone(), [], [])
-    assert ce.arena && ce.frame
+    // A C call decides nothing alone: only a library that never unwinds through one can skip its frame.
+    assert !ce.arena && !ce.frame && ce.calls_c
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared] {
+        assert blood.link.unit_cone_seeds(ce, mode) == (true, true)
+        assert blood.link.unit_cone_seeds(cf, mode) == (false, false)
+    }
+    assert blood.link.unit_cone_seeds(ce, RtMode.HostTrap) == (false, false)
+    assert blood.link.unit_cone_seeds(cd, RtMode.HostTrap) == (false, true)
+    assert blood.link.unit_cone_seeds(ca, RtMode.HostTrap) == (true, true)
 
     let str_fn = tls_cone_fn(8, [], Option.None)
     str_fn.params = [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }]

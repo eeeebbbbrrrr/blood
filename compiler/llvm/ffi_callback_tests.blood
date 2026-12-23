@@ -1325,7 +1325,7 @@ test "Clang round-trip executes TLS_CONT_STATE isolation across nested, fallible
     assert host_ir.contains("%cb_csnode") && host_ir.contains("cb_csn_do:\n")
 
     let rt_src = "source_filename = \"cont_cb\"\n"
-    write_export_frame_runtime(mut rt_src, "internal ", ExportFrameMode.Host, target)
+    write_export_frame_runtime(mut rt_src, "internal ", RtMode.HostExport, target)
     let walk_head = "define internal void @__blood_ctx_restore_unwind(ptr %jp) cold noinline #0 {"
     let at: u64 = try { rt_src.find(walk_head)? } catch { NotFound {} => rt_src.len }
     let end: u64 = try { rt_src.find_from("\n}\n", at)? } catch { NotFound {} => rt_src.len }

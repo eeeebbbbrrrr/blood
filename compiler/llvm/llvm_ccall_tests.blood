@@ -1693,3 +1693,14 @@ test "b1176: emit_fn_unit keeps SSA name for CRet.Void Fieldless results (missin
     }
     assert got_gap && out_bad.len == 0
 }
+
+/// `nonlazybind` belongs on a user's `extern` alone, on ELF alone: the runtime's own prototype of a
+/// symbol wins over it, and Mach-O and COFF have no PLT.
+test "an extern is called through the GOT on Linux" {
+    let sig = CSignature { symbol: "host_fn", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    for (t, bound) in [(LlvmTarget.X86_64Linux, true), (LlvmTarget.Aarch64Linux, true), (LlvmTarget.Aarch64MacOs, false), (LlvmTarget.X86_64Windows, false)] {
+        let (_, _, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(t)
+        let text = rows_text(collect_unit_c_decls(m, t, [BirOp.CCall { dst: 2, errno: Option.None, sig: sig.clone(), args: [] }], mut memo)?)
+        assert text.contains("@host_fn(") && text.contains("nonlazybind") == bound
+    }
+}

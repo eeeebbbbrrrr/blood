@@ -207,7 +207,10 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
         // A user `extern` writes a user-owned row, so the runtime prototype a unit starts from
         // ([[base_unit_c_decls_for]] or a runtime helper) wins in [[sort_and_dedup]] and in the shard,
         // whichever arrives first. A standalone collector that holds no runtime row still declares it.
-        set.push(user_decl_row("@${s.sym}", c_sig_decl(s)))
+        // On ELF the call loads the address from the GOT (`nonlazybind`) in place of a jump through the
+        // PLT, as `-fno-plt` does for C; the linker turns it back into a direct call to a local symbol.
+        let bind: str = if target is .X86_64Linux | .Aarch64Linux { " nonlazybind" } else { "" }
+        set.push(user_decl_row("@${s.sym}", "${c_sig_decl(s)}$bind"))
     }
 }
 

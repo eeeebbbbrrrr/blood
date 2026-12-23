@@ -278,7 +278,9 @@ pub fn check_unit_shared_syms(mut seen: Map<str, str>, unit: str, rows: Vec<Unit
 }
 
 /// A loaded generation imports the host's runtime and must never define a second copy.
-pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } { write_unit_runtime(rt, .Local)? }
+pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    write_unit_runtime(rt, .Local)?
+}
 
 /// A development dylib owns Program state and traps, but its own Mach header
 /// does not describe the faulting instructions. Do not switch to HostExport
@@ -298,8 +300,10 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let mode = rt.mode
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
+    let host_trap = cdylib_host_trap(mode)
+    if host_trap && (rt.apple_objc || target_is_windows(target) || target_is_wasm(target)) { fail BodyGap { reason: "--host-trap does not support Objective-C exceptions, Windows or WebAssembly" } }
     if target is LlvmTarget.Wasm32Unknown { return rt.emit_wasm_rt_ir()? }
-    let exports = mode is RtMode.Library || mode is RtMode.HostExport
+    let exports = mode is RtMode.Library || host_trap || mode is RtMode.HostExport
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
     if target_is_wasm(target) || target_is_windows(target) { out.push("target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${rt.target}\"\n") }
@@ -367,33 +371,34 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
     push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
-    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: true, attach_arena: cdylib_firewall(mode, target) }, target)
-    push_fail_report(mut out, link, pal)
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: true, attach_arena: cdylib_firewall(mode, target) }, target, mode)
+    push_fail_report(mut out, link, pal, mode)
     let names = trap_names()
-    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
-    push_among_handler_for(mut out, link, exports, pal, target)
-    push_bounds_trap_handler_for(mut out, link, exports, target)
+    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target, mode) }
+    push_among_handler_for(mut out, link, exports, pal, target, mode)
+    push_bounds_trap_handler_for(mut out, link, exports, target, mode)
     write_cell_runtime(mut out, link, mode, target, pal)
     write_arena_drop_runtime(mut out, link, mode, target, pal)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
-    write_arena_scratch_reset(mut out, link, arena_release)
+    write_arena_scratch_reset(mut out, link, arena_release, rt.mode)
     if cdylib_firewall(mode, target) && rt.buf_flush_sym is Option.Some(bf) {
         ensure_rt_decl(mut out, bf.raw, "declare ${link}fastcc i8 ${bf.raw}() #0")
-        write_arena_foreign_exit(mut out, link, pal, target, Option<UnitSym>.Some(bf.clone()))
+        write_arena_foreign_exit(mut out, link, pal, target, Option<UnitSym>.Some(bf.clone()), rt.mode)
     } else {
-        write_arena_foreign_exit(mut out, link, pal, target, Option<UnitSym>.None)
+        write_arena_foreign_exit(mut out, link, pal, target, Option<UnitSym>.None, rt.mode)
     }
-    write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
+    write_export_frame_runtime(mut out, link, mode, target)
     // A native `--cdylib` is loaded into a process Blood does not own: a foreign thread keeps its
     // arena and every `@export` it calls is guarded, so a trap refuses that call instead of the process.
-    if cdylib_firewall(mode, target) { write_cdylib_embed_runtime(mut out, link, target) }
+    if cdylib_firewall(mode, target) { write_cdylib_embed_runtime(mut out, link, target, mode) }
+    if host_trap { write_host_trap_runtime(mut out) }
     // A job runs on whichever thread took it, over that thread's arena: what the job allocated
     // there is its own scratch, so the watermark goes back to where the job found it. Under native
     // `RtMode.Library`, guard each job invocation with its own firewall ([[write_cdylib_run_job]]).
-    if cdylib_firewall(mode, target) {
+    if cdylib_firewall(mode, target) && !host_trap {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = ${cell_addr(mode, "@__blood_arena_wm")}\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = ${cell_addr(mode, "@__blood_arena_drops")}\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, cdylib_firewall(mode, target), mode, image)
     if target is LlvmTarget.Wasm32Wasi {

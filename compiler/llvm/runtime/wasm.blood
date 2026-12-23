@@ -51,13 +51,13 @@ priv fn wasm_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         fail BodyGap { reason: "freestanding Wasm runtime requires wasm32-unknown-unknown, got ${rt.target}" }
     }
     let frame: WasmExportFrame = match rt.mode {
-        RtMode.Library | RtMode.HostExport => WasmExportFrame.Tracked
+        RtMode.Library | RtMode.HostTrap | RtMode.HostExport => WasmExportFrame.Tracked
         RtMode.Program | RtMode.Resident | RtMode.Shared => WasmExportFrame.Omitted
     }
     let host_exports: WasmHostExports = match rt.mode {
         RtMode.Program | RtMode.Resident | RtMode.Shared => WasmHostExports.Omitted
         RtMode.HostExport => WasmHostExports.Anchored
-        RtMode.Library => if rt.arena_capacity_bytes > 0 { WasmHostExports.Anchored } else { WasmHostExports.OnDemand }
+        RtMode.Library | RtMode.HostTrap => if rt.arena_capacity_bytes > 0 { WasmHostExports.Anchored } else { WasmHostExports.OnDemand }
     }
     let link = rt_visibility(rt.mode)
     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding wasm32-unknown-unknown runtime\n")
@@ -67,7 +67,7 @@ priv fn wasm_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_wasm_allocator(mut out, link, host_exports)
     push_wasm_libc_primitives(mut out, link)
     push_wasm_rtsys_stubs(mut out, link)
-    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, LlvmTarget.Wasm32Unknown)
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, LlvmTarget.Wasm32Unknown, rt.mode)
     out.push("\n")
     push_wasm_traps_and_fail(mut out, link, rt.unchecked_bounds)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
@@ -526,7 +526,7 @@ priv fn push_wasm_traps_and_fail(mut out: str, link: str, unchecked_bounds: bool
         ("ascii", ["%len32 = call i32 @strlen(ptr %fn_name)", "store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile ptr %fn_name, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 %len32, ptr %p3, align 4", "call void @__blood_wasm_reset_clone_stack()", "call void @llvm.trap()", "unreachable"]),
     ])
     push_rt_trap(mut out, link, RtTrapOptions { unchecked: unchecked_bounds, library: false, ignore_site: false })
-    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n$FAIL_TRACE_GEPS  %len = load i32, ptr %lenp, align 4\n  %has = icmp ugt i32 %len, 0\n  br i1 %has, label %first, label %fallback\nfirst:\n  %e = load { ptr, i1 }, ptr %sites, align 4\n  %site = extractvalue { ptr, i1 } %e, 0\n  call void @__blood_wasm_record_trap(i32 255, ptr %site) #1\n  unreachable\nfallback:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n${fail_trace_geps(RtMode.Program)}  %len = load i32, ptr %lenp, align 4\n  %has = icmp ugt i32 %len, 0\n  br i1 %has, label %first, label %fallback\nfirst:\n  %e = load { ptr, i1 }, ptr %sites, align 4\n  %site = extractvalue { ptr, i1 } %e, 0\n  call void @__blood_wasm_record_trap(i32 255, ptr %site) #1\n  unreachable\nfallback:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
     let names = trap_names()
     let ovf_d: u64 = for i in 0..names.len() { if names[i] == "integer_overflow" { break i + 1 } } else { 1 }
     for i in 0..names.len() {
@@ -601,7 +601,7 @@ priv fn push_wasm_cell_and_arena(mut out: str, link: str, mode: RtMode, frame: W
         ("aligned", ["store ptr null, ptr %wslot, align 4", "%a_hi = icmp ugt i64 %align, 2147483647", "%a32 = trunc i64 %align to i32", "%a_arg = select i1 %a_hi, i32 -1, i32 %a32", "%as_hi = icmp ugt i64 %sz, 2147483647", "%as32 = trunc i64 %sz to i32", "%as_arg = select i1 %as_hi, i32 -1, i32 %as32", "%rc = call i32 @posix_memalign(ptr nonnull %wslot, i32 %a_arg, i32 %as_arg)", "%pa = load ptr, ptr %wslot, align 4", "br label %got"]),
         ("got", ["%p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]", "%null = icmp eq ptr %p, null", "br i1 %null, label %fail, label %ok"]),
         ("fail", ["call void @__blood_trap_arena_out_of_memory(ptr %eff_site) #1", "unreachable"]),
-        ("ok", cell_alloc_ok_insts()),
+        ("ok", cell_alloc_ok_insts(mode)),
     ])
     push_ir_fn(mut out, "define ${link}void @__blood_cell_free(ptr %p) #0", [
         ("entry", ["call void @free(ptr %p)", "ret void"]),

@@ -957,7 +957,7 @@ test "cell_free_sym picks @__blood_cell_free only for a tracked Windows memo" {
 /// No scope stack is left to walk: a cleanup is code on the exit that runs it, never a node.
 test "an export unwind frees an emptied dead list's heap, and walks no scope stack" {
     let out: str = ""
-    write_export_frame_runtime(mut out, "internal ", ExportFrameMode.Host, LlvmTarget.X86_64Linux)
+    write_export_frame_runtime(mut out, "internal ", RtMode.HostExport, LlvmTarget.X86_64Linux)
     assert out.contains("@__blood_scope_unwind") && !out.contains("%ScopeNode") && out.contains("[12 x i64]") && !out.contains("i64 0, i64 12\n")
     assert out.contains("%d_free = and i1 %d_empty, %d_heap") && out.contains("dead_free:\n  call void @free(ptr %dh)\n  store ptr null, ptr %dh_p, align 8\n")
     assert out.contains("store i64 0, ptr %dc_p, align 8")

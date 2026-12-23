@@ -662,7 +662,7 @@ test "framed exports save/clear/restore TLS_CONT_STATE across modes and targets"
     assert eh_push_at < mask_push_at && mask_push_at < cs_push_at
     assert arena_at < eh_pop_at && eh_pop_at < leave_at
     let dar_rt = "source_filename = \"cont_darwin\"\n"
-    write_export_frame_runtime(mut dar_rt, "internal ", ExportFrameMode.Host, LlvmTarget.Aarch64MacOs)
+    write_export_frame_runtime(mut dar_rt, "internal ", RtMode.HostExport, LlvmTarget.Aarch64MacOs)
     assert dar_rt.contains("cpop_other:") && dar_rt.contains("cpop_cont:")
     assert dar_rt.contains("getelementptr inbounds { [4 x ptr], i64 }, ptr %cn, i64 0, i32 1")
 
@@ -695,7 +695,7 @@ test "FrameOnly exports skip arena tracking unless Shared, unwind restores cont-
 
     // HostExport and Library (Embedded) runtime unwind helpers save and clear TLS_CONT_STATE
     // before teardown, and write it back only after scope and stack-cap unwinding finish.
-    for fm in [ExportFrameMode.Host, ExportFrameMode.Embedded] {
+    for fm in [RtMode.HostExport, RtMode.Library] {
         let rt_src = "source_filename = \"cont_order\"\n"
         write_export_frame_runtime(mut rt_src, "internal ", fm, LlvmTarget.Aarch64MacOs)
         let uw = ltf_extract_fn(rt_src, "define internal void @__blood_export_unwind(")
@@ -710,7 +710,7 @@ test "FrameOnly exports skip arena tracking unless Shared, unwind restores cont-
         assert next_at < scope_at && scope_at < cap_at
         assert cap_at < restore_at && restore_at < store_at
 
-        let marked_name = if fm is ExportFrameMode.Embedded { "__blood_export_unwind_marked" } else { "__blood_export_unwind_frame" }
+        let marked_name = if fm is RtMode.Library { "__blood_export_unwind_marked" } else { "__blood_export_unwind_frame" }
         let marked = ltf_extract_fn(rt_src, "define internal void @${marked_name}(")
         let msave_at = marked.find("store volatile i64 %css_cur, ptr %cwu_save, align 8")?
         let mclr_at = marked.find("store i64 ${std.rt.CONT_STATE_RUNNING}, ptr %css_p, align 8")?
@@ -859,7 +859,7 @@ test "compiled exports save/clear/restore TLS_CONT_STATE and stay safe on pre-pa
 
 test "ctx restore unwinds cont-state sentinels and leaves pre-patch hosts untouched under clang" {
     let rt_src = "source_filename = \"cont_ctx_restore\"\n"
-    write_export_frame_runtime(mut rt_src, "internal ", ExportFrameMode.Host, LlvmTarget.X86_64Linux)
+    write_export_frame_runtime(mut rt_src, "internal ", RtMode.HostExport, LlvmTarget.X86_64Linux)
     let head = "define internal void @__blood_ctx_restore_unwind(ptr %jp) cold noinline #0 {"
     let at: u64 = try { rt_src.find(head)? } catch { NotFound {} => rt_src.len }
     let end: u64 = try { rt_src.find_from("\n}\n", at)? } catch { NotFound {} => rt_src.len }
@@ -942,7 +942,7 @@ test "ctx restore unwinds cont-state sentinels and leaves pre-patch hosts untouc
 
 test "HostExport arena restore trap unwinds cont-state sentinel and done unlinks it on normal return under clang" {
     let rt_src = "source_filename = \"cont_arena\"\n"
-    write_export_frame_runtime(mut rt_src, "internal ", ExportFrameMode.Host, LlvmTarget.X86_64Linux)
+    write_export_frame_runtime(mut rt_src, "internal ", RtMode.HostExport, LlvmTarget.X86_64Linux)
     let head = "define internal void @__blood_ctx_restore_unwind(ptr %jp) cold noinline #0 {"
     let at: u64 = try { rt_src.find(head)? } catch { NotFound {} => rt_src.len }
     let end: u64 = try { rt_src.find_from("\n}\n", at)? } catch { NotFound {} => rt_src.len }
@@ -1053,7 +1053,7 @@ test "HostExport arena restore trap unwinds cont-state sentinel and done unlinks
 
 test "export unwind hooks bracket teardown with TLS_CONT_STATE save/clear/restore and skip pre-patch hosts" {
     let order_ir = "source_filename = \"cont_unwind_order\"\n"
-    write_export_frame_runtime(mut order_ir, "", ExportFrameMode.Embedded, LlvmTarget.Aarch64MacOs)
+    write_export_frame_runtime(mut order_ir, "", RtMode.Library, LlvmTarget.Aarch64MacOs)
     let uw = ltf_extract_fn(order_ir, "define void @__blood_export_unwind(")
     assert uw.contains("getelementptr i8, ptr %css_tp, i64 ${std.rt.TLS_CONT_STATE}")
     assert uw.contains("getelementptr i8, ptr %cwr_tp, i64 ${std.rt.TLS_CONT_STATE}")
@@ -1103,7 +1103,7 @@ test "export unwind hooks bracket teardown with TLS_CONT_STATE save/clear/restor
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
         let mod_ir = "source_filename = \"cont_unwind_run\"\n${DECL_TLS_ADDR}\n"
-        write_export_frame_runtime(mut mod_ir, "", ExportFrameMode.Embedded, LlvmTarget.Aarch64MacOs)
+        write_export_frame_runtime(mut mod_ir, "", RtMode.Library, LlvmTarget.Aarch64MacOs)
         mod_ir.push("@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
         mod_ir.push("@__blood_export_jmp = thread_local global ptr null, align 8\n@__blood_trap_code = thread_local global i32 0, align 4\n")
         mod_ir.push("@__blood_active_scope = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n@__blood_arena_drops = thread_local global ptr null, align 8\n")

@@ -359,6 +359,8 @@ priv fn hdr_render_decls(
     }
     for e in exports { let _ = hs.used_c_names.insert_str_view(e.c_name) }
     for hook in rt_hooks { let _ = hs.used_c_names.insert_str_view(hook) }
+    let host_trap = compiler.cdylib_host_trap(prog.rt_mode)
+    if host_trap { let _ = hs.used_c_names.insert_str_view("blood_host_trap") }
     hdr_preassign_names(mut hs)
     exports.sort_by(|a: HdrExportFn, b: HdrExportFn| -> Ordering { a.c_name.cmp(b.c_name) })
     let protos: Vec<str> = [hdr_render_proto(mut hs, e)? for e in exports]
@@ -416,6 +418,9 @@ priv fn hdr_render_decls(
         decls.push("\n/* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted\n   by its first allocation), and every refused call leaves a zero sentinel plus this\n   thread's trap record. */\n")
         for i in 0..rt_hooks.len() {
             decls.push("extern ${HDR_HOST_HOOK_RETS[i]}${rt_hooks[i]}(void);\n")
+        }
+        if host_trap {
+            decls.push("\n/* Defined by the host, for every --host-trap library it links. A refused call never returns:\n   it comes here, its Blood frames already abandoned. Leave with longjmp to a C frame younger\n   than every Blood call still live. `msg` holds until the next trap. */\nextern void blood_host_trap(int32_t code, const char *msg);\n")
         }
     }
     decls.push("\n#ifdef __cplusplus\n}\n#endif\n")

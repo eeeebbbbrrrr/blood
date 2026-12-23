@@ -47,6 +47,7 @@ blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib
 - `cdylib`: a C-ABI shared library with its runtime hidden. `staticlib`: a `.a` for Apple arm64 (one per slice) or Linux x86-64/arm64, glibc or musl; not Android. `dylib`: a hot-reload image that uses the runtime of a host built with `--export-rt`.
 - Apple targets: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, and `tvos`, `visionos` or `watchos` with `-arm64` or `-sim-arm64`. `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK` etc. set the SDK path.
 - `--emit-header` roots every `@export`; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`; `--rt-prefix NAME` renames them.
+- `--emit staticlib --host-trap`: the host defines `void blood_host_trap(int32_t code, const char *msg)` and leaves it with `longjmp` to a C frame younger than every Blood call still live; one thread only. A trap in a closure callback still ends the process with 101.
 
 ## WebAssembly
 

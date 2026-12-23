@@ -1326,6 +1326,7 @@ test "emit_scan_table_unpack pre-sizes decode and matches derived bind.Pack budg
         arena_pre_adopt: false,
         local_arena: false,
         local_frame: false,
+        local_calls_c: false,
         local_may_alloc: false,
         has_heap_budget: false,
         process: false,

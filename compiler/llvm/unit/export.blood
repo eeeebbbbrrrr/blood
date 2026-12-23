@@ -1020,10 +1020,14 @@ priv fn export_framed_wrapper(
         "%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null",
     ] } else { Vec.new() }
     let eh_mask_save: str = if mask_eh { "${embed_unwind_save_ir(spec.rt_mode, target, "exp_uw_ok")}exp_uw_ok:\n" } else { "" }
+    let enter_args: str = if spec.track_arena { "ptr %xframe, ptr %owned_arena, i64 %wm_in" } else { "ptr %xframe, ptr $skip_arena_sentinel, i64 0" }
+    // A foreign exception's unwind walks the frames, so an entry that catches one always has its own.
+    let late_frame: bool = host_trap && spec.eh is ExportEh.None
+    let enter_call: str = if late_frame { export_host_enter_ir(enter_args) } else { "call void @__blood_export_enter($enter_args)\n" }
     let enter: str = if spec.track_arena {
-        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
+        "${enter_call}${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
     } else {
-        "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
+        "${enter_call}${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
     }
     let blocks: Vec<(str, Vec<str>)> = Vec.new()
     let inner: Vec<str> = if host_trap {
@@ -1077,7 +1081,12 @@ priv fn export_framed_wrapper(
     // The frame is popped last: a trap while the arena is restored or released still finds it, so the
     // unwind frees the arena and clears `@__blood_draining` rather than leaving them set.
     if host_trap {
-        blocks.push(("done", ["call void @__blood_export_leave(ptr %xframe)", "store i64 %b_cont, ptr %b_cs, align 8", "store ptr %b_prev, ptr @__blood_export_jmp, align 8", move ret_inst]))
+        if late_frame {
+            blocks.push(("done", ["%b_dx = load i64, ptr %b_dw, align 8", "%b_top = icmp eq i64 %b_dx, 1", "br i1 %b_top, label %top_out, label %nest_out"]))
+            blocks.push(("top_out", ["store i64 0, ptr %b_dw, align 8", "br label %unlink"]))
+        }
+        blocks.push((if late_frame { "nest_out" } else { "done" }, ["call void @__blood_export_leave(ptr %xframe)", "br label %unlink"]))
+        blocks.push(("unlink", ["%b_cont_r = load i64, ptr %b_c, align 8", "store i64 %b_cont_r, ptr %b_cs, align 8", "%b_prev_r = load ptr, ptr %b_rec, align 8", "store ptr %b_prev_r, ptr @__blood_export_jmp, align 8", move ret_inst]))
     } else if spec.firewall {
         // Hand the thread back the boundary it had on entry (an enclosing call's, or none), if this
         // call's own is still the one armed. A normal return is a call that was not refused, so it
@@ -1371,6 +1380,15 @@ priv fn export_host_boundary_ir(kind: ExportBoundary) -> ExportBoundaryIr {
         allocas: "%b_rec = alloca $HOST_BOUNDARY_TY, align 8",
         link: "%b_prev = load ptr, ptr @__blood_export_jmp, align 8\n  store ptr %b_prev, ptr %b_rec, align 8\n  %b_m = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %b_rec, i64 0, i64 1\n  $mask\n  store ptr %b_rec, ptr @__blood_export_jmp, align 8",
     }
+}
+
+/// Enters a framed `--host-trap` entry. The outermost one on the stack finds every cell an export
+/// frame saves at its resting value, so it only marks itself (`TLS_EXPORT_DEPTH` goes from 0 to 1),
+/// and a trap under it builds the frame then ([[write_export_rest_frame]]). An entry inside another
+/// one saves the cells. The exit reads the depth again instead of keeping a value across the body.
+priv fn export_host_enter_ir(args: view str) -> str {
+    let word = "getelementptr i8, ptr @__blood_rt_tls, i64"
+    "%b_dw = $word ${std.sync.TLS_EXPORT_DEPTH}\n  %b_dv = load i64, ptr %b_dw, align 8\n  %b_out = icmp eq i64 %b_dv, 0\n  br i1 %b_out, label %top_in, label %nest_in\ntop_in:\n  store i64 1, ptr %b_dw, align 8\n  br label %body_in\nnest_in:\n  call void @__blood_export_enter($args)\n  br label %body_in\nbody_in:\n"
 }
 
 /// The read-only strings `export_guarded_leaf` splices into the guarded wrapper.

@@ -351,9 +351,10 @@ test "checkout_edit_with_disk: re-reads only omitted changed file and fails clos
         let ch1 = Set.new<str>()
         let pf1 = qv2_test_profile()
         let fb1 = blood.drive_core.QueryFallback.NoFallback
+        let rf1: Vec<blood.ingest.LocatedFault> = []
         let d1: Vec<V2Decl> = []
         let s1 = ImportSites {}
-        let ok_patch = checkout_edit_with_disk(mut disk, root.clone(), mut owner, cmd.clone(), req.clone(), ix.clone(), omit.clone(), delta.clone(), .WhenClean, .Traps, lib, .None, .Check, files.clone(), mut ch1, mut pf1, mut fb1, mut d1, mut s1)
+        let ok_patch = checkout_edit_with_disk(mut disk, root.clone(), mut owner, cmd.clone(), req.clone(), ix.clone(), omit.clone(), delta.clone(), .WhenClean, .Traps, lib, .None, .Check, files.clone(), mut ch1, mut pf1, mut fb1, mut rf1, mut d1, mut s1)
         assert ok_patch is .Some(edits) && edits.len() == 1u64
         assert pf1.stats[read_ord].calls == 1u64
         assert s1.held_checkout is .Some(hc) && hc == (blood.query.read_seal(req.cache_dir)?.checkout ?? blood_core.ContentDigest.zero())
@@ -366,9 +367,10 @@ test "checkout_edit_with_disk: re-reads only omitted changed file and fails clos
         let ch2 = Set.new<str>()
         let pf2 = qv2_test_profile()
         let fb2 = blood.drive_core.QueryFallback.NoFallback
+        let rf2: Vec<blood.ingest.LocatedFault> = []
         let d2: Vec<V2Decl> = []
         let s2 = ImportSites {}
-        assert checkout_edit_with_disk(mut disk, root.clone(), mut owner, cmd.clone(), req.clone(), ix.clone(), omit.clone(), delta.clone(), .WhenClean, .Traps, lib, .None, .Check, files.clone(), mut ch2, mut pf2, mut fb2, mut d2, mut s2) is .None
+        assert checkout_edit_with_disk(mut disk, root.clone(), mut owner, cmd.clone(), req.clone(), ix.clone(), omit.clone(), delta.clone(), .WhenClean, .Traps, lib, .None, .Check, files.clone(), mut ch2, mut pf2, mut fb2, mut rf2, mut d2, mut s2) is .None
         assert pf2.stats[read_ord].calls == 1u64
 
         // 4. Missing file fails closed.
@@ -376,8 +378,9 @@ test "checkout_edit_with_disk: re-reads only omitted changed file and fails clos
         let ch3 = Set.new<str>()
         let pf3 = qv2_test_profile()
         let fb3 = blood.drive_core.QueryFallback.NoFallback
+        let rf3: Vec<blood.ingest.LocatedFault> = []
         let d3: Vec<V2Decl> = []
         let s3 = ImportSites {}
-        assert checkout_edit_with_disk(mut disk, root, mut owner, cmd, req, ix, omit, delta, .WhenClean, .Traps, lib, .None, .Check, files, mut ch3, mut pf3, mut fb3, mut d3, mut s3) is .None
+        assert checkout_edit_with_disk(mut disk, root, mut owner, cmd, req, ix, omit, delta, .WhenClean, .Traps, lib, .None, .Check, files, mut ch3, mut pf3, mut fb3, mut rf3, mut d3, mut s3) is .None
     }
 }

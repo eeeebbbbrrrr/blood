@@ -494,8 +494,8 @@ test "adding a fresh file against staged-catalog avoids LayoutChanged and empty 
         let p_frz = qv2_test_profile()
         assert qv2_run(CliInvocation { frozen: true, ..chk_a.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?.code == 1u8
 
-        // 4. Adding a declaration inside an existing sealed namespace still falls back (`LayoutChanged`).
-        std.sys.Fs.write("$root/a/src/conflict.blood", std.bytes.of_str("namespace a;\npub fn dup() -> u64 { 3u64 }\n"))?
+        // 4. Adding a nominal inside an existing sealed namespace still falls back (`LayoutChanged`).
+        std.sys.Fs.write("$root/a/src/conflict.blood", std.bytes.of_str("namespace a;\npub struct Dup { x: u64 }\n"))?
         let p_conf = qv2_test_profile()
         assert qv2_run(chk_a, root, mut lib, id.clone(), mut p_conf)?.code == 0u8
         assert p_conf.stats[stage_ord].calls == 1u64

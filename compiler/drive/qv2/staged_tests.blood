@@ -494,12 +494,12 @@ test "adding a fresh file against staged-catalog avoids LayoutChanged and empty 
         let p_frz = qv2_test_profile()
         assert qv2_run(CliInvocation { frozen: true, ..chk_a.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?.code == 1u8
 
-        // 4. Adding a declaration inside an existing sealed namespace still falls back (`LayoutChanged`).
+        // 4. So does adding a declaration inside an existing sealed namespace.
         std.sys.Fs.write("$root/a/src/conflict.blood", std.bytes.of_str("namespace a;\npub fn dup() -> u64 { 3u64 }\n"))?
         let p_conf = qv2_test_profile()
         assert qv2_run(chk_a, root, mut lib, id.clone(), mut p_conf)?.code == 0u8
-        assert p_conf.stats[stage_ord].calls == 1u64
-        assert p_conf.query is Option.Some(qp) && (qp.fallback is blood.drive_core.QueryFallback.LayoutChanged)
+        assert p_conf.stats[stage_ord].calls == 0u64
+        assert p_conf.query is Option.Some(qp) && (qp.fallback is blood.drive_core.QueryFallback.NoFallback)
 
         // 5. On a clean workspace, adding a declaration-free file under the same policy keeps the
         //    untouched presentation page at the same path and inode without rewriting it.
@@ -1492,7 +1492,7 @@ priv fn staged_check_selected_build_unprefixed(
     assert !(std.sys.Fs.exists("${k2_cache_dir(db_sb)}/HEAD") ?? true)
 }
 
-test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix and keeps --frozen read-only" {
+test "qv2_b2976: an edit after staged-only checkout seals StdPrefix and a full stage keeps --frozen read-only" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let saved_env = bp_save_env([
             "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE", "BLOOD_RT_SCRUB",
@@ -1531,7 +1531,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let main_text = "namespace t;\npub fn total(x: u64) -> u64 { std.std_helper(x) }\ntest \"adds\" { assert total(2u64) == 3u64 }\n"
         let shape_text = "namespace t;\npub fn area(s: u64) -> u64 { s * s }\ntest \"area_ok\" { assert total(area(2u64)) == 5u64 }\n"
 
-        // 1. Added function after cold staged blood test (rounds 1 & 2): full-stage fallback
+        // 1. Added function after cold staged blood test (rounds 1 & 2): the checkout edit
         //    attaches std proofs and seals StdPrefix on the accepting bare check.
         let proj_fn = "$dir/proj-fn"
         std.os.mkdir_all(proj_fn)?
@@ -1554,8 +1554,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_fn_chk1 = staged_qv2_run("b2976 case1 bare check", CliInvocation { db: db_fn.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_fn, mut lib_fn_chk1, id, mut p_fn_chk1)
         if r_fn_chk1.code != 0u8 { staged_report("b2976 case1 bare check", "code=${r_fn_chk1.code} ${r_fn_chk1.text}") }
         assert r_fn_chk1.code == 0u8
-        if p_fn_chk1.stats[stage_ord].calls == 0u64 { staged_report("b2976 case1 bare check", "FallbackFullStage calls=0") }
-        assert p_fn_chk1.stats[stage_ord].calls != 0u64
+        assert p_fn_chk1.stats[stage_ord].calls == 0u64
         assert !(std.sys.Fs.exists(staged_checkout_path(db_fn)) ?? true)
         // clear_staged_catalog only removes entries pinned to the accepted stamp; adding cube1
         // advances gen from 1 to 2, leaving the stale gen-1 staged-catalog pointer ignored,
@@ -1577,8 +1576,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_fn_chk2 = staged_qv2_run("b2976 case1 bare check round 2", CliInvocation { db: db_fn.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_fn, mut lib_fn_chk2, id, mut p_fn_chk2)
         if r_fn_chk2.code != 0u8 { staged_report("b2976 case1 bare check round 2", "code=${r_fn_chk2.code} ${r_fn_chk2.text}") }
         assert r_fn_chk2.code == 0u8
-        if p_fn_chk2.stats[stage_ord].calls == 0u64 { staged_report("b2976 case1 bare check round 2", "FallbackFullStage calls=0") }
-        assert p_fn_chk2.stats[stage_ord].calls != 0u64
+        assert p_fn_chk2.stats[stage_ord].calls == 0u64
         let Option.Some(seal2) = staged_read_index("b2976 case1 seal round 2", k2_cache_dir(db_fn), .BranchGreen) else { assert false; return }
         if !(seal2.image.prefix is .Some(_) && seal2.library != 0u32) { staged_report("b2976 case1 seal round 2", "seal1 base=${seal1.image.base} len=${seal1.image.length} seal2 base=${seal2.image.base} len=${seal2.image.length} lib=${seal2.library} has_prefix=${seal2.image.prefix is .Some(_)}") }
         assert seal2.image.prefix is .Some(_) && seal2.library != 0u32
@@ -1623,8 +1621,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_rm_chk = staged_qv2_run("b2976 case2 bare check", CliInvocation { db: db_rm.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_rm, mut lib_rm_chk, id, mut p_rm_chk)
         if r_rm_chk.code != 0u8 { staged_report("b2976 case2 bare check", "code=${r_rm_chk.code} ${r_rm_chk.text}") }
         assert r_rm_chk.code == 0u8
-        if p_rm_chk.stats[stage_ord].calls == 0u64 { staged_report("b2976 case2 bare check", "FallbackFullStage calls=0") }
-        assert p_rm_chk.stats[stage_ord].calls != 0u64
+        assert p_rm_chk.stats[stage_ord].calls == 0u64
         let Option.Some(seal_rm) = staged_read_index("b2976 case2 seal", k2_cache_dir(db_rm), .BranchGreen) else { assert false; return }
         if !(seal_rm.image.prefix is .Some(_) && seal_rm.library != 0u32) { staged_report("b2976 case2 seal", "seal_rm base=${seal_rm.image.base} len=${seal_rm.image.length} lib=${seal_rm.library} has_prefix=${seal_rm.image.prefix is .Some(_)}") }
         assert seal_rm.image.prefix is .Some(_) && seal_rm.library != 0u32
@@ -1642,7 +1639,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         // shape.blood's area_ok calls total in main.blood, so test main.blood reaches both adds and area_ok (removed_file_slow.sh Case B).
         staged_assert_receipt("b2976 case2 main test", r_rm_main, 2u64, 0u64)
 
-        // 3. Marker-free staged-catalog + added function fallback (same_cache path).
+        // 3. Marker-free staged-catalog + added function (same_cache path).
         let proj_mf2 = "$dir/proj-mf2"
         std.os.mkdir_all(proj_mf2)?
         std.sys.Fs.write("$proj_mf2/package.blood", std.bytes.of_str(pkg_text.clone()))?
@@ -1671,8 +1668,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_mf2_chk2 = staged_qv2_run("b2976 case3 bare check after added fn", CliInvocation { db: db_mf2.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_mf2, mut lib_mf2_chk2, id, mut p_mf2_chk2)
         if r_mf2_chk2.code != 0u8 { staged_report("b2976 case3 bare check after added fn", "code=${r_mf2_chk2.code} ${r_mf2_chk2.text}") }
         assert r_mf2_chk2.code == 0u8
-        if p_mf2_chk2.stats[stage_ord].calls == 0u64 { staged_report("b2976 case3 bare check after added fn", "FallbackFullStage calls=0") }
-        assert p_mf2_chk2.stats[stage_ord].calls != 0u64
+        assert p_mf2_chk2.stats[stage_ord].calls == 0u64
         let Option.Some(seal_mf2) = staged_read_index("b2976 case3 seal", k2_cache_dir(db_mf2), .BranchGreen) else { assert false; return }
         if !(seal_mf2.image.prefix is .Some(_) && seal_mf2.library != 0u32) { staged_report("b2976 case3 seal", "seal_mf2 base=${seal_mf2.image.base} len=${seal_mf2.image.length} lib=${seal_mf2.library} has_prefix=${seal_mf2.image.prefix is .Some(_)}") }
         assert seal_mf2.image.prefix is .Some(_) && seal_mf2.library != 0u32
@@ -1744,7 +1740,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_unp2 = staged_qv2_run("b2976 case4 unprefixed check after edit", CliInvocation { db: db_unp.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, proj_unp, mut lib_unp2, id, mut p_unp2)
         if r_unp2.code != 0u8 { staged_report("b2976 case4 unprefixed check after edit", "code=${r_unp2.code} ${r_unp2.text}") }
         assert r_unp2.code == 0u8
-        assert p_unp2.stats[stage_ord].calls != 0u64
+        assert p_unp2.stats[stage_ord].calls == 0u64
         assert !(std.sys.Fs.exists(unp_empty_cache) ?? true)
         let Option.Some(seal_unp2) = staged_read_index("b2976 case4 unprefixed seal2", k2_cache_dir(db_unp), .BranchGreen) else { assert false; return }
         assert seal_unp2.image.prefix is .None

@@ -248,6 +248,34 @@ pub fn has_dispatch_bucket(name: blood_core.DefName, visibility: Visibility, buc
     } else { false }
 }
 
+/// The trait and the receiver of an impl that `ix` holds no origin for.
+pub fn MethodIndex.missing(ix: MethodIndex, form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>) -> Vec<blood.ingest.Lineage> fails { QueryFault } {
+    if form.canon.len() == 0 || !(blood.codec.def_tag_of(form.canon[0]) is .Some(.Impl)) { return [] }
+    let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
+    let .Impl { target, self_type, .. } = d.kind else { fail QueryFault.Invalid }
+    if self_type.id >= d.types.len() { fail QueryFault.Invalid }
+    let refs: Vec<std.meta.Def> = [target]
+    if d.types[self_type.id] is .Named { def, .. } { refs.push(def) }
+    let out: Vec<blood.ingest.Lineage> = []
+    for r in refs { if method_ref(d, r) is .Some(lin) && ix.origin(lin) is .None { out.push(lin) } }
+    out
+}
+
+/// The names a trait, service or enum declares under its own, and whether a derive of the trait
+/// writes named items or other derives.
+pub fn declared_members(form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>) -> (Vec<str>, bool) fails { QueryFault } {
+    if form.canon.len() == 0 { fail QueryFault.Invalid }
+    if !(blood.codec.def_tag_of(form.canon[0]) is .Some(.Trait) | .Some(.Service) | .Some(.Enum)) { return ([], false) }
+    let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
+    match d.kind {
+        .Trait { ops, outputs, forward_derives, expand_derives, .. } =>
+            ([op.name.clone() for op in ops], outputs.len() + forward_derives.len() + expand_derives.len() != 0)
+        .Service { ops, .. } => ([op.name.clone() for op in ops], false)
+        .Enum { variants, .. } => ([v.name.clone() for v in variants], false)
+        _ => fail QueryFault.Invalid
+    }
+}
+
 /// Every candidate bucket a definition answers. A trait answers `OpenDot` for each op it
 /// declares; an impl or `@derive` stub answers `Method` for each op on its own head only;
 /// a companion answers `Method` on each applicable receiver head and a builtin also answers

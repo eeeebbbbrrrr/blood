@@ -857,8 +857,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let fallback = blood.drive_core.QueryFallback.NoFallback
     let staged_edit = false
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let refused: Vec<blood.ingest.LocatedFault> = []
     if checkout is .Some(ix) {
-        patch = checkout_edit_with_disk(mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta, rule, source_request, lib, std_cache, demand, qv2_source_map(program, capture.digests), mut changed, mut prof, mut fallback, mut decls, mut sites)
+        patch = checkout_edit_with_disk(mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta, rule, source_request, lib, std_cache, demand, qv2_source_map(program, capture.digests), mut changed, mut prof, mut fallback, mut refused, mut decls, mut sites)
         if patch is .Some {
             admit_path = "checkout_edit"
             fallback = blood.drive_core.QueryFallback.NoFallback
@@ -895,6 +896,15 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             }
         }
         fallback_ns += blood.drive_core.advance_span(mut prof, mut phase, .Stage)
+    }
+    // Asked for some paths alone, a broken file elsewhere must not refuse them: a full stage tells.
+    let retried = refused.len() != 0 && qv2_check_retry(disk, root, cmd, policy) is .Paths(targets) &&
+        qv2_path_selection(program, targets.view_of(), refused).len() != 0
+    if refused.len() != 0 && !retried {
+        blood.drive_core.advance_span(mut prof, mut phase, .Render)
+        let out = qv2_refusal(.Rejected(move refused), owner.owner(), capture, request, fmt, inv.errors)
+        qv2_put_resident_session(mut resident, move owner)
+        return out
     }
     if patch is .None {
         patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites)

@@ -95,20 +95,24 @@ priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.In
 }
 
 /// How each captured file lines up with the accepted checkout: the accepted position it keeps,
-/// or `.None` for a file the accepted checkout never held. Only additions align: a changed
-/// policy, or a removed, renamed, reordered, rebatched or re-marked file, is `.None`.
-priv fn checkout_alignment(old: CheckoutIndex, now: CheckoutIndex) -> Option<Vec<Option<u64>>> {
+/// or `.None` for a file the accepted checkout never held. The accepted files that are no longer
+/// there go to `removed`. A changed policy, or a reordered, rebatched or re-marked file, is `.None`.
+priv fn checkout_alignment(old: CheckoutIndex, now: CheckoutIndex, mut removed: Set<str>) -> Option<Vec<Option<u64>>> {
     if old.policy != now.policy || old.units.len() != old.files.len() || now.units.len() != now.files.len() { return .None }
+    let held = Set.with_capacity<str>(now.units.len())
+    for unit in now.units { let _ = held.insert(unit.path.clone()) }
     let kept: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(now.units.len())
     let j: u64 = 0
-    for i in 0..now.units.len() {
-        if j < old.units.len() && now.units[i] == old.units[j] {
+    for unit in now.units {
+        while j < old.units.len() && !held.contains(old.units[j].path) { let _ = removed.insert(old.units[j].path.clone()); j += 1 }
+        if j < old.units.len() && unit == old.units[j] {
             kept.push(.Some(j))
             j += 1
         } else {
             kept.push(.None)
         }
     }
+    while j < old.units.len() && !held.contains(old.units[j].path) { let _ = removed.insert(old.units[j].path.clone()); j += 1 }
     if j != old.units.len() { return .None }
     .Some(kept)
 }

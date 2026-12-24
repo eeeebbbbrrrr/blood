@@ -1,7 +1,7 @@
-/// Rebinding a sealed file never admits a declaration. Match every M1 row to
-/// the sealed owner and key before letting M2 use its lineage; only a file the
-/// seal never held may declare new names (`admit_added`). A miss asks for a full
-/// stage, where the usual duplicate, move and derive rules decide the edit.
+/// Match every M1 row of an edited file to the sealed owner and key before letting M2 use its
+/// lineage. New names come from a file the seal never held, or from any edited file once
+/// `checkout_bind_changing` opened it (`admit_added`). A miss asks for a full stage, where the usual
+/// duplicate, move and derive rules decide the edit.
 namespace blood.ingest;
 
 @derive(Copy, Eq)
@@ -22,9 +22,12 @@ pub struct CheckoutBind {
     priv namespaces: Set<str> = Set.new()
     priv dots: DotIndex = DotIndex {}
     priv ext_owners: Vec<ExternalCompanionOwner> = []
+    /// Whether edited files may gain and lose declarations, and the sealed rows they lost.
+    priv changing: bool = false
+    priv gone: Vec<Lineage> = []
 }
 
-priv fn checkout_bind_open(delta: IngestDelta, mode: BindMode, reserve_entries: u64) -> Option<CheckoutBind> {
+priv fn checkout_bind_open(delta: IngestDelta, mode: BindMode, reserve_entries: u64, changing: bool = false) -> Option<CheckoutBind> {
     let units = stage_v3_affected_units(delta)
     if units.len() != delta.ops.len() { return .None }
     let bytes: u64 = 0
@@ -40,11 +43,11 @@ priv fn checkout_bind_open(delta: IngestDelta, mode: BindMode, reserve_entries: 
     } else {
         Set.new<Lineage>()
     }
-    let bind = CheckoutBind { mode, units, infos, surfaces, sealed_lineages, names }
+    let bind = CheckoutBind { mode, units, infos, surfaces, sealed_lineages, names, changing }
     let any_ext = pkgs_any_external(bind.names.pkgs)
     for i in 0..bind.infos.len() {
         let info = bind.infos[i]
-        if info.faults.len() != 0 { return .None }
+        if info.faults.len() != 0 && !changing { return .None }
         let _ = bind.edited.insert(bind.units[i].path.clone())
         bind.lineages.push(Vec.filled(info.lin_count.to_u64(), zero_lineage()))
         let ext_name = external_pkg_name(bind.names.pkgs, bind.units[i].path)
@@ -96,6 +99,28 @@ pub fn checkout_bind_indexed(delta: IngestDelta, index: FrozenCheckoutIndex) -> 
     .Some(move bind)
 }
 
+/// A bind whose edited files may gain and lose declarations; one that does not parse loses all.
+/// The caller also hands over every file whose text spells a gained or lost name.
+pub fn checkout_bind_changing(delta: IngestDelta, count: u64) -> Option<CheckoutBind> { checkout_bind_open(delta, .Streaming, count, true) }
+
+pub fn CheckoutBind.gone(b: CheckoutBind) -> Vec<Lineage> { b.gone.clone() }
+
+/// The lineage, path and stored name of each declaration `born` holds.
+pub fn CheckoutBind.sites_of(b: CheckoutBind, born: Map<Lineage, BindKey>) -> Vec<(Lineage, str, str)> {
+    let out: Vec<(Lineage, str, str)> = []
+    if born.len() == 0 { return out }
+    for i in 0..b.infos.len() {
+        for d in b.infos[i].decls {
+            let lin = b.lineages[i][d.item_idx.to_u64()]
+            if born.contains(lin) { out.push((lin, b.units[i].path.clone(), d.store_name.clone())) }
+        }
+    }
+    out
+}
+
+/// Mark a sealed test, which no `did you mean` hint may offer.
+pub fn CheckoutBind.note_test(mut b: CheckoutBind, lin: Lineage) { let _ = b.names.test_lineages.insert(lin) }
+
 priv fn checkout_match_edited(mut b: CheckoutBind, key: BindKey, stored: str, path: str, lin: Lineage) -> bool {
     let (i, j) = b.pending.remove(stored) ?? return false
     let d = b.infos[i].decls[j]
@@ -124,6 +149,10 @@ priv fn checkout_record_key(mut b: CheckoutBind, key: BindKey, stored: str, path
             }
         }
     }
+    if key is .Item { scope: .Private { .. }, .. } {
+        let at = b.names.by_file.ensure_str<Vec<BindKey>>(path, [])
+        b.names.by_file.push_at<str, BindKey>(at, key.clone())
+    }
     b.names.entries.insert(key.clone(), NameEntry { lineage: lin, owner: sv3_origin(path) })
     true
 }
@@ -137,6 +166,10 @@ priv fn checkout_record_key(mut b: CheckoutBind, key: BindKey, stored: str, path
 pub fn CheckoutBind.include_scoped(mut b: CheckoutBind, key: BindKey, stored: str, path: str, lin: Lineage, file_only: bool) -> bool {
     if b.mode != .Streaming { return false }
     let edited = b.edited.contains(path)
+    if edited && b.changing && !b.pending.contains(stored) {
+        b.gone.push(lin)
+        return true
+    }
     if edited && !checkout_match_edited(mut b, key, stored, path, lin) { return false }
     if !b.sealed_lineages.insert(lin) { return false }
     let _ = checkout_record_key(mut b, key, stored, path, lin, edited, file_only)
@@ -164,15 +197,18 @@ priv fn checkout_admit_added(mut b: CheckoutBind, added: Set<str>, index: Frozen
     let any_ext = pkgs_any_external(b.names.pkgs)
     for i in 0..b.units.len() {
         let path = b.units[i].path
-        if !added.contains(path) { continue }
-        let .Some(s) = b.surfaces[i] else { return .None }
+        let whole = added.contains(path)
+        if !whole && !b.changing { continue }
         let info = b.infos[i]
-        if info.lin_count.to_u64() != s.items.len() || info.decls.len() != s.items.len() { return .None }
-        for it in s.items { if !checkout_plain_item(it) { return .None } }
+        if b.changing && info.decls.len() == 0 { continue }
+        let .Some(s) = b.surfaces[i] else { return .None }
+        if whole && (info.lin_count.to_u64() != s.items.len() || info.decls.len() != s.items.len()) { return .None }
         let ext_name = external_pkg_name(b.names.pkgs, path)
         let decl_pkg_slot = if any_ext { dir_pkg_slot(b.names.pkgs, path) } else { 0u64 }
         for j in 0..info.decls.len() {
             let d = info.decls[j]
+            if !whole && !b.pending.contains(d.store_name) { continue }
+            if d.item_idx.to_u64() >= s.items.len() || !checkout_plain_item(s.items[d.item_idx.to_u64()]) { return .None }
             if is_spoofed_private_key(d.key, d.store_name) { return .None }
             if ext_name is .Some(pkg_name) && is_external_foreign_decl(pkg_name, d.key, d.store_name) { return .None }
             if any_ext && ext_name is .None && is_local_taken_ns(b.names.pkgs, d.key, d.store_name) { return .None }
@@ -192,6 +228,7 @@ priv fn checkout_admit_added(mut b: CheckoutBind, added: Set<str>, index: Frozen
             let dup_lin = index.row_of(lin) is .Some
             if frozen_checkout_index_is_corrupt(index) || dup_lin || b.sealed_lineages.contains(lin) || !b.members.insert(lin) { return .None }
             b.lineages[i][d.item_idx.to_u64()] = lin
+            if d.is_test { b.note_test(lin) }
             if !checkout_record_key(mut b, d.key, d.store_name, path, lin, true, false) { return .None }
             born.insert(lin, d.key.clone())
         }
@@ -218,13 +255,13 @@ pub fn checkout_bind_admit_added_indexed(mut b: CheckoutBind, added: Set<str>, i
 }
 
 /// A function or test reaches other files only through its name: no intrinsic or extern
-/// binding, no attribute on functions (`test` and `prop` items may carry built-in attributes
+/// binding, no attribute but `@export` on functions (`test` and `prop` items may carry built-in attributes
 /// accepted by `blood.test_attr_known`: `@skip`, `@timeout`, `@tag`, `@target`, and on `prop`,
-/// `@trials` and `@seed`), and a plain (undotted) function name.
+/// `@trials` and `@seed`), and no private companion, whose reach depends on its owner.
 priv fn checkout_plain_item(it: blood.SurfaceItem) -> bool {
     if it.intrinsic is .Some || it.extern_binding is .Some { return false }
     match it.kind {
-        blood.SurfaceItemKind.Fn { .. } => it.attrs.len() == 0 && !it.name.contains(".")
+        blood.SurfaceItemKind.Fn { .. } => it.attrs.all(|a| a.path == "export") && !(it.private_item && it.name.contains("."))
         blood.SurfaceItemKind.Test { .. } => {
             if vis_is_private(it.name) { return false }
             for a in it.attrs { if !blood.test_attr_known(a.path) { return false } }
@@ -368,10 +405,24 @@ priv fn checkout_finalize_candidate(move infos: Vec<M1FileInfo>,
     mut members: Set<Lineage>,
     lineages: Vec<Vec<Lineage>>,
     ext_owners: [ExternalCompanionOwner],
+    changing: bool,
 ) -> Option<Candidate> {
+    let shapes = Set.new<Lineage>()
+    for i in 0..infos.len() {
+        for d in infos[i].decls {
+            if d.is_non_fn || d.claim is .Some || d.impl_slot is .Some || d.key is .Impl { .. } { let _ = shapes.insert(lineages[i][d.item_idx.to_u64()]) }
+        }
+    }
     if !sv3_fold_local_projections(mut infos, pkgs, lineages, ext_owners) { return .None }
     let cand = stage_records(move infos, move bound, [], move faults, rule, move pkgs, true, 1u64)
-    if cand.faults.len() != 0 || cand.moves.len() != members.len() { return .None }
+    if cand.faults.len() != 0 {
+        if !changing { return .None }
+        // A refusal stands only when every declaration another file may look into still bound.
+        for op in cand.moves { if op is .Set { binding } { let _ = members.remove(binding.lineage) } }
+        for lin in members.items_view() { if shapes.contains(lin) { return .None } }
+        return .Some(move cand)
+    }
+    if cand.moves.len() != members.len() { return .None }
     for op in cand.moves {
         let .Set { binding } = op else { return .None }
         if !members.remove(binding.lineage) { return .None }
@@ -379,12 +430,17 @@ priv fn checkout_finalize_candidate(move infos: Vec<M1FileInfo>,
     .Some(move cand)
 }
 
+/// After `checkout_bind_changing`, a candidate with faults carries what a full stage refuses the edit with.
 pub fn CheckoutBind.finish(move b: CheckoutBind, rule: CommitRule) -> Option<Candidate> {
     if b.mode != .Streaming || b.pending.len() != 0 { return .None }
     let (bound, faults) = checkout_bind_bodies(b.units, b.infos, move b.surfaces, b.lineages, b.names.pkgs, move b.dots, b.names) ?? return .None
+    if b.changing {
+        for info in b.infos { faults.append_cloned(info.faults) }
+        fb_enrich_unbound_from_ix(mut bound, UnitList.Units { units: b.units.view_of() }, b.names, pack_unit_trusts(b.names.pkgs, b.units).view_of())
+    }
     let lineages = move b.lineages
     let ext_owners = move b.ext_owners
-    checkout_finalize_candidate(move b.infos, move bound, move faults, rule, move b.names.pkgs, mut b.members, lineages, ext_owners.view_of())
+    checkout_finalize_candidate(move b.infos, move bound, move faults, rule, move b.names.pkgs, mut b.members, lineages, ext_owners.view_of(), b.changing)
 }
 
 /// Finish a bind opened with `checkout_bind_indexed` against the same `FrozenCheckoutIndex`.
@@ -395,5 +451,5 @@ pub fn checkout_bind_finish_frozen(move b: CheckoutBind, index: FrozenCheckoutIn
     if frozen_checkout_index_is_corrupt(index) { return .None }
     let lineages = move b.lineages
     let ext_owners = move b.ext_owners
-    checkout_finalize_candidate(move b.infos, move bound, move faults, rule, move b.names.pkgs, mut b.members, lineages, ext_owners.view_of())
+    checkout_finalize_candidate(move b.infos, move bound, move faults, rule, move b.names.pkgs, mut b.members, lineages, ext_owners.view_of(), false)
 }

@@ -812,11 +812,27 @@ priv fn checkout_edit_change(mut owner: blood.store_v2.Session, cur_pin: blood.q
     let gone_ids = Set.new<blood.ingest.Lineage>()
     for lin in bind.gone() { let _ = gone_ids.insert(blood.query.as_lineage(qv2_maybe_id(mut owner, decls[rows.get_cloned(lin) ?? return .None].name) ?? return .None)) }
     if bind.has_unmatched_sealed() {
-        let lost = Set.new<blood.ingest.Lineage>()
+        // A stub's subject may itself be an item that a derive wrote, and then goes only with it.
+        let open: Vec<(blood.ingest.Lineage, blood.ingest.Lineage, blood.ingest.Lineage)> = []
+        let written = Set.new<blood.ingest.Lineage>()
         for u in bind.unmatched_sealed() {
-            let stub = qv2_sealed_form(mut owner, cur_pin, decls[rows.get_cloned(u.lineage) ?? return .None].name) ?? return .None
-            let subject = qv2_derive_subject(mut owner, cur_pin, stub.held) ?? return .None
-            if gone_ids.contains(subject) || !itemed.contains(subject) { let _ = lost.insert(u.lineage) }
+            let name = decls[rows.get_cloned(u.lineage) ?? return .None].name
+            let stub = qv2_sealed_form(mut owner, cur_pin, name) ?? return .None
+            let id = blood.query.as_lineage(qv2_maybe_id(mut owner, name) ?? return .None)
+            let _ = written.insert(id)
+            open.push((u.lineage, id, qv2_derive_subject(mut owner, cur_pin, stub.held) ?? return .None))
+        }
+        let lost = Set.new<blood.ingest.Lineage>()
+        loop {
+            let before = lost.len()
+            for (lin, id, subject) in open {
+                if lost.contains(lin) { continue }
+                if gone_ids.contains(subject) || !(itemed.contains(subject) || written.contains(subject)) {
+                    let _ = lost.insert(lin)
+                    let _ = gone_ids.insert(id)
+                }
+            }
+            if lost.len() == before { break }
         }
         bind.drop_unmatched(lost)
     }

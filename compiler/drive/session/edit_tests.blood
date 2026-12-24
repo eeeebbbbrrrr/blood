@@ -686,6 +686,18 @@ pub trait SoA {}
         assert qv2_run(CliInvocation { db: cold1_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?.code == 0u8
         assert qv2_accepted_key(db)? == qv2_accepted_key(cold1_db)?
 
+        // An added declaration keeps the `Eq` that was forwarded to the written `Row.SoA`.
+        std.sys.Fs.write(main_path, std.bytes.of_str(
+            "namespace d;\n@derive(SoA, std.Eq)\npriv struct Row { id: u64 }\npriv fn Row.SoA.tag() -> u8 { 11u8 }\npriv fn helper() -> u8 { 2u8 }\npub fn more() -> u8 { 3u8 }\npub fn entry() -> u8 { Row.SoA.tag() + helper() }\n"
+        ))?
+        let p_add = qv2_test_profile()
+        assert qv2_run(inv, root, mut lib, id, mut p_add)?.code == 0u8
+        if warm { assert p_add.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0 }
+        let cold_add = "$dir/cold-add"
+        assert qv2_run(CliInvocation { db: cold_add.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?.code == 0u8
+        assert qv2e_bodies(db)? == qv2e_bodies(cold_add)?
+        assert qv2_accepted_key(db)? == qv2_accepted_key(cold_add)?
+
         // 2. Deleting an unrelated written `fn helper` never keeps it as an unclaimed sealed row, and
         // matches a cold check's refusal.
         std.sys.Fs.write(main_path, std.bytes.of_str(

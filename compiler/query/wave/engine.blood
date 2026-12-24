@@ -485,7 +485,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
         // A checkout can select the same snapshot at a new generation. Its
         // answers still hold, but only a seal at the full new pin can repeat.
         let (at_pin, same_files) = match cache.parent {
-            .Some(seal) => (!cache.options_changed && seal.pin == pin, seal.checkout == request.checkout && seal.catalog == request.catalog)
+            .Some(seal) => (!cache.options_changed && seal.pin == pin && (borrowed || seal.coverage == seal_coverage(request)), seal.checkout == request.checkout && seal.catalog == request.catalog)
             .None => (false, false)
         }
         let replayed_from: Option<CacheStamp> = match cache.parent {
@@ -655,7 +655,11 @@ priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_
             .None => ()
         }
     }
-    .None
+    // Better than nothing: this directory's own seal at the accepted head, for other roots.
+    let prior = opened ?? return .None
+    let attached = (try engine_attach(parent, attach_req, .Some((prior, prior.shared)))).ok() ?? return .None
+    attached.opened = opened
+    .Some(move attached)
 }
 
 /// Reuse an older seal from this same selected cache directory when the workspace head
@@ -744,7 +748,7 @@ priv fn engine_attach(pin: CacheStamp, request: QueryRequest, envelope: Option<(
     let (pack_dir, ordinals) = seal.open_packs(request.cache_dir)?
     Cache {
         pack_dir, ordinals, library: seal.library, pin, mode: request.mode,
-        options_changed: !exact, parent: .Some(seal), image: .Some(seal.image),
+        options_changed: !exact && request.index is .Selection, parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
     }
 }

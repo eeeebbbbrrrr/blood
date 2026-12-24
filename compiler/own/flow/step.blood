@@ -790,7 +790,8 @@ priv struct FlowStepCtx {
 }
 
 /// Pre-touch `Op.Read` origin propagation: copy source paths, strip non-move entry storage loans (except spliced inline captures)
-/// on non-lent non-reference takes, attach the use loan for retained reads, and copy taint.
+/// on non-lent non-reference takes, attach the use loan for retained reads, and copy taint. A callable's entry loan
+/// is what it captured, not a place the value was moved out of: an open `T` it returned keeps that.
 priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blood.cfg.TempId, site: blood.cfg.UseId) {
     let ui = blood.Ordinal.index(site)
     let u = ctx.g.uses.rows[ui]
@@ -817,7 +818,9 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
                         if li >= n { break }
                         if ctx.loans.metas[li].starts is blood.cfg.Point.BlockEntry {
                             if ctx.loans.metas[li].source is LoanSource.External { origin: blood.OriginSource.Storage { input, steps } } {
-                                if steps.len() == 0 && input >= ctx.loans.spliced_captures && ctx.g.locals.rows[input.to_u64()].binder != blood.Binder.Move {
+                                let lent = ctx.g.locals.rows[input.to_u64()]
+                                let captured = ctx.d.type_own[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(s_place)].ty)].has_param && sg_is_callable(ctx.g, lent.ty)
+                                if steps.len() == 0 && input >= ctx.loans.spliced_captures && lent.binder != blood.Binder.Move && !captured {
                                     word = word & ~(1u64 << b)
                                 }
                             }

@@ -79,11 +79,13 @@ priv fn intrinsic_summary_flags(g: blood.cfg.Cfg, domains: BodyDomains, op: bloo
     } else if row is blood.intrinsics.IntrinsicId.RegionSliceNew && args.len() == 2 {
         sg_may_borrow(domains, sg_arg_ty(g, args[1]))
     } else { false }
+    // Items that hold no borrow leave none in the buffer they are copied to.
+    let copies_borrows = row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5 && sg_may_borrow(domains, sg_arg_ty(g, args[0]))
     let flags: u64 = (if may_borrow { 1u64 } else { 0u64 })
         | (if arg_is_task { 2u64 } else { 0u64 })
         | (if borrowed_element { 4u64 } else { 0u64 })
         | (if arg1_may_borrow { 8u64 } else { 0u64 })
-        | (if windowed { 16u64 } else { 0u64 })
+        | (if windowed || copies_borrows { 16u64 } else { 0u64 })
     (mut_mask, flags)
 }
 
@@ -144,11 +146,13 @@ priv fn intrinsic_summary_build(g: blood.cfg.Cfg, row: blood.intrinsics.Intrinsi
         result.push(blood.OriginSource.Held { input: 1, steps: [] })
     } else if row is blood.intrinsics.IntrinsicId.BufSet && args.len() == 3 {
         escapes.push(blood.EscapeRow { into_param: 0, into_steps: [blood.PathStep.Element], kind: blood.LoanKind.View, sources: [blood.OriginSource.Held { input: 2, steps: [] }] })
+    } else if row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5 && (flags & 16u64) != 0u64 {
+        escapes.push(blood.EscapeRow { into_param: 0, into_steps: [blood.PathStep.Element], kind: blood.LoanKind.View, sources: [blood.OriginSource.Held { input: 2, steps: [blood.PathStep.Element] }] })
     }
     let transient: Vec<u32> = []
     for i: u64 in 0..args.len() {
         let kept = sg_sources_name(result, i) || sg_escapes_name(escapes, i)
-        if r.transient || (!moved[i] && !kept) { transient.push(i.to_u32()) }
+        if !kept && (r.transient || !moved[i]) { transient.push(i.to_u32()) }
     }
     let hcap = blood.intrinsics.host_caps_of_id(row)
     let is_split = row is blood.intrinsics.IntrinsicId.SliceSplitAtMut
@@ -193,7 +197,8 @@ priv fn intrinsic_summary_cached(g: blood.cfg.Cfg, domains: BodyDomains, op: blo
 
 /// The row's own summary: every operand read whole, a `Mut` slot changed whole (only the
 /// elements on a `writes_elements` row), the row's totality and determinism, and its element
-/// origins: `BufPush`/`BufSet` keep their element in operand 0's `[Element]`, `BufFilled` and
+/// origins: `BufPush`/`BufSet` keep their element in operand 0's `[Element]`, a `BufCopyBytes`
+/// from a slice what the slice's elements hold, `BufFilled` and
 /// `RegionSliceNew` hand theirs to the result's `[Element]`, a viewing row lends operand 0.
 priv fn intrinsic_summary(g: blood.cfg.Cfg, domains: BodyDomains, op: blood.cfg.OpId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>) -> blood.FactsSig fails { blood.Unsupported } {
     intrinsic_summary_with(g, domains, op, row, args, true)?

@@ -561,6 +561,7 @@ priv fn checkout_edit_try_bind(
     let rows_opt: Option<Map<blood.ingest.Lineage, u64>> = .None
     let born_keys = Map.new<blood.ingest.Lineage, blood.ingest.BindKey>()
     let cand_opt: Option<blood.ingest.Candidate> = .None
+    let born_sites: Vec<(blood.ingest.Lineage, str, str)> = []
     let gone = Set.new<blood.ingest.Lineage>()
     let moved: Vec<str> = []
     let lazy_cache = Map.new<u64, V2Decl>()
@@ -609,6 +610,7 @@ priv fn checkout_edit_try_bind(
             return .None
         }
         rows_opt = .Some(move rows)
+        born_sites = bind.sites_of(born_keys)
         if !qv2_seed_companion_owners(mut owner, cur_pin, mut bind, false, frozen_idx, rows_opt, decls.view_of(), raw_body, has_lazy_cat, lazy_cat, lazy_offsets, mut lazy_cache) {
             return .None
         }
@@ -703,7 +705,17 @@ priv fn checkout_edit_try_bind(
         }
         edits.push(.UpdateDef { id, body })
     }
-    if faulted { return .Some(CheckoutEditDraft { edited, edits: [], born_decls: [], gone, moved, faults: move cand.faults }) }
+    if faulted {
+        // The caller still asks whether each born name is free: a full stage reports a duplicate first.
+        let claims: Vec<V2Decl> = []
+        for (lineage, path, store_name) in move born_sites {
+            let key = born_keys.get_cloned(lineage) ?? return .None
+            let .Item { ns, name: label, .. } = key else { return .None }
+            let pkg = qv2_born_pkg(decls, delta_files.pkgs, path) ?? return .None
+            claims.push(V2Decl { store_name, name: blood_core.DefName { pkg, ns: ns.clone(), label: label.clone() }, lexical: ns.clone(), path, is_test: false, key, lineage })
+        }
+        return .Some(CheckoutEditDraft { edited, edits: [], born_decls: move claims, gone, moved, faults: move cand.faults })
+    }
     for lin in gone.items_view() {
         let .Some(rows) = rows_opt else { return .None }
         let name = decls[rows.get_cloned(lin) ?? return .None].name
@@ -941,12 +953,12 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, re
         }
     }
     let CheckoutEditDraft { edited, edits, born_decls, gone, moved: _, faults } = (move draft_opt) ?? return .None
+    if gone.len() != 0 { decls.retain(|d| !gone.contains(d.lineage)) }
+    if rest is .Some && born_decls.len() != 0 && !qv2_claims_free(decls, born_decls, delta_files.pkgs) { return .None }
     if faults.len() != 0 {
         refused = move faults
         return .None
     }
-    if gone.len() != 0 { decls.retain(|d| !gone.contains(d.lineage)) }
-    if rest is .Some && !qv2_claims_free(decls, born_decls, delta_files.pkgs) { return .None }
     let catalog_changed = born_decls.len() != 0 || gone.len() != 0
     // Presentation pages are keyed by policy and catalog rather than layout. Adding only
     // declaration-free files under the same policy keeps both digests intact, so untouched pages

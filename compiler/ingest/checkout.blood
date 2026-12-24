@@ -105,6 +105,19 @@ pub fn checkout_bind_changing(delta: IngestDelta, count: u64) -> Option<Checkout
 
 pub fn CheckoutBind.gone(b: CheckoutBind) -> Vec<Lineage> { b.gone.clone() }
 
+/// The lineage, path and stored name of each declaration `born` holds.
+pub fn CheckoutBind.sites_of(b: CheckoutBind, born: Map<Lineage, BindKey>) -> Vec<(Lineage, str, str)> {
+    let out: Vec<(Lineage, str, str)> = []
+    if born.len() == 0 { return out }
+    for i in 0..b.infos.len() {
+        for d in b.infos[i].decls {
+            let lin = b.lineages[i][d.item_idx.to_u64()]
+            if born.contains(lin) { out.push((lin, b.units[i].path.clone(), d.store_name.clone())) }
+        }
+    }
+    out
+}
+
 /// Mark a sealed test, which no `did you mean` hint may offer.
 pub fn CheckoutBind.note_test(mut b: CheckoutBind, lin: Lineage) { let _ = b.names.test_lineages.insert(lin) }
 

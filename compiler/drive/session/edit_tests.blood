@@ -546,6 +546,15 @@ test "gained, lost and renamed declarations answer as a cold check does" {
             ("quiet", "namespace quiet;\npub fn alone( -> u64 { 4 }\n", true),
             ("lib", "${lib_src}pub fn ( {\n", true),
             ("lib", lib_src.clone(), true),
+            // A new name beside an unknown one, then a second claim to a private name beside an
+            // unknown name, in a new function too, and beside a syntax error in another file.
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\n", true),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn new() -> u64 { nope() }\n", true),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn own() -> u64 { nope() }\n", false),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn own() -> u64 { 2 }\npub fn new() -> u64 { nope() }\n", false),
+            ("far", "${far_src}pub fn ( {\n", false),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\n", true),
+            ("far", far_src.clone(), true),
             // Two exports of one C name.
             ("far", "${far_src}@export(\"go\") pub fn a() -> i64 { 4 }\n@export(\"go\") pub fn b() -> i64 { 5 }\n", true),
             ("far", far_src.clone(), true),

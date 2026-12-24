@@ -714,6 +714,36 @@ test "K2 --host-trap hands every trap to the C host, which leaves by longjmp and
     }
 }
 
+test "K2 --host-trap puts the runtime's cells back after a trap in an outermost or an inner entry" {
+    let host = blood.drive_core.host_target()
+    if !(blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host)) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-targets-host-trap-cells")?
+        defer { std.os.remove_all(dir) ?? () }
+        drive_copy_std(dir)?
+        tgt_write("$dir/workspace.blood", "Workspace { members: [\"app\", \"std\"] }\n")?
+        let root = "$dir/app"
+        // `b_spend` runs out of its heap budget; `b_keep` holds strings while C enters again.
+        let lib = "namespace app;\n@inline(never) fn fill(n: i64) -> i64 {\n    let v: Vec<str> = Vec.new()\n    for i in 0..n { v.push(\"item number $$i of a list\") }\n    let sum = 0\n    for s in v { sum += s.len().to_i64() }\n    sum\n}\n@inline(never) @budget(max_heap_allocs: 40) fn capped(n: i64) -> i64 { fill(n) }\n"
+        lib.push("@export(\"b_fill\") fn b_fill(a: i64) -> i64 { fill(a) }\n@export(\"b_spend\") fn b_spend(a: i64) -> i64 { capped(a) }\npub extern service Host { fn again(a: i64) -> i64 = \"host_again\"; }\n")
+        lib.push("@export(\"b_keep\") fn b_keep(a: i64) -> i64 {\n    let v: Vec<str> = Vec.new()\n    for i in 0..100 { v.push(\"kept string $$i\") }\n    let r = provide { Host } { Host.again(a) }\n    for i in 0..100 { if v[i] != \"kept string $$i\" { return -7 } }\n    if r == -1 { capped(a) } else { r }\n}\n")
+        tgt_lib_app(root, ["b_fill", "b_spend", "b_keep", "host_again"], [("lib.blood", lib)])?
+        let archive = "$dir/libapp.a"
+        let cmd = Command.Build { entry: "app", out: archive.clone(), kind: .StaticLib, emit_header: .Some("$dir/libapp.h"), host_trap: true }
+        assert tgt_run(tgt_inv("$dir/db", cmd), dir)?.code == 0u8
+        let main_c = "#include \"libapp.h\"\n#include <setjmp.h>\n#include <stdlib.h>\n#include <string.h>\nstatic jmp_buf *top;\nstatic int traps;\nvoid blood_host_trap(int32_t code, const char *msg) {\n  if (code == 0 || !strstr(msg, \"heap_budget\")) _Exit(3);\n  traps++;\n  longjmp(*top, 1);\n}\n"
+        main_c.push("static int64_t guarded(int64_t (*f)(int64_t), int64_t a) {\n  jmp_buf here, *volatile prev = top;\n  volatile int64_t r = -1;\n  top = &here;\n  if (setjmp(here) == 0) r = f(a);\n  top = prev;\n  return r;\n}\n")
+        main_c.push("int64_t host_again(int64_t a) { return guarded(b_spend, a); }\n")
+        main_c.push("int main(void) {\n  int64_t few = b_fill(2), many = b_fill(500);\n  for (int i = 0; i < 1000; i++) {\n    if (guarded(b_spend, 2) != few || traps != 3 * i) return 10;\n    if (guarded(b_spend, 500) != -1 || traps != 3 * i + 1) return 11;\n    /* a budget left behind would stop this */\n    if (guarded(b_fill, 500) != many) return 12;\n    if (guarded(b_keep, 2) != few) return 13;\n    /* the inner entry traps, the outer one still has its strings, then traps itself */\n    if (guarded(b_keep, 500) != -1 || traps != 3 * i + 3) return 14;\n  }\n  return 0;\n}\n")
+        std.sys.Fs.write("$dir/main.c", std.bytes.of_str(main_c))?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "-Wall", "-Werror", "$dir/main.c", archive, "-lm", "-o", "$dir/run"] { std.sys.arg(mut cc, arg) }
+        assert std.sys.Process.run_status(cc)?.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.Process.run_status(std.sys.command("$dir/run"))?.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
 test "K2 --emit-header names a user @repr(C) struct and std.ffi.CStr as V1 does and compiles as C11" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()

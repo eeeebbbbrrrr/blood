@@ -94,9 +94,13 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
     let h_leaf = emit_export_wrapper_at(m, mut e_h, target, fl, abi_l, "@impl_leaf", "u", "exp_leaf", StepCount.Off, [], ht)?
     for w in [h_outer.clone(), h_trap.clone(), h_leaf.clone()] { assert !w.contains("setjmp") && !w.contains("@__blood_trap_guard_reset") }
     for w in [h_outer.clone(), h_trap.clone()] {
-        assert w.contains("store ptr %b_rec, ptr @__blood_export_jmp, align 8") && w.contains("store ptr %b_prev, ptr @__blood_export_jmp, align 8")
+        assert w.contains("store ptr %b_rec, ptr @__blood_export_jmp, align 8") && w.contains("load ptr, ptr @__blood_export_jmp, align 8")
     }
-    assert h_outer.contains("call void @__blood_export_leave(ptr %xframe)") && h_outer.contains("store i64 %b_cont, ptr %b_cs, align 8")
+    assert h_outer.contains("call void @__blood_export_leave(ptr %xframe)") && h_outer.contains("store i64 %b_cont_r, ptr %b_cs, align 8\n  %b_prev_r = load ptr, ptr %b_rec, align 8\n  store ptr %b_prev_r, ptr @__blood_export_jmp, align 8\n")
+    assert h_trap.contains("store ptr %b_prev, ptr @__blood_export_jmp, align 8")
+    // The outermost entry marks itself and saves nothing; one inside another has a frame.
+    assert h_outer.contains("top_in:\n  store i64 1, ptr %b_dw, align 8\n") && h_outer.contains("nest_in:\n  call void @__blood_export_enter(ptr %xframe, ")
+    assert h_outer.contains("top_out:\n  store i64 0, ptr %b_dw, align 8\n  br label %unlink")
     assert h_trap.contains("store i64 -1, ptr %b_m, align 8") && !h_trap.contains("@__blood_rt_tls")
     assert !h_leaf.contains("@__blood_export_jmp")
 

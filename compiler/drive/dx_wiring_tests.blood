@@ -511,6 +511,23 @@ test "dx wiring: query_issue_contexts hydrates deep callee-signature slot names"
     }
 }
 
+test "dx wiring: query_issue_contexts names the result of a service's 300th operation" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-wide")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        let types = std.text.join(["struct T$i { n: u64 }" for i in 0..300], "\n")
+        let ops = std.text.join(["    fn op$i() -> T$i" for i in 0..300], "\n")
+        b2b_put(root, "src/demo.blood", "namespace demo;\n$types\nservice Wide {\n$ops\n}\nfn bad() -> u64 needs { Wide } { Wide.op299() }\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id)?
+        assert out.code == 1u8
+        assert out.text.contains("expected `u64`, found `demo.T299`")
+    }
+}
+
 test "dx wiring: query_issue_contexts hydrates a three-hop field type through a callee signature" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "dx-issue-deep3")?

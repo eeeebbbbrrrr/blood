@@ -1003,7 +1003,7 @@ pub struct Row { a: u64 = 1u64 }
     }
 }
 
-test "lsp_backend: full-stage fallback after staged-only head still attaches std proofs" {
+test "lsp_backend: an added function after staged-only head still attaches std proofs" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
@@ -1041,8 +1041,8 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
         assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
         let db_before = lt_tree_snapshot(db)?
 
-        // A new top-level function in an existing file makes checkout_edit_with_disk fall back
-        // to the full-stage importer; the refresh must still attach frozen std proofs.
+        // checkout_edit_with_disk binds a new top-level function without the full-stage importer,
+        // so std's text is never loaded; the refresh must still attach frozen std proofs.
         let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id.clone() })
         defer lsp_backend_close(mut be)
         let main_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
@@ -1057,7 +1057,7 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
             }
             let counts = LtProofGate.snapshot()
             assert counts.proof_stats >= 1u64
-            // During this full-stage DidOpen, QueryStd.proofs_at verifies the sysroot
+            // During this DidOpen, QueryStd.proofs_at verifies the sysroot
             // bundle via packaged.ready() (StdSource.open), opening std.proof once and
             // checking intern.pack/memo.pack; seed_std then re-reads std.proof via
             // source.read_proof() and itself reopens intern.pack/memo.pack, so those
@@ -1067,7 +1067,7 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
             assert counts.memo_opens >= 1u64
         }
         assert be.scratch_db is .None
-        assert be.std_lib.files is .Some(_)
+        assert be.std_lib.files is .None
         assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
         assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
 
@@ -1251,10 +1251,11 @@ pub fn via_helper<T: std.Marker>(x: T) -> u64 {
         let .Some(ix) = checkout_index(be_w.std_lib.key, cap.delta, cap.digests, program.files.view_of(), program.names, req, cmd, app) else { assert false; return }
         let chg = Set.new<str>()
         let fb = blood.drive_core.QueryFallback.NoFallback
+        let refused: Vec<blood.ingest.LocatedFault> = []
         let decls: Vec<V2Decl> = []
         let sites = ImportSites {}
         let sf = qv2_source_map(program, cap.digests)
-        assert checkout_edit_with_disk(mut disk, app, mut owner, cmd, req, ix, cap.omitted, cap.delta, .WhenClean, qv2_source_request(cmd, app), be_w.std_lib, .None, .Check, sf, mut chg, mut prof, mut fb, mut decls, mut sites) is .Some(_)
+        assert checkout_edit_with_disk(mut disk, app, mut owner, cmd, req, ix, cap.omitted, cap.delta, .WhenClean, qv2_source_request(cmd, app), be_w.std_lib, .None, .Check, sf, mut chg, mut prof, mut fb, mut refused, mut decls, mut sites) is .Some(_)
         if sites.reuse is .Some((ck, _)) && decls.len() == 0u64 {
             decls = lsp_catalog_user_decls(req.cache_dir, sites.reuse_slot, ck, program.files.view_of(), up_paths, up_pkgs) ?? []
         }

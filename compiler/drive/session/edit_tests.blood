@@ -294,12 +294,12 @@ test "mounted std file additions stay on the checkout path and match a cold load
         assert qv2_run(inv, root, mut lib3, id, mut p3)?.code == 0
         if warm { assert p3.query is Option.Some(q3) && (q3.fallback is blood.drive_core.QueryFallback.NoFallback) }
 
-        // A local namespace the mounted library already owns must take the full bind.
+        // A local file may add to a namespace that the mounted library owns.
         std.sys.Fs.write("$root/src/std_clash.blood", std.bytes.of_str("namespace std;\npub fn clash() -> u64 { 1 }\n"))?
         let lib4 = query_std(mut disk, "$dir/sysroot", image)?
         let p4 = qv2_test_profile()
         let warm_clash = qv2_run(inv, root, mut lib4, id, mut p4)?
-        if warm { assert p4.query is Option.Some(q4) && (q4.fallback is blood.drive_core.QueryFallback.LayoutChanged) }
+        if warm { assert p4.query is Option.Some(q4) && (q4.fallback is blood.drive_core.QueryFallback.NoFallback) }
         let fresh_clash = CliInvocation { db: "$dir/cold-2", branch: "main", format: .Compact, cmd: .Check { names: [] } }
         let cold_lib2 = query_std(mut disk, "$dir/sysroot", image)?
         let cold_clash = qv2_run(fresh_clash, root, mut cold_lib2, id, mut off)?
@@ -686,8 +686,8 @@ pub trait SoA {}
         assert qv2_run(CliInvocation { db: cold1_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?.code == 0u8
         assert qv2_accepted_key(db)? == qv2_accepted_key(cold1_db)?
 
-        // 2. Negative control: deleting an unrelated written `fn helper` MUST fall back (never kept
-        // as an unclaimed sealed row) and match a cold check's refusal.
+        // 2. Deleting an unrelated written `fn helper` never keeps it as an unclaimed sealed row, and
+        // matches a cold check's refusal.
         std.sys.Fs.write(main_path, std.bytes.of_str(
             "namespace d;\n@derive(SoA, std.Eq)\npriv struct Row { id: u64 }\npriv fn Row.SoA.tag() -> u8 { 11u8 }\npub fn entry() -> u8 { Row.SoA.tag() + helper() }\n"
         ))?
@@ -695,7 +695,7 @@ pub trait SoA {}
         let warm_del = qv2_run(inv, root, mut lib, id, mut p_del)?
         let cold_del = qv2_run(CliInvocation { db: "$dir/cold-del", branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?
         assert warm_del.code != 0u8 && warm_del.code == cold_del.code && warm_del.text == cold_del.text
-        if warm { assert p_del.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 1 }
+        if warm { assert p_del.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0 }
 
         // 3. Negative control: removing the forwarded sibling `std.Eq` MUST fall back and match cold.
         std.sys.Fs.write(main_path, std.bytes.of_str(
@@ -871,6 +871,14 @@ test "warm edit preserves private synthetic receiver calls across indexed and st
         let cold2_db = "$dir/cold-2"
         assert qv2_run(CliInvocation { db: cold2_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?.code == 0u8
         assert qv2_accepted_key(db)? == qv2_accepted_key(cold2_db)?
+
+        // 3. A written function that takes the name of one that the derive writes is a duplicate.
+        std.sys.Fs.write(main_path, std.bytes.of_str(
+            "namespace d;\n@derive(Patch)\npriv struct Row {}\npriv fn RowPatch.tag(p: RowPatch) -> u8 { 1u8 }\npriv fn exec(patch: RowPatch) -> u8 { patch.tag() + 2u8 }\npub fn main() -> u8 { exec(RowPatch {}) }\n"
+        ))?
+        let dup = qv2_run(chk_inv, root, mut lib, id, mut off)?
+        let cold_dup = qv2_run(CliInvocation { db: "$dir/cold-3", branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut off)?
+        assert dup.code != 0u8 && dup.code == cold_dup.code && dup.text == cold_dup.text
     }
 }
 
@@ -891,5 +899,162 @@ test "a constant that turns into a function is not baked again" {
             let out = qv2_run(inv, root, mut lib, id, mut off)?
             assert out.code == 0u8 && out.text == "ok: check\n"
         }
+    }
+}
+
+/// Every sealed definition as its name, its form and the names its slots point to: what two
+/// stores that minted different ids must agree on.
+priv fn qv2e_bodies(db: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood_core.SourceFault } {
+    let owner = blood.store_v2.recover_tip(k2_store_dir(db))?
+    let names = Map.new<blood_core.DefId, str>()
+    let rows = qv2_entries(mut owner)?
+    for r in rows { names.insert(r.id, "${r.name.pkg}:${blood.declared_join(r.name.ns, r.name.label)}") }
+    let fence = blood.query.CacheStamp.of(owner).fence
+    let out: Vec<str> = []
+    for r in rows {
+        let held = owner.fetch_input(fence, blood.store_v2.member(r.id, .Form))?
+        let content = blood_core.unpacked<blood_core.DefContent>(held.bytes ?? []) ?? fail blood.query.QueryFault.Invalid
+        let slots = std.text.join([names.get_cloned(s) ?? "${s.hi}.${s.lo}" for s in content.slots], ",")
+        out.push("${names.get_cloned(r.id) ?? ""} ${blood.digest("form", content.form.view_of()).hex()} $slots")
+    }
+    out.sort()
+    out
+}
+
+test "gained, lost and renamed declarations answer as a cold check does" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-edit-names")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_seed(dir, "x + 1")? == 0u8
+        let disk = blood.drive_core.system_disk()
+        let image = blood.Hash { a: 81, b: 82, c: 83, d: 84 }
+        let id = blood.emit.BinaryIdentity.from_hash(image, "")?
+        qv2_std_seal(mut disk, dir, image)?
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let lib_src = "namespace app;\npub fn size() -> u64 { std.helper(3) }\npub struct Pair { a: u64, b: u64 }\npub fn Pair.first(p: Pair) -> u64 { p.a }\n"
+        let inner_src = "namespace app.inner;\npub fn twice() -> u64 { quiet.alone() * 2 }\npub fn of(p: app.Pair) -> u64 { p.first() }\n"
+        let far_src = "namespace far;\npub fn go() -> u64 { app.inner.twice() }\n"
+        let quiet = "namespace quiet;\npub fn alone() -> u64 { 4 }\n"
+        for (name, text) in [("lib", lib_src.clone()), ("inner", inner_src.clone()), ("far", far_src.clone()), ("quiet", quiet.clone())] {
+            std.sys.Fs.write("$root/src/$name.blood", std.bytes.of_str(text))?
+        }
+        let off = blood.drive_core.RunProfile.off()
+        let base = CliInvocation { db: "$dir/db", branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let lib0 = query_std(mut disk, "$dir/sysroot", image)?
+        assert qv2_run(base, root, mut lib0, id, mut off)?.text == qv2_clean("check").text
+        // (file, text, whether the edit path answers it)
+        let steps: Vec<(str, str, bool)> = [
+            // A function nobody names, then its body, then a call of it from another file.
+            ("quiet", "${quiet}priv fn more(x: u64) -> u64 { x }\ntest \"more is more\" { let _ = more(1) }\n", true),
+            ("quiet", "${quiet}priv fn more(x: u64) -> u64 { alone() + x }\n", true),
+            // The store holds the private one under the same name.
+            ("quiet", "${quiet}pub fn more(x: u64) -> u64 { alone() + x }\n", true),
+            ("far", "${far_src}pub fn use_more() -> u64 { quiet.more(1) }\n", true),
+            // Losing or renaming it leaves the caller unbound, in a file nobody edited.
+            ("quiet", quiet.clone(), true),
+            ("quiet", "${quiet}pub fn most(x: u64) -> u64 { x }\n", true),
+            ("far", "${far_src}pub fn use_more() -> u64 { quiet.most(1) }\n", true),
+            // A name nearer to an unedited caller takes the call, here with another type.
+            ("lib", "${lib_src}pub fn inner.quiet.alone() -> bool { true }\n", true),
+            ("lib", lib_src.clone(), true),
+            // A companion gained is called on a value; a second of the same name is refused.
+            ("lib", "${lib_src}pub fn Pair.sum(p: Pair) -> u64 { p.a + p.b }\n", true),
+            ("inner", "${inner_src}pub fn all(p: app.Pair) -> u64 { p.sum() }\n", true),
+            ("lib", "${lib_src}pub fn Pair.sum(p: Pair) -> bool { p.a == p.b }\n", true),
+            ("lib", "${lib_src}pub fn Pair.sum(p: Pair) -> u64 { p.a }\npub fn Pair.sum(p: Pair) -> u64 { p.b }\n", false),
+            ("lib", lib_src.clone(), true),
+            ("inner", inner_src.clone(), true),
+            // An exported function answers for its C name.
+            ("far", "${far_src}@export(\"far_go\") pub fn exported() -> i64 { 4 }\n", true),
+            ("far", far_src.clone(), true),
+            // Refusals in the edited file: an unknown name, and one beside a new struct.
+            ("quiet", "namespace quiet;\npub fn alone() -> u64 { lone() }\n", true),
+            ("quiet", "namespace quiet;\npub fn alone() -> u64 { alone_() }\npub struct New { a: u64 }\n", true),
+            ("quiet", "namespace quiet;\npub fn alone( -> u64 { 4 }\n", true),
+            ("lib", "${lib_src}pub fn ( {\n", true),
+            ("lib", lib_src.clone(), true),
+            // A new name beside an unknown one, then a second claim to a private name beside an
+            // unknown name, in a new function too, and beside a syntax error in another file.
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\n", true),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn new() -> u64 { nope() }\n", true),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn own() -> u64 { nope() }\n", false),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\npub fn own() -> u64 { 2 }\npub fn new() -> u64 { nope() }\n", false),
+            ("far", "${far_src}pub fn ( {\n", false),
+            ("quiet", "${quiet}priv fn own() -> u64 { 1 }\n", true),
+            ("far", far_src.clone(), true),
+            // Two exports of one C name.
+            ("far", "${far_src}@export(\"go\") pub fn a() -> i64 { 4 }\n@export(\"go\") pub fn b() -> i64 { 5 }\n", true),
+            ("far", far_src.clone(), true),
+            ("quiet", quiet.clone(), true),
+            // Every other kind of declaration comes, is used from an unedited file, changes and goes.
+            ("quiet", "${quiet}pub struct New { a: u64 }\n", true),
+            ("far", "${far_src}pub fn mk() -> quiet.New { quiet.New { a: 1 } }\n", true),
+            ("quiet", "${quiet}pub struct New { a: u64, b: bool }\n", true),
+            ("quiet", "${quiet}pub enum New { A, B }\n", true),
+            ("far", "${far_src}pub fn mk() -> quiet.New { quiet.New.A }\n", true),
+            // A function may not take the name of a variant, nor a variant that of a function.
+            ("lib", "${lib_src}namespace quiet;\npub fn New.A() -> u64 { 1 }\n", false),
+            ("lib", lib_src.clone(), true),
+            ("quiet", "${quiet}pub enum New { B }\n", true),
+            ("quiet", "${quiet}pub type New = u64 where self < 10\n", true),
+            ("far", far_src.clone(), true),
+            ("quiet", "${quiet}pub const LIMIT: u64 = 3\n", true),
+            ("far", "${far_src}pub fn mk() -> u64 { quiet.LIMIT }\n", true),
+            ("quiet", "${quiet}pub const LIMIT: bool = true\n", true),
+            ("quiet", "${quiet}pub fn LIMIT() -> u64 { 3 }\n", true),
+            ("far", "${far_src}pub fn mk() -> u64 { quiet.LIMIT() }\n", true),
+            ("far", far_src.clone(), true),
+            // A trait, an impl in another file and a call; then an operation less, and none.
+            ("quiet", "${quiet}pub trait Size { fn size(x: Self) -> u64 }\n", true),
+            ("lib", "${lib_src}impl quiet.Size for Pair { fn size(x: Pair) -> u64 { x.b } }\n", true),
+            ("far", "${far_src}pub fn mk(p: app.Pair) -> u64 { p.size() }\n", true),
+            ("lib", "${lib_src}impl quiet.Size for Pair { fn size(x: Pair) -> u64 { x.a } }\n", true),
+            ("lib", lib_src.clone(), true),
+            ("lib", "${lib_src}pub fn Pair.size(x: Pair) -> u64 { x.a }\n", true),
+            ("lib", "${lib_src}impl quiet.Size for Pair { fn size(x: Pair) -> u64 { x.a } }\nimpl quiet.Size for Pair { fn size(x: Pair) -> u64 { x.b } }\n", false),
+            ("lib", "${lib_src}impl quiet.Size for Pair { fn size(x: Pair) -> u64 { x.a } }\n", true),
+            ("quiet", "${quiet}pub trait Size { fn large(x: Self) -> u64 }\n", true),
+            ("quiet", quiet.clone(), true),
+            ("lib", lib_src.clone(), true),
+            ("far", far_src.clone(), true),
+            // A service, its layer and a use of both.
+            ("quiet", "${quiet}pub service Clock { fn now() -> u64 }\npub layer Clock.Fixed: Clock { fn now() -> u64 { 4 } }\n", true),
+            ("far", "${far_src}pub fn mk() -> u64 { provide { quiet.Clock.Fixed } { quiet.Clock.now() } }\n", true),
+            ("quiet", "${quiet}pub service Clock { fn now() -> u64 }\npub layer Clock.Fixed: Clock { fn now() -> u64 { 5 } }\n", true),
+            ("quiet", "${quiet}pub service Clock { fn now() -> u64 }\n", true),
+            ("quiet", quiet.clone(), true),
+            ("far", far_src.clone(), true),
+            // A type comes under a function's namespace, private and public, and goes.
+            ("quiet", "${quiet}priv fn Box2.open() -> u64 { 1 }\npub fn use_box() -> u64 { Box2.open() }\n", true),
+            ("quiet", "${quiet}priv struct Box2 { a: u64 }\npriv fn Box2.open() -> u64 { 1 }\npub fn use_box() -> u64 { Box2.open() }\n", true),
+            ("quiet", "${quiet}pub struct Box2 { a: u64 }\npub fn Box2.open(b: Box2) -> u64 { b.a }\npub fn use_box() -> u64 { Box2 { a: 1 }.open() }\n", true),
+            ("quiet", quiet.clone(), true),
+            // A declaration moves to another file; a file comes, takes another name and goes.
+            ("lib", "namespace app;\npub fn size() -> u64 { std.helper(3) }\npub fn Pair.first(p: Pair) -> u64 { p.a }\n", true),
+            ("more", "namespace app;\npub struct Pair { a: u64, b: u64 }\n", true),
+            ("more", "", true),
+            ("lib", lib_src.clone(), true),
+        ]
+        let n: u64 = 0
+        let odd: Vec<str> = []
+        for (name, text, quick) in steps {
+            n += 1
+            if text == "" { std.sys.Fs.remove("$root/src/$name.blood")? } else { std.sys.Fs.write("$root/src/$name.blood", std.bytes.of_str(text))? }
+            let warm_lib = query_std(mut disk, "$dir/sysroot", image)?
+            let prof = qv2_test_profile()
+            let warm = qv2_run(base, root, mut warm_lib, id, mut prof)?
+            let cold_inv = CliInvocation { db: "$dir/cold-$n", ..base.clone() }
+            let cold_lib = query_std(mut disk, "$dir/sysroot", image)?
+            let cold = qv2_run(cold_inv, root, mut cold_lib, id, mut off)?
+            if warm.code != cold.code || warm.text != cold.text { odd.push("$n: ${warm.text} instead of ${cold.text}") }
+            if warm.code == 0 && qv2_accepted_key(base.db)? != qv2_accepted_key(cold_inv.db)? { odd.push("$n: another catalog") }
+            if warm.code == 0 && qv2e_bodies(base.db)? != qv2e_bodies(cold_inv.db)? { odd.push("$n: other bodies") }
+            let full = prof.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls != 0
+            if full == quick && blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" { odd.push("$n: full stage: $full") }
+        }
+        assert std.text.join(odd, "\n") == ""
     }
 }

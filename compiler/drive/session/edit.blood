@@ -11,6 +11,8 @@ priv struct CheckoutEditBase {
     /// For each captured file, the accepted position it keeps (`.None` when added), or `.None`
     /// when the layout is unchanged and positions match one to one.
     kept: Option<Vec<Option<u64>>>
+    /// The accepted files that the checkout no longer holds.
+    removed: Set<str>
 }
 
 /// Re-read a single file whose text was omitted by `sources.stat` when its cached digest differs
@@ -57,12 +59,12 @@ priv fn qv2_born_pkg(decls: Vec<V2Decl>, pkgs: Vec<blood.PkgMeta>, path: str) ->
 priv fn qv2_ident_label(label: str) -> bool {
     if label.len == 0 { return false }
     for i in 0..label.len {
-        let b = label.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
-        if !ok { return false }
+        if !qv2_ident_byte(label.byte(i)) { return false }
     }
     true
 }
+
+priv fn qv2_ident_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' }
 
 /// Whether `s` equals an entry in `set` or starts with an entry followed by `.`.
 /// `max_key_len` bounds the byte length of keys in `set`, stopping prefix probes once `s` passes it.
@@ -96,6 +98,80 @@ priv fn qv2_held_hits_segments(held: str, heads: Set<str>, inner: Set<str>) -> b
     }
 }
 
+/// Whether every declaration claims its own display name, as a cold stage asks. `members` holds the
+/// path and full name of each trait operation, service operation and variant to claim beside them.
+priv fn qv2_claims_free(decls: Vec<V2Decl>, born: Vec<V2Decl>, pkgs: Vec<blood.PkgMeta>, members: Vec<(str, str)> = []) -> bool {
+    let claims = blood.ingest.Declarations {}
+    for d in decls {
+        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, d.path), d.path, d.store_name, d.key.impl_slot()) is .Some { return false }
+    }
+    for b in born {
+        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, b.path), b.path, b.store_name, b.key.impl_slot()) is .Some { return false }
+    }
+    for (path, full) in members {
+        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, path), path, full, .None) is .Some { return false }
+    }
+    true
+}
+
+/// Names that some lookup spells differently than the text does: a prelude entry, what the language
+/// itself calls, and what a quote writes.
+priv fn qv2_unspelled(full: str, prelude: Map<str, str>, own: Set<str>) -> bool {
+    own.contains_str(full) || blood.testing_alias(full) is .Some || prelude.values_view().any(|v| v == full)
+}
+
+/// The unedited files a gained, lost or reshaped name may bind differently in. A lookup spells the
+/// name's last segment, and the file its first one: in the lookup or in a `namespace` that it opens,
+/// but for a name in `std`, which the prelude shortens. `.None` for a name the language may look up unspelled.
+priv fn qv2_reached(names: Set<str>, texts: Map<str, blood.ingest.SourceUnit>) -> Option<Set<str>> {
+    let prelude = blood.resolve.std_prelude()
+    let own = Set.new<str>()
+    for n in move blood.resolve.implicit_std_names() { let _ = own.insert(n) }
+    for n in move blood.resolve.quote_std_names() { let _ = own.insert(n) }
+    // Each word a file may spell, with the first segments that must be near it.
+    let wanted = Map.new<str, Set<str>>()
+    let near = Set.new<str>()
+    let first: [bool; 256] = [false; 256]
+    for full in names.items_view() {
+        if qv2_unspelled(full, prelude, own) { return .None }
+        let (owner, last) = blood.ingest.ing_split_qualified(full)
+        // `tag"..."` calls `tag.begin` and spells the tag alone.
+        let word = if last == "begin" && owner != "" { blood.ingest.ing_split_qualified(owner).1 } else { last }
+        if word == "" { return .None }
+        let head = full[0u64..std.text.find_byte_in(full, 0u64, full.len, '.')].clone()
+        first[word.byte(0u64).to_u64()] = true
+        first[head.byte(0u64).to_u64()] = true
+        let at = wanted.ensure(word, Set.new<str>())
+        let _ = near.insert(head.clone())
+        wanted.with_value_mut(at, |mut hs| { let _ = hs.insert_str_view(head) })
+    }
+    let out = Set.new<str>()
+    for u in texts.values_view() {
+        let heads = Set.new<str>()
+        let words = Set.new<str>()
+        let at: u64 = 0u64
+        while at < u.text.len {
+            let lo = at
+            while at < u.text.len && qv2_ident_byte(u.text.byte(at)) { at += 1u64 }
+            if at == lo { at += 1u64; continue }
+            if !first[u.text.byte(lo).to_u64()] { continue }
+            // `name:` names a field, a parameter or a variable: nothing looks it up.
+            if at < u.text.len && u.text.byte(at) == ':' && !(at + 1u64 < u.text.len && u.text.byte(at + 1u64) == ':') { continue }
+            let seen = u.text[lo..at]
+            if wanted.contains_str(seen) { let _ = words.insert_str_view(seen) }
+            if near.contains_str(seen) { let _ = heads.insert_str_view(seen) }
+        }
+        for word in words.items_view() {
+            let hs = wanted.get_cloned(word) ?? continue
+            if hs.items_view().any(|h| h == "std" || heads.contains(h)) {
+                let _ = out.insert_str_view(u.path)
+                break
+            }
+        }
+    }
+    .Some(out)
+}
+
 /// Whether names born in added files leave every sealed file binding as it did. Every
 /// declaration first claims its complete display name as a cold stage does
 /// (`claim_declaration`): a test title or an impl marker reserves its joined spelling, so
@@ -113,13 +189,7 @@ priv fn qv2_held_hits_segments(held: str, heads: Set<str>, inner: Set<str>) -> b
 /// not be an implicit, quote or prelude target, may not live in a builtin dot namespace or
 /// under a companion spelling, and may not name another born name's namespace.
 priv fn qv2_born_fresh(decls: Vec<V2Decl>, born: Vec<V2Decl>, pkgs: Vec<blood.PkgMeta>) -> bool {
-    let claims = blood.ingest.Declarations {}
-    for d in decls {
-        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, d.path), d.path, d.store_name, .None) is .Some { return false }
-    }
-    for b in born {
-        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, b.path), b.path, b.store_name, .None) is .Some { return false }
-    }
+    if !qv2_claims_free(decls, born, pkgs) { return false }
     if born.len() == 0u64 { return true }
     let prelude = blood.resolve.std_prelude()
     let reserved = Set.new<str>()
@@ -287,28 +357,30 @@ priv fn checkout_edit_open(mut owner: blood.store_v2.Session, cmd: Command, requ
     }
     let keep_bytes = slot is .Staged && qv2_accepts_checkout(cmd) && request.checkout is .Some
     let state = checkout_state(request.cache_dir, slot, held_checkout, source_request, demand is .Image) ?? return .None
-    // A changed layout keeps the fast path only when the checkout gained files under the same
+    // A changed layout keeps the fast path only when the checkout gained or lost files under the same
     // policy: the sealed catalog already holds any mounted library's declarations, and
     // `checkout_edit_finish` verifies that layout and its added files do not shadow or live under
     // the mounted packages before admitting them. Adding declarations changes the catalog digest,
     // so the caller must hand over every file's digest in case a complete restore is needed; an
     // image cursor keeps per-unit sources this path cannot extend.
     let kept: Option<Vec<Option<u64>>> = .None
+    let removed = Set.new<str>()
     if state.observed.layout != now.layout || state.observed.files.len() != now.files.len() {
         fallback = blood.drive_core.QueryFallback.LayoutChanged
         if rule != blood.ingest.CommitRule.WhenClean || demand is .Image || !qv2_mounted_layout_ok(lib) { return .None }
         for unit in now.units { if !files.contains(unit.path) { return .None } }
-        kept = .Some(checkout_alignment(state.observed, now) ?? return .None)
+        kept = .Some(checkout_alignment(state.observed, now, mut removed) ?? return .None)
     }
     let seal_checkout: Option<blood_core.ContentDigest> = if request.index is .BranchGreen && matched_seal is .Some(_) {
         .Some(held_checkout)
     } else { .None }
-    .Some(CheckoutEditBase { cur_pin, matched_seal, held_checkout: seal_checkout, digest, slot, keep_bytes, state, kept })
+    .Some(CheckoutEditBase { cur_pin, matched_seal, held_checkout: seal_checkout, digest, slot, keep_bytes, state, kept, removed })
 }
 
 priv fn checkout_edit(mut owner: blood.store_v2.Session, cmd: Command, request: blood.query.QueryRequest, now: CheckoutIndex, omitted: Set<u64>, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, source_request: blood.emit.SourceRequest, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.sys.Fs } {
     if checkout_delta_has_default_ns(delta) { return .None }
     let base = checkout_edit_open(mut owner, cmd, request, now, rule, source_request, lib, demand, files, mut fallback, mut sites) ?? return .None
+    if base.removed.len() != 0 { return .None }
     let delta_files = blood.ingest.IngestDelta { pkgs: delta.pkgs.clone() }
     let added = Set.new<str>()
     // Paths rebound across a layout change count as changed only once the addition is admitted.
@@ -324,10 +396,11 @@ priv fn checkout_edit(mut owner: blood.store_v2.Session, cmd: Command, request: 
         }
         delta_files.ops.push(op)
     }
-    checkout_edit_finish(mut owner, cmd, .None, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
+    let refused: Vec<blood.ingest.LocatedFault> = []
+    checkout_edit_finish(mut owner, cmd, .None, request, move base, move delta_files, added, move touched, .None, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut refused, mut registry, mut sites)
 }
 
-priv fn checkout_edit_with_disk(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, cmd: Command, request: blood.query.QueryRequest, now: CheckoutIndex, omitted: Set<u64>, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, source_request: blood.emit.SourceRequest, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.os.Libc, std.sys.Fs } {
+priv fn checkout_edit_with_disk(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, cmd: Command, request: blood.query.QueryRequest, now: CheckoutIndex, omitted: Set<u64>, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, source_request: blood.emit.SourceRequest, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut refused: Vec<blood.ingest.LocatedFault>, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.os.Libc, std.sys.Fs } {
     if checkout_delta_has_default_ns(delta) { return .None }
     let base = checkout_edit_open(mut owner, cmd, request, now, rule, source_request, lib, demand, files, mut fallback, mut sites) ?? return .None
     let delta_files = blood.ingest.IngestDelta { pkgs: delta.pkgs.clone() }
@@ -354,7 +427,22 @@ priv fn checkout_edit_with_disk(mut disk: blood.drive_core.Disk, root: str, mut 
         let target = qv2_target_for_disk(disk, root, names[0])
         if target.contains("/") && changed.contains(target) { .Some(move target) } else { .None }
     } else { .None }
-    checkout_edit_finish(mut owner, cmd, file, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
+    if base.removed.len() == 0 {
+        let patch = checkout_edit_finish(mut owner, cmd, file, request, base.clone(), delta_files.clone(), added, touched.clone(), .None, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut refused, mut registry, mut sites)
+        if patch is .Some || delta_files.ops.len() == 0 { return patch }
+    }
+    // The edit gained or lost a declaration, or does not bind. Only the files that spell such a
+    // name can bind differently, so their texts decide what else to bind.
+    let rest = Map.new<str, blood.ingest.SourceUnit>()
+    let edited = Set.new<str>()
+    for op in delta_files.ops { if op is .Upsert { unit } { let _ = edited.insert(unit.path.clone()) } }
+    for i in 0..now.files.len() {
+        let .Upsert { unit } = delta.ops.get_cloned(i) ?? return .None else { return .None }
+        if edited.contains(unit.path) { continue }
+        let text = if omitted.contains(i) { qv2_reread_omitted_file(mut disk, root, unit.path, now.files[i], mut prof) ?? return .None } else { unit.text.clone() }
+        rest.insert(unit.path.clone(), blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text, default_ns: unit.default_ns.clone() })
+    }
+    checkout_edit_finish(mut owner, cmd, .None, request, move base, move delta_files, added, move touched, .Some(rest), rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut refused, mut registry, mut sites)
 }
 
 priv fn qv2_decl_of(
@@ -397,6 +485,14 @@ priv struct CheckoutEditDraft {
     edited: ImportSites
     edits: Vec<blood_core.EditOp>
     born_decls: Vec<V2Decl>
+    /// The sealed rows the edited files dropped or that `born_decls` replaces.
+    gone: Set<blood.ingest.Lineage> = Set.new()
+    /// The names that other files may now bind differently.
+    moved: Set<str> = Set.new()
+    /// The path and full name of each member the edited files declare.
+    members: Vec<(str, str)> = []
+    /// What a full stage refuses the edit with; the draft then holds no edits.
+    faults: Vec<blood.ingest.LocatedFault> = []
 }
 
 /// Mirrors `blood.is_companion_owner_decl` 1:1: bare `type` aliases without `where` are rejected
@@ -629,6 +725,272 @@ priv fn qv2_seed_companion_owners(
     true
 }
 
+priv fn qv2_note_moved(mut moved: Set<str>, ns: str, label: str) {
+    let full = blood.declared_join(ns, blood.ingest.vis_label(label))
+    let (_, word) = blood.ingest.ing_split_qualified(full)
+    if qv2_ident_label(word) { let _ = moved.insert(move full) }
+}
+
+priv struct SealedForm {
+    prior: blood_core.DefContent
+    id: blood_core.DefId
+    held: blood.query.MemberInput
+}
+
+priv fn qv2_sealed_form(mut owner: blood.store_v2.Session, cur_pin: blood.query.CacheStamp, name: blood_core.DefName) -> Option<SealedForm> needs { std.sys.Fs } {
+    let id = qv2_maybe_id(mut owner, name) ?? return .None
+    let val = owner.fetch_input(cur_pin.fence, blood.store_v2.member(id, .Form)) ?? return .None
+    let prior = blood_core.unpacked<blood_core.DefContent>(val.bytes ?? return .None) ?? return .None
+    let held = blood.query.decode_form(name.clone(), prior) ?? return .None
+    .Some(SealedForm { prior, id, held })
+}
+
+/// Register the unedited declarations `name` may be a companion of: one for each way to split its
+/// owner's spelling into a namespace and a label. `.None` when one of them declares it as a member.
+priv fn qv2_register_owners(mut owner: blood.store_v2.Session, cur_pin: blood.query.CacheStamp, mut methods: blood.query.MethodIndex, name: blood_core.DefName, edited: Set<blood_core.DefName>) -> Option<()> needs { std.sys.Fs } {
+    let (spelled, member) = blood.ingest.ing_split_qualified(blood.declared_join(name.ns, blood.ingest.vis_label(name.label)))
+    let ns = spelled.clone()
+    while ns != "" {
+        let (outer, _) = blood.ingest.ing_split_qualified(ns)
+        let label = if outer == "" { spelled.clone() } else { spelled[outer.len + 1u64..spelled.len].clone() }
+        let held = blood_core.DefName { pkg: name.pkg.clone(), ns: outer.clone(), label }
+        if !edited.contains(held) && qv2_maybe_id(mut owner, held) is .Some {
+            let input = (qv2_sealed_form(mut owner, cur_pin, held) ?? return .None).held
+            let (names, _) = blood.query.declared_members(input.form, input.targets) ?? return .None
+            if names.contains(member) { return .None }
+            methods.register(blood.ingest.zero_lineage(), held, input.visibility, input.form, input.targets) ?? return .None
+        }
+        ns = move outer
+    }
+    .Some(())
+}
+
+/// The sealed owners whose derives wrote named items: what such an owner derives beside them decides
+/// which further stubs a stage writes.
+priv fn qv2_item_owners(mut owner: blood.store_v2.Session, cur_pin: blood.query.CacheStamp, decls: Vec<V2Decl>) -> Option<Set<blood.ingest.Lineage>> needs { std.sys.Fs } {
+    let out = Set.new<blood.ingest.Lineage>()
+    for d in decls {
+        if d.is_test || d.lineage == d.key.lineage(0u64) { continue }
+        let stub = (qv2_sealed_form(mut owner, cur_pin, d.name) ?? return .None).held
+        if blood.ingest.canon_has_companion_tag(stub.form.canon.view_of()) { let _ = out.insert(qv2_derive_subject(mut owner, cur_pin, stub) ?? return .None) }
+    }
+    .Some(out)
+}
+
+/// The type whose derive wrote `stub`, or wrote the stub that a named item points back at.
+priv fn qv2_derive_subject(mut owner: blood.store_v2.Session, cur_pin: blood.query.CacheStamp, stub: blood.query.MemberInput) -> Option<blood.ingest.Lineage> needs { std.sys.Fs } {
+    let def = blood.ingest.hydrate_slot_def(stub.form, stub.targets) ?? return .None
+    if blood.ingest.canon_has_companion_tag(stub.form.canon.view_of()) {
+        let .Impl { derive_site: .Some(site), .. } = def.kind else { return .None }
+        let made = blood.ingest.parse_companion_derive_site(site) ?? return .None
+        let .Follow { lineage } = stub.targets.get_cloned(made.stub_slot) ?? return .None else { return .None }
+        let val = owner.fetch_input(cur_pin.fence, blood.store_v2.member(blood.query.as_id(lineage), .Form)) ?? return .None
+        let prior = blood_core.unpacked<blood_core.DefContent>(val.bytes ?? return .None) ?? return .None
+        let first = blood.query.decode_form(blood.store_v2.named("", "", ""), prior) ?? return .None
+        def = blood.ingest.hydrate_slot_def(first.form, first.targets) ?? return .None
+    }
+    let (_, subject) = blood.ingest.derive_edges(def) ?? return .None
+    .Some(subject)
+}
+
+/// Bind the edited files as the only ones that changed, whatever they gained, lost or reshaped, and
+/// name what other files may now bind differently. `.None` asks for a full stage: a name claimed
+/// twice, or a derive that writes named items and changes what it writes.
+priv fn checkout_edit_change(mut owner: blood.store_v2.Session, cur_pin: blood.query.CacheStamp, delta_files: blood.ingest.IngestDelta, removed: Set<str>, rule: blood.ingest.CommitRule, decls: Vec<V2Decl>) -> Option<CheckoutEditDraft> needs { std.sys.Fs } {
+    let bind = blood.ingest.checkout_bind_changing(delta_files, removed, decls.len()) ?? return .None
+    let rows = Map.with_capacity<blood.ingest.Lineage, u64>(decls.len())
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if !bind.include_scoped(d.key, d.store_name, d.path, d.lineage, qv2_decl_file_only(d)) { return .None }
+        if d.is_test { bind.note_test(d.lineage) }
+        rows.insert(d.lineage, i)
+    }
+    if rows.len() != decls.len() { return .None }
+    // A stub goes with its marker, and the items it wrote with their subject. The rest answer to
+    // the claims of their file.
+    let itemed = qv2_item_owners(mut owner, cur_pin, decls) ?? return .None
+    let gone_ids = Set.new<blood.ingest.Lineage>()
+    for lin in bind.gone() { let _ = gone_ids.insert(blood.query.as_lineage(qv2_maybe_id(mut owner, decls[rows.get_cloned(lin) ?? return .None].name) ?? return .None)) }
+    if bind.has_unmatched_sealed() {
+        let lost = Set.new<blood.ingest.Lineage>()
+        for u in bind.unmatched_sealed() {
+            let stub = qv2_sealed_form(mut owner, cur_pin, decls[rows.get_cloned(u.lineage) ?? return .None].name) ?? return .None
+            let subject = qv2_derive_subject(mut owner, cur_pin, stub.held) ?? return .None
+            if gone_ids.contains(subject) || !itemed.contains(subject) { let _ = lost.insert(u.lineage) }
+        }
+        bind.drop_unmatched(lost)
+    }
+    let born_keys = bind.admit_changed() ?? return .None
+    let gone = Set.new<blood.ingest.Lineage>()
+    let gone_names = Set.new<blood_core.DefName>()
+    let moved = Set.new<str>()
+    // Whose derives came or went.
+    let subjects = Set.new<blood.ingest.Lineage>()
+    for lin in bind.gone() {
+        let _ = gone.insert(lin)
+        let was = decls[rows.get_cloned(lin) ?? return .None]
+        let _ = gone_names.insert(was.name.clone())
+        qv2_note_moved(mut moved, was.name.ns, was.name.label)
+        if lin != was.key.lineage(0u64) {
+            let stub = qv2_sealed_form(mut owner, cur_pin, was.name) ?? return .None
+            let _ = subjects.insert(qv2_derive_subject(mut owner, cur_pin, stub.held) ?? return .None)
+        }
+    }
+    for key in born_keys.values_view() { if key is .Item { ns, name, .. } { qv2_note_moved(mut moved, ns, name) } }
+    let shapes = Map.new<blood.ingest.Lineage, blood.ingest.CheckoutShape>()
+    let members: Vec<(str, str)> = []
+    for shape in move bind.shapes() {
+        for m in shape.members { members.push((shape.path.clone(), "${shape.stored}.$m")) }
+        shapes.insert(shape.lineage, move shape)
+    }
+    for (parent, tr) in bind.derived() {
+        if rows.get_cloned(parent) is .Some(at) { let _ = subjects.insert(blood.query.as_lineage(qv2_maybe_id(mut owner, decls[at].name) ?? return .None)) }
+        if shapes.get_view(tr) is .Some(shape) { if shape.derives_items { return .None } }
+        else {
+            let sealed = qv2_sealed_form(mut owner, cur_pin, decls[rows.get_cloned(tr) ?? return .None].name) ?? return .None
+            let (_, items) = blood.query.declared_members(sealed.held.form, sealed.held.targets) ?? return .None
+            if items { return .None }
+        }
+    }
+    if subjects.items_view().any(|s| itemed.contains(s) && !gone_ids.contains(s)) { return .None }
+    let none = blood.ingest.frozen_checkout_index_empty()
+    let lazy_cache = Map.new<u64, V2Decl>()
+    let synth_private_paths: Vec<(blood.ingest.Lineage, str)> = []
+    let rows_opt: Option<Map<blood.ingest.Lineage, u64>> = .Some(rows.clone())
+    let has_items = bind.has_unmatched_sealed()
+    if !qv2_seed_synth_derives(mut owner, cur_pin, mut bind, false, none, rows_opt, decls.view_of(), [], false, CatalogLazy {}, .None, mut lazy_cache, mut synth_private_paths) { return .None }
+    let born_sites = bind.sites_of(born_keys)
+    if !qv2_seed_companion_owners(mut owner, cur_pin, mut bind, false, none, rows_opt, decls.view_of(), [], false, CatalogLazy {}, .None, mut lazy_cache) { return .None }
+    let cand = bind.finish(rule) ?? return .None
+
+    let record_at = Map.new<blood.Hash, u32>()
+    for i in 0..cand.records.len() { record_at.insert(cand.records[i].key, i.to_u32()) }
+    let projection = move cand.projections
+    cand.projections = Map.new()
+    let private_paths = qv2_private_paths(cand.moves)
+    for (lin, path) in move synth_private_paths { private_paths.insert(lin, move path) }
+    // ---- every row of the edited files, with what it says to others ------------------------------
+    let bound: Vec<ImportDecl> = []
+    let forms: Vec<blood.ingest.SealedDraft> = []
+    let sealed: Vec<Option<SealedForm>> = []
+    let fresh = Set.new<blood.ingest.Lineage>()
+    let edited_names = gone_names.clone()
+    let methods = blood.query.MethodIndex {}
+    for op in cand.moves {
+        let .Set { binding: b } = op else { return .None }
+        let blood.ingest.ItemProjection { ns, label, lexical, members: member_docs, op_params } = projection.remove(b.name) ?? return .None
+        let visibility: blood.query.Visibility = if b.is_private() { .Private } else { .Public }
+        let name = blood_core.DefName { pkg: qv2_born_pkg(decls, delta_files.pkgs, b.path) ?? return .None, ns, label }
+        let d = ImportDecl { name: name.clone(), lexical, lineage: b.lineage, binding: b.clone(), visibility, members: member_docs, op_params }
+        let rec = record_at.get_cloned(b.form) ?? return .None
+        let scoped = qv2_scoped(blood.ingest.slot_form_decode_view(cand.records[rec].payload.view_of()) ?? return .None, d, private_paths) ?? return .None
+        let form = scoped.slot_form
+        let held: Option<SealedForm> = .None
+        if born_keys.contains(b.lineage) { let _ = fresh.insert(b.lineage) } else {
+            let was = decls[rows.get_cloned(b.lineage) ?? return .None]
+            let prior = qv2_sealed_form(mut owner, cur_pin, was.name) ?? return .None
+            if was.path != b.path || was.store_name != b.name { return .None }
+            if was.name != name || was.lexical != d.lexical {
+                // The type that owned its namespace came or went.
+                qv2_note_moved(mut moved, name.ns, name.label)
+                let _ = gone.insert(b.lineage)
+                let _ = gone_names.insert(was.name.clone())
+                let _ = edited_names.insert(was.name.clone())
+                let _ = fresh.insert(b.lineage)
+            } else {
+                let (now, items) = blood.query.declared_members(form, scoped.targets) ?? return .None
+                let (then, had_items) = blood.query.declared_members(prior.held.form, prior.held.targets) ?? return .None
+                if (items || had_items || (has_items && now != then)) && form.canon != prior.held.form.canon { return .None }
+                if form.canon[0] != prior.held.form.canon[0] || now != then { qv2_note_moved(mut moved, name.ns, name.label) }
+                held = .Some(move prior)
+            }
+        }
+        methods.register(b.lineage, name, visibility, form, scoped.targets) ?? return .None
+        let _ = edited_names.insert(move name)
+        let _ = shapes.remove(b.lineage)
+        bound.push(move d)
+        forms.push(move scoped)
+        sealed.push(move held)
+    }
+    if cand.faults.len() != 0 {
+        for shape in shapes.values_view() {
+            let .Some(at) = rows.get_cloned(shape.lineage) else { continue }
+            let was = decls[at]
+            let prior = qv2_sealed_form(mut owner, cur_pin, was.name) ?? return .None
+            let (_, had_items) = blood.query.declared_members(prior.held.form, prior.held.targets) ?? return .None
+            if shape.derives_items || had_items { return .None }
+            qv2_note_moved(mut moved, was.name.ns, was.name.label)
+        }
+        // The caller still asks whether each born name is free: a full stage reports a duplicate first.
+        let claims: Vec<V2Decl> = []
+        for (lineage, path, store_name) in move born_sites {
+            let key = born_keys.get_cloned(lineage) ?? return .None
+            let (ns, label) = blood.ingest.ing_split_qualified(blood.ingest.vis_label(store_name))
+            let name = blood_core.DefName { pkg: qv2_born_pkg(decls, delta_files.pkgs, path) ?? return .None, ns: ns.clone(), label }
+            qv2_register_owners(mut owner, cur_pin, mut methods, name, edited_names) ?? return .None
+            claims.push(V2Decl { store_name, name: move name, lexical: ns, path, is_test: false, key, lineage })
+        }
+        // A row that only changed its home claims the same name as before.
+        gone.retain(|lin| !fresh.contains(lin) || born_keys.contains(lin))
+        return .Some(CheckoutEditDraft { edited: ImportSites {}, edits: [], born_decls: move claims, gone, moved, members, faults: move cand.faults })
+    }
+    // ---- identity: a name that stays keeps its row, a new one takes a draft id in name order -----
+    let targets = Map.new<blood.ingest.Lineage, blood_core.DraftTarget>()
+    let order: Vec<u64> = [i for i in 0..bound.len() if fresh.contains(bound[i].lineage)]
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { bound[a].name.cmp(bound[b].name) })
+    let next: u32 = 0u32
+    for i in order {
+        let name = bound[i].name
+        if gone_names.remove(name) {
+            sealed[i] = .Some(qv2_sealed_form(mut owner, cur_pin, name) ?? return .None)
+            continue
+        }
+        // Only an answered miss mints a row: a fetch fault proves nothing.
+        if !qv2_unclaimed(mut owner, cur_pin.fence, name) { return .None }
+        next += 1u32
+        targets.insert(bound[i].lineage, .Local(blood_core.DraftId { index: next }))
+    }
+    for i in 0..bound.len() { if sealed[i] is .Some(held) { targets.insert(bound[i].lineage, .Bound(held.id)) } }
+    let edited = ImportSites {}
+    let edits: Vec<blood_core.EditOp> = []
+    let born_decls: Vec<V2Decl> = []
+    for i in 0..bound.len() {
+        let d = bound[i]
+        let b = d.binding
+        let scoped = forms[i].clone()
+        for target in scoped.targets {
+            let .Follow { lineage } = target else { continue }
+            if targets.contains(lineage) { continue }
+            targets.insert(lineage, .Bound(qv2_maybe_id(mut owner, decls[rows.get_cloned(lineage) ?? return .None].name) ?? return .None))
+        }
+        // Each row answers the buckets a complete import computes.
+        for lin in methods.missing(scoped.slot_form, scoped.targets) ?? return .None {
+            let name = decls[rows.get_cloned(lin) ?? return .None].name
+            let input = qv2_sealed_form(mut owner, cur_pin, name) ?? return .None
+            methods.register(lin, name, input.held.visibility, input.held.form, input.held.targets) ?? return .None
+        }
+        let tag = blood.codec.def_tag_of(scoped.slot_form.canon[0])
+        if !(tag is .Some(.Impl) | .Some(.Test)) { qv2_register_owners(mut owner, cur_pin, mut methods, d.name, edited_names) ?? return .None }
+        let (ownership, buckets) = methods.contribution(d.name, scoped.slot_form, scoped.targets, d.visibility) ?? return .None
+        let body = qv2_draft(d, move scoped, cand, record_at, targets, ownership, move buckets) ?? return .None
+        edited.note(d.name, b, record_at)
+        if sealed[i] is .Some(held) {
+            // A slot still local to this batch names a born declaration, so the body moved.
+            let slots: Vec<blood_core.DefId> = []
+            for slot in body.slots { if slot is .Bound(target) { slots.push(target) } }
+            if slots.len() != body.slots.len() || slots != held.prior.slots || body.form != held.prior.form { edits.push(.UpdateDef { id: held.id, body }) }
+        } else if targets.get_cloned(d.lineage) is .Some(.Local(draft)) {
+            edits.push(.CreateDef { birth: blood_core.Birth.Fresh(draft), name: d.name.clone(), body })
+        } else { return .None }
+        if !fresh.contains(d.lineage) { continue }
+        let key = born_keys.get_cloned(d.lineage) ?? decls[rows.get_cloned(d.lineage) ?? return .None].key.clone()
+        born_decls.push(V2Decl { store_name: b.name.clone(), name: d.name.clone(), lexical: d.lexical.clone(), path: b.path.clone(), is_test: tag is .Some(.Test), key, lineage: d.lineage })
+    }
+    for name in gone_names.items_view() { edits.push(.DeleteDef(qv2_maybe_id(mut owner, name) ?? return .None)) }
+    edited.capture(move cand)
+    .Some(CheckoutEditDraft { edited: move edited, edits: move edits, born_decls: move born_decls, gone, moved, members })
+}
+
 priv fn checkout_edit_try_bind(
     mut owner: blood.store_v2.Session,
     cur_pin: blood.query.CacheStamp,
@@ -838,7 +1200,7 @@ priv fn checkout_file_candidates(body: [u8], offsets: [u32], path: str) -> Optio
     .Some(move decls)
 }
 
-priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, file: Option<str>, request: blood.query.QueryRequest, move base: CheckoutEditBase, delta_files: blood.ingest.IngestDelta, added: Set<str>, move touched: Vec<str>, rule: blood.ingest.CommitRule, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.sys.Fs } {
+priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, file: Option<str>, request: blood.query.QueryRequest, move base: CheckoutEditBase, move delta_files: blood.ingest.IngestDelta, added: Set<str>, move touched: Vec<str>, rest: Option<Map<str, blood.ingest.SourceUnit>>, rule: blood.ingest.CommitRule, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut refused: Vec<blood.ingest.LocatedFault>, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.sys.Fs } {
     let cur_pin = base.cur_pin
     let matched_seal = base.matched_seal
     let held_checkout = base.held_checkout
@@ -846,10 +1208,11 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
     let slot = base.slot
     let keep_bytes = base.keep_bytes
     let kept = move base.kept
+    let removed = move base.removed
     if kept is .Some && !qv2_mounted_delta_ok(lib, delta_files, added) { return .None }
     let state = move base.state
     let old = move state.observed
-    if delta_files.ops.len() == 0 && qv2_bare_accept(cmd) && demand is .Check {
+    if delta_files.ops.len() == 0 && removed.len() == 0 && qv2_bare_accept(cmd) && demand is .Check {
         let runtime = if keep_bytes {
             let raw = catalog_bytes_in(request.cache_dir, slot, digest) ?? return .None
             let rt = catalog_frame_runtime(raw.view_of()) ?? return .None
@@ -864,7 +1227,7 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         sites.held_checkout = held_checkout
         return .Some([])
     }
-    let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None && (qv2_bare_accept(cmd) || file is .Some(_)) && demand is .Check
+    let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None && rest is .None && (qv2_bare_accept(cmd) || file is .Some(_)) && demand is .Check
     let catalog_t0 = qv2_sub_begin(prof)
     let raw: Vec<u8> = []
     let has_raw = false
@@ -951,7 +1314,7 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         runtime = move catalog.runtime
         decls = move catalog.declarations
     }
-    if delta_files.ops.len() == 0 {
+    if delta_files.ops.len() == 0 && removed.len() == 0 {
         let fresh = ImportSites {}
         if (demand is .Source || demand is .LazySource) && !checkout_text_restore(request.cache_dir, old.policy, digest, demand, lib, std_cache, delta_files, files, mut fresh) { return .None }
         sites = move fresh
@@ -964,7 +1327,7 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         registry = move decls
         return .Some([])
     }
-    if !lazy_ok {
+    if !lazy_ok && rest is .None {
         match catalog_index_open(request.cache_dir, slot, digest, decls.len()) {
             .Some(opened) => {
                 frozen_idx = move opened
@@ -974,11 +1337,11 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         }
     }
     let saved_fallback = fallback
-    let draft_opt = checkout_edit_try_bind(
+    let draft_opt: Option<CheckoutEditDraft> = if rest is .Some { .None } else { checkout_edit_try_bind(
         mut owner, cur_pin, delta_files, added, rule,
         has_frozen, frozen_idx, decls, catalog_frame_body(raw.view_of()),
         has_lazy_cat, lazy_cat, lazy_offsets, mut fallback,
-    )
+    ) }
     let saw_corrupt_index = false
     if has_frozen && blood.ingest.frozen_checkout_index_is_corrupt(frozen_idx) {
         // Lazy per-chunk verification caught corruption in an interior slab chunk after open.
@@ -1024,8 +1387,27 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         fallback = saved_fallback
         return .None
     }
-    let CheckoutEditDraft { edited, edits, born_decls } = (move draft_opt) ?? return .None
-    let catalog_changed = kept is .Some && born_decls.len() != 0
+    if rest is .Some(texts) {
+        // Files that can bind a moved name differently join the edit until none is left.
+        let joined = Set.new<str>()
+        loop {
+            draft_opt = checkout_edit_change(mut owner, cur_pin, delta_files, removed, rule, decls)
+            let .Some(draft) = draft_opt else { return .None }
+            let more: Vec<str> = []
+            for path in (qv2_reached(draft.moved, texts) ?? return .None).items_view() { if joined.insert(path.clone()) { more.push(path.clone()) } }
+            if more.len() == 0 { break }
+            more.sort()
+            for path in more { delta_files.ops.push(.Upsert { unit: texts.get_cloned(path) ?? return .None }) }
+        }
+    }
+    let CheckoutEditDraft { edited, edits, born_decls, gone, moved: _, members, faults } = (move draft_opt) ?? return .None
+    if gone.len() != 0 { decls.retain(|d| !gone.contains(d.lineage)) }
+    if rest is .Some && (born_decls.len() != 0 || members.len() != 0) && !qv2_claims_free(decls, born_decls, delta_files.pkgs, members) { return .None }
+    if faults.len() != 0 {
+        refused = move faults
+        return .None
+    }
+    let catalog_changed = born_decls.len() != 0 || gone.len() != 0
     // Presentation pages are keyed by policy and catalog rather than layout. Adding only
     // declaration-free files under the same policy keeps both digests intact, so untouched pages
     // stay valid without reading or rewriting them; born declarations change the catalog digest,
@@ -1036,6 +1418,7 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, fi
         edited.origin = .Incomplete
     }
     for path in move touched { let _ = changed.insert(path) }
+    if rest is .Some { for op in delta_files.ops { if op is .Upsert { unit } { let _ = changed.insert(unit.path.clone()) } } }
     sites = move edited
     sites.sources = move state.sources
     if !catalog_changed {
@@ -1276,7 +1659,8 @@ priv fn qv2_admit_checkout_core(mut disk: blood.drive_core.Disk, inv: CliInvocat
     if staged_ix is .Some(ix) {
         let want = checkout_digest(ix)
         let source_files = qv2_source_map(program, capture.digests)
-        patch = checkout_edit_with_disk(mut disk, root, mut owner, inv.cmd, q, ix, capture.omitted, capture.delta, .WhenClean, .Traps, lib, cache, demand, source_files, mut changed, mut prof, mut fallback, mut decls, mut sites)
+        let refused: Vec<blood.ingest.LocatedFault> = []
+        patch = checkout_edit_with_disk(mut disk, root, mut owner, inv.cmd, q, ix, capture.omitted, capture.delta, .WhenClean, .Traps, lib, cache, demand, source_files, mut changed, mut prof, mut fallback, mut refused, mut decls, mut sites)
         if patch is .Some {
             admit_path = "checkout_edit"
             fallback = blood.drive_core.QueryFallback.NoFallback

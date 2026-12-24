@@ -1146,7 +1146,8 @@ test "blood run: default_ns opts out of incremental checkout reuse and avoids st
         let decls2: Vec<V2Decl> = []
         let sites2 = ImportSites {}
         let fb2: blood.drive_core.QueryFallback = .NoFallback
-        assert checkout_edit_with_disk(mut disk, ws, mut owner, bare_cmd, req, ix, cap_ns.omitted, cap_ns.delta, .WhenClean, sreq, lib, no_cache, .Check, src_map, mut chg2, mut prof, mut fb2, mut decls2, mut sites2) is .None
+        let refused: Vec<blood.ingest.LocatedFault> = []
+        assert checkout_edit_with_disk(mut disk, ws, mut owner, bare_cmd, req, ix, cap_ns.omitted, cap_ns.delta, .WhenClean, sreq, lib, no_cache, .Check, src_map, mut chg2, mut prof, mut fb2, mut refused, mut decls2, mut sites2) is .None
         let _ = move owner
 
         // Reusing the same persistent store with `default_ns: "script"` rebinds to `script.main`

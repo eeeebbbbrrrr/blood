@@ -873,3 +873,23 @@ test "warm edit preserves private synthetic receiver calls across indexed and st
         assert qv2_accepted_key(db)? == qv2_accepted_key(cold2_db)?
     }
 }
+
+test "a constant that turns into a function is not baked again" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-edit-const")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let inv = CliInvocation { db: "$dir/db", branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 71, b: 72, c: 73, d: 74 }, "")?
+        let off = blood.drive_core.RunProfile.off()
+        let lib = QueryStd {}
+        for decl in ["pub const limit: u64 = 3", "pub fn limit() -> u64 { 3 }", "pub const limit: u64 = 4", "pub struct limit { a: u64 }"] {
+            std.sys.Fs.write("$root/lib.blood", std.bytes.of_str("namespace app;\n$decl\npub fn other() -> u64 { 1 }\n"))?
+            let out = qv2_run(inv, root, mut lib, id, mut off)?
+            assert out.code == 0u8 && out.text == "ok: check\n"
+        }
+    }
+}

@@ -355,6 +355,12 @@ pub fn unit_refs_alloc_tags(
     out
 }
 
+/// Whether the nominal at `def` owns heap storage, or is not known not to.
+pub fn nominal_may_own(refs: [Option<DefRef>], alloc_tags: [(u32, u8)], def: u32) -> bool {
+    if !(def.to_u64() < refs.len && refs[def.to_u64()] is Option.Some(DefRef.Layout)) { return true }
+    (alloc_tag_lookup(alloc_tags, def) & (ALLOC_TAG_OWNS | ALLOC_TAG_UNKNOWN)) != 0u8
+}
+
 priv fn types_owns_buf_tables(types: [compiler.BirTypeNode], refs: [Option<DefRef>], alloc_tags: [(u32, u8)]) -> (Vec<bool>, Vec<bool>) {
     let nt = types.len
     if nt == 0u64 { return ([], []) }

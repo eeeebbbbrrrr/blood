@@ -223,7 +223,7 @@ priv fn cone_test_wire_ids(w: BirWire) -> (Set<blood.link.UnitId>, Set<blood.lin
     for i in 0..w.module.functions.len() {
         let f = w.module.functions[i].function
         let id = cone_test_id(f.def)
-        let c = blood.link.unit_local_cones(f, types)
+        let c = blood.link.unit_local_cones(f, types, [], [])
         local_arena.insert(id, c.arena)
         local_frame.insert(id, c.frame)
         let callees: Vec<blood.link.UnitId> = []
@@ -259,45 +259,45 @@ test "closed-bundle cones keep fails-only values outside both cones and propagat
         quiet_inst(BirOp.MakeEnum { dst: 0, enum_hash: 9, variant_idx: 0, fields: [] }),
         quiet_inst(BirOp.TraceFail { step: BirFailStep.Raise }),
     ], Option.Some(res_enum))
-    let cf = blood.link.unit_local_cones(fails_fn, types.clone())
+    let cf = blood.link.unit_local_cones(fails_fn, types.clone(), [], [])
     assert !cf.arena && !cf.frame
     let arena_op = tls_cone_fn(2, [quiet_inst(BirOp.ArenaAllocSlice { dst: 0, elem_ty: 0, len: 0, init: 0 })], Option.None)
-    let ca = blood.link.unit_local_cones(arena_op, types.clone())
+    let ca = blood.link.unit_local_cones(arena_op, types.clone(), [], [])
     assert ca.arena && ca.frame
     let frame_op = tls_cone_fn(3, [quiet_inst(BirOp.DropSlot { slot: 0 })], Option.None)
-    let cd = blood.link.unit_local_cones(frame_op, types.clone())
+    let cd = blood.link.unit_local_cones(frame_op, types.clone(), [], [])
     assert !cd.arena && cd.frame
     let rec_op = tls_cone_fn(6, [quiet_inst(BirOp.ConstructRec { dst: 0, enum_hash: 9, variant_idx: 0, fields: [] })], Option.None)
-    let cr = blood.link.unit_local_cones(rec_op, types.clone())
+    let cr = blood.link.unit_local_cones(rec_op, types.clone(), [], [])
     assert !cr.arena && cr.frame
     let take_op = tls_cone_fn(7, [quiet_inst(BirOp.TakeRec { dst: 0, owner: 0, enum_hash: 9, variant_idx: 0, field_idx: 0 })], Option.None)
-    let ct = blood.link.unit_local_cones(take_op, types.clone())
+    let ct = blood.link.unit_local_cones(take_op, types.clone(), [], [])
     assert !ct.arena && ct.frame
     let indirect_op = tls_cone_fn(4, [quiet_inst(BirOp.CallFn { dst: 0, callee: 0, args: [] })], Option.None)
-    let ci = blood.link.unit_local_cones(indirect_op, types.clone())
+    let ci = blood.link.unit_local_cones(indirect_op, types.clone(), [], [])
     assert ci.arena && ci.frame
     let extern_op = tls_cone_fn(5, [quiet_inst(BirOp.CCall {
         dst: 0, errno: Option.None,
         sig: CSignature { symbol: "cone_ext", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] },
         args: [],
     })], Option.None)
-    let ce = blood.link.unit_local_cones(extern_op, types.clone())
+    let ce = blood.link.unit_local_cones(extern_op, types.clone(), [], [])
     assert ce.arena && ce.frame
 
     let str_fn = tls_cone_fn(8, [], Option.None)
     str_fn.params = [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }]
     let str_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Str]
-    let cs = blood.link.unit_local_cones(str_fn, str_types)
+    let cs = blood.link.unit_local_cones(str_fn, str_types, [], [])
     assert !cs.arena && cs.frame
     let scalar_fn = tls_cone_fn(9, [], Option.None)
     scalar_fn.params = [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }]
     let scalar_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
-    let csc = blood.link.unit_local_cones(scalar_fn, scalar_types)
+    let csc = blood.link.unit_local_cones(scalar_fn, scalar_types, [], [])
     assert !csc.arena && !csc.frame
     let reg_fn = tls_cone_fn(10, [], Option.None)
     reg_fn.reg_types = [1]
     let reg_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Str]
-    let creg = blood.link.unit_local_cones(reg_fn, reg_types)
+    let creg = blood.link.unit_local_cones(reg_fn, reg_types, [], [])
     assert !creg.arena && creg.frame
 
     let id0 = cone_test_id(0)
@@ -358,6 +358,31 @@ test "closed-bundle cones keep fails-only values outside both cones and propagat
     assert arena.contains(id9) && frame.contains(id9)
     assert arena.contains(id10) && frame.contains(id10)
     assert arena.contains(id11) && frame.contains(id11)
+}
+
+/// A nominal is judged by what the link closure knows it owns, not by being a nominal: a `fails`
+/// enum of scalars or a plain struct needs no frame. One that owns, or is not known, still does.
+test "a struct or enum that owns nothing, its slot drop and a cell access stay outside the frame cone" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Struct { def: 0 }, BirTypeNode.Enum { def: 1 }, BirTypeNode.Struct { def: 2 }, BirTypeNode.Tuple { items: [0, 1] }, BirTypeNode.Tuple { items: [1, 2] }]
+    let refs: Vec<Option<blood.link.DefRef>> = [
+        Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(blood.Hash { a: 1, b: 0, c: 0, d: 0 }) }),
+        Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(blood.Hash { a: 2, b: 0, c: 0, d: 0 }) }),
+        Option.None,
+    ]
+    let tags: Vec<(u32, u8)> = [(1, blood.link.ALLOC_TAG_OWNS)]
+    let unknown: Vec<(u32, u8)> = [(0, blood.link.ALLOC_TAG_UNKNOWN)]
+    for (ty, owns) in [(1u32, false), (2u32, true), (3u32, true), (4u32, false), (5u32, true)] {
+        let f = tls_cone_fn(40, [quiet_inst(BirOp.DropSlot { slot: 0 })], Option.None)
+        f.slots = [BirSlot { id: 0, name: "s", ty, kind: BirSlotKind.ParamValue }]
+        let c = blood.link.unit_local_cones(f, types.clone(), refs.view_of(), tags.view_of())
+        assert c.frame == owns && !c.arena
+    }
+    let f = tls_cone_fn(41, [], Option.None)
+    f.reg_types = [1]
+    assert !blood.link.unit_local_cones(f, types.clone(), refs.view_of(), tags.view_of()).frame
+    assert blood.link.unit_local_cones(f, types.clone(), refs.view_of(), unknown.view_of()).frame
+    let cells = tls_cone_fn(42, [quiet_inst(BirOp.CellLoad { dst: 0, addr: 0 }), quiet_inst(BirOp.CellStore { addr: 0, val: 0 })], Option.None)
+    assert !blood.link.unit_local_cones(cells, types, refs.view_of(), tags.view_of()).frame
 }
 
 test "StepCount.Shared seeds frame_cone and cyclic call graphs converge in both cones" {

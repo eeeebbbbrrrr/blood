@@ -201,7 +201,7 @@ priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGloba
 
 /// `pthread_key_create` destructor for transient worker pthreads: disables the exiting thread's
 /// `sigaltstack` (`SS_DISABLE`) before `munmap`ping its 64 KiB anonymous mapping.
-priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, library: bool) {
+priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, library: bool, mode: RtMode) {
     if library { return }
     push_ir_lines(mut out, [
         "define private void @__blood_altstack_dtor(ptr %asp) cold noinline #0 {\nentry:\n  %ss = alloca [24 x i8], align 8",
@@ -214,7 +214,7 @@ priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, librar
         "  %ss_fl = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
         "  store i32 ${layout.ss_disable}, ptr %ss_fl, align 4\n  %dis_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
         "  %dis_ok = icmp eq i32 %dis_rc, 0\n  br i1 %dis_ok, label %unmap, label %done",
-        "unmap:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)\n  store i8 0, ptr %rp, align 1",
+        "unmap:\n  %rp = ${cell_addr(mode, "@__blood_altstack_ready")}\n  store i8 0, ptr %rp, align 1",
         "  %asp_i = ptrtoint ptr %asp to i64\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)",
         "  br label %done\ndone:\n  ret void\n}\n",
     ])
@@ -225,7 +225,7 @@ priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, librar
 /// Idempotent and safe for worker pthreads; a failed mapping or `sigaltstack` leaves installation
 /// retryable without leaking VMAs, and pthread exit `SS_DISABLE`s + `munmap`s worker altstacks.
 /// Library builds add 0 B to host TLS and `BLOOD_BACKTRACE=0` skips the mapping.
-priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
+priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool, mode: RtMode) {
     out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n")
     if library { out.push("  ret void\n}\n\n"); return }
     let is_darwin = target_is_darwin(target)
@@ -235,7 +235,7 @@ priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layo
         "  %ss = alloca [24 x i8], align 8",
         "  %en = load atomic i8, ptr @__blood_crash_enabled acquire, align 1",
         "  %is_en = icmp ne i8 %en, 0\n  br i1 %is_en, label %chk_ready, label %done",
-        "chk_ready:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
+        "chk_ready:\n  %rp = ${cell_addr(mode, "@__blood_altstack_ready")}",
         "  %rdy = load i8, ptr %rp, align 1\n  %is_rdy = icmp ne i8 %rdy, 0",
         "  br i1 %is_rdy, label %done, label %install",
         "install:\n  %asp_i = call i64 @mmap(i64 0, i64 $CRASH_ALTSTACK_BYTES, i32 3, i32 ${layout.map_anon | 2}, i32 -1, i64 0)",
@@ -1005,8 +1005,8 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
     push_crash_globals(mut out, target, globals_mode, rt_tls_model(mode, target))
     push_unwind_writer(mut out, link, target, layout, target_errno_fn(target), image)
     push_crash_handler(mut out, link, layout)
-    push_crash_altstack_dtor(mut out, layout, library)
-    push_crash_thread_init(mut out, link, target, layout, library)
+    push_crash_altstack_dtor(mut out, layout, library, mode)
+    push_crash_thread_init(mut out, link, target, layout, library, mode)
     push_crash_init(mut out, link, target, layout, library)
 }
 

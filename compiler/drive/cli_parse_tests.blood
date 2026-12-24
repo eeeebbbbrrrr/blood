@@ -476,6 +476,12 @@ test "cli_parse: build --cdylib --emit-header, --emit-ir, --std-store and profil
         }
         _ => assert false
     }
+    assert pa(["build", "--staticlib", "--host-trap", "hex_dsp", "-o", "libhex_dsp.a"])?.cmd is Command.Build { host_trap: true }
+    assert sb.cmd is Command.Build { host_trap: false }
+    let bads: Vec<Vec<str>> = [["build", "--cdylib", "--host-trap", "hex_dsp", "-o", "libhex_dsp.so"], ["build", "--host-trap", "hex_dsp", "-o", "hex_dsp"]]
+    for bad in bads {
+        assert try { let _ = pa(bad)?; false } catch { CliError.BadOperand { arg, refusal, .. } => arg == "--host-trap" && refusal, _ => false }
+    }
     assert try { let _ = pa(["build", "--cdylib", "--staticlib", "hex_dsp", "-o", "libhex_dsp.a"])?; false } catch {
         CliError.UnknownFlag { flag } => flag.contains("--cdylib") && flag.contains("--staticlib")
         _ => ?
@@ -1331,6 +1337,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--pgo" { return ["build", "app.main", "-o", "out", "--pgo", "generate"] }
         if flag == "--emit-header" { return ["build", "app.main", "-o", "out", "--cdylib", "--emit-header", "a.h"] }
         if flag == "--rt-prefix" { return ["build", "app.main", "-o", "out", "--cdylib", "--rt-prefix", "app"] }
+        if flag == "--host-trap" { return ["build", "app.main", "-o", "out", "--staticlib", "--host-trap"] }
         if flag == "--state-type" { return ["build", "app.main", "-o", "out", "--state-type", "app.S"] }
         if flag == "--target" { return ["build", "app.main", "-o", "out", "--target", "x86_64-unknown-linux-gnu"] }
         return ["build", "app.main", "-o", "out", flag.clone()]
@@ -2330,6 +2337,7 @@ test "cli_parse: build --std-store rejects all other build-local flags and keeps
         ("--staticlib", ["build", "--std-store", "/tmp/ss", "--staticlib"]),
         ("--emit-header", ["build", "--std-store", "/tmp/ss", "--emit-header", "a.h"]),
         ("--rt-prefix", ["build", "--std-store", "/tmp/ss", "--rt-prefix", "app"]),
+        ("--host-trap", ["build", "--std-store", "/tmp/ss", "--host-trap"]),
         ("--state-type", ["build", "--std-store", "/tmp/ss", "--state-type", "app.S"]),
         ("--target", ["build", "--std-store", "/tmp/ss", "--target", "x86_64-unknown-linux-gnu"]),
     ]

@@ -1339,12 +1339,12 @@ test "select_unit_rt_decls preserves order, transitive types, duplicates, and mi
 test "push_state_helpers uses pointer-width alignment for the volatile environ load" {
     let cell = StateCell { slot: 0u8, symbol: "@__blood_environ", tls: false, read_only: true, width: 0u64, owner: StateOwner.Environment }
     let ir32 = ""
-    push_state_helpers(mut ir32, "hidden ", [cell.clone()], StateHelperOptions { with_set: false, process: true, attach_arena: false }, LlvmTarget.Wasm32Wasi)
+    push_state_helpers(mut ir32, "hidden ", [cell.clone()], StateHelperOptions { with_set: false, process: true, attach_arena: false }, LlvmTarget.Wasm32Wasi, RtMode.Program)
     assert ir32.contains("%env = load volatile ptr, ptr @__blood_environ, align 4")
     assert !ir32.contains("load volatile ptr, ptr @__blood_environ, align 8")
 
     let ir64 = ""
-    push_state_helpers(mut ir64, "hidden ", [cell], StateHelperOptions { with_set: false, process: true, attach_arena: false }, LlvmTarget.X86_64Linux)
+    push_state_helpers(mut ir64, "hidden ", [cell], StateHelperOptions { with_set: false, process: true, attach_arena: false }, LlvmTarget.X86_64Linux, RtMode.Program)
     assert ir64.contains("%env = load volatile ptr, ptr @environ, align 8")
 }
 

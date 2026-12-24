@@ -13,7 +13,7 @@ pub fn is_objc_try_symbol(symbol: str) -> bool {
 /// Whether `mode` maintains live `@__blood_export_frame` / `TLS_HELD_MUTEX` records that must be
 /// unwound when a foreign exception crosses an `@export` or `@c_fn` wrapper.
 pub fn objc_try_embeds(mode: RtMode) -> bool {
-    mode is RtMode.Library || mode is RtMode.HostExport || mode is RtMode.Shared
+    mode is RtMode.Library || mode is RtMode.HostTrap || mode is RtMode.HostExport || mode is RtMode.Shared
 }
 
 /// Whether `mode` shares an enclosing host `jmp_buf` across calls (no per-entry `--cdylib` firewall),

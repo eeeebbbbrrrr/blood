@@ -979,6 +979,7 @@ priv fn export_framed_wrapper(
 ) -> str {
     if spec.track_arena { track_tls(mut e.memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
     let pal = ptr_bytes(pw)
+    let host_trap = cdylib_host_trap(spec.rt_mode)
     let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)
     let skip_arena_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_SKIP)
     let entry_head: str = "%xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8"
@@ -1024,7 +1025,14 @@ priv fn export_framed_wrapper(
         "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
     }
     let blocks: Vec<(str, Vec<str>)> = Vec.new()
-    let inner: Vec<str> = if spec.firewall {
+    let inner: Vec<str> = if host_trap {
+        // The record replaces the jump buffer: a trap never comes back here ([[cdylib_host_trap]]).
+        push_embed_wrapper_decls(mut e, spec.rt_mode, target)
+        let arm = export_host_boundary_ir(ExportBoundary.Cells)
+        let clear = "store i64 ${std.rt.CONT_STATE_RUNNING}, ptr %b_cs, align 8"
+        blocks.push(("entry", [move entry_head, arm.allocas, arm.link, clear, "br label %head"]))
+        Vec.new()
+    } else if spec.firewall {
         push_embed_wrapper_decls(mut e, spec.rt_mode, target)
         let (sv_head, sv_do) = embed_unwind_save_blocks(spec.rt_mode, target, "cs_sv")
         let entry: Vec<str> = [move entry_head, "%jmp = alloca $EMBED_JMP_BUF_TY, align 16", "%jp_save = alloca ptr, align 8", "%uw_save = alloca i64, align 8", "%jp_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_export_jmp")}", "%jp_in = load ptr, ptr %jp_ptr, align 8", "store volatile ptr %jp_in, ptr %jp_save, align 8"]
@@ -1067,7 +1075,9 @@ priv fn export_framed_wrapper(
     }
     // The frame is popped last: a trap while the arena is restored or released still finds it, so the
     // unwind frees the arena and clears `@__blood_draining` rather than leaving them set.
-    if spec.firewall {
+    if host_trap {
+        blocks.push(("done", ["call void @__blood_export_leave(ptr %xframe)", "store i64 %b_cont, ptr %b_cs, align 8", "store ptr %b_prev, ptr @__blood_export_jmp, align 8", move ret_inst]))
+    } else if spec.firewall {
         // Hand the thread back the boundary it had on entry (an enclosing call's, or none), if this
         // call's own is still the one armed. A normal return is a call that was not refused, so it
         // clears the thread's trap record: an inner refusal C recovered from does not stick.
@@ -1195,6 +1205,9 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         }
     }
     let bare_hook: Option<BareRuntimeHook> = bare_runtime_export_hook(syms.c_name, ctx.rt_mode, target, f.signal_safe)
+    if cdylib_host_trap(ctx.rt_mode) && bare_hook is Option.Some(BareRuntimeHook.PoolEntry) {
+        fail BodyGap { reason: "--host-trap is for a host with one thread, and this library starts worker threads (std.tasks)" }
+    }
     let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean) && (ctx.steps is StepCount.Off)
     let is_framed: bool = (bare_hook is Option.None) && !f.signal_safe && !pure_leaf && !lean_uncounted
     let firewall: bool = cdylib_firewall(ctx.rt_mode, target)
@@ -1277,6 +1290,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     // still needs the frame (`FrameOnly`) even when its own ops are pure. Wasm and
     // `RtMode.Shared` force arena tracking; every other `FrameOnly` entry records
     // `EXPORT_FRAME_ARENA_SKIP` (`inttoptr(2)`) as word 4 and emits no arena enter/exit.
+    let host_trap = cdylib_host_trap(ctx.rt_mode)
     if f.signal_safe || pure_leaf || lean_uncounted {
         let out: str = if firewall && !f.signal_safe {
             let trap_free: bool = pure_leaf && !is_internal && !abi.caller_site
@@ -1284,7 +1298,16 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
                 && st.regions.len() <= 1u64
                 && export_plan_is_trap_free(m, mut e.memo.abi, target, plan)
                 && export_is_trap_free_leaf_opt(m, mut e.memo.abi, ctx.leaves, f, target, ctx.steps)
-            if trap_free {
+            if host_trap && trap_free {
+                // Nothing to refuse and no record to clear: the host was handed each trap as it happened.
+                export_bare_wrapper(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
+            } else if host_trap {
+                push_embed_wrapper_decls(mut e, ctx.rt_mode, target)
+                let arm = export_host_boundary_ir(ExportBoundary.Leaf)
+                let body = "  ${arm.link}\n${st.body}  store ptr %b_prev, ptr @__blood_export_jmp, align 8\n"
+                let allocas = "${t.allocas}  ${arm.allocas}\n"
+                export_bare_wrapper(GuardedLeafSpec { header: header, allocas, body, ret_inst: ret_inst })
+            } else if trap_free {
                 push_trap_guard_reset_decl(mut e.traps, ctx.rt_mode)
                 export_trap_free_leaf(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
             } else {
@@ -1328,6 +1351,26 @@ priv fn export_setjmp_ir(target: LlvmTarget) -> str {
     match sj.frame_call_ir {
         Option.Some(frame) => "  %sjfp = $frame\n  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp, ptr %sjfp)"
         Option.None => "  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp)"
+    }
+}
+
+/// What a `--host-trap` entry's record holds: `Leaf` is for an entry outside both cones: anything
+/// that changes the mask depth or the continuation state is an op that seeds the frame cone.
+@derive(Copy)
+priv enum ExportBoundary { Leaf, Cells }
+
+priv struct ExportBoundaryIr { priv allocas: str, priv link: str }
+
+/// Links this entry's [[HOST_BOUNDARY_TY]] record as `@__blood_export_jmp`, leaving the enclosing
+/// one in `%b_prev`; `Cells` also leaves the continuation state in `%b_cont`, its cell in `%b_cs`.
+priv fn export_host_boundary_ir(kind: ExportBoundary) -> ExportBoundaryIr {
+    let mask: str = match kind {
+        ExportBoundary.Leaf => "store i64 -1, ptr %b_m, align 8"
+        ExportBoundary.Cells => "%b_dp = getelementptr i8, ptr @__blood_rt_tls, i64 ${std.rt.TLS_MASK_DEPTH}\n  %b_d = load i64, ptr %b_dp, align 8\n  %b_lo = and i64 %b_d, ${std.rt.TLS_MASK_DEPTH_MASK}\n  store i64 %b_lo, ptr %b_m, align 8\n  %b_cs = getelementptr i8, ptr @__blood_rt_tls, i64 ${std.rt.TLS_CONT_STATE}\n  %b_cont = load i64, ptr %b_cs, align 8\n  %b_c = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %b_rec, i64 0, i64 2\n  store i64 %b_cont, ptr %b_c, align 8"
+    }
+    ExportBoundaryIr {
+        allocas: "%b_rec = alloca $HOST_BOUNDARY_TY, align 8",
+        link: "%b_prev = load ptr, ptr @__blood_export_jmp, align 8\n  store ptr %b_prev, ptr %b_rec, align 8\n  %b_m = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %b_rec, i64 0, i64 1\n  $mask\n  store ptr %b_rec, ptr @__blood_export_jmp, align 8",
     }
 }
 

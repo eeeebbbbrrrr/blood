@@ -257,14 +257,28 @@ priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], refs: [Option<DefRef
 /// `arena` is the transitive arena cone seed (arena alloc/enter/exit/state), and `frame` is the
 /// transitive export-frame cone seed (arena, budgets, owning return/param/slot/register storage,
 /// deferred drops, scopes/mutexes, atomic/cell state, recursive/string const and any
-/// indirect/extern/unknown call). Fails-returning enum construction and arithmetic stay outside
+/// indirect/unknown call; a C call is told apart as `calls_c`). Fails-returning enum construction and arithmetic stay outside
 /// both cones.
 @derive(Copy)
-pub struct UnitCones { pub arena: bool, pub frame: bool }
+pub struct UnitCones {
+    pub arena: bool, pub frame: bool,
+    /// The unit calls C, apart from its other seeds: [[unit_cone_seeds]] decides what that means.
+    pub calls_c: bool = false,
+}
+
+/// The `(arena, frame)` seeds of a unit in `mode`. A C call can run a `@c_fn` callback. In most
+/// libraries a trap there unwinds to the entry that made the call, which then needs its frame.
+/// Under `--host-trap` it cannot: a nested entry unwinds to itself, a trap in a callback ends the
+/// process, and either one hands the arena and every runtime cell back as it found them.
+pub fn unit_cone_seeds(local: UnitCones, mode: compiler.RtMode) -> (bool, bool) {
+    let c = local.calls_c && !compiler.cdylib_host_trap(mode)
+    (local.arena || c, local.frame || c)
+}
 
 pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, refs: [Option<DefRef>], alloc_tags: [(u32, u8)]) -> UnitCones {
     let arena = f.uses_arena
     let frame = arena || (f.budget is Option.Some)
+    let calls_c = false
     if !frame && cone_type_owns_frame(types.view_of(), refs, alloc_tags, f.return_type) { frame = true }
     if !frame {
         for pi in 0..f.params.len() {
@@ -288,9 +302,10 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 compiler.BirOp.ArenaSave { .. } | compiler.BirOp.ArenaRestore { .. }
                 | compiler.BirOp.ArenaAllocSlice { .. } | compiler.BirOp.ArenaEmptySlice { .. }
                 | compiler.BirOp.RtStateGet { .. } | compiler.BirOp.RtStateSet { .. }
-                | compiler.BirOp.CallFn { .. } | compiler.BirOp.CCall { .. }
+                | compiler.BirOp.CallFn { .. }
                 | compiler.BirOp.HostIo { .. } | compiler.BirOp.MakeFn { .. }
                 | compiler.BirOp.MakeStackFn { .. } => { arena = true; frame = true }
+                compiler.BirOp.CCall { .. } => calls_c = true
                 compiler.BirOp.UnwindBegin { .. } | compiler.BirOp.InterruptTake { .. } | compiler.BirOp.UnwindEnd { .. }
                 | compiler.BirOp.PerfCounter { .. }
                 | compiler.BirOp.StrConcat { .. } | compiler.BirOp.StrPush { .. }
@@ -356,7 +371,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
             }
         }
     }
-    UnitCones { arena, frame }
+    UnitCones { arena, frame, calls_c }
 }
 
 @inline

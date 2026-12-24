@@ -16,7 +16,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     out.push("cb_abort:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abort_out, label %cb_abort_ret\ncb_abort_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abort_ret\ncb_abort_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abort") }
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abort", rt_mode) }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cba", "%cb_csave", "cba_done"))
     out.push("cba_done:\n")
     out.push(ret_ir)
@@ -24,7 +24,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     // initialized, so only the arena ownership flag and firewall state saved in `head` are live.
     out.push("cb_abort_pre:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abpre_out, label %cb_abpre_ret\ncb_abpre_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abpre_ret\ncb_abpre_ret:\n") }
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre") }
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre", rt_mode) }
     out.push(ret_ir)
 }
 
@@ -318,7 +318,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && (cb.captures > 0 || is_fallible)
     if cb.captures > 0 || is_fallible {
         if needs_tls_ctx {
-            head.push("  %ctxp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$suffix)\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
+            head.push("  %ctxp = ${cell_addr(rt_mode, "@__blood_cbctx_$suffix")}\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
         }
         head.push("  %ctxnull = icmp eq ptr $ctx_val, null\n")
         tramp_trap_if(mut head, t, mut traps, "callback_off_thread", "%ctxnull", "ctxok")
@@ -376,7 +376,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     tramp_arena_restore(mut out, m, flags)
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
-    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    if guard_jmp { push_cb_jmp_restore(mut out, "ret", rt_mode) }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
     out.push("cbr_done:\n")
     match result { .Some(v) => out.push("  ret $rt $v\n"), .None => out.push("  ret void\n") }
@@ -391,7 +391,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
                 out.push(cb_cont_clear_ir(rt_mode, target, "cbec"))
                 out.push("  br i1 %cb_arena_owned, label %cb_eh_arena_out, label %cb_eh_ret\ncb_eh_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_eh_ret\ncb_eh_ret:\n")
             }
-            push_cb_jmp_restore(mut out, "eh")
+            push_cb_jmp_restore(mut out, "eh", rt_mode)
             if m.uses_arena {
                 out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cber", "%cb_csave", "cber_done"))
                 out.push("cber_done:\n")
@@ -405,7 +405,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     out.push("}\n")
     // Commit TLS global row and TLS tracking only once every fallible emission step succeeds.
     if needs_tls_ctx {
-        rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal thread_local global ptr null, align $pal\n", true))
+        rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal ${cell_storage(rt_mode)}global ptr null, align $pal\n", true))
         track_tls(mut memo, ["@__blood_cbctx_$suffix"])
     }
     if m.uses_arena { track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }

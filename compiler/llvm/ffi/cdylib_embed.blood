@@ -48,7 +48,53 @@ namespace compiler;
 /// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. A freestanding/wasm
 /// library traps with `unreachable` and has no host process.
 pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
-    mode is RtMode.Library && !target_is_wasm(target)
+    (mode is RtMode.Library || mode is RtMode.HostTrap) && !target_is_wasm(target)
+}
+
+/// `--host-trap`: the embedding host enters the library from one thread and leaves a refused call
+/// itself, as a host whose own errors `longjmp` already does. Two costs of [[cdylib_firewall]] go:
+///
+/// - **No `_setjmp`.** An entry links a `{ prev, mask, cont }` record ([[HOST_BOUNDARY_TY]]) as
+///   `@__blood_export_jmp` instead of a jump buffer. A trap unwinds the runtime's own records under
+///   it as before, unlinks it and calls [[HOST_TRAP_DECL]], which must not return.
+/// - **No thread-local storage.** The host has one thread, so every runtime cell is a plain global
+///   ([[cell_addr]]). A library that reaches the worker pool is refused.
+///
+/// `blood_host_trap(code, msg)` runs on top of the abandoned frames and may enter Blood again; `msg`
+/// is valid until the next trap. The host resumes in a C frame younger than every Blood call still live:
+/// jumping over one would leave its records linked.
+pub fn cdylib_host_trap(mode: RtMode) -> bool { mode is RtMode.HostTrap }
+
+/// The record a `--host-trap` entry links: the enclosing entry's, the interrupt-mask depth
+/// (`-1` for a pure leaf, which cannot change either cell) and the continuation state.
+pub const HOST_BOUNDARY_TY: str = "[3 x i64]"
+
+/// The host's side of `--host-trap`, resolved when the host links the archive.
+pub const HOST_TRAP_DECL: str = "declare void @blood_host_trap(i32, ptr) noreturn"
+
+/// Define what a trap does after `@__blood_export_unwind` under `--host-trap`.
+/// `@__blood_trap_leave` has `_longjmp`'s signature, so the trap handlers differ in one name.
+pub fn write_host_trap_runtime(mut out: str) {
+    ensure_in_trap_global(mut out, RtMode.HostTrap)
+    ensure_rt_decl(mut out, "@blood_host_trap", HOST_TRAP_DECL)
+    let mask = std.rt.TLS_MASK_DEPTH_MASK
+    let keep = mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    push_ir_lines(mut out, [
+        "define internal void @__blood_boundary_pop(ptr %b) cold noinline #0 {",
+        "entry:\n  %prev = load ptr, ptr %b, align 8\n  store ptr %prev, ptr @__blood_export_jmp, align 8",
+        "  %mp = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %b, i64 0, i64 1\n  %m = load i64, ptr %mp, align 8",
+        "  %leaf = icmp eq i64 %m, -1\n  br i1 %leaf, label %done, label %cells",
+        "cells:\n  %dp = getelementptr i8, ptr @__blood_rt_tls, i64 ${std.rt.TLS_MASK_DEPTH}\n  %d = load i64, ptr %dp, align 8",
+        "  %hi = and i64 %d, $keep\n  %nd = or i64 %hi, %m\n  store i64 %nd, ptr %dp, align 8",
+        "  %cp = getelementptr inbounds $HOST_BOUNDARY_TY, ptr %b, i64 0, i64 2\n  %c = load i64, ptr %cp, align 8",
+        "  %sp = getelementptr i8, ptr @__blood_rt_tls, i64 ${std.rt.TLS_CONT_STATE}\n  store i64 %c, ptr %sp, align 8",
+        "  br label %done\ndone:\n  ret void\n}\n",
+        "define internal void @__blood_trap_leave(ptr %b, i32 %one) cold noreturn noinline #0 {",
+        "entry:\n  call void @__blood_boundary_pop(ptr %b)\n  %code = load i32, ptr @__blood_trap_code, align 4",
+        "  store i32 0, ptr @__blood_trap_code, align 4",
+        "  call void @blood_host_trap(i32 %code, ptr @__blood_export_err)",
+        "  call void @_exit(i32 101)\n  unreachable\n}\n",
+    ])
 }
 
 /// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`
@@ -67,7 +113,7 @@ priv fn embed_dll(target: LlvmTarget) -> str {
 /// Windows an `FlsAlloc` index, each with the 0/1/2 create latch that keeps exactly one thread
 /// creating it (`@__blood_altstack_key_ok` reads the same way). Darwin has no key to share, only a
 /// thread-local mark that this thread already registered.
-pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
+pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget, mode: RtMode) {
     if target_is_windows(target) {
         out.push("@__blood_arena_fls = ${link}global i32 -1, align 4\n@__blood_arena_fls_ok = ${link}global i8 0, align 1\n")
         ensure_rt_decl(mut out, "@FlsAlloc", "declare i32 @FlsAlloc(ptr) nounwind")
@@ -75,7 +121,7 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
         return
     }
     if target_is_darwin(target) {
-        out.push("@__blood_arena_attached = internal thread_local global i8 0, align 1\n")
+        out.push("@__blood_arena_attached = internal ${cell_storage(mode)}global i8 0, align 1\n")
         ensure_rt_decl(mut out, "@_tlv_atexit", "declare void @_tlv_atexit(ptr, ptr) nounwind")
         ensure_rt_decl(mut out, "@pthread_main_np", "declare i32 @pthread_main_np() nounwind")
         return
@@ -97,9 +143,9 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
 /// destructors use, runs first. It appends on every call, so `@__blood_arena_attached` keeps it to
 /// one registration. It also runs inside `exit()`, before `atexit` handlers that may still call in,
 /// so the main thread, whose memory the process gives back anyway, is marked but never registered.
-pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
+pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget, mode: RtMode) {
     if target_is_darwin(target) {
-        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
+        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = ${cell_addr(mode, "@__blood_arena_attached")}\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
         out.push("mark:\n  store i8 1, ptr %ap, align 1\n  %mn = call i32 @pthread_main_np()\n  %main = icmp ne i32 %mn, 0\n  br i1 %main, label %done, label %bind\n")
         out.push("bind:\n  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n  br label %done\ndone:\n  ret void\n}\n\n")
         return
@@ -130,9 +176,9 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
 /// its TLS, so this is `@__blood_arena_foreign_exit` — the one teardown that frees the overflow
 /// chain, the parked spares and the block. Darwin clears the registration mark once that is done, so
 /// a later exit hook that calls back into Blood registers again.
-pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
+pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget, mode: RtMode) {
     let unmark: str = if target_is_darwin(target) {
-        "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  store i8 0, ptr %ap, align 1\n"
+        "  %ap = ${cell_addr(mode, "@__blood_arena_attached")}\n  store i8 0, ptr %ap, align 1\n"
     } else { "" }
     out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n${unmark}  ret void\n}\n\n")
 }
@@ -143,9 +189,9 @@ pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
 /// `@export` during unwind cannot clobber the outer trap code or message. Marks the nonzero branch
 /// cold (`1:10000`, inline so callers outside function units need no reserved `!0`/`!1` metadata)
 /// so LLVM does not speculatively hoist `@__blood_in_trap`'s TLS lookup onto the trap-free path.
-pub fn write_trap_guard_reset(mut out: str, link: str) {
-    ensure_in_trap_global(mut out)
-    out.push("define ${link}void @__blood_trap_guard_reset() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %has = icmp ne i32 %c, 0\n  br i1 %has, label %check_in_trap, label %done, !prof ${COLD_PROF_WEIGHTS}\ncheck_in_trap:\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %in_unwind = icmp ne i8 %it, 0\n  br i1 %in_unwind, label %done, label %clear\nclear:\n  store i32 0, ptr %cp, align 4\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  store i8 0, ptr %ep, align 1\n  br label %done\ndone:\n  ret void\n}\n\n")
+pub fn write_trap_guard_reset(mut out: str, link: str, mode: RtMode) {
+    ensure_in_trap_global(mut out, mode)
+    out.push("define ${link}void @__blood_trap_guard_reset() nounwind #0 {\nentry:\n  %cp = ${cell_addr(mode, "@__blood_trap_code")}\n  %c = load i32, ptr %cp, align 4\n  %has = icmp ne i32 %c, 0\n  br i1 %has, label %check_in_trap, label %done, !prof ${COLD_PROF_WEIGHTS}\ncheck_in_trap:\n  %itp = ${cell_addr(mode, "@__blood_in_trap")}\n  %it = load i8, ptr %itp, align 1\n  %in_unwind = icmp ne i8 %it, 0\n  br i1 %in_unwind, label %done, label %clear\nclear:\n  store i32 0, ptr %cp, align 4\n  %ep = ${cell_addr(mode, "@__blood_export_err")}\n  store i8 0, ptr %ep, align 1\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
 /// The C entry-point surface an embedding host resolves by name, emitted once per `--cdylib`:
@@ -156,23 +202,23 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 /// - `i32 blood_last_trap_code(void)` is the last refused call's 1-based trap kind, 0 for none.
 /// - `const char *blood_last_trap_msg(void)` is its 1 KiB message on this thread (never null).
 /// - `i32 blood_cdylib_last_trap(void)` is 1 when the last `@export` call here was refused.
-pub fn write_embed_api(mut out: str, target: LlvmTarget) {
+pub fn write_embed_api(mut out: str, target: LlvmTarget, mode: RtMode) {
     let dll = embed_dll(target)
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
     out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
-    out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
-    out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
-    out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
+    out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = ${cell_addr(mode, "@__blood_trap_code")}\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
+    out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = ${cell_addr(mode, "@__blood_export_err")}\n  ret ptr %ep\n}\n\n")
+    out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = ${cell_addr(mode, "@__blood_trap_code")}\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
 }
 
 /// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
 /// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses).
-pub fn write_cdylib_embed_runtime(mut out: str, link: str, target: LlvmTarget) {
-    write_embed_globals(mut out, link, target)
-    write_thread_arena_attach(mut out, link, target)
-    write_thread_arena_dtor(mut out, link, target)
-    write_trap_guard_reset(mut out, link)
-    write_embed_api(mut out, target)
+pub fn write_cdylib_embed_runtime(mut out: str, link: str, target: LlvmTarget, mode: RtMode) {
+    write_embed_globals(mut out, link, target, mode)
+    write_thread_arena_attach(mut out, link, target, mode)
+    write_thread_arena_dtor(mut out, link, target, mode)
+    write_trap_guard_reset(mut out, link, mode)
+    write_embed_api(mut out, target, mode)
 }
 
 /// Borrowed names of one [[unwind_ext512_branch]] emission.
@@ -533,7 +579,7 @@ pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u6
         (.Some(fsym), .Some(fd)) => ensure_rt_decl(mut out, "@$fsym", fd),
         _ => ()
     }
-    ensure_in_trap_global(mut out)
+    ensure_in_trap_global(mut out, RtMode.Library)
     let trap_word = std.rt.TLS_JOB_TRAP_CODE / 8u64
     let fallback = std.rt.TRAP_ASSERTION_FAILED.to_u64()
     let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)

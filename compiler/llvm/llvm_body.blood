@@ -7,7 +7,7 @@ pub struct FnCtx { f: BirFunction, target: LlvmTarget, abi: FnAbi, ownership: Fn
 pub fn body_reg_ty(c: FnCtx, r: u32) -> u32 { c.f.reg_types[r.to_u64()] }
 
 priv fn rt_singleton_tls_word(mode: RtMode, target: LlvmTarget, tls: bool) -> str {
-    if !tls { "" } else { "${rt_tls_model(mode, target)} " }
+    if !tls || cdylib_host_trap(mode) { "" } else { "${rt_tls_model(mode, target)} " }
 }
 
 /// A unit's own declaration for the singleton `s` it reads, at `mode` on `target`. The runtime

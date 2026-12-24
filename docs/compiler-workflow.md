@@ -82,6 +82,7 @@ blood load --stage-only .
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
 | `--emit cdylib`, `--emit staticlib` | A library for C. `--emit-header PATH` writes its header, `--rt-prefix NAME` renames the runtime's own exports |
+| `--host-trap` | With `--emit staticlib`, for a host with one thread that leaves errors by `longjmp`: a trap calls the host's `blood_host_trap(code, msg)` instead of returning zero, so an entry saves no jump buffer and reads no thread-local. Not with `std.tasks`, Objective-C, Windows or WebAssembly |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |

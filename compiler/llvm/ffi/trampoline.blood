@@ -659,12 +659,12 @@ pub fn tramp_arena_restore(mut out: str, m: BirModule, flags: HeadFlags) {
 
 priv const CB_JMP_SAVE_SLOT: str = "%cb_jp_save"
 pub const CB_JMP_ALLOCA_INST: str = "%cb_jp_save = alloca ptr, align 8"
-pub const CB_JMP_SAVE_INSTS: [str; 4] = [
-    "%cb_jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)",
+pub fn cb_jmp_save_insts(mode: RtMode) -> [str; 4] { [
+    "%cb_jp_ptr = ${cell_addr(mode, "@__blood_export_jmp")}",
     "%cb_jp_in = load ptr, ptr %cb_jp_ptr, align 8",
     "store volatile ptr %cb_jp_in, ptr %cb_jp_save, align 8",
     "store ptr null, ptr %cb_jp_ptr, align 8",
-]
+] }
 
 /// Declare `@__blood_export_jmp` on `traps.sites` (matching `push_embed_wrapper_decls`, never
 /// `EmitMeta.tls`, because `needed_unit_rt_syms` omits it) for a [[cdylib_firewall]] boundary.
@@ -675,9 +675,9 @@ pub fn declare_cb_export_jmp(mut traps: TrapSiteTable, rt_mode: RtMode, target: 
 }
 
 /// Unindented restore instructions for a [[cdylib_firewall]] callback or block helper return path.
-pub fn cb_jmp_restore_insts(tag: str) -> [str; 3] {
+pub fn cb_jmp_restore_insts(tag: str, mode: RtMode) -> [str; 3] {
     [
-        "%cb_jp_tp_$tag = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)",
+        "%cb_jp_tp_$tag = ${cell_addr(mode, "@__blood_export_jmp")}",
         "%cb_jp_back_$tag = load volatile ptr, ptr $CB_JMP_SAVE_SLOT, align 8",
         "store ptr %cb_jp_back_$tag, ptr %cb_jp_tp_$tag, align 8",
     ]
@@ -688,12 +688,12 @@ pub fn cb_jmp_restore_insts(tag: str) -> [str; 3] {
 pub fn push_cb_jmp_save(mut traps: TrapSiteTable, mut t: Tramp, mut head: str, rt_mode: RtMode, target: LlvmTarget) fails { BodyGap } {
     declare_cb_export_jmp(mut traps, rt_mode, target)
     tramp_alloca(mut t, CB_JMP_SAVE_SLOT, "ptr", ptr_bytes(target_ptr_width(target)), 8u64)?
-    for i in 0..CB_JMP_SAVE_INSTS.len() { head.push("  ${CB_JMP_SAVE_INSTS[i]}\n") }
+    for inst in cb_jmp_save_insts(rt_mode) { head.push("  ${inst}\n") }
 }
 
 /// Restore `@__blood_export_jmp` saved by [[push_cb_jmp_save]] on a return path tagged `tag`.
-pub fn push_cb_jmp_restore(mut out: str, tag: str) {
-    let insts = cb_jmp_restore_insts(tag)
+pub fn push_cb_jmp_restore(mut out: str, tag: str, mode: RtMode) {
+    let insts = cb_jmp_restore_insts(tag, mode)
     for i in 0..insts.len() { out.push("  ${insts[i]}\n") }
 }
 

@@ -70,6 +70,7 @@ priv fn emit_scan_decode_one(
         arena_pre_adopt: emit_arena_pre_adopt(dec.function),
         local_arena: local.arena,
         local_frame: local.frame,
+        local_calls_c: local.calls_c,
         local_may_alloc: alloc_facts.local_may_alloc,
         has_heap_budget: alloc_facts.has_heap_budget,
         process: dec.process is blood.link.ProcessUse.Used,
@@ -356,7 +357,7 @@ priv fn emit_scan_merge(
         if i >= n { break }
         let cu = prog.units[i]
         let CachedUnitScan {
-            key: _, uses_arena: ua, arena_pre_adopt: apa, local_arena: la, local_frame: lf,
+            key: _, uses_arena: ua, arena_pre_adopt: apa, local_arena: la, local_frame: lf, local_calls_c: lc,
             local_may_alloc: lma, has_heap_budget: hhb,
             process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
             marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: tr,
@@ -386,8 +387,9 @@ priv fn emit_scan_merge(
         if tr.binds_objc { unit_binds_objc = true }
         if ua { arena = ArenaUse.Used }
         if apa { arena_pre_adopt = true }
-        local_arena.insert(cu.id, la)
-        local_frame.insert(cu.id, lf)
+        let (arena_seed, frame_seed) = blood.link.unit_cone_seeds(blood.link.UnitCones { arena: la, frame: lf, calls_c: lc }, prog.rt_mode)
+        local_arena.insert(cu.id, arena_seed)
+        local_frame.insert(cu.id, frame_seed)
         if lma {
             local_alloc.insert(cu.id, true)
         } else {

@@ -382,7 +382,7 @@ pub fn emit_objc_block_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: E
         if guard_jmp {
             declare_cb_export_jmp(mut traps, rt_mode, target)
             copy_i.push(CB_JMP_ALLOCA_INST.clone())
-            for i in 0..CB_JMP_SAVE_INSTS.len() { copy_i.push(CB_JMP_SAVE_INSTS[i].clone()) }
+            for inst in cb_jmp_save_insts(rt_mode) { copy_i.push(inst.clone()) }
         }
         copy_i.push("call void @__blood_trap_assertion_failed(ptr $site) #1")
         copy_i.push("unreachable")
@@ -407,9 +407,9 @@ pub fn emit_objc_block_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: E
     if guard_disp {
         declare_cb_export_jmp(mut traps, rt_mode, target)
         let guarded: Vec<str> = Vec.new()
-        for i in 0..CB_JMP_SAVE_INSTS.len() { guarded.push(CB_JMP_SAVE_INSTS[i].clone()) }
+        for inst in cb_jmp_save_insts(rt_mode) { guarded.push(inst.clone()) }
         guarded.append_move(move disp_i)
-        let rest = cb_jmp_restore_insts("ret")
+        let rest = cb_jmp_restore_insts("ret", rt_mode)
         for i in 0..rest.len() { guarded.push(rest[i].clone()) }
         disp_i = guarded
     }
@@ -591,7 +591,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     }
     if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, ptr_bytes(memo.abi.ptr))
-    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    if guard_jmp { push_cb_jmp_restore(mut out, "ret", rt_mode) }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
     out.push("cbr_done:\n")
     match result { Option.Some(v) => out.push("  ret $rt $v\n"), Option.None => out.push("  ret void\n") }
@@ -607,7 +607,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
             out.push("  br i1 %cb_arena_owned, label %cb_eh_arena_out, label %cb_eh_ret\ncb_eh_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_eh_ret\ncb_eh_ret:\n")
         }
         if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
-        if guard_jmp { push_cb_jmp_restore(mut out, "eh") }
+        if guard_jmp { push_cb_jmp_restore(mut out, "eh", rt_mode) }
         if embeds_eh && !is_once && !exit_arena_eh && !wrap_pool && !guard_jmp {
             out.push("  call void asm sideeffect \"\", \"\"() nounwind\n")
         }

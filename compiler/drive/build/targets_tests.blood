@@ -684,6 +684,36 @@ test "K2 --emit cdylib links a dependency's extern service implementation withou
     }
 }
 
+test "K2 --host-trap hands every trap to the C host, which leaves by longjmp and calls again" {
+    let host = blood.drive_core.host_target()
+    if !(blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host)) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-targets-host-trap")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        // A leaf that can trap, one that cannot, and an entry whose C callee enters the library again.
+        tgt_lib_app(root, ["b_add", "b_wrap", "b_outer", "host_again"], [("lib.blood", "namespace app;\n@export(\"b_add\") fn b_add(a: i64, b: i64) -> i64 { a + b }\n@export(\"b_wrap\") fn b_wrap(a: i64) -> i64 { a }\npub extern service Host { fn again(a: i64) -> i64 = \"host_again\"; }\n@export(\"b_outer\") fn b_outer(a: i64, b: i64) -> i64 { provide { Host } { Host.again(a) + b } }\n")])?
+        let archive = "$dir/libapp.a"
+        let cmd = Command.Build { entry: "app", out: archive.clone(), kind: .StaticLib, emit_header: .Some("$dir/libapp.h"), host_trap: true }
+        // A plain archive from the same store first: neither kind may be handed the other's objects.
+        assert tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: "$dir/plain.a", kind: .StaticLib }), root)?.code == 0u8
+        let built = tgt_run(tgt_inv("$dir/db", cmd), root)?
+        assert built.code == 0u8
+        assert tgt_read("$dir/libapp.h")?.contains("extern void blood_host_trap(int32_t code, const char *msg);\n")
+        let max = "INT64_MAX"
+        let main_c = "#include \"libapp.h\"\n#include <setjmp.h>\n#include <stdlib.h>\n#include <string.h>\nstatic jmp_buf *top;\nstatic int traps;\nvoid blood_host_trap(int32_t code, const char *msg) {\n  if (code == 0 || !strstr(msg, \"overflow\") || blood_last_trap_code() != 0) _Exit(3);\n  traps++;\n  longjmp(*top, 1);\n}\n"
+        main_c.push("static int64_t guarded(int64_t (*f)(int64_t, int64_t), int64_t a, int64_t b) {\n  jmp_buf here, *volatile prev = top;\n  int64_t r = -1;\n  top = &here;\n  if (setjmp(here) == 0) r = f(a, b);\n  top = prev;\n  return r;\n}\n")
+        main_c.push("int64_t host_again(int64_t a) { int64_t r = guarded(b_add, a, 1); return r == -1 ? 100 : r; }\n")
+        main_c.push("int main(void) {\n  for (int i = 0; i < 1000; i++) {\n    if (guarded(b_add, 2, 3) != 5 || traps != 4 * i) return 10;\n    if (guarded(b_add, $max, 1) != -1 || traps != 4 * i + 1) return 11;\n    if (guarded(b_outer, 1, 2) != 4 || b_wrap(7) != 7) return 12;\n    /* the inner entry traps, C recovers, the outer one goes on */\n    if (guarded(b_outer, $max, 2) != 102 || traps != 4 * i + 2) return 13;\n    /* the outer one traps after its callee trapped */\n    if (guarded(b_outer, $max, $max) != -1 || traps != 4 * i + 4) return 14;\n  }\n  return 0;\n}\n")
+        std.sys.Fs.write("$dir/main.c", std.bytes.of_str(main_c))?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "-Wall", "-Werror", "$dir/main.c", archive, "-lm", "-o", "$dir/run"] { std.sys.arg(mut cc, arg) }
+        assert std.sys.Process.run_status(cc)?.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.Process.run_status(std.sys.command("$dir/run"))?.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
 test "K2 --emit-header names a user @repr(C) struct and std.ffi.CStr as V1 does and compiles as C11" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()

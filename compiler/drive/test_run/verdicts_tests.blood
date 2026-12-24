@@ -95,6 +95,27 @@ test "K2 verdicts: an unchanged run replays every pass and an edited helper re-r
     }
 }
 
+test "K2 verdicts: a test calling Asserts.check is remembered when it passes and runs again when it fails" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "k2-verdict-check")?
+        defer { std.os.remove_all(dir) ?? () }
+        kf_seed_std(dir)?
+        let root = kv_app(dir)?
+        std.sys.Fs.write("$root/src/suite_tests.blood", std.bytes.of_str("namespace app;\nfn holds(ok: bool) needs { std.r#test.Asserts } { std.r#test.Asserts.check(0u64, ok) }\ntest \"a1\" { std.r#test.Asserts.check(0u64, add_forty(1u64) == 41u64) }\ntest \"a2\" { holds(add_forty(2u64) == 42u64) }\ntest \"b1\" { holds(double(2u64) == 4u64) }\n"))?
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest {}
+        let first = kv_run(mut disk, dir, root, req, false)?
+        assert first.ok && first.passed == 3 && first.executed == 3
+        let warm = kv_run(mut disk, dir, root, req, false)?
+        assert warm.ok && warm.passed == 3 && warm.executed == 0 && warm.cached == 3
+        kv_helpers(root, "x + 41u64", "x * 2u64")?
+        for _ in 0..2 {
+            let broken = kv_run(mut disk, dir, root, req, false)?
+            assert !broken.ok && broken.failed == 2 && broken.executed == 2 && kv_cached(broken, "app.b1")
+        }
+    }
+}
+
 test "K2 verdicts: timeouts, forced engines, knobs, NO_VERDICT_CACHE and --frozen never falsely hit" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let saved_no = blood.drive_core.env_text("BLOOD_NO_VERDICT_CACHE")

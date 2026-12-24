@@ -1129,7 +1129,8 @@ fn inst_access<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, m
 /// rows in `compiler/ir/intrinsics.blood` plus `HostIo` and `CCall`, excluding `TestCheck` because
 /// `assert` lowers `cfg.Op.Assert` — which `summarize_body` treats as deterministic and
 /// `rt_op_reads_host` excludes — directly to `TestCheck`; `ROW_TEST_CHECK.deterministic` stays
-/// `false` for `const`/`requires`/`inst_op_tier`, and `RecordAsserts.check` still has zero calls).
+/// `false` for `const`/`requires`/`inst_op_tier`, but `intrinsic_summary_build` counts the op as
+/// deterministic too, so a test calling `Asserts.check` is cached like one that asserts).
 /// Exhaustive without a wildcard so any new `BirOp` forces an explicit determinism choice.
 priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
     match op {

@@ -157,7 +157,10 @@ priv fn intrinsic_summary_build(g: blood.cfg.Cfg, row: blood.intrinsics.Intrinsi
     let hcap = blood.intrinsics.host_caps_of_id(row)
     let is_split = row is blood.intrinsics.IntrinsicId.SliceSplitAtMut
     let ret_kind = if row is blood.intrinsics.IntrinsicId.BufSliceMut || is_split { blood.LoanKind.Mut } else { blood.LoanKind.View }
-    let out = sg_seal(reads, changes, 1, result, out_steps, ret_kind, r.total, r.deterministic, r.deterministic || r.worker_sync, transient, escapes, [], seal_hash && hcap == 0u32 && !is_split)
+    // `test_check` is what `assert` runs, and `summarize_body` counts that as deterministic. Its row
+    // says false so that `const` refuses it, but it reads nothing of the world.
+    let deterministic = r.deterministic || row is blood.intrinsics.IntrinsicId.TestCheck
+    let out = sg_seal(reads, changes, 1, result, out_steps, ret_kind, r.total, deterministic, r.deterministic || r.worker_sync, transient, escapes, [], seal_hash && hcap == 0u32 && !is_split)
     if is_split {
         let src: Vec<blood.OriginSource> = [blood.OriginSource.Storage { input: 0, steps: [] }]
         out.result_origins[0] = [

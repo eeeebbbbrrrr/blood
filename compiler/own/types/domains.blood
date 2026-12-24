@@ -149,6 +149,7 @@ priv fn seed_callee_sig_paths(
             blood.cfg.Op.Intrinsic { row, args, .. } => {
                 let spec = blood.intrinsics.row_at(row)
                 let buffer = row is blood.intrinsics.IntrinsicId.BufPush | blood.intrinsics.IntrinsicId.BufPushWithinCap | blood.intrinsics.IntrinsicId.BufSet | blood.intrinsics.IntrinsicId.BufFilled
+                    || (row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5)
                 for i in 0..args.len() {
                     if (buffer && i == 0) || blood.intrinsics.writes_elements_at(spec, i) {
                         let base = arg_base_own_path(g, mut tree, args[i])

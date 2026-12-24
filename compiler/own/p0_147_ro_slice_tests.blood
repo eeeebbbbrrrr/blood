@@ -917,3 +917,21 @@ test "R13.5: cross-PR held-entry copy, mut-return, and callee summary shapes" {
         Option.None => assert false,
     }
 }
+
+test "own: a bulk copy into a buffer keeps what the copied items borrow" {
+    let std_copy = "namespace std;\nfn std.buf.copy_from_slice<T: std.Copy>(mut b: buf<T>, at: u64, xs: [T], from: u64, count: u64) = @intrinsic(\"buf_copy_bytes\");\nfn std.buf.copy_from_str(mut b: buf<u8>, at: u64, s: str, from: u64, count: u64) = @intrinsic(\"buf_copy_bytes\");\nnamespace p;\n@derive(Copy) struct Part { at: view str }\n"
+    let summary = fn_summary("${std_copy}fn add<T: std.Copy>(mut b: buf<T>, xs: [T], n: u64) { std.buf.copy_from_slice<T>(mut b, 0u64, xs, 0u64, n) }", ".add")?
+    assert summary.escapes.any(|e| e.into_param == 0 && e.sources.any(|s| s.input() == Option.Some { value: 1u32 }))
+    assert !summary.transient.contains(1u32)
+    let parts = fn_summary("${std_copy}fn add(mut b: buf<Part>, xs: [Part], n: u64) { std.buf.copy_from_slice<Part>(mut b, 0u64, xs, 0u64, n) }", ".add")?
+    assert parts.escapes.any(|e| e.into_param == 0 && e.sources.any(|s| s.input() == Option.Some { value: 1u32 }))
+    // Items that hold no borrow leave none, and neither does text.
+    let plain = fn_summary("${std_copy}fn add(mut b: buf<u64>, xs: [u64], n: u64) { std.buf.copy_from_slice<u64>(mut b, 0u64, xs, 0u64, n) }", ".add")?
+    assert plain.escapes.len() == 0
+    let text = fn_summary("${std_copy}fn add(mut b: buf<u8>, xs: str, n: u64) { std.buf.copy_from_str(mut b, 0u64, xs, 0u64, n) }", ".add")?
+    assert text.escapes.len() == 0
+}
+
+priv fn fn_summary(src: str, want: str) -> blood.FactsSig fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    probe_summary(compile_probe_closed("${STRICT_STD}${P0_STD}${src}", want)?)?
+}

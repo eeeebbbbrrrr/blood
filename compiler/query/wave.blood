@@ -2340,6 +2340,12 @@ priv fn wave_roots(mut cache: Cache, mut owner: blood.store_v2.Session, request:
                     for p in products { let _ = ro_subjects.insert(p.subject) }
                 }
             }
+            // An edited definition that is no constant now has no value to bake again.
+            for key in touched {
+                if !(key.kind is .Form) || !wave.bake_workspace { continue }
+                let .Member(id) = key.subject else { continue }
+                if !wave_edited_const(mut owner, pin.fence, id)? { let _ = wave.bake_skip_ids.insert(id) }
+            }
             for key in touched {
                 let _ = wave.changed.insert(key)
                 if publication is .WhenClean && !wave.selection {
@@ -4923,6 +4929,14 @@ priv fn wave_skip_const_bake(mut cache: Cache, mut owner: blood.store_v2.Session
         }
     }
     false
+}
+
+priv fn wave_edited_const(mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, id: blood_core.DefId) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    let held = fetch_input(mut owner, fence, blood.store_v2.member(id, .Form))?
+    let .Some(bytes) = held.bytes else { return false }
+    let content = decode_answer<blood_core.DefContent>(bytes) ?? fail QueryFault.Invalid
+    let input = decode_form(blood.store_v2.named("", "", ""), content) ?? fail QueryFault.Invalid
+    input.form.canon.len() != 0 && blood.codec.def_tag_of(input.form.canon[0]) is .Some(.Const)
 }
 
 priv fn wave_is_const_member(mut cache: Cache, wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } {

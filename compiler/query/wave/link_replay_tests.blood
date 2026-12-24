@@ -855,3 +855,34 @@ test "link pre-admission: prefetches persisted link facets without changing admi
         }
     }
 }
+
+priv fn lr_library(ids: Vec<u64>) -> QueryRequest {
+    let exports = [blood_core.DefId { hi: IMAGE_WRITER, lo: id } for id in ids]
+    let q = image_request(exports[0], .Link)
+    q.copy_answers = false
+    q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-apple-darwin", exports }))
+    q
+}
+
+test "a library with another export starts from the sealed answers and links what a cold one links" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let src = "fn leaf() -> u64 { 1 }\nfn a() -> u64 { leaf() }\nfn b() -> u64 { leaf() + 1 }"
+            let first = real_check(src, lr_library([2]))?
+            assert first.is_clean()
+            first.close()
+            let added = "$src\nfn c() -> u64 { b() }"
+            // Added, first in the list, and taken away again.
+            let steps: Vec<(str, Vec<u64>)> = [(added.clone(), [2, 4]), (added, [4, 2]), (src, [3])]
+            for (text, ids) in steps {
+                let warm = real_check(text, lr_library(ids))?
+                assert warm.is_clean() && warm.result.stats.rebuilds == 0
+                lr_cold_matches(mut warm, text, lr_library(ids))?
+                warm.close()
+            }
+        }
+    }
+}

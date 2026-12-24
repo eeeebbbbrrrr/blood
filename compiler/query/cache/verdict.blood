@@ -276,16 +276,18 @@ priv struct SealQuestion {
     priv upstream: Option<blood_core.ContentDigest>
 }
 
-/// Exact except for the unit lowering options. Matching this digest permits
-/// validation against a delta, never an answer from a different question.
+/// Exact except for which roots a `.Roots` request selects, and for what it lowers and links them
+/// with. Matching this digest permits validation against a delta, never an answer from a different
+/// question: every root of a `.Roots` request is asked for by name, so one that the seal did not
+/// cover is computed, and everything that read the close target is lowered and linked again.
 priv fn shared_question(request: QueryRequest) -> blood_core.ContentDigest {
     let key = close_target_key()
     let raw = request.parameters.get_view(key) ?? return seal_coverage(request)
     let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return seal_coverage(request)
-    target.options = CloseOptions {}
-    let params = request.parameters.clone()
-    params.insert(key, blood_core.packed(target))
-    question_coverage(request, params)
+    let params = if request.scope is .Roots { strip_group_parameters(request.parameters) } else { request.parameters.clone() }
+    params.insert(key, blood_core.packed(CloseTarget { options: CloseOptions {}, exports: [], state: .None, ..target }))
+    let scope = if request.scope is .Roots { QueryScope.Roots([]) } else { request.scope.clone() }
+    question_coverage(QueryRequest { scope, ..request.clone() }, params)
 }
 
 /// The question a seal answers: the requested roots and every pinned parameter value, never a

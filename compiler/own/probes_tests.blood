@@ -402,6 +402,29 @@ priv fn probe_summary(p: ProbeBody) -> blood.FactsSig fails { blood.Unsupported 
     summarize_body(p.cfg, p.env, d, m, f, o, [])?
 }
 
+test "own: a value of an open type keeps what the callback that made it captured" {
+    // Joined with another value, taken from a local, folded over a loop, or stored through a `mut`
+    // parameter: the row names the callback (`f`) beside whatever else the value may be.
+    let f = blood.OriginSource.Storage { input: 1, steps: [] }
+    let held = blood.OriginSource.Held { input: 1, steps: [] }
+    let returned: Vec<str> = [
+        "fn pick<T>(c: bool, f: () -> T from { f }, move other: T) -> T { if c { f() } else { other } }",
+        "fn pick<T>(c: bool, f: () -> T, move other: T) -> T { if c { f() } else { other } }",
+        "fn pick<T>(c: bool, f: () -> T from { f }) -> T { let made: T = f(); made }",
+        "fn pick<T>(n: u64, f: |T| -> T from { f }, move init: T) -> T { let acc: T = init; let i = 0u64; while i < n { acc = f(acc); i = i + 1u64 }; acc }",
+    ]
+    for src in returned {
+        let s = probe_summary(compile_probe("namespace p; ${src}", ".pick")?)?
+        assert s.result_origins[0].any(|r| r.sources.contains(held) || r.sources.contains(f))
+        assert !s.transient.contains(1u32)
+    }
+    let stored = probe_summary(compile_probe("namespace p; fn put<T>(mut to: T, f: () -> T from { f }) { let made: T = f(); to = made }", ".put")?)?
+    assert stored.escapes.any(|e| e.into_param == 0 && (e.sources.contains(held) || e.sources.contains(f)))
+    // A value moved out of a `mut` parameter leaves the place free, as before.
+    let swapped = probe_summary(compile_probe("namespace p; fn swap<T>(mut place: T, move next: T) -> T { let old: T = move place; place = next; old }", ".swap")?)?
+    assert !swapped.result_origins[0].any(|r| r.sources.contains(blood.OriginSource.Storage { input: 0, steps: [] }))
+}
+
 test "own: join returns retain both parameter origins" {
     let p = compile_probe("namespace p; fn pick(a: view str, b: view str, c: bool) -> view str { if c { a } else { b } }", ".pick")?
     let s = probe_summary(p)?

@@ -763,62 +763,26 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     }
 }
 
-priv enum CloseCachePlan {
-    Bypass
-    Store { disk_dir: str, writable: bool }
+/// One checked unit before any link or close, and the units it calls.
+pub struct InstanceParts { unit: blood.Unit, calls: Vec<DevKey> }
+
+/// The checked body at `key` and what it calls, when this evaluation settled that instance.
+/// Reads one body, where [[QuerySession.closed]] gathers everything a root can reach.
+pub fn QuerySession.instance_parts(mut cs: QuerySession, key: DevKey) -> Option<InstanceParts> needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(raw) = cs.output_nocache(key.instance(), .CheckedUnit)? else { return .None }
+    let .Some(edges) = cs.output_nocache(key.instance(), .Calls)? else { return .None }
+    let body = decode_instance_body(raw.view_of()) ?? fail QueryFault.Invalid
+    let calls = decode_answer<Vec<UnitCall>>(edges.view_of()) ?? fail QueryFault.Invalid
+    .Some(InstanceParts { unit: move body.unit, calls: [c.key for c in calls] })
 }
 
-priv enum ClosedLookup {
-    Hit(ClosedBundle)
-    Miss(CloseCachePlan)
-}
-
-/// Return `true` when `request.state` and `request.exports` match `target` with exact length and
-/// order, without allocating a temporary `Vec<Lineage>`.
-priv fn close_request_matches_state_and_exports(
-    request: LinkRequest, target: CloseTarget,
-) -> bool {
-    if request.state != target.state || request.exports.len() != target.exports.len() {
-        return false
-    }
-    for i in 0..target.exports.len() {
-        if request.exports[i] != as_lineage(target.exports[i]) { return false }
-    }
-    true
-}
-
-priv fn verify_link_member_rows(
-    members: Map<(blood_core.Product, blood_core.Product), (blood.link.UnitId, blood.Hash)>,
-    link: blood_core.Product,
-    rows: [DevRow],
-) fails { QueryFault } {
-    for row in rows {
-        if !link_member_matches(members, link, row) { fail .Invalid }
-    }
-}
-
-/// Cheaply check that `inputs` matches member root `link` and this session's pinned target and
-/// decoded `r.members` table without re-decoding or re-packing the `.LinkInputs` facet.
-priv fn verify_closed_link_inputs(
-    cs: QuerySession, link: blood_core.Product, inputs: LinkInputs,
-) fails { QueryFault } {
-    let .Member(id) = link.subject else { fail .Invalid }
-    if !(cs.reader.scope is .Roots) || inputs.units.len() == 0 { fail .Invalid }
-    let .Some(raw_target) = cs.reader.wave.parameters.get_view(close_target_key()) else {
-        fail .Invalid
-    }
-    let target = decode_answer<CloseTarget>(raw_target.view_of()) ?? fail .Invalid
-    if inputs.request.target != target.triple ||
-        !close_request_matches_state_and_exports(inputs.request, target) {
-        fail .Invalid
-    }
-    match inputs.request.roots {
-        .Main(entry) => if as_id(entry) != id { fail .Invalid }
-        .Tests(tests) => {
-            if target.library() || tests.len() != 1 || as_id(tests[0]) != id ||
-                inputs.cones.len() != 1 || inputs.cases.len() != 1 {
-                fail .Invalid
-            }
+pub fn QuerySession.closed(mut cs: QuerySession, root: blood_core.Product) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold
+    if !bypass {
+        if cs.closed_full.get_cloned(link) is .Some(cached) {
+            live_fence(cs)?
+            return cached
         }
     }
     verify_link_member_rows(cs.reader.members, link, inputs.units.view_of())?

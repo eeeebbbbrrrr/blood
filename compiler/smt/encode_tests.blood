@@ -99,7 +99,13 @@ priv fn ev_term(mut e: Eval) -> Sv {
             _ => .Invalid
         }
     }
-    if args[0] is .Wide && args.len() == 2 { return ev_wide(op, args[0], args[1]) }
+    if args[0] is .Wide { lo: lower, hi: upper, bits } {
+        if args.len() == 2 { return ev_wide(op, args[0], args[1]) }
+        if args.len() != 1 || op != "extract" || lo > k || k >= bits || k - lo >= 64 { return .Invalid }
+        let n = if lo >= 64 { upper >> (lo - 64) } else if k < 64 { lower >> lo }
+            else { (lower >> lo) | (upper << (64 - lo)) }
+        return .N { n: n & ev_mask(k - lo + 1), bits: k - lo + 1 }
+    }
     let .N { n: a, bits } = args[0] else { return .Invalid }
     let mask = ev_mask(bits)
     if args.len() == 1 {

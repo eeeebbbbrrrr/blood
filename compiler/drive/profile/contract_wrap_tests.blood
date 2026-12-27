@@ -6,7 +6,7 @@ test "a requested wrapping origin is unique, local and bound to the report" {
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
         defer { bp_restore_env(env) }
-        let id = contract_inventory_seed(dir, 108)?
+        let id = contract_inventory_seed(dir, 118)?
         b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put("$dir/ws", "src/wrap.blood", """
             namespace app;
@@ -37,5 +37,52 @@ test "a requested wrapping origin is unique, local and bound to the report" {
         assert missing.code == 2 && missing.text.contains("invalid_scope")
         rep.no_wrap = []
         assert !contract_wrap_complete(rep)
+    }
+}
+
+test "a carry pair can be projected locally but has no scalar input witness" {
+    let pr = blood.smt.Proc {
+        name: "carry", f: contract_missing_body(), refs: [], callees: [],
+        types: [.Scalar { scalar: .U8 }, .Bool, .Scalar { scalar: .I8 },
+                .Tuple { items: [0, 1] }, .Tuple { items: [2, 1] }, .Tuple { items: [0, 0] }],
+    }
+    assert contract_local(pr, 3) && !contract_scalar(pr, 3)
+    assert !contract_local(pr, 4) && !contract_local(pr, 5) && !contract_local(pr, 6)
+}
+
+test "arithmetic in wrapping function contracts stays checked except for explicit primitives" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "wrap-clause")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        assert staged_std_source("wrap clause primitive", dir, """
+            namespace std;
+            pub fn std.u8.wrapping_add(a: u8, b: u8) -> u8 = @intrinsic("wrapping_add")
+            namespace std.rt;
+            pub fn buf_flush() {}
+            """) == 0u8
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 119 }, "")?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/clauses.blood", """
+            namespace app;
+            @overflow(wrap)
+            pub fn checked(x: u8) -> u8 requires x == 255 ensures { r => r + 1 == 0 } { x }
+            @overflow(wrap)
+            pub fn explicit(x: u8) -> u8 requires x == 255 ensures { r => r.wrapping_add(1) == 0 } { x }
+            """)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "app"])?
+        if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        assert rep.defs.len() == 2 && rep.expected == 7 && contract_reconciled(rep)
+        for d in rep.defs {
+            assert d.goals.any(|g| g.clause == "ensures")
+            let checked = d.goals.any(|g| g.clause == "safety" && g.operation == "int_add" && g.mode == "checked")
+            assert checked == (d.name == "app.checked")
+        }
+        assert rep.scope.any(|m| m.name == "app.explicit" && m.guards.any(|g| g.can_check_wrap))
     }
 }

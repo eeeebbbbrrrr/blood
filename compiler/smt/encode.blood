@@ -885,6 +885,14 @@ priv fn binary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: comp
                 .ShrInRange => shift(mut ex, fr, mut st, if signed { "bvashr" } else { "bvlshr" }, a, b, bits, signed, recheck, false)
                 .ShrWrap => shift(mut ex, fr, mut st, if signed { "bvashr" } else { "bvlshr" }, a, b, bits, signed, false, true)
                 .RotateLeft | .RotateRight => rotate(mut ex, op is .RotateLeft, a, b, bits, signed)
+                .IntMulHigh | .Clmul => {
+                    if !compiler.bir_binary_accepts(op, .Scalar { scalar }) {
+                        term_fault(mut ex, "invalid unsigned product type")
+                        return lost("invalid unsigned product")
+                    }
+                    let t = if op is .IntMulHigh { high_product(mut ex, a, b, bits) } else { carryless_product(mut ex, a, b) }
+                    .Int { t, bits, signed }
+                }
                 .BitAnd => .Int { t: define_bv(mut ex, bits, "(bvand $a $b)"), bits, signed }
                 .BitOr => .Int { t: define_bv(mut ex, bits, "(bvor $a $b)"), bits, signed }
                 .BitXor => .Int { t: define_bv(mut ex, bits, "(bvxor $a $b)"), bits, signed }
@@ -913,7 +921,8 @@ priv fn unary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: compi
         .IntNegChecked => arith(mut ex, fr, mut st, "bvsub", bv(0, bits), a, bits, signed, true, .Neg)
         .IntNegWrap | .IntNegNoWrap => arith(mut ex, fr, mut st, "bvsub", bv(0, bits), a, bits, signed, recheck && op is .IntNegNoWrap, .Neg)
         .BitNot => .Int { t: define_bv(mut ex, bits, "(bvnot $a)"), bits, signed }
-        _ => lost("a bit-counting operation")
+        .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes => .Int { t: bit_measure(mut ex, op, a, bits), bits, signed }
+        .BoolNot | .FloatNeg => lost("an unsupported integer operation")
     }
 }
 
@@ -1038,6 +1047,10 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .Binary { dst, operand_ty, op, lhs, rhs } => {
             let v = binary(mut ex, pr, fr, mut st, operand_ty, op, fr.regs[lhs.to_u64()].clone(), fr.regs[rhs.to_u64()].clone())
+            fr.regs[dst.to_u64()] = v
+        }
+        .CarryArith { dst, scalar, op, lhs, rhs, carry } => {
+            let v = carry_pair(mut ex, scalar, op, fr.regs[lhs.to_u64()], fr.regs[rhs.to_u64()], fr.regs[carry.to_u64()])
             fr.regs[dst.to_u64()] = v
         }
         .Cast { dst, src_ty, dst_ty, kind, src } => {
@@ -1272,14 +1285,17 @@ priv fn forget(mut ex: Ex, mut fr: Frame, mut st: State, pr: Proc, op: compiler.
 
 /// Witnesses currently require exact scalar execution. A lost result need never be
 /// read, and even a result-free operation may have a trap the walk did not follow.
-priv fn witness_step(mut ex: Ex, fr: Frame, op: compiler.BirOp) {
+priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
     if !ex.probes.enabled() || ex.gap is .Some(_) { return }
     let exact = match op {
-        .LoadPlace { place, .. } | .StorePlace { place, .. } => place.projections.len() == 0
+        .LoadPlace { place, .. } => place.projections.len() == 0 ||
+            (place.projections.len() == 1 && place.projections[0] is .Field && is_carry_pair(st.slots[place.root.to_u64()].value))
+        .StorePlace { place, .. } => place.projections.len() == 0
+        .ExtractField { base, .. } => is_carry_pair(fr.regs[base.to_u64()])
         .TestCheck | .StrConst | .StrSlice | .StrLen => ex.probes.safety
         .Binary { op: b, .. } => ex.probes.safety || !(b is .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange)
         .Unary { op: u, .. } => ex.probes.safety || !(u is .IntNegNoWrap)
-        .Const | .Copy | .BlackBox | .Cast | .LoadConstDef | .TakeSlot | .DropSlot
+        .Const | .Copy | .BlackBox | .Cast | .CarryArith | .LoadConstDef | .TakeSlot | .DropSlot
         | .Call | .ContractBegin | .ContractEnd | .RtTrap => true
         _ => false
     }
@@ -1348,7 +1364,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             step(mut ex, p, at, mut fr, mut st, f.blocks[b].insts[i], in_clause, stack)
             // A dead call can have no symbolic return value. There is no result
             // to lose when the execution has already stopped.
-            if st.pc != "false" { witness_step(mut ex, fr, f.blocks[b].insts[i].op) }
+            if st.pc != "false" { witness_step(mut ex, fr, st, f.blocks[b].insts[i].op) }
         }
         match f.blocks[b].term {
             .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>

@@ -70,7 +70,8 @@ test "changing a suboperation or type changes its proof requirements" {
         (.IntAddWrap, 3, .Modeled), (.ShlWrap, 0, .Modeled), (.ShlInRange, 0, .Evidence { need: .Guard }),
         (.IntRemNonZero, 3, .Evidence { need: .Guard }), (.IntDivChecked, 2, .Evidence { need: .Guard }),
         (.Eq, 1, .Modeled), (.Eq, 6, .Unsupported), (.Lt, 1, .Unsupported), (.Eq, 99, .Unsupported),
-        (.IntMulHigh, 3, .Unsupported), (.RotateLeft, 3, .Modeled), (.RotateRight, 3, .Modeled), (.Clmul, 4, .Unsupported)
+        (.IntMulHigh, 3, .Modeled), (.IntMulHigh, 2, .Unsupported), (.RotateLeft, 3, .Modeled), (.RotateRight, 3, .Modeled),
+        (.Clmul, 4, .Modeled), (.Clmul, 3, .Unsupported), (.Clmul, 2, .Unsupported)
     ]
     for (op, operand_ty, rule) in arithmetic {
         assert proof_op(f, types, .Binary { dst: 0, operand_ty, op, lhs: 1, rhs: 2 }) == rule
@@ -78,7 +79,9 @@ test "changing a suboperation or type changes its proof requirements" {
     let unary: Vec<(compiler.BirUnaryOp, u32, ProofRule)> = [
         (.BoolNot, 1, .Modeled), (.BoolNot, 3, .Unsupported), (.BitNot, 1, .Unsupported),
         (.IntNegChecked, 2, .Evidence { need: .Guard }), (.IntNegNoWrap, 2, .Evidence { need: .Guard }),
-        (.IntNegWrap, 2, .Modeled), (.FloatNeg, 6, .Unsupported), (.PopCount, 3, .Unsupported)
+        (.IntNegWrap, 2, .Modeled), (.FloatNeg, 6, .Unsupported), (.PopCount, 3, .Modeled),
+        (.TrailingZeros, 2, .Modeled), (.LeadingZeros, 0, .Modeled), (.SwapBytes, 5, .Modeled),
+        (.PopCount, 6, .Unsupported), (.SwapBytes, 1, .Unsupported)
     ]
     for (op, ty, rule) in unary {
         assert proof_op(f, types, .Unary { dst: 0, ty, op, src: 1 }) == rule
@@ -86,6 +89,28 @@ test "changing a suboperation or type changes its proof requirements" {
     assert proof_op(f, types, .LoadConstDef { dst: 1, def_hash: 0 }) == .Evidence { need: .Constant }
     assert proof_op(f, types, .LoadConstDef { dst: 2, def_hash: 0 }) is .Unsupported
     assert proof_op(f, types, .LoadConstDef { dst: 3, def_hash: 0 }) is .Unsupported
+}
+
+test "carry arithmetic consumes unsigned integers and returns a matching word and flag" {
+    let f = osk_fn([], 0, [0, 0, 1, 7], 0, [])
+    let types = rule_types()
+    types.push(.Tuple { items: [0, 1] })
+    let ops: Vec<compiler.BirCarryOp> = [.Add, .Sub]
+    for op in ops {
+        let pair = compiler.BirOp.CarryArith { dst: 3, scalar: .U8, op, lhs: 0, rhs: 1, carry: 2 }
+        assert proof_op(f, types, pair) is .Modeled
+        assert proof_op(f, types, .CarryArith { dst: 3, scalar: .I8, op, lhs: 0, rhs: 1, carry: 2 }) is .Unsupported
+        types[7] = .Tuple { items: [0, 0] }
+        assert proof_op(f, types, pair) is .Unsupported
+        types[7] = .Tuple { items: [4, 1] }
+        assert proof_op(f, types, pair) is .Unsupported
+        assert proof_carry_word(types, 7) == .Some(.U64)
+        types[7] = .Tuple { items: [5, 1] }
+        assert proof_carry_word(types, 7) is .None
+        types[7] = .Tuple { items: [0, 9] }
+        assert proof_carry_word(types, 7) is .None
+        types[7] = .Tuple { items: [0, 1] }
+    }
 }
 
 test "contract, safety, resource and host traps have different proof obligations" {
@@ -117,6 +142,7 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         let want: ProofRule = match ids[i] {
             .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
             .RotateLeft | .RotateRight => .Modeled
+            .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes | .MulHi | .ClmulU64 | .CarryingAdd | .BorrowingSub => .Modeled
             .SliceSub | .BufSlice | .BufSliceMut | .RtTrap => .Evidence { need: .Guard }
             _ => .Unsupported
         }

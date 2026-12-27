@@ -16,16 +16,24 @@ pub struct Handoff<L, C, T> {
     pub receiver: T
 }
 
-/// The initial and published values are the entire modification order of the
-/// payload. A release publishes the second position. A matching acquire
-/// advances the reader's lower bound to it. Otherwise either position can be
-/// read. Only the atomic case permits a read without synchronization.
-priv fn published_value(initial: u64, written: u64, release: bool, acquire: bool, earlier: bool) -> u64
-    ensures { seen => !(release && acquire) || seen == written }
-    ensures { seen => seen == initial || seen == written }
+/// The initial and published values are the entire modification order.
+/// The release carries position one. Only an acquire of that exact write,
+/// without interference, advances the reader's lower bound.
+priv fn publication_floor(release: bool, acquire: bool, exact: bool, disturbed: bool) -> u8
+    ensures { floor => floor <= 1u8 }
+    ensures { floor => (floor == 1u8) == (release && acquire && exact && !disturbed) }
 {
     let stamp = if release { 1u8 } else { 0u8 }
-    let floor = if acquire { stamp } else { 0u8 }
+    if acquire && exact && !disturbed { stamp } else { 0u8 }
+}
+
+/// Only an atomic payload permits reading below position one. The caller
+/// checks that premise before exposing an unordered observation.
+priv fn published_value(initial: u64, written: u64, floor: u8, earlier: bool) -> u64
+    requires floor <= 1u8
+    ensures { seen => floor == 0u8 || seen == written }
+    ensures { seen => seen == initial || seen == written }
+{
     if earlier && floor == 0u8 { initial } else { written }
 }
 
@@ -85,11 +93,14 @@ pub fn Publication.receive<L: std.Eq + std.Copy, C: std.Eq, T: std.Eq + std.Copy
         .Release | .AcqRel => return .Unsupported
     }
     if race { return .Race }
-    if disturbed { return .Interference }
-    if edge != observed { return .Unrelated }
-    let synchronized = release && acquire
-    if !synchronized && !atomic { return .Race }
-    let value = published_value(initial, written, release, acquire, earlier)
-    if !synchronized { return .Unordered { observed: value } }
+    let exact = edge == observed
+    let floor = publication_floor(release, acquire, exact, disturbed)
+    if floor == 0u8 {
+        if disturbed { return .Interference }
+        if !exact { return .Unrelated }
+        if !atomic { return .Race }
+        return .Unordered { observed: published_value(initial, written, floor, earlier) }
+    }
+    let value = published_value(initial, written, floor, earlier)
     .Transferred { loan: edge.loan, owner: edge.receiver, value }
 }

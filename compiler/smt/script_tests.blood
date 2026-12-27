@@ -213,7 +213,8 @@ test "one question about every check answers for each of them" {
     enc.goals[1].bad = "t1"
     enc.goals[0].reach = "t2"
     let all = script(enc, [])
-    assert all.contains("(echo \"@all\")\n(push 1)\n(assert t2)\n(assert true)\n(check-sat)") && !all.contains("@reach")
+    assert all.contains("(echo \"@all\")\n(push 1)\n(assert t2)\n(check-sat)")
+    assert !all.contains("@reach") && !all.contains("(assert true)")
     let yes = st_answer(all, "@bad 0\nunsat\n@bad 1\nunsat\n@all\nsat\n@end\n")
     assert verdicts(enc, yes) == [.Proved, .Proved]
     assert checked_response(enc, [], yes, 0) is .Some(done) && done.pending() == []

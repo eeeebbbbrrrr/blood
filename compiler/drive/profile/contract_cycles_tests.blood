@@ -1,0 +1,70 @@
+namespace blood.drive;
+
+/// Isolate structural control flow from solver reasoning and from the other trap goals.
+priv fn cycle_test_keys(terms: Vec<compiler.BirTerminator>) -> Vec<str> {
+    let f = contract_missing_body()
+    for i in 0..terms.len() {
+        f.blocks.push(compiler.BirBlock { id: i.to_u32(), label: "b", insts: [], term: terms[i].clone(), loop_origin: .None })
+    }
+    let d = ContractDef { id: "f", name: "app.f", file: "app.blood", goals: [] }
+    contract_control_flow(mut d, f, ContractPoint { file: d.file.clone(), line: 0, col: 0, located: false })
+    for g in d.goals { assert g.clause == "unsupported" && g.verdict == "unchecked" }
+    [g.id.clone() for g in d.goals]
+}
+
+test "a disconnected return cannot justify a normal exit from a loop or an interrupted branch" {
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let branch = compiler.BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }
+    assert cycle_test_keys([.Jump { target: 0 }]) == ["f/loop/0", "f/no-return"]
+    assert cycle_test_keys([.Interrupt { origin: .None }]) == ["f/no-return"]
+    assert cycle_test_keys([branch.clone(), .Jump { target: 0 }, .Interrupt { origin: .None }, ret.clone()]) ==
+        ["f/loop/0", "f/no-return"]
+    assert cycle_test_keys([branch, .Jump { target: 0 }, ret.clone()]) == ["f/loop/0"]
+    assert cycle_test_keys([.Jump { target: 2 }, ret]) == ["f/invalid-edge/0"]
+}
+
+test "switch exits reach a return without mistaking a backward acyclic jump for a loop" {
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let choose = compiler.BirTerminator.Switch {
+        discr: 0, discr_ty: .U8, cases: [compiler.BirSwitchCase { case: 1, block: 2 }], default_bb: 3,
+    }
+    assert cycle_test_keys([choose.clone(), ret.clone(), .Jump { target: 1 }, .Jump { target: 1 }]).len() == 0
+    assert cycle_test_keys([choose, ret, .Jump { target: 1 }, .Jump { target: 3 }]) == ["f/loop/3"]
+}
+
+test "proof inventory records direct and mutual recursion at the cyclic calls only" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-cycles")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 117)?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "app.blood", """
+            namespace app;
+            pub fn again(n: u64) -> u64 { if n == 0 { n } else { again(0) } }
+            pub fn left(n: u64) -> u64 { if n == 0 { n } else { right(0) } }
+            pub fn right(n: u64) -> u64 { if n == 0 { n } else { left(0) } }
+            pub fn caller(n: u64) -> u64 { left(n) }
+            """)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "app"])?
+        assert listed.code == 0
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        assert contract_reconciled(rep) && rep.scope.len() == 4
+        assert rep.scope.any(|m| m.name == "app.caller" && m.coverage == "trivial")
+        for name in ["app.again", "app.left", "app.right"] {
+            assert rep.scope.any(|m| m.name == name && m.coverage == "unsupported")
+            let hits = 0u64
+            for d in rep.defs {
+                if d.name != name { continue }
+                for g in d.goals {
+                    if g.operation == "recursive call" {
+                        assert g.clause == "unsupported" && g.id.ends_with("/recursive")
+                        hits += 1
+                    }
+                }
+            }
+            assert hits == 1
+        }
+    }
+}

@@ -552,7 +552,12 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         let report_key: Option<blood_core.ContentDigest> = if contracts is .Some(opts) {
             proof_report_key(kept, opts, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
         } else { .None }
-        if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep) { return render_contract_report(rep, fmt) }
+        if contracts is .Some(opts) && report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
+            && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
+            && rep.instance == opts.instance && rep.targets == targets
+            && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
+            return render_contract_report(rep, fmt)
+        }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try {
             blood.query.QuerySession.inspect(move owner, request)?
@@ -593,8 +598,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 .Ok(value) => value
                 .Err(why) => return qv2_b2b_refusal("proof", "invalid_scope", why, fmt)
             }
-            let jobs = contract_jobs(prog, units, bodies, sites, contract_rep)
-            let settled = match contract_finish(jobs, bodies, sites, opts, kept, mut contract_rep) {
+            contract_manifest(prog, units, bodies, sites, mut contract_rep)
+            if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
+            let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
+            let settled = match contract_finish(jobs, opts, kept, mut contract_rep) {
                 .Ok(all) => all
                 .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
             }
@@ -639,6 +646,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     }
     if contracts is .Some(_) {
         if contract_rep.instance != "" { return qv2_b2b_refusal("proof", "invalid_scope", "no concrete instance in the selected scope", fmt) }
+        contract_freeze(mut contract_rep)
+        if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
         return render_contract_report(contract_rep, fmt)
     }
     let pd_source: Option<str> = Option<str>.None

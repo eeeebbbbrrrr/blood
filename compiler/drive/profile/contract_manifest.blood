@@ -1,0 +1,356 @@
+/// Build the obligation inventory from all linked BIR blocks, including blocks that a
+/// path-sensitive encoder might omit. Source-to-BIR correspondence is a separate claim.
+namespace blood.drive;
+
+priv struct ContractPoint {
+    file: str
+    line: u64
+    col: u64
+    located: bool
+}
+
+priv fn contract_point(file: str, origin: Option<u32>, ctx: Option<blood.diag.StoreSpanContext>) -> ContractPoint {
+    let (path, line, col, located) = prove_site_loc(file, origin, ctx)
+    ContractPoint { file: path, line, col, located }
+}
+
+priv fn contract_expect(mut d: ContractDef, point: ContractPoint, key: str, kind: str, op: str, mode: str = "") {
+    d.goals.push(ContractGoal {
+        id: "${d.id}/$key", file: point.file.clone(), line: point.line, col: point.col, located: point.located,
+        clause: kind.clone(), operation: op.clone(), mode: mode.clone(), verdict: "unchecked",
+    })
+}
+
+/// The upper bound on the index alone does not establish a bound on the actual length.
+priv fn contract_bounds(bounds: compiler.Bounds) -> str {
+    match bounds {
+        .Checked => "checked"
+        .IndexMax { max } => "index <= $max"
+        .Proved => "BIR proved"
+    }
+}
+
+priv fn contract_memory_bounds(op: compiler.BirOp) -> Option<compiler.Bounds> {
+    match op {
+        .StrSlice { bounds, .. } | .StrByte { bounds, .. } | .LoadLe { bounds, .. } | .StoreLe { bounds, .. }
+        | .BufGet { bounds, .. } | .BufSet { bounds, .. } | .BufPop { bounds, .. }
+        | .BufIntoStr { bounds, .. } | .BufStrView { bounds, .. } | .BufSlice { bounds, .. }
+        | .BufCopyBytes { bounds, .. } | .BufGrowU8 { bounds, .. } | .SliceSub { bounds, .. }
+        | .LaneGet { bounds, .. } | .CryptoSha1Blocks { bounds, .. } | .CryptoSha256Blocks { bounds, .. }
+        | .CryptoSha512Blocks { bounds, .. } | .CryptoAesCtrXor { bounds, .. } | .CryptoGhashBlocks { bounds, .. } => .Some(bounds)
+        .LaneOp { kind, bounds, .. } if kind is .Load | .LoadSlice | .Store | .StoreSlice | .Alignr => .Some(bounds)
+        .CheckBounds => .Some(.Checked)
+        _ => .None
+    }
+}
+
+/// Check every indexed projection, including call arguments and nested locations.
+priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: blood.smt.Proc, inst: compiler.BirInst) {
+    let op = inst.op
+    let operands = compiler.local_operands(op)
+    // A projected drop names just its root on DropSlot. Code generation walks
+    // the ownership place, while the encoder forgets the entire slot.
+    if op is .DropSlot && inst.ownership is .Some(.Drop { access, .. }) {
+        let place = compiler.access_place(access)
+        if place.projections.len() != 0 {
+            contract_expect(mut d, p, "$key/drop", "unsupported", "projected drop")
+            operands.places = [move place]
+        }
+    }
+    let places = operands.places
+    for pi in 0..places.len() {
+        let slot = places[pi].root
+        if slot.to_u64() >= pr.f.slots.len() {
+            contract_expect(mut d, p, "$key/place/$pi", "unsupported", "invalid place root")
+            continue
+        }
+        let ty = pr.f.slots[slot.to_u64()].ty
+        for j in 0..places[pi].projections.len() {
+            let hop = places[pi].projections[j]
+            let gap = match hop {
+                .Index { bounds, .. } => {
+                    contract_expect(mut d, p, "$key/index/$pi/$j", "safety", "Index", contract_bounds(bounds))
+                    ""
+                }
+                .UnionField => "union field"
+                .Deref { mutable, .. } if mutable || ty.to_u64() >= pr.types.len() || !(pr.types[ty.to_u64()] is .View) => "pointer or mutable reference"
+                .Variant if operands.writes.contains(slot) => "variant update"
+                _ => ""
+            }
+            if gap != "" { contract_expect(mut d, p, "$key/gap/$pi/$j", "unsupported", gap) }
+            ty = compiler.proj_ty(hop)
+        }
+    }
+    if contract_memory_bounds(op) is .Some(bounds) {
+        contract_expect(mut d, p, "$key/bounds", "safety", compiler.bir_op_name(op), contract_bounds(bounds))
+    }
+    match op {
+        .Unary { op: unary, .. } if unary is .IntNegChecked | .IntNegNoWrap => {
+            contract_expect(mut d, p, "$key/neg", "safety", "int_neg", if unary is .IntNegChecked { "checked" } else { "BIR proved" })
+        }
+        .Binary { op: binary, .. } | .LaneBinary { op: binary, .. } => {
+            if prove_binary_site(binary) is .Some((what, proved)) {
+                contract_expect(mut d, p, "$key/binary", "safety", what, if proved { "BIR proved" } else { "checked" })
+            }
+        }
+        // Both endpoints must be character boundaries even for a proved byte range.
+        .StrSlice => contract_expect(mut d, p, "$key/utf8", "safety", compiler.trap_name(.Utf8Boundary), "checked")
+        .RtTrap => contract_expect(mut d, p, "$key/trap", "safety", "runtime trap")
+        _ => ()
+    }
+}
+
+/// Whitelist the operations whose scalar or structural behavior the current pass follows.
+/// A wildcard makes new operations visible as unsupported even before a proof rule exists.
+priv fn contract_modeled(pr: blood.smt.Proc, op: compiler.BirOp) -> bool {
+    match op {
+        .Const { value: .Scalar { scalar, .. }, .. } => !compiler.is_float(scalar)
+        .LoadConstDef { dst, .. } => {
+            if dst.to_u64() >= pr.f.reg_types.len() { return false }
+            let at = pr.f.reg_types[dst.to_u64()].to_u64()
+            at < pr.types.len() && (pr.types[at] is .Bool || (pr.types[at] is .Scalar { scalar } && !compiler.is_float(scalar)))
+        }
+        .Const | .Copy | .BlackBox | .MakeStruct | .MakeTuple | .ExtractField | .MakeEnum
+        | .ExtractEnumTag | .ExtractEnumField | .ReadRecTag | .LoadPlace | .StorePlace
+        | .TakeSlot | .DropSlot | .CheckBounds | .StrConst | .StrLen | .SliceLen
+        | .BufLen { source: .Place, .. } | .BufSlice | .SliceSub | .RtTrap | .ContractBegin | .ContractEnd => true
+        .Unary { op: u, ty, .. } => {
+            let at = ty.to_u64()
+            if at >= pr.types.len() { return false }
+            if pr.types[at] is .Bool { return u is .BoolNot }
+            let .Scalar { scalar } = pr.types[at] else { return false }
+            !compiler.is_float(scalar) && (u is .IntNegChecked | .IntNegWrap | .IntNegNoWrap | .BitNot)
+        }
+        .Binary { op: b, operand_ty, .. } => {
+            let at = operand_ty.to_u64()
+            if at >= pr.types.len() { return false }
+            if pr.types[at] is .Bool { return b is .Eq | .Ne | .BitAnd | .BitOr | .BitXor }
+            let .Scalar { scalar } = pr.types[at] else { return false }
+            !compiler.is_float(scalar) && (prove_binary_site(b) is .Some(_) || b is .IntAddWrap | .IntSubWrap | .IntMulWrap | .ShlWrap | .ShrWrap | .BitAnd | .BitOr | .BitXor | .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
+        }
+        .Cast { src_ty, dst_ty, .. } => {
+            for ty in [src_ty, dst_ty] {
+                let i = ty.to_u64()
+                if i >= pr.types.len() || !(pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn contract_call_checks(
+    mut d: ContractDef, point: ContractPoint, b: u64, i: u64,
+    target: blood.smt.Proc, member: ContractMember, ctx: Option<blood.diag.StoreSpanContext>,
+) {
+    if member.reason != "" || target.f.blocks.len() == 0 {
+        contract_expect(mut d, point, "missing/$b/$i", "unsupported", "missing body of ${member.name}")
+        return
+    }
+    let start = d.goals.len()
+    for t in 0..target.f.blocks.len() {
+        if target.f.blocks[t].term is .Trap { kind: .RequiresViolation, origin } {
+            let at = d.goals.len()
+            contract_expect(mut d, point, blood.smt.requires_key(b, i, t), "requires", "precondition")
+            let declared = contract_point(member.file, origin, ctx)
+            if declared.located { d.goals[at].declared = "${declared.file}:${declared.line}:${declared.col}" }
+        }
+    }
+    if d.goals.len() == start { return }
+    contract_expect(mut d, point, blood.smt.evaluation_key(b, i), "requires-safety", "precondition evaluation")
+    for j in start..d.goals.len() {
+        d.goals[j].callee_id = member.id.clone()
+        d.goals[j].callee = target.name.clone()
+    }
+}
+
+/// Discover checks before encoding. No path conditions, SMT simplifications or verdicts
+/// enter this walk. A call records each precondition and one evaluation-safety obligation.
+priv fn contract_discover(
+    at: u64, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, calls: compiler.CsrScc,
+    sites: ImportSites, mut rep: ContractReport,
+) {
+    let u = units[at]
+    let pr = bodies.program.procs[at]
+    let f = pr.f
+    if f.blocks.len() == 0 { return }
+    let member = rep.scope[u.member]
+    let d = ContractDef { id: member.id.clone(), name: member.name.clone(), file: member.file.clone(), goals: [] }
+    let ctx = sites.context(u.def)
+    let body = contract_point(d.file, .None, ctx)
+    if f.fails is .Some(_) { contract_expect(mut d, body, "failure", "unsupported", "typed failure policy") }
+    if f.needs.len() != 0 { contract_expect(mut d, body, "services", "unsupported", "service effects") }
+    if f.budget is .Some(_) { contract_expect(mut d, body, "budget", "unsupported", "resource budget") }
+    if member.root && prog.const_trap is .Trapped { trap } {
+        contract_expect(mut d, body, "entry", "safety", compiler.trap_name(trap.kind), "entry constant")
+    }
+    let assumptions: Vec<str> = []
+    if f.wired.len() != 0 { contract_expect(mut d, body, "wired", "unsupported", "wired service bindings") }
+    if f.call_caps.len() != 0 { assumptions.push("Call capabilities and service bindings are supplied by the typed link") }
+    if f.counted is .Some(_) { assumptions.push("Ownership and cleanup frames are supplied by the compiler") }
+    if f.overflow is .Some(mode) {
+        assumptions.push(if mode is .Wrap { "Wrapping arithmetic in the body" } else { "Trapping arithmetic in the body" })
+    }
+    let ownership = false
+    let domain = false
+    if member.kind == "closure" {
+        assumptions.push("Closure arguments and captures have no known relationship")
+    } else {
+        let rules = bodies.rules[at]
+        for k in 0..rules.len() {
+            match rules[k] {
+                .Any => ()
+                .Span { lo, hi, exact } => {
+                    assumptions.push("Parameter $k has inclusive range bits [$lo, $hi], exact=$exact")
+                    domain = true
+                }
+                .Vague => {
+                    assumptions.push("Parameter $k has an unread refinement or signature")
+                    domain = true
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        for i in 0..block.insts.len() {
+            let inst = block.insts[i]
+            if inst.ownership is .Some(_) { ownership = true }
+            let p = contract_point(d.file, inst.origin, ctx)
+            let key = "op/$b/$i"
+            contract_guards(mut d, p, key, pr, inst)
+            match inst.op {
+                .Call { callee, .. } => {
+                    let n = callee.to_u64()
+                    if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
+                        if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", "unsupported", "recursive call") }
+                        contract_call_checks(mut d, p, b, i, bodies.program.procs[t], rep.scope[units[t].member], sites.context(units[t].def))
+                    } else { contract_expect(mut d, p, key, "unsupported", "unresolved call") }
+                }
+                .LoadConstDef { def_hash, .. } => {
+                    let known = def_hash.to_u64() < pr.refs.len() && pr.refs[def_hash.to_u64()] is .Some(h) && bodies.program.scalars.contains(h)
+                    if !known || !contract_modeled(pr, inst.op) { contract_expect(mut d, p, key, "unsupported", "constant value") }
+                }
+                op => if !contract_modeled(pr, op) { contract_expect(mut d, p, key, "unsupported", compiler.bir_op_name(op)) }
+            }
+        }
+        match block.term {
+            .Trap { kind, origin } => {
+                let p = contract_point(d.file, origin, ctx)
+                match kind {
+                    .RequiresViolation => {
+                        domain = true
+                        assumptions.push("Entry requires clause in block $b at ${p.file}:${p.line}:${p.col}")
+                    }
+                    .EnsuresViolation => contract_expect(mut d, p, blood.smt.ensures_key(b), "ensures", "postcondition")
+                    _ => contract_expect(mut d, p, "trap/$b", "safety", compiler.trap_name(kind), "explicit")
+                }
+            }
+            .Interrupt => contract_expect(mut d, body, "interrupt/$b", "unsupported", "interruption")
+            _ => ()
+        }
+    }
+    if domain { contract_expect(mut d, body, "domain", "domain", "inhabited input domain") }
+    contract_control_flow(mut d, f, body)
+    if ownership { assumptions.push("Instruction ownership and cleanup annotations are trusted") }
+    for s in assumptions { rep.scope[u.member].premises.push(s.clone()) }
+    let n = d.goals.len()
+    rep.scope[u.member].coverage = if n == 0 { "trivial" }
+        else if d.goals.any(|g| g.clause == "unsupported") { "unsupported" }
+        else if d.goals.any(|g| g.clause != "safety") { "contract" }
+        else { "safety" }
+    rep.scope[u.member].expected = n
+    rep.expected += n
+    if n != 0 { rep.defs.push(move d) }
+}
+
+/// Freeze the shape separately from mutable outcomes. This catches omissions even if a
+/// consumer also recomputes the totals. This consistency check is not a proof certificate.
+priv fn contract_fingerprint(rep: ContractReport) -> str {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(rep.target, mut raw.items)
+    bind.Pack.pack(rep.snapshot, mut raw.items)
+    bind.Pack.pack(rep.targets, mut raw.items)
+    bind.Pack.pack(rep.instance, mut raw.items)
+    bind.Pack.pack(rep.premises, mut raw.items)
+    bind.Pack.pack(rep.scope, mut raw.items)
+    bind.Pack.pack(rep.expected, mut raw.items)
+    bind.Pack.pack(rep.skipped, mut raw.items)
+    for d in rep.defs {
+        bind.Pack.pack(d.id, mut raw.items)
+        bind.Pack.pack(d.name, mut raw.items)
+        bind.Pack.pack(d.file, mut raw.items)
+        bind.Pack.pack(d.goals.len(), mut raw.items)
+        for g in d.goals {
+            bind.Pack.pack(g.id, mut raw.items)
+            bind.Pack.pack(g.file, mut raw.items)
+            bind.Pack.pack(g.line, mut raw.items)
+            bind.Pack.pack(g.col, mut raw.items)
+            bind.Pack.pack(g.located, mut raw.items)
+            bind.Pack.pack(g.clause, mut raw.items)
+            bind.Pack.pack(g.operation, mut raw.items)
+            bind.Pack.pack(g.mode, mut raw.items)
+            bind.Pack.pack(g.callee_id, mut raw.items)
+            bind.Pack.pack(g.callee, mut raw.items)
+            bind.Pack.pack(g.declared, mut raw.items)
+        }
+    }
+    blood.digest("blood.proof.manifest.v1", raw).hex()
+}
+
+priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) {
+    let calls = contract_call_components(bodies)
+    for at in 0..units.len() { contract_discover(at, prog, units, bodies, calls, sites, mut rep) }
+    contract_freeze(mut rep)
+}
+
+priv fn contract_freeze(mut rep: ContractReport) {
+    rep.premises = [
+        "Inventory starts at linked BIR. Source lowering, typing, ownership and layout are trusted.",
+        "Advisory contract verdicts cover successful paths only. BIR proof annotations are not independent safety verdicts.",
+        "Calls use available bodies. Indirect calls, external effects, resources, cleanup and termination lack full models.",
+        "Inputs have valid representations. Sequence lengths fit 48 bits. Unverified callers must check preconditions.",
+        "Solver results trust the encoder and the selected external solver. Runtime checks remain enabled.",
+    ]
+    rep.manifest = contract_fingerprint(rep)
+    rep.unchecked = rep.expected
+}
+
+priv fn contract_reconciled(rep: ContractReport) -> bool {
+    if rep.manifest == "" || rep.manifest != contract_fingerprint(rep) { return false }
+    if rep.ok != (rep.refuted == 0) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }
+    let members = Map.new<str, u64>()
+    let pending = 0u64
+    let skipped = 0u64
+    let seen: Set<str> = []
+    for m in rep.scope {
+        if members.contains(m.id) || m.id == "" { return false }
+        members.insert(m.id.clone(), m.expected)
+        if m.expected != 0 { pending += 1 }
+        if (m.coverage == "excluded") != (m.reason != "") { return false }
+        if m.coverage == "excluded" && m.kind != "declaration" { skipped += 1 }
+        if m.coverage != "excluded" && m.coverage != "trivial" && m.coverage != "contract" &&
+            m.coverage != "unsupported" && m.coverage != "safety" { return false }
+        if (m.coverage == "excluded" || m.coverage == "trivial") != (m.expected == 0) { return false }
+    }
+    if rep.defs.len() != pending || rep.skipped != skipped { return false }
+    for m in rep.scope { for dep in m.dependencies { if !members.contains(dep) { return false } } }
+    let totals = ContractReport { ok: true, targets: [] }
+    let found = 0u64
+    for d in rep.defs {
+        let .Some(n) = members.lookup(d.id) else { return false }
+        if n == 0 || n != d.goals.len() || !seen.insert(d.id.clone()) { return false }
+        for goal in d.goals {
+            if !goal.id.starts_with("${d.id}/") || !seen.insert(goal.id.clone()) { return false }
+            if goal.callee_id != "" && !members.contains(goal.callee_id) { return false }
+            if goal.clause != "requires" && goal.clause != "ensures" {
+                if goal.verdict != "unknown" && goal.verdict != "unchecked" && !(goal.clause == "requires-safety" && goal.verdict == "refuted") { return false }
+            }
+            if !(goal.verdict == "unchecked" || goal.verdict == "proved" || goal.verdict == "refuted" || goal.verdict == "unknown" || goal.verdict == "unreachable") { return false }
+        }
+        found += n
+        contract_tally(mut totals, d)
+    }
+    found == rep.expected && totals.proved == rep.proved && totals.unknown == rep.unknown &&
+        totals.unchecked == rep.unchecked && totals.refuted == rep.refuted && totals.unreachable == rep.unreachable
+}

@@ -92,5 +92,14 @@ See [merge and split](ranges.md) and [dispatch and compaction](coverage.md)
 for the other steps, coverage limits and control cases.
 
 Run `blood test pkg/bitmap/intersection_contract_tests.blood` at the
-repository root. Run `blood proof --strict --solver /path/to/z3 app`
-from this example with the verification compiler and its matching sysroot.
+repository root. From this package, run the native tests and select the
+search functions by name for strict verification.
+
+```sh
+blood test
+blood proof --strict --solver /path/to/z3 app.ordered_cut app.halve app.last app.gallop_start app.gallop_step app.gallop_finish
+```
+
+Use the commands in the linked pages for the remaining functions.
+A package-wide inventory also lists two test harnesses. Selecting those
+harnesses for strict verification leaves the request unresolved.

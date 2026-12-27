@@ -169,6 +169,7 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
     }
     if solver_pass(solvers, dir, encs, retry, workers, mut out, mut charges) is .Some(why) { return .Err(why) }
     if solver_cancelled() { return .Err("proof cancelled") }
+    if solver_duplicates(encs, mut out) is .Some(why) { return .Err(why) }
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     for i in 0..out.len() {
         let row: Vec<blood.smt.Verdict> = []

@@ -1,0 +1,118 @@
+namespace blood.drive;
+
+test "a malformed or ambiguous report generation cannot feed a lookup or a merge" {
+    let rep = ContractReport { ok: true, targets: ["app"] }
+    let item = ProofReportRow { key: blood_core.input_digest(b"current"), report: rep }
+    let other = ProofReportRow { key: blood_core.input_digest(b"other"), ..item.clone() }
+    let rows: Vec<ProofReportRow> = [item.clone(), other.clone(), other]
+    let duplicate = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(rows).view_of())
+    assert proof_report_envelope(duplicate.view_of()) is .Err("duplicate-key")
+    let big = Vec.filled(PROOF_REPORT_MAX + 1, item.clone())
+    let oversized = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(big).view_of())
+    assert proof_report_envelope(oversized.view_of()) is .Err("invalid-envelope")
+    let empty: Vec<ProofReportRow> = [ProofReportRow { key: blood_core.ContentDigest.zero(), ..item }]
+    let malformed = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(empty).view_of())
+    assert proof_report_envelope(malformed.view_of()) is .Err("invalid-envelope")
+}
+
+test "a late interrupt vetoes rendering both a warm and a fresh proof" {
+    provide { std.sys.Signals.Test } {
+        for hit in [false, true] {
+            let watcher = std.sys.Signals.open([.Int, .Term])?
+            defer { std.sys.Signals.close(move watcher) ?? () }
+            provide { ProofSignals(watcher) } {
+                let rep = policy_case(false, "proved", "proved", "proved")
+                rep.metrics.report_hit = hit
+                assert proof_render(rep, .Json).code == 0
+                std.sys.Signals.Test.inject(.Term)
+                let stopped = proof_render(rep, .Json)
+                assert stopped.code != 0 && stopped.text.contains("proof cancelled")
+            }
+        }
+    }
+}
+
+priv fn cache_generation(dir: str) -> ProofCache {
+    ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 100000 }),
+        reports: .Some(CheckoutFile { path: "$dir/reports", limit: 100000 }), write: true, compiler: blood.zero_hash() }
+}
+
+test "proof cache mode is explicit and strict or replay paths cannot request reuse" {
+    for mode in ["off", "read", "refresh"] {
+        let parsed = parse_args(["proof", "--cache", mode.clone(), "app"], "/db", .Json)?
+        assert parsed.cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.cache_mode == mode
+    }
+    for mode in ["", "trust", "READ"] {
+        assert (try parse_args(["proof", "--cache", mode.clone(), "app"], "/db", .Json)) is .Err
+    }
+    for flag in ["read", "refresh"] {
+        assert (try parse_args(["proof", "--cache", flag.clone(), "--strict", "app"], "/db", .Json)) is .Err
+    }
+}
+
+test "nonblocking writers preserve other generations and reject torn duplicate or incomplete rows" {
+    provide { NoProofSignals, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-generations")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(file) = cache.file else { assert false; return }
+        let a = blood_core.digest("example", [1u8])
+        let b = blood_core.digest("example", [2u8])
+        proof_cache_save(cache, [a], [[.Proved]])
+        let before = std.sys.Fs.read(file.path)?
+        let .Some(lock) = proof_publication_lock(file) else { assert false; return }
+        proof_cache_save(cache, [b], [[.Proved]])
+        std.sys.close_quiet(move lock)
+        assert std.sys.Fs.read(file.path)? == before
+        proof_cache_save(cache, [b], [[.Open]])
+        assert std.sys.Fs.read(file.path)? == before
+        proof_cache_save(cache, [b], [[.Proved]])
+        let both = proof_cache_rows(cache)
+        assert both.len() == 2 && both[0].key == b && both[1].key == a
+        let no_write = ProofCache { write: false, ..cache.clone() }
+        let fresh = ProofCache { refresh: true, ..cache.clone() }
+        proof_cache_save(no_write, [a], [[.Unreachable]])
+        assert proof_cache_rows(cache)[0].key == b
+        proof_cache_save(fresh, [a], [[.Proved]])
+        assert proof_cache_rows(cache).len() == 1 && proof_cache_rows(cache)[0].key == a
+        let duplicate: Vec<ProofCacheRow> = [both[0].clone(), both[0].clone()]
+        let invalid = blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(duplicate).view_of())
+        let _ = file.save(invalid)
+        assert proof_cache_rows(cache).len() == 0
+        for len in [0u64, 1u64, before.len() / 2, before.len() - 1] {
+            let _ = file.save_slice(before.view_of()[0..len])
+            assert proof_cache_rows(cache).len() == 0
+        }
+        proof_cache_save(cache, [b], [[.Proved]])
+        assert proof_cache_rows(cache).len() == 1 && proof_cache_rows(cache)[0].key == b
+    }
+}
+
+test "report lookup identifies damage and cache policy without upgrading unresolved evidence" {
+    provide { NoProofSignals, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-reports")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(file) = cache.reports else { assert false; return }
+        let k = blood_core.digest("example", [4u8])
+        let other = blood_core.digest("example", [5u8])
+        let status = ""
+        assert proof_cache_status(cache, false, k, mut status) is .None && status == "cold"
+        let _ = file.save([0u8, 1u8])
+        assert proof_cache_status(cache, false, k, mut status) is .None && status == "invalid-envelope"
+        let rep = ContractReport { ok: false, targets: ["app"], refuted: 1 }
+        proof_report_keep(cache, k, rep)
+        assert proof_cache_status(cache, false, other, mut status) is .None && status == "different-key"
+        assert proof_cache_status(cache, true, k, mut status) is .None && status == "invalid-report"
+        assert proof_cache_status(cache, false, k, mut status) is .Some(saved) && saved.report == rep
+        let refresh = ProofCache { refresh: true, ..cache.clone() }
+        assert proof_cache_status(refresh, false, k, mut status) is .None
+        let strict = cache.clone()
+        strict.policy.strict = true
+        assert proof_cache_status(strict, false, k, mut status) is .None
+        proof_report_keep(refresh, other, ContractReport { unknown: 1, ..rep.clone() })
+        assert proof_cache_status(cache, false, k, mut status) is .Some
+        proof_report_keep(refresh, other, rep)
+        assert proof_report_rows(cache).len() == 1 && proof_cache_status(cache, false, k, mut status) is .None
+    }
+}

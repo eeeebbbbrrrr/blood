@@ -757,6 +757,9 @@ blood proof --list --explain "$MANIFEST/$ID" app.shrink app.half
 The exit code still covers the whole selection. `--json proof --replay`
 can disclose source-derived SMT queries. Keep those reports private.
 
+Use `--cache read` to reuse advisory results without writing, `off` to
+bypass them or `refresh` to replace the proof cache.
+
 ## Optional pinned job
 
 Run this job in the example on macOS arm64 with `shasum` and `mktemp`.

@@ -16,13 +16,14 @@ priv fn all_kinds() -> Vec<InputKind> {
 }
 
 priv fn all_phases() -> Vec<Phase> {
-    [.Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior, .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit]
+    [.Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior, .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit, .ProofResult]
 }
 
 priv fn all_facets() -> Vec<Facet> {
     [.Generated, .Members, .Signature, .Effects, .Abi, .TypedCore, .ControlFlowLoan, .CheckedUnit,
      .EmbeddedBody, .BakedValue, .Behavior, .Object, .LinkInputs, .Executable, .Verdict, .Diagnostics,
-     .Calls, .Parameters, .Failure, .StepEdges, .Body, .DevRow, .DevInput, .TestCones, .Fields, .TestManifest, .ProofInterface]
+     .Calls, .Parameters, .Failure, .StepEdges, .Body, .DevRow, .DevInput, .TestCones, .Fields, .TestManifest, .ProofInterface,
+     .ProofAnswer, .ProofEvidence, .ProofReport]
 }
 
 /// Each edge word in each digest position, so every word is compared under equal prefixes.

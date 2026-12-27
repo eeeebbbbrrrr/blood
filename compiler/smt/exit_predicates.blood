@@ -4,15 +4,19 @@ namespace blood.smt;
 
 pub struct ExitField { name: str, ty: compiler.BirTypeNode }
 
+@derive(bind.Pack)
 priv enum ExitOperand {
     Initial { index: u64 }
     Final { index: u64 }
     Field { index: u64 }
-    Constant { value: Val }
+    /// A checked literal of the enclosing value's sort.
+    Constant { term: str }
 }
 
+@derive(bind.Pack)
 priv struct ExitValue { sort: LogicalSort, operand: ExitOperand }
 
+@derive(bind.Pack)
 priv enum ExitOp {
     Condition { arg: ExitValue }
     Compare { left: ExitValue, op: compiler.BirBinOp, right: ExitValue }
@@ -46,7 +50,7 @@ priv fn exit_var(fields: Vec<ExitField>, name: str, initial: bool, error: bool) 
 
 priv fn exit_literal(spelling: str, negative: bool, sort: LogicalSort) -> ExitValue fails { InvalidExit } {
     if !negative && (spelling == "true" || spelling == "false") {
-        return ExitValue { sort: .Bool, operand: .Constant { value: .Bool { t: spelling.clone() } } }
+        return ExitValue { sort: .Bool, operand: .Constant { term: spelling.clone() } }
     }
     let .Machine { bits, signed } = sort else { fail invalid_exit("put the typed operand on the left of an integer comparison") }
     let parsed: Option<u64> = try std.num.parse_u64(spelling)
@@ -57,7 +61,7 @@ priv fn exit_literal(spelling: str, negative: bool, sort: LogicalSort) -> ExitVa
         fail invalid_exit("integer outside the exit operand's machine range")
     }
     let raw = if negative && n != 0 { max - (n - 1) } else { n }
-    ExitValue { sort, operand: .Constant { value: .Int { bits, signed, t: bv(raw, bits) } } }
+    ExitValue { sort, operand: .Constant { term: bv(raw, bits) } }
 }
 
 priv fn exit_operand(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<ExitField>, fields: Option<Vec<ExitField>>, sort: LogicalSort) -> ExitValue fails { InvalidExit } {
@@ -123,7 +127,7 @@ pub fn exit_predicate(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<
 
 priv fn exit_value(v: ExitValue, f: compiler.BirFunction, args: Vec<Val>, st: State, payload: Vec<Val>) -> Option<str> {
     let value = match v.operand {
-        .Constant { value } => value.clone()
+        .Constant { term } => return .Some(term.clone())
         .Initial { index } if index < args.len() => args[index].clone()
         .Final { index } if index < f.params.len() && f.params[index].slot.to_u64() < st.slots.len() => st.slots[f.params[index].slot.to_u64()].value.clone()
         .Field { index } if index < payload.len() => payload[index].clone()

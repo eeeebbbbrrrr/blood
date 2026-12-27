@@ -1,0 +1,74 @@
+/// Keep solver receipts for a caller's conditional derivation independent
+/// of the implementation-specific path that witnesses return or call entry.
+namespace blood.drive;
+
+priv struct ProofSplit { witness: u64, concrete: Vec<bool> }
+
+/// Validate the complete unsplit input before any projection. The concrete
+/// suffix may contain only fresh definitions. Moving an assertion, input,
+/// or definition needed by the conditional question must fail closed.
+priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, ProofSplit>, str> {
+    let original = encs.len()
+    let parts = Map.new<u64, ProofSplit>()
+    for i in 0..original {
+        if !blood.smt.request_fits(encs[i]) { return .Err("invalid SMT encoding or solver request limit exceeded") }
+        let .Some(at) = encs[i].witness_start else { continue }
+        let text = encs[i].text
+        if at > text.len() || (at != 0 && text.byte(at - 1) != '\n') { return .Err("invalid witness boundary") }
+        let suffix = text[at..text.len()].clone()
+        for line in suffix.split("\n") {
+            if line != "" && !line.starts_with("(define-fun ") { return .Err("nonlocal witness assumption") }
+        }
+        let concrete: Vec<bool> = []
+        let claims: Vec<blood.smt.Goal> = []
+        let probes: Vec<blood.smt.Goal> = []
+        for goal in encs[i].goals {
+            let probe = goal.kind is .NormalExit | .CallEntry
+            concrete.push(probe)
+            if !probe { claims.push(goal.clone()); continue }
+            let q = goal.clone()
+            if goal.prior is .Some {
+                // The full input already checked this diagnostic reference.
+                // Bind its identity without a dangling cross-batch pointer.
+                // The original job still owns the guard and its location.
+                let site = blood_core.packed((goal.key.clone(), goal.prior.clone()))
+                q.key = blood.digest("blood.proof.witness-site.v1", site).hex()
+                q.prior = .None
+            }
+            probes.push(move q)
+        }
+        if claims.len() == 0 || probes.len() == 0 { continue }
+        let conditional = blood.smt.Encoding { text: text[0..at].clone(), inputs: encs[i].inputs.clone(),
+            goals: move claims, replacements: encs[i].replacements, difference: encs[i].difference.clone() }
+        let witness = blood.smt.Encoding { text: text.clone(), inputs: encs[i].inputs.clone(), goals: move probes }
+        if !blood.smt.request_fits(conditional) || !blood.smt.request_fits(witness) {
+            return .Err("invalid conditional or concrete SMT projection")
+        }
+        parts.insert(i, ProofSplit { witness: encs.len(), concrete: move concrete })
+        encs[i] = move conditional
+        encs.push(move witness)
+    }
+    .Ok(move parts)
+}
+
+/// Restore the original goal order before lookup by the manifest. The
+/// rewrite audit applies to the entire result, including witness probes.
+priv fn proof_rejoin(conditional: Vec<blood.smt.Verdict>, witness: Vec<blood.smt.Verdict>,
+                     plan: ProofSplit) -> Option<Vec<blood.smt.Verdict>> {
+    if plan.concrete.len() != conditional.len() + witness.len() { return .None }
+    let claims = 0u64
+    let probes = 0u64
+    let out: Vec<blood.smt.Verdict> = []
+    for concrete in plan.concrete {
+        if concrete {
+            if probes >= witness.len() { return .None }
+            out.push(witness[probes].clone())
+            probes += 1
+        } else {
+            if claims >= conditional.len() { return .None }
+            out.push(conditional[claims].clone())
+            claims += 1
+        }
+    }
+    .Some(move out)
+}

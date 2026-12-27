@@ -76,7 +76,7 @@ priv fn contract_exit_policy(
         if i >= names.len() || ty >= pr.types.len() { fail blood.smt.InvalidExit { reason: "missing typed parameter" } }
         params.push(blood.smt.ExitField { name: names[i].name.clone(), ty: pr.types[ty].clone() })
     }
-    let policy = blood.smt.ExitPromises { stamp: source.stamp, only_errors: spec.only_errors }
+    let policy = blood.smt.ExitPromises { stamp: blood.zero_hash(), only_errors: spec.only_errors }
     let tree = source.file.tree
     if spec.success is .Some(id) { policy.success = .Some(blood.smt.exit_predicate(tree, id, params, .None)?) }
     if spec.errors is .Some(rows) {
@@ -98,12 +98,15 @@ priv fn contract_exit_policy(
                     }
                     allow.push(hits[0].to_u32())
                 }
+                allow.sort()
                 promise.writes = .Some(move allow)
             }
             errors.push(move promise)
         }
+        errors.sort_by(|a: blood.smt.FailurePromise, b: blood.smt.FailurePromise| -> Ordering { a.variant.cmp(b.variant) })
         policy.errors = .Some(move errors)
     }
+    policy.stamp = policy.semantic_stamp()
     policy
 }
 

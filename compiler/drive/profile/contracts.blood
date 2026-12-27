@@ -7,6 +7,8 @@ namespace blood.drive;
 pub struct ContractOptions {
     /// Project a single obligation after checking the usual scope.
     explain: str = ""
+    /// Empty uses the configured cache. Explicit modes never override a global bypass.
+    cache_mode: str = ""
     /// Explicitly emit and rerun one script pair. Never populated from project metadata.
     replay: str = ""
     minimize: bool = false
@@ -421,7 +423,7 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
 
 /// Puts every job to the solvers and adds the answers to `rep`. Returns whether all of them were
 /// settled, or why it failed.
-priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: ProofCache, selected: Result<Vec<Solver>, str>, mut rep: ContractReport) -> Result<bool, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: ProofCache, selected: Result<Vec<Solver>, str>, mut rep: ContractReport, mut pending: ProofWrites) -> Result<bool, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     if !opts.list && jobs.len() != 0 {
         let solvers = match selected { .Ok(found) => found.clone(), .Err(why) => return .Err(why.clone()) }
@@ -429,7 +431,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: Pr
             blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
         let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
-            proof_run(cache, solvers, dir, [blood.smt.require_evidence(j.enc.clone()) for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics)
+            proof_run(cache, solvers, dir, [blood.smt.require_evidence(j.enc.clone()) for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics, mut pending)
         } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve solver working directory") }
         if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove solver working directory") }
         match result {
@@ -441,7 +443,11 @@ priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: Pr
         if contract_resolve(mut rep, jobs, answers) is .Err(why) { return .Err(why) }
     }
     if !contract_reconciled(rep) { return .Err("incomplete proof inventory") }
-    .Ok(for a in answers { if !proof_settled(a) { break false } } else { true })
+    for a in answers { if !proof_settled(a) { return .Ok(false) } }
+    if pending.tools is .Some(tools) {
+        pending.claims = proof_job_observations(tools, jobs, answers)
+    }
+    .Ok(true)
 }
 
 priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {

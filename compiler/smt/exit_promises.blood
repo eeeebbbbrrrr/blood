@@ -16,6 +16,32 @@ pub struct ExitPromises {
     errors: Option<Vec<FailurePromise>> = .None
 }
 
+/// Hash the bound program. Reading a digest must never provide a way to
+/// construct unchecked predicates from bytes.
+priv fn pack_exit_predicate(p: Option<ExitPredicate>, mut out: Vec<u8>) {
+    bind.Pack.pack(p is .Some, mut out.items)
+    if p is .Some(predicate) { bind.Pack.pack(predicate.code, mut out.items) }
+}
+
+/// Only this member's typed exit policy enters its solver questions.
+/// The driver keeps the whole source stamp separately for diagnostics.
+pub fn ExitPromises.semantic_stamp(policy: ExitPromises) -> blood.Hash {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(policy.only_errors, mut raw.items)
+    pack_exit_predicate(policy.success, mut raw)
+    bind.Pack.pack(policy.errors is .Some, mut raw.items)
+    if policy.errors is .Some(rows) {
+        bind.Pack.pack(rows.len(), mut raw.items)
+        for row in rows {
+            bind.Pack.pack(row.variant, mut raw.items)
+            pack_exit_predicate(row.permitted, mut raw)
+            pack_exit_predicate(row.post, mut raw)
+            bind.Pack.pack(row.writes, mut raw.items)
+        }
+    }
+    blood.digest("blood.proof.exit-policy.v1", raw)
+}
+
 @derive(Copy, Eq, bind.Pack)
 pub enum ExitClaim {
     Total, Conditional, ErrorsOnly
@@ -57,7 +83,7 @@ pub fn Proc.exit_checks(pr: Proc, block: Option<u32>) -> Vec<SafetyPoint> {
         claims.push(.ErrorsOnly)
     } else if policy.success is .Some(pred) {
         let total = pred.code.len() == 1 && pred.code[0] is .Condition { arg } &&
-            arg.operand is .Constant { value: .Bool { t: "true" } }
+            arg.sort is .Bool && arg.operand is .Constant { term: "true" }
         claims.push(if total { .Total } else { .Conditional })
     }
     [SafetyPoint { block: block ?? 0, inst: .None, role: .Exit { claim, stamp: policy.stamp } } for claim in claims]

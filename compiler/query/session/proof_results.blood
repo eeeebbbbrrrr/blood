@@ -1,0 +1,19 @@
+namespace blood.query;
+
+/// Inspect an explicitly selected observation under the evaluated fence.
+/// A well-formed observation still needs the driver's policy and discharge.
+pub fn QuerySession.proof_result(
+    mut cs: QuerySession, link: ProofRef,
+) -> ProofRecord needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let product = link.product()
+    let facet = proof_result_facet(link.subject) ?? fail QueryFault.Invalid
+    if !cs.selected.contains(product) { fail QueryFault.MissingMemo }
+    let bytes = cs.output_nocache(product, facet)? ?? fail QueryFault.MissingFacet
+    let row = try { proof_record_from(product, bytes.view_of())? } catch {
+        fault => fail QueryFault.Producer { product, fault }
+    }
+    live_fence(cs)?
+    row
+}

@@ -177,6 +177,7 @@ priv fn obs_phase_tag(p: blood_core.Phase) -> u8 {
         .Expand => 0u8, .Members => 1u8, .Contract => 2u8, .Access => 3u8, .Check => 4u8,
         .Emit => 5u8, .Behavior => 6u8, .Link => 7u8, .Test => 8u8, .Bake => 9u8,
         .Instance => 10u8, .Verify => 11u8, .Unit => 12u8, .CountedUnit => 13u8,
+        .ProofResult => 14u8,
     }
 }
 
@@ -191,6 +192,7 @@ priv fn obs_facet_tag(f: blood_core.Facet) -> u8 {
         .DevRow => 21u8, .DevInput => 22u8, .TestCones => 23u8, .Fields => 24u8,
         .TestManifest => 25u8,
         .ProofInterface => 26u8,
+        .ProofAnswer => 27u8, .ProofEvidence => 28u8, .ProofReport => 29u8,
     }
 }
 

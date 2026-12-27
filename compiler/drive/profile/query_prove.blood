@@ -350,6 +350,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             options.minimize || options.reproduce != "") {
             return contract_error("bad_operand", "use --explain MANIFEST/ID without replay, minimization or reproduction", fmt)
         }
+        if inv.frozen && options.cache_mode == "refresh" {
+            return contract_error("bad_operand", "--cache refresh cannot update a frozen store", fmt)
+        }
         if options.replay != "" && (options.list || options.strict || !(fmt is .Json)) {
             return contract_error("bad_operand", "use --json proof with --replay or --minimize MANIFEST/ID without --list or --strict", fmt)
         }
@@ -435,7 +438,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     }
     let observed_at = std.rt.monotonic_ns()
     let replaying = contracts is .Some(o) && (o.replay != "" || o.reproduce != "")
-    let kept = proof_cache(if strict || replaying { "" } else { inv.db.clone() }, inv.frozen, identity.image)
+    let mode = if contracts is .Some(o) { o.cache_mode.clone() } else { "" }
+    let kept = proof_cache(if strict || replaying || mode == "off" { "" } else { inv.db.clone() }, inv.frozen || mode == "read", identity.image)
+    kept.refresh = mode == "refresh"
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
@@ -659,13 +664,13 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 return contract_error("invalid_exits", why, fmt)
             }
             let bindings = try {
-                contract_bind_calls(mut cs, prog, units, mut bodies, contract_rep, move owner, request)?
+                contract_bind_calls(mut cs, prog, units, mut bodies, contract_rep, owner.clone(), request)?
             } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             match bindings {
                 .Ok(rows) => contract_premises(units, bodies, rows, mut contract_rep)
                 .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
-            let origins = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
+            let (origins, components) = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }
             if origins.len() != 0 {
@@ -684,10 +689,22 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     return contract_error("invalid_scope", why, fmt)
                 }
             }
-            bind.Pack.pack(evidence, mut report_facts.items)
+            bind.Pack.pack(evidence.report, mut report_facts.items)
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
             if opts.reproduce != "" {
-                return reproduce_witness(root, opts.reproduce, contract_rep, prog, units, bodies, sites, identity.image)
+                let rendered = reproduce_witness(root, opts.reproduce, contract_rep, prog, units, bodies, sites, identity.image)
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                    return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
+                }
+                return rendered
+            }
+            kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: bodies.ptr_width, strict,
+                modular: contract_rep.interface_set != "" }
+            if kept.reports is .Some {
+                let .Some(obligations) = proof_scope_keys(kept, prog, units, bodies, contract_rep, evidence, components) else {
+                    return qv2_b2b_host_fault("proof: incomplete implementation dependencies", fmt)
+                }
+                bind.Pack.pack(obligations, mut report_facts.items)
             }
             if opts.replay != "" {
                 if !opts.replay.starts_with("${contract_rep.manifest}/") {
@@ -698,31 +715,73 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     let jobs = contract_jobs(units, bodies, sites, contract_rep, .Raw, id, true)
                     let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)
                     let sig = witness_signature(prog, units, jobs[0].member)
-                    return render_minimized(id, contract_rep, move enc, sig, units, bodies, jobs[0], solvers, identity.image)
+                    let rendered = render_minimized(id, contract_rep, move enc, sig, units, bodies, jobs[0], solvers, identity.image)
+                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                        return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
+                    }
+                    return rendered
                 }
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
-                return render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)
+                let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                    return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
+                }
+                return rendered
             }
             let report_key = proof_report_key(kept, opts, solvers, report_facts)
-            if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
-                && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
-                && rep.exit_digest == contract_rep.exit_digest && rep.manifest == contract_rep.manifest && rep.instance == opts.instance && rep.targets == targets
-                && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
-                if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-                let reused = rep.clone()
-                reused.metrics = report_reused(rep.metrics, observed_at)
-                return render_contract_report(reused, fmt, opts.explain)
+            let status = if strict { "strict-fresh" } else if mode == "off" { "off" } else if kept.reports is .None { "disabled" }
+                else if kept.refresh { "refresh" } else { "no-tool-identity" }
+            if report_key is .Some(key) && solvers is .Ok(tools) &&
+                proof_cache_status(kept, opts.list, key, mut status) is .Some(saved) {
+                let rep = saved.report
+                if !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target &&
+                    rep.exit_digest == contract_rep.exit_digest && rep.manifest == contract_rep.manifest && rep.instance == opts.instance &&
+                    rep.targets == targets && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
+                    let required = proof_receipt_eligible(units, evidence, components, rep)
+                    let valid = match saved.receipt {
+                        .Some(row) => required && proof_receipt_valid(cs, owner, request, units, evidence, components, rep, key, row)
+                        .None => !required
+                    }
+                    if valid {
+                        if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+                        if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) ||
+                            proof_report_key(kept, opts, solvers, report_facts) != report_key {
+                            return qv2_b2b_host_fault("proof inputs changed during cache lookup", fmt)
+                        }
+                        let reused = rep.clone()
+                        reused.metrics = report_reused(rep.metrics, observed_at, tools)
+                        reused.metrics.query_receipt = required
+                        return proof_render(reused, fmt, opts.explain)
+                    }
+                    status = "invalid-receipt"
+                }
             }
+            contract_rep.metrics.cache_status = move status
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
-            let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep) {
+            let pending = ProofWrites {}
+            let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep, mut pending) {
                 .Ok(all) => all
                 .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
             }
             if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+            let needs_receipt = settled && kept.write && report_key is .Some &&
+                proof_receipt_eligible(units, evidence, components, contract_rep)
+            let receipt = if needs_receipt && report_key is .Some(key) {
+                proof_receipt(cs, owner, request, units, evidence, components, contract_rep, key, pending.claims)
+            } else { Option<ProofReceipt>.None }
+            contract_rep.metrics.query_receipt = receipt is .Some
+            if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) ||
+                proof_report_key(kept, opts, solvers, report_facts) != report_key {
+                return qv2_b2b_host_fault("proof inputs changed during verification", fmt)
+            }
+            if pending.keys.len() != 0 { proof_cache_save(kept, pending.keys, pending.answers) }
+            if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
             contract_rep.metrics.elapsed_ns = std.rt.monotonic_ns() - observed_at
-            if settled && report_key is .Some(key) { proof_report_keep(kept, key, contract_rep) }
-            return render_contract_report(contract_rep, fmt, opts.explain)
+            if settled && kept.write && (!needs_receipt || receipt is .Some) && report_key is .Some(key) {
+                proof_report_keep(kept, key, contract_rep, receipt)
+            }
+            return proof_render(contract_rep, fmt, opts.explain)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -768,8 +827,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
-        if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-        return render_contract_report(contract_rep, fmt)
+        return proof_render(contract_rep, fmt)
     }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None

@@ -7,24 +7,36 @@
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v10"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v11"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
 
 @derive(bind.Pack)
-priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
+priv struct ProofCacheRow { key: blood_core.ContentDigest, answers: Vec<blood.query.ProofRecord> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v19"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v22"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
 
 @derive(bind.Pack)
-priv struct ProofReportRow { key: blood_core.ContentDigest, report: ContractReport }
+priv struct ProofReportRow {
+    key: blood_core.ContentDigest
+    report: ContractReport
+    receipt: Option<ProofReceipt> = .None
+}
 
 /// Where a run of `compiler` keeps its answers and `reports`; `None` is nowhere.
-priv struct ProofCache { file: Option<CheckoutFile>, reports: Option<CheckoutFile> = .None, write: bool, compiler: blood.Hash }
+priv struct ProofCache {
+    file: Option<CheckoutFile>
+    reports: Option<CheckoutFile> = .None
+    write: bool
+    refresh: bool = false
+    compiler: blood.Hash
+    policy: ProofPolicy = ProofPolicy {}
+    resources: ProofResources = ProofResources {}
+}
 
 priv fn proof_cache(db: str, frozen: bool, compiler: blood.Hash) -> ProofCache needs { std.os.Libc } {
     if db == "" || !k2_cache_env_ok() { return ProofCache { file: .None, write: false, compiler } }
@@ -40,35 +52,48 @@ priv fn proof_cache(db: str, frozen: bool, compiler: blood.Hash) -> ProofCache n
 priv fn proof_cache_rows(cache: ProofCache) -> Vec<ProofCacheRow> needs { std.sys.Fs } {
     let file = cache.file ?? return []
     let raw = file.read() ?? return []
-    blood.store_v2.open_envelope<Vec<ProofCacheRow>>(PROOF_CACHE_TAG, raw.view_of()) ?? []
+    let rows = blood.store_v2.open_envelope<Vec<ProofCacheRow>>(PROOF_CACHE_TAG, raw.view_of()) ?? return []
+    if rows.len() > PROOF_CACHE_MAX { return [] }
+    let seen = Set.new<blood_core.ContentDigest>()
+    for r in rows { if r.key.is_zero() || r.answers.len() > SOLVER_GOALS || !seen.insert(r.key) { return [] } }
+    move rows
 }
 
 /// The part of every key that names the compiler and the solvers: a replaced or upgraded one
 /// answers anew. `None` when a solver can't be looked at, and then nothing is kept.
 priv fn proof_cache_tools(cache: ProofCache, solvers: Vec<Solver>) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let out: Vec<u8> = []
-    bind.Pack.pack(cache.compiler, mut out.items)
-    bind.Pack.pack("blood.proof.final-units.v1", mut out.items)
-    for s in solvers {
-        let at = std.sys.Fs.stat(s.path) ?? return .None
-        bind.Pack.pack(s.path, mut out.items)
-        bind.Pack.pack(s.args, mut out.items)
-        bind.Pack.pack(at.len, mut out.items)
-        bind.Pack.pack(at.changed.ns, mut out.items)
-    }
-    .Some(out)
+    if cache.policy.strict { return .None }
+    let tools = replay_tools(solvers) ?? return .None
+    let out = blood_core.packed(cache.compiler)
+    bind.Pack.pack(cache.policy, mut out.items)
+    bind.Pack.pack(cache.resources, mut out.items)
+    bind.Pack.pack(tools, mut out.items)
+    for s in solvers { bind.Pack.pack(s.args, mut out.items) }
+    .Some(move out)
 }
 
-/// As [[solver_run]], asking only what `cache` can't answer and keeping what gets settled.
-priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+priv fn proof_cached_answers(row: ProofCacheRow, count: u64) -> Option<Vec<blood.smt.Verdict>> {
+    if row.answers.len() != count || count > SOLVER_GOALS || row.key.is_zero() { return .None }
+    let out: Vec<blood.smt.Verdict> = []
+    for i in 0..count {
+        let observed = row.answers[i].answer_for(proof_observation_key(row.key, i)) ?? return .None
+        out.push(move observed)
+    }
+    .Some(move out)
+}
+
+/// Ask only questions without cached answers. Hold any new answers for the final input check.
+priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics, mut pending: ProofWrites) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    pending = ProofWrites {}
     // Validate the whole batch before any cache hit or worker launch. Slicing
     // may discard an invalid definition even when the remaining script parses.
     if solver_cancelled() { return .Err("proof cancelled") }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
-    for enc in encs {
-        if !blood.smt.request_fits(enc) { return .Err("invalid SMT encoding or solver request limit exceeded") }
-    }
     let original = encs.len()
+    let parts = match proof_partition(mut encs) {
+        .Ok(plan) => move plan
+        .Err(why) => return .Err(why)
+    }
     for i in 0..original {
         if (encs[i].replacements == 0) != (encs[i].difference is .None) { return .Err("incomplete rewrite evidence") }
         if encs[i].difference is .None { continue }
@@ -78,59 +103,84 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: 
         encs.push(move audit)
     }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
-    metrics.replacement_batches = encs.len() - original
+    metrics.replacement_batches = encs.len() - original - parts.len()
     metrics.batches = encs.len()
     let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
     let .Some(base) = who else {
+        let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
         let results = match solver_run(solvers, dir, encs, width, mut metrics) {
             .Ok(a) => move a
             .Err(why) => return .Err(why)
         }
-        return proof_audited(encs, original, results)
+        if solver_cancelled() { return .Err("proof cancelled") }
+        if replay_tools(solvers) != .Some(tools.clone()) { return .Err("solver changed during proof") }
+        return proof_audited(encs, original, results, parts)
     }
-    let rows = proof_cache_rows(cache)
+    let rows = if cache.refresh { [] } else { proof_cache_rows(cache) }
     let held: Map<blood_core.ContentDigest, u64> = Map.with_capacity(rows.len())
     for i in 0..rows.len() { held.insert(rows[i].key, i) }
     let keys: Vec<blood_core.ContentDigest> = []
     let ask: Vec<u64> = []
+    let out: Vec<Vec<blood.smt.Verdict>> = []
     for i in 0..encs.len() {
-        let raw = base.clone()
-        blood.smt.question(encs[i], mut raw)
-        keys.push(blood_core.digest(PROOF_CACHE_TAG, raw))
-        let usable = held.lookup(keys[i]) is .Some(at) && rows[at].verdicts.len() == encs[i].goals.len() && proof_settled(rows[at].verdicts)
-        if !usable { ask.push(i) }
+        keys.push(proof_answer_key(base, encs[i]))
+        if held.lookup(keys[i]) is .Some(at) {
+            match proof_cached_answers(rows[at], encs[i].goals.len()) {
+                .Some(saved) => { out.push(move saved); continue }
+                .None => ()
+            }
+        }
+        ask.push(i)
+        out.push([])
     }
     metrics.answer_hits = encs.len() - ask.len()
     if ask.len() == 0 { metrics.solvers = [solver_usage(s) for s in solvers] }
     let fresh: Vec<Vec<blood.smt.Verdict>> = if ask.len() == 0 { [] } else {
         match solver_run(solvers, dir, [encs[i].clone() for i in ask], width, mut metrics) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
     }
-    let out: Vec<Vec<blood.smt.Verdict>> = []
-    let next = 0u64
-    for i in 0..encs.len() {
-        if next < ask.len() && ask[next] == i { out.push(fresh[next].clone()); next += 1 }
-        else if held.lookup(keys[i]) is .Some(at) { out.push(rows[at].verdicts.clone()) }
-    }
+    if fresh.len() != ask.len() { return .Err("incomplete solver batches") }
+    for i in 0..ask.len() { out[ask[i]] = fresh[i].clone() }
     if solver_cancelled() { return .Err("proof cancelled") }
-    let answers = proof_audited(encs, original, out)
-    if answers is .Ok(accepted) && (original == encs.len() || accepted.all(|a| proof_settled(a))) && cache.write && ask.len() != 0 {
-        proof_cache_save(cache, keys, out, rows)
+    if proof_cache_tools(cache, solvers) != .Some(base.clone()) { return .Err("solver changed during proof") }
+    let answers = proof_audited(encs, original, out, parts)
+    // A missing concrete witness does not invalidate a settled conditional
+    // batch. An inconclusive rewrite audit must still veto publication.
+    let audits = original + parts.len()
+    let audited = for i in audits..out.len() {
+        if out[i].len() != 1 || !(out[i][0] is .Proved) { break false }
+    } else { true }
+    if answers is .Ok && audited && cache.write {
+        pending.tools = .Some(move base)
+        if ask.len() != 0 {
+            pending.keys = move keys
+            pending.answers = move out
+        }
     }
     answers
 }
 
 /// Keeps the settled ones of `answers`, then the older `rows` while there is room. A failed write
 /// only costs asking again.
-priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>, answers: Vec<Vec<blood.smt.Verdict>>, rows: Vec<ProofCacheRow>) needs { ProofInterrupt, std.sys.Fs } {
+priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>, answers: Vec<Vec<blood.smt.Verdict>>) needs { ProofInterrupt, std.sys.Fs } {
     let .Some(file) = cache.file else { return }
+    if cache.policy.strict || !cache.write || solver_cancelled() { return }
+    if keys.len() != answers.len() || keys.len() > PROOF_CACHE_MAX { return }
+    let lock = proof_publication_lock(file) ?? return
+    defer std.sys.close_quiet(move lock)
+    // Merge only with the latest generation while holding the writer lock.
+    let rows = if cache.refresh { [] } else { proof_cache_rows(cache) }
     let seen: Set<blood_core.ContentDigest> = []
     let keep: Vec<ProofCacheRow> = []
     for i in 0..keys.len() {
-        if proof_settled(answers[i]) && seen.insert(keys[i]) { keep.push(ProofCacheRow { key: keys[i], verdicts: answers[i].clone() }) }
+        if !proof_settled(answers[i]) || !seen.insert(keys[i]) { continue }
+        let cells = [blood.query.ProofRecord.Answer { question: proof_observation_key(keys[i], j), observed: answers[i][j].clone() }
+                     for j in 0..answers[i].len()]
+        keep.push(ProofCacheRow { key: keys[i], answers: move cells })
     }
+    if keep.len() == 0 { return }
     for r in rows {
         if keep.len() >= PROOF_CACHE_MAX { break }
-        if seen.insert(r.key) { keep.push(ProofCacheRow { key: r.key, verdicts: r.verdicts.clone() }) }
+        if seen.insert(r.key) { keep.push(r.clone()) }
     }
     let bytes = blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(keep).view_of())
     if !solver_cancelled() { let _ = file.save(bytes) }
@@ -144,7 +194,7 @@ priv fn proof_settled(answers: Vec<blood.smt.Verdict>) -> bool {
 /// The key of the report on `facts`, which must hold everything else the report is made from.
 /// `None` when reports aren't kept or no solver can be looked at.
 priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, selected: Result<Vec<Solver>, str>, facts: Vec<u8>) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
-    if cache.reports is .None { return .None }
+    if cache.reports is .None || opts.strict || opts.replay != "" || opts.reproduce != "" { return .None }
     let .Ok(solvers) = selected else { return .None }
     let raw = proof_cache_tools(cache, solvers) ?? return .None
     bind.Pack.pack(opts.list, mut raw.items)
@@ -158,22 +208,21 @@ priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, selected: Res
 priv fn proof_report_rows(cache: ProofCache) -> Vec<ProofReportRow> needs { std.sys.Fs } {
     let file = cache.reports ?? return []
     let raw = file.read() ?? return []
-    blood.store_v2.open_envelope<Vec<ProofReportRow>>(PROOF_REPORT_TAG, raw.view_of()) ?? []
-}
-
-priv fn proof_report_find(cache: ProofCache, key: blood_core.ContentDigest) -> Option<ContractReport> needs { std.sys.Fs } {
-    for r in proof_report_rows(cache) { if r.key == key { return .Some(r.report.clone()) } }
-    .None
+    match proof_report_envelope(raw.view_of()) { .Ok(rows) => move rows, .Err(_) => [] }
 }
 
 /// Keeps `report` first, then the older ones while there is room. A failed write only costs the work.
-priv fn proof_report_keep(cache: ProofCache, key: blood_core.ContentDigest, report: ContractReport) needs { ProofInterrupt, std.sys.Fs } {
+priv fn proof_report_keep(cache: ProofCache, key: blood_core.ContentDigest, report: ContractReport, receipt: Option<ProofReceipt> = .None) needs { ProofInterrupt, std.sys.Fs } {
     let .Some(file) = cache.reports else { return }
-    if !cache.write || solver_cancelled() { return }
-    let keep: Vec<ProofReportRow> = [ProofReportRow { key, report: report.clone() }]
-    for r in proof_report_rows(cache) {
+    if cache.policy.strict || !cache.write || solver_cancelled() { return }
+    if report.strict || report.unknown != 0 || report.unchecked != (if report.listed { report.expected } else { 0 }) { return }
+    let lock = proof_publication_lock(file) ?? return
+    defer std.sys.close_quiet(move lock)
+    let keep: Vec<ProofReportRow> = [ProofReportRow { key, report: report.clone(), receipt: receipt.clone() }]
+    let rows = if cache.refresh { [] } else { proof_report_rows(cache) }
+    for r in rows {
         if keep.len() >= PROOF_REPORT_MAX { break }
-        if r.key != key { keep.push(ProofReportRow { key: r.key, report: r.report.clone() }) }
+        if r.key != key { keep.push(r.clone()) }
     }
     let bytes = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(keep).view_of())
     if !solver_cancelled() { let _ = file.save(bytes) }

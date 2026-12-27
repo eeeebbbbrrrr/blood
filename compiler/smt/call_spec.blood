@@ -12,6 +12,20 @@ priv enum SpecOp {
     Binary { op: std.meta.BinOp, lhs: u64, rhs: u64 }
 }
 
+/// A generated refinement predicate publishes its law through its type.
+/// The implementation is checked independently for equality with this
+/// exact interval at every return.
+pub fn refinement_contract(pr: Proc) -> Option<CallSpec> {
+    let f = pr.f
+    if f.params.len() != 1 || !(f.params[0].convention is .Read) || f.fails is .Some ||
+        !(spec_sort(pr, f.return_type)? is .Bool) || !(pr.laws.predicate is .Span { exact: true, .. }) {
+        return .None
+    }
+    let sort = spec_sort(pr, f.params[0].ty)?
+    if !(sort is .Machine) { return .None }
+    .Some(CallSpec { params: [sort], result: .Bool })
+}
+
 priv struct SpecTerm { priv sort: LogicalSort, priv op: SpecOp }
 
 /// A binding is reusable across invocations. It contains neither body

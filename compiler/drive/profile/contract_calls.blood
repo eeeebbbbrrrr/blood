@@ -176,6 +176,20 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
             let u = units[i]
             let m = rep.scope[u.member]
             let publication = declarations.proof_interface(id)?
+            let pr = bodies.program.procs[i]
+            if !external && publication.owner == id && prog.sigs.sig_view(row.to_u64()).node is .Refined &&
+                contract_signature(prog.sigs, .Some(row), pr.f) && m.signature != "" &&
+                blood.smt.refinement_contract(pr) is .Some(predicate) {
+                // The signature stamp includes the refinement law. Its
+                // predicate body still owes exactness at every return.
+                let digest = blood.digest("blood.proof.refinement.v1", std.bytes.of_str(m.signature))
+                bodies.program.procs[i].contract = .Some(move predicate)
+                bind.Pack.pack(m.id, mut evidence.items)
+                bind.Pack.pack(digest, mut evidence.items)
+                bind.Pack.pack("refinement", mut evidence.items)
+                members.insert(u.member, ContractCallBinding { digest, status: "refinement" })
+                continue
+            }
             let digest = publication.digest()
             let (status, spec) = contract_call_relation(prog, prog.units[u.ui].content, row,
                 bodies.program.procs[i], m, publication, external)

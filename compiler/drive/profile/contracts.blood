@@ -10,6 +10,8 @@ pub struct ContractOptions {
     solver: str = ""
     /// List the full inventory without encoding or starting a solver.
     list: bool = false
+    /// Require complete, fresh evidence for the whole selected scope.
+    strict: bool = false
     /// Restrict the selected graph to a concrete instance listed by a prior inventory.
     instance: str = ""
 }
@@ -30,13 +32,13 @@ pub struct ContractGoal {
     line: u64
     col: u64
     located: bool
-    /// A clause, its evaluation safety, input domain, guard or unsupported operation.
+    /// A clause, its evaluation safety, input domain, exit witness, guard or unsupported operation.
     clause: str
     /// The called function, for a `requires`; empty for the function's own `ensures`.
     callee: str = ""
     /// Where the callee declares the clause, as `file:line:col`.
     declared: str = ""
-    /// `proved`, `refuted`, `unreachable`, `unknown` or `unchecked`.
+    /// `proved`, `refuted`, `unreachable`, `empty-domain`, `no-exit`, `unknown` or `unchecked`.
     verdict: str
     /// Why the verdict is `unknown`, or how a clause itself fails.
     note: str = ""
@@ -52,6 +54,8 @@ pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal>, id: str
 pub struct ContractReport {
     schema_version: u64 = 1
     ok: bool
+    strict: bool = false
+    listed: bool = false
     targets: Vec<str>
     target: str = ""
     snapshot: str = ""
@@ -64,6 +68,8 @@ pub struct ContractReport {
     proved: u64 = 0
     refuted: u64 = 0
     unreachable: u64 = 0
+    empty_domains: u64 = 0
+    no_exits: u64 = 0
     unknown: u64 = 0
     unchecked: u64 = 0
     skipped: u64 = 0
@@ -217,7 +223,7 @@ priv fn contract_missing_body() -> compiler.BirFunction {
 priv struct ContractJob { member: u64, enc: blood.smt.Encoding }
 
 /// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
-priv struct ContractPlan { member: u64, at: u64, params: Vec<blood.smt.Param> }
+priv struct ContractPlan { member: u64, at: u64, params: Vec<blood.smt.Param>, domain: bool = false }
 
 /// Parameter names affect diagnostics. The actual ranges are the same ones recorded
 /// during discovery, including a closure's missing argument information.
@@ -247,20 +253,26 @@ priv fn contract_link_all(mut request: blood.query.QueryRequest, roots: Vec<V2Ro
 /// Encode concrete members only after the full scope has been recorded. Keep the index of
 /// each member through the parallel map, including multiple closures from the same definition.
 priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, rep: ContractReport) -> Vec<ContractJob> {
-    let wanted: Set<str> = []
+    let wanted = Map.new<str, bool>()
     for d in rep.defs {
-        if d.goals.any(|g| g.clause == "requires" || g.clause == "ensures") { let _ = wanted.insert(d.id.clone()) }
+        if d.goals.any(|g| g.clause == "exit") {
+            wanted.insert(d.id.clone(), d.goals.any(|g| g.clause == "domain"))
+        }
     }
     let plans: Vec<ContractPlan> = []
     for at in 0..units.len() {
         let u = units[at]
-        if !wanted.contains(rep.scope[u.member].id) { continue }
-        plans.push(contract_plan(at, u.member, bodies.rules[at], sites.context(u.def)))
+        let .Some(domain) = wanted.lookup(rep.scope[u.member].id) else { continue }
+        let plan = contract_plan(at, u.member, bodies.rules[at], sites.context(u.def))
+        plan.domain = domain
+        plans.push(move plan)
     }
     // Every body is decoded by now, and encoding one function only reads them.
     let program = bodies.program
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding { blood.smt.encode(program, p.at, p.params) })
+        std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true })
+        })
     }
     let out: Vec<ContractJob> = []
     for i in 0..plans.len() {
@@ -298,11 +310,36 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
         let g = enc.goals[i]
         let id = "${d.id}/${g.key}"
         let .Some(at) = by_id.lookup(id) else { return .Err("unexpected proof goal $id") }
-        let kind = match g.kind { .Requires => "requires", .Ensures => "ensures", .RequiresTrap => "requires-safety" }
+        let kind = match g.kind {
+            .Requires => "requires"
+            .Ensures => "ensures"
+            .RequiresTrap | .CallEntry => "requires-safety"
+            .Domain => "domain"
+            .NormalExit => "exit"
+        }
         if d.goals[at].clause != kind { return .Err("wrong goal kind for $id") }
         let guard = g.kind is .RequiresTrap
         if !guard && !seen.insert(at) { return .Err("duplicate proof goal $id") }
+        if g.kind is .CallEntry {
+            if answers[i] is .Unreachable && d.goals[at].verdict != "refuted" {
+                d.goals[at].verdict = "unreachable"
+                d.goals[at].note = "the call is never entered"
+            }
+            continue
+        }
+        if guard && d.goals[at].verdict == "unreachable" && !(answers[i] is .Refuted) { continue }
+        if g.kind is .Domain | .NormalExit && answers[i] is .Refuted { return .Err("unexpected feasibility counterexample for $id") }
         contract_answer(mut d.goals[at], answers[i], guard)
+        if answers[i] is .Unreachable {
+            if g.kind is .Domain {
+                d.goals[at].verdict = "empty-domain"
+                d.goals[at].note = "no input satisfies all entry conditions"
+            }
+            if g.kind is .NormalExit {
+                d.goals[at].verdict = "no-exit"
+                d.goals[at].note = "no admitted input can return successfully"
+            }
+        }
     }
     .Ok(())
 }
@@ -326,6 +363,7 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
                 "requires-safety" => "coverage of precondition evaluation is incomplete"
                 "safety" => "no independent safety verdict for this guard"
                 "domain" => "input domain has not been checked for witnesses"
+                "exit" => "no witness of a successful exit"
                 "unsupported" => "the verifier has no complete model of this operation"
                 _ => "the encoder emitted no check for this clause"
             }
@@ -338,7 +376,7 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
         rep.defs[i] = move d
     }
     if used != jobs.len() { return .Err("unmatched proof batch") }
-    rep.ok = rep.refuted == 0
+    rep.ok = contract_success(rep)
     .Ok(())
 }
 
@@ -372,6 +410,8 @@ priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {
             "proved" => rep.proved += 1
             "refuted" => rep.refuted += 1
             "unreachable" => rep.unreachable += 1
+            "empty-domain" => rep.empty_domains += 1
+            "no-exit" => rep.no_exits += 1
             "unknown" => rep.unknown += 1
             _ => rep.unchecked += 1
         }
@@ -379,6 +419,11 @@ priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {
 }
 
 pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if !contract_reconciled(rep) || (rep.listed && rep.strict) ||
+        rep.unchecked != (if rep.listed { rep.expected } else { 0 }) {
+        return contract_error("invalid_report", "incomplete or inconsistent proof inventory", fmt)
+    }
+    if !rep.scope.any(|m| m.root) { return contract_error("invalid_scope", "no matching root in the proof inventory", fmt) }
     let code: u8 = if rep.ok { 0 } else { 1 }
     if fmt is .Json { return blood.diag.Rendered.json(rep, code) }
     let text = ""
@@ -391,6 +436,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
         if item.reason != "" { text.push("  skipped (${item.reason})") }
         if item.coverage == "trivial" { text.push("  no contract or guard in linked BIR") }
         text.push("\n")
+        if item.limitation != "" { text.push("    strict verification unavailable  ${item.limitation}\n") }
         for p in item.premises { text.push("    premise  $p\n") }
     }
     for d in rep.defs {
@@ -403,7 +449,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
                 else if g.declared == "" { "requires of ${g.callee}" } else { "requires of ${g.callee} (${g.declared})" }
             text.push("  ${g.verdict.upper()}  $at  $what\n")
             if g.inputs.len() != 0 { text.push("    when ${std.text.join(["${v.name} = ${v.value}" for v in g.inputs], ", ")}\n") }
-            if g.verdict == "unreachable" { text.push("    no input reaches this check: look for contradictory requires\n") }
+            if g.verdict == "unreachable" && g.note == "" { text.push("    no admitted input reaches this check\n") }
             if g.note != "" { text.push("    ${g.note}\n") }
         }
     }
@@ -412,8 +458,15 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
     else {
         text.push("${rep.proved} proved, ${rep.refuted} refuted, ${rep.unknown} unknown")
         if rep.unreachable != 0 { text.push(", ${rep.unreachable} unreachable") }
+        if rep.empty_domains != 0 { text.push(", ${rep.empty_domains} empty input domains") }
+        if rep.no_exits != 0 { text.push(", ${rep.no_exits} without a successful exit") }
         text.push("\n")
     }
     if rep.skipped != 0 { text.push("skipped ${rep.skipped} members (see scope above)\n") }
+    if rep.strict {
+        text.push(if rep.ok { "strict verification passed\n" }
+            else if rep.refuted != 0 { "strict verification failed\n" }
+            else { "strict verification incomplete\n" })
+    }
     .{ text, code }
 }

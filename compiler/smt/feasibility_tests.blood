@@ -1,0 +1,126 @@
+/// Compare witness predicates against the actual admitted inputs, separately
+/// from whether a postcondition fails.
+namespace blood.smt;
+
+priv const BOTH_PROBES: Feasibility = Feasibility { domain: true, normal_exit: true }
+
+priv fn feasibility_pair(contradiction: bool) -> Program {
+    let trap = compiler.BirTerminator.Trap { kind: .RequiresViolation, origin: .None }
+    let f = et_fn(1, 0, 1, [1, 1], [
+        et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+        et_block(1, [.Unary { dst: 1, ty: 1, op: .BoolNot, src: 0 }], et_branch(if contradiction { 1 } else { 0 }, 3, 4))
+        et_block(2, [], trap.clone())
+        et_block(3, [], .Return { value: 0, origin: .None })
+        et_block(4, [], trap)
+    ])
+    Program { procs: [et_proc("requires_twice", f, [])] }
+}
+
+test "a contradiction, a non-returning body and a successful exit have different witnesses" {
+    for (empty, traps) in [(true, false), (false, true), (false, false)] {
+        let p = feasibility_pair(empty)
+        if traps { p.procs[0].f.blocks[3].term = .Trap { kind: .AssertionFailed, origin: .None } }
+        assert encode(p, 0, et_params()).goals.len() == 0
+        let enc = encode(p, 0, et_params(), BOTH_PROBES)
+        assert enc.goals.len() == 2
+        let entry = enc.goals[0]
+        let exit = enc.goals[1]
+        assert entry.kind is .Domain && entry.key == "domain"
+        assert exit.kind is .NormalExit && exit.key == "exit"
+        for g in enc.goals { assert g.blocked is .None && g.bad == "false" && g.known == 0 }
+        for x in [0u64, 1] {
+            assert ev_holds(enc, [x], entry.reach) == (x == 1 && !empty)
+            assert ev_holds(enc, [x], exit.reach) == (x == 1 && !empty && !traps)
+        }
+        assert !script(enc, []).contains("@bad")
+        if empty || traps {
+            let first = "@all\nunsat\n@end\n"
+            assert unreached(enc, first) == [0, 1]
+            let status = if empty { "unsat" } else { "sat" }
+            let answers = verdicts(enc, "${first}@reach 0\n$status\n@reach 1\nunsat\n@end\n")
+            assert answers[0] == (if empty { Verdict.Unreachable } else { Verdict.Proved })
+            assert answers[1] is .Unreachable
+        } else { assert verdicts(enc, "@all\nsat\n@end\n") == [.Proved, .Proved] }
+    }
+}
+
+test "entry excludes traps while evaluating a clause and stops before the first body instruction" {
+    // requires x / x == 1, then the body divides by zero.
+    let f = et_fn(1, 0, 2, [2, 2, 2, 1, 2, 2], [
+        et_block(0, [et_load(0, 0), et_bin(1, 2, .IntDivChecked, 0, 0),
+            .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 1 } }, et_bin(3, 2, .Eq, 1, 2)], et_branch(3, 1, 2))
+        et_block(1, [.Const { dst: 4, value: .Scalar { scalar: .U8, bits: 0 } },
+            et_bin(5, 2, .IntDivChecked, 0, 4)], .Return { value: 5, origin: .None })
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .None })
+    ])
+    let enc = encode(Program { procs: [et_proc("divide", f, [])] }, 0, et_params(), BOTH_PROBES)
+    assert enc.goals.len() == 2 && enc.goals.all(|g| g.blocked is .None)
+    for x in 0u64..256 {
+        assert ev_holds(enc, [x], enc.goals[0].reach) == (x != 0)
+        assert !ev_holds(enc, [x], enc.goals[1].reach)
+    }
+}
+
+test "a dead call is different from a reached call that fails its first precondition" {
+    let p = feasibility_pair(false)
+    let caller = et_fn(1, 0, 1, [1, 1], [
+        et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+        et_block(1, [], .Return { value: 0, origin: .None })
+        et_block(2, [.Call { dst: 1, callee: 0, args: [.ByValue { reg: 0, convention: .Read }] }], .Return { value: 1, origin: .None })
+    ])
+    p.procs.push(et_proc("caller", caller, [.Some(0)]))
+    for dead in [false, true] {
+        if dead {
+            p.procs[1].f.blocks.push(et_block(3, [], .Trap { kind: .RequiresViolation, origin: .None }))
+            p.procs[1].f.blocks.push(et_block(4, [], et_branch(0, 1, 2)))
+            p.procs[1].f.blocks[0].term = et_branch(0, 4, 3)
+        }
+        let enc = encode(p, 1, et_params(), Feasibility { domain: dead, normal_exit: true })
+        assert enc.goals.len() == (if dead { 5 } else { 4 }) && enc.goals.all(|g| g.blocked is .None)
+        let calls = [g.clone() for g in enc.goals if g.kind is .CallEntry]
+        assert calls.len() == 1 && calls[0].key == evaluation_key(2, 0)
+        assert calls[0].blocked is .None && calls[0].bad == "false"
+        for x in [0u64, 1] {
+            assert ev_holds(enc, [x], calls[0].reach) == (!dead && x == 0)
+            for g in enc.goals {
+                if g.kind is .NormalExit { assert ev_holds(enc, [x], g.reach) == (x == 1) }
+                if g.key == requires_key(2, 0, 4) { assert !ev_holds(enc, [x], g.reach) }
+            }
+        }
+    }
+}
+
+test "incomplete entry, unread inputs and imprecise refinements cannot witness feasibility" {
+    let p = feasibility_pair(false)
+    for rule in [ParamRule.Vague, .Span { lo: 0, hi: 1, exact: false }] {
+        let enc = encode(p, 0, [Param { name: "x", rule }], BOTH_PROBES)
+        assert enc.goals.len() == 2 && enc.goals.all(|g| g.blocked is .Some(_))
+    }
+    p.procs[0].f.blocks[0].term = .Jump { target: 1 }
+    let malformed = encode(p, 0, et_params(), BOTH_PROBES)
+    assert malformed.goals.len() == 2 && malformed.goals.all(|g| g.blocked is .Some(_))
+    p.procs[0].f.blocks[0].term = .Jump { target: 19 }
+    assert encode(p, 0, et_params(), BOTH_PROBES).goals.all(|g| g.blocked is .Some(_))
+    let f = et_fn(1, 0, 2, [2], [et_block(0, [.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 7 } }], .Return { value: 0, origin: .None })])
+    let unused = Program { procs: [et_proc("unused", f, [])] }
+    let span = encode(unused, 0, [Param { name: "x", rule: .Span { lo: 2, hi: 4, exact: true } }], Feasibility { domain: true })
+    assert span.goals.len() == 1 && span.goals[0].blocked is .None
+    assert script(span, []).contains("(assert (and (bvule (_ bv2 8) i0) (bvule i0 (_ bv4 8))))")
+    unused.procs[0].types.push(.Enum { def: 0 })
+    unused.procs[0].f.params[0].ty = 4
+    assert encode(unused, 0, et_params(), BOTH_PROBES).goals.all(|g| g.blocked is .Some(_))
+}
+
+test "opaque operations, skipped calls and typed failures cannot supply successful returns" {
+    for op in [compiler.BirOp.TargetLinux { dst: 1 }, .Call { dst: 1, callee: 0, args: [] }] {
+        let f = et_fn(0, 0, 1, [1, 1], [et_block(0, [op.clone(), .Const { dst: 0, value: .Bool { value: true } }], .Return { value: 0, origin: .None })])
+        let p = Program { procs: [et_proc("ignored", f, [.None])] }
+        let enc = encode(p, 0, [], BOTH_PROBES)
+        assert enc.goals[0].blocked is .None && enc.goals[1].blocked is .Some(_)
+    }
+    let p = feasibility_pair(false)
+    p.procs[0].f.fails = .Some(compiler.BirEnumDef { def: 1, variants: [], group: [] })
+    let enc = encode(p, 0, et_params(), Feasibility { normal_exit: true })
+    assert enc.goals.len() == 1 && enc.goals[0].blocked is .Some(_)
+    assert verdicts(enc, "@end\n")[0] is .Unknown
+}

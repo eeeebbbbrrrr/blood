@@ -29,12 +29,15 @@ test "only proof selects SMT contract checks" {
 }
 
 test "the contract report names the clause, the input and the reason" {
-    let at = ContractGoal { file: "a.blood", line: 3, col: 9, located: true, clause: "requires", callee: "app.take", declared: "a.blood:1:40", verdict: "refuted", inputs: [ContractInput { name: "n", value: "7" }, ContractInput { name: "b", value: "2" }] }
-    let own = ContractGoal { file: "a.blood", line: 5, col: 2, located: true, clause: "ensures", verdict: "unknown", note: "it depends on a loop" }
-    let rep = ContractReport { ok: false, targets: ["."], refuted: 1, unknown: 1, defs: [ContractDef { name: "app.f", file: "a.blood", goals: [at, own] }] }
+    let at = ContractGoal { id: "member/first", file: "a.blood", line: 3, col: 9, located: true, clause: "requires", callee: "app.take", declared: "a.blood:1:40", verdict: "refuted", inputs: [ContractInput { name: "n", value: "7" }, ContractInput { name: "b", value: "2" }] }
+    let own = ContractGoal { id: "member/second", file: "a.blood", line: 5, col: 2, located: true, clause: "ensures", verdict: "unknown", note: "it depends on a loop" }
+    let member = ContractMember { id: "member", name: "app.f", package: "app", file: "a.blood", kind: "function", coverage: "contract", expected: 2, root: true }
+    let rep = ContractReport { ok: false, targets: ["."], scope: [member], expected: 2, refuted: 1, unknown: 1,
+        defs: [ContractDef { id: "member", name: "app.f", file: "a.blood", goals: [at, own] }] }
+    rep.manifest = contract_fingerprint(rep)
     let out = render_contract_report(rep, .Compact)
     assert out.code == 1
-    assert out.text == "app.f\n  REFUTED  a.blood:3:9  requires of app.take (a.blood:1:40)\n    when n = 7, b = 2\n  UNKNOWN  a.blood:5:2  ensures\n    it depends on a loop\n\n0 proved, 1 refuted, 1 unknown\n"
+    assert out.text == "root function app:app.f [member]  contract (2)\napp.f\n  REFUTED  a.blood:3:9  requires of app.take (a.blood:1:40)\n    when n = 7, b = 2\n  UNKNOWN  a.blood:5:2  ensures\n    it depends on a loop\n\n0 proved, 1 refuted, 1 unknown\n"
     assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
 }
 

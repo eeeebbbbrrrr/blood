@@ -55,14 +55,17 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
             let lifted = rep.scope[job.member].kind == "closure"
             if !lifted && name != "app.keep_flag" && name != "app.keep_byte" { continue }
             let enc = job.enc
-            assert enc.goals.len() == 1
-            let g = enc.goals[0]
+            assert enc.goals.any(|q| q.kind is .NormalExit)
+            let clauses = [q.clone() for q in enc.goals if q.kind is .Ensures | .Requires]
+            assert clauses.len() == 1
+            let g = clauses[0]
             assert g.blocked is .None
             if lifted {
                 assert g.kind is .Requires { callee } && callee == "app.take"
                 assert enc.inputs.len() == 2 && enc.inputs[0].vague && enc.inputs[1].vague
                 assert g.inexact is .Some(_) && g.bad != "false"
-                assert blood.smt.verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+                let isolated = blood.smt.Encoding { goals: clauses, ..enc.clone() }
+                assert blood.smt.verdicts(isolated, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
                 closures += 1
             } else {
                 assert wrappers.insert(name.clone())

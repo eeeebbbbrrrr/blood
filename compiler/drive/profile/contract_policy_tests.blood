@@ -1,0 +1,151 @@
+namespace blood.drive;
+
+test "even a nullary body needs a signature and a matching entry-clause marker" {
+    let plain = blood.check.sv_call_env_requires([], [], [], false)
+    let restricted = blood.check.sv_call_env_requires([], [], [], true)
+    let f = contract_missing_body()
+    f.blocks.push(compiler.BirBlock { id: 0, label: "check", insts: [], loop_origin: .None,
+        term: .Trap { kind: .EnsuresViolation, origin: .None } })
+    assert !contract_signature(plain, .None, f)
+    assert !contract_signature(plain, .Some(1), f)
+    assert contract_signature(plain, .Some(0), f)
+    assert !contract_signature(restricted, .Some(0), f)
+    f.blocks[0].term = .Trap { kind: .RequiresViolation, origin: .None }
+    assert !contract_signature(plain, .Some(0), f)
+    assert contract_signature(restricted, .Some(0), f)
+}
+
+/// A real scalar member identity, an entry witness, a local check and a return witness.
+priv fn policy_case(strict: bool, entry: str, local: str, exit: str) -> ContractReport {
+    let p = ContractPoint { file: "a.blood", line: 2, col: 1, located: true }
+    let d = ContractDef { id: "f", name: "app.f", file: "a.blood", goals: [] }
+    contract_expect(mut d, p, "domain", .Domain, "inhabited input domain")
+    contract_expect(mut d, p, "ensures/2", .Ensures, "postcondition")
+    contract_expect(mut d, p, "exit", .Exit, "possible successful return")
+    d.goals[0].verdict = entry.clone()
+    d.goals[1].verdict = local.clone()
+    d.goals[2].verdict = exit.clone()
+    let m = ContractMember { id: "f", name: d.name.clone(), package: "app", file: d.file.clone(), kind: "function",
+        root: true, expected: 3, signature: "s", body: "b", coverage: "contract" }
+    let rep = ContractReport { strict, ok: true, targets: ["app.f"], scope: [m], defs: [d.clone()], expected: 3 }
+    contract_freeze(mut rep)
+    rep.unchecked = 0
+    contract_tally(mut rep, d)
+    rep.ok = contract_success(rep)
+    rep
+}
+
+priv fn policy_codes(rep: ContractReport, code: u8) {
+    for fmt in [blood.diag.RenderFormat.Json, .Compact, .Tty] {
+        let out = render_contract_report(rep, fmt)
+        if out.code != code { let _ = dbg(out.text.clone()); assert false }
+        if fmt is .Json && code != 2 {
+            let decoded = try { std.json.decode<ContractReport>(out.text.trim())? } catch { _ => { assert false; return } }
+            assert decoded == rep && decoded.ok == (code == 0)
+        }
+    }
+}
+
+test "strict policy needs inhabited input and return witnesses while a verified local dead branch is allowed" {
+    let rows: Vec<(str, str, str, u8, u8)> = [
+        ("proved", "proved", "proved", 0, 0)
+        ("proved", "unreachable", "proved", 0, 0)
+        ("proved", "refuted", "proved", 1, 1)
+        ("empty-domain", "unreachable", "no-exit", 0, 1)
+        ("proved", "unreachable", "no-exit", 0, 1)
+        ("unknown", "unreachable", "proved", 0, 1)
+        ("proved", "unknown", "proved", 0, 1)
+        ("proved", "proved", "unknown", 0, 1)
+        ("proved", "proved", "unreachable", 2, 2)
+        ("unreachable", "unreachable", "proved", 2, 2)
+        ("proved", "proved", "unchecked", 2, 2)
+    ]
+    for (domain, verdict, exit, advisory, strict) in rows {
+        policy_codes(policy_case(false, domain, verdict, exit), advisory)
+        policy_codes(policy_case(true, domain, verdict, exit), strict)
+    }
+}
+
+test "strict policy rejects an extra trust premise, absent dependency or a forged empty manifest" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let limited = rep.clone()
+    limited.scope[0].limitation = "unverified runtime dependency"
+    limited.manifest = contract_fingerprint(limited)
+    limited.ok = contract_success(limited)
+    policy_codes(limited, 1)
+    let unsigned = rep.clone()
+    unsigned.scope[0].signature = blood.zero_hash().hex()
+    unsigned.manifest = contract_fingerprint(unsigned)
+    unsigned.ok = contract_success(unsigned)
+    policy_codes(unsigned, 1)
+    let missing = rep.clone()
+    missing.scope[0].dependencies.push("dependency")
+    missing.manifest = contract_fingerprint(missing)
+    policy_codes(missing, 2)
+    missing.scope.push(ContractMember { id: "dependency", name: "lib.g", package: "lib", root: false,
+        file: "", kind: "unavailable", reason: "missing closed body" })
+    missing.skipped = 1
+    missing.manifest = contract_fingerprint(missing)
+    missing.ok = contract_success(missing)
+    policy_codes(missing, 1)
+    let lost = rep.clone()
+    lost.defs = []
+    lost.expected = 0
+    lost.proved = 0
+    lost.scope[0].expected = 0
+    lost.manifest = contract_fingerprint(lost)
+    policy_codes(lost, 2)
+    let empty = ContractReport { strict: true, ok: true, targets: ["app.absent"] }
+    contract_freeze(mut empty)
+    policy_codes(empty, 2)
+}
+
+test "strict proof handles trivial functions, unresolved guards and missing selectors or solvers without running SMT" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-policy")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 106)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub fn idle(x: u32) -> u32 { x }
+            pub fn step(x: u32) -> u32 { x + 1 }
+            pub fn generic<T>(move x: T) -> T { x }
+            pub fn take(x: u32) -> u32 requires x > 0 { x }
+            pub fn dead(x: u32) -> u32 requires x > 0 { if x == 0 { take(x) } else { x } }
+            """)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.dead"])?
+        assert listed.code == 0
+        let report = std.json.decode<ContractReport>(listed.text.trim())?
+        assert report.scope.len() == 2 && report.scope.all(|m| m.limitation == "")
+        b2b_put("$dir/ws", "src/extra.blood", """
+            namespace app;
+            pub struct Box { v: u32 }
+            pub trait Next { fn next(x: Self) -> u32 }
+            impl Next for Box { fn next(x: Box) -> u32 { x.v + 1 } }
+            pub fn plain(x: u32) -> u32 { x }
+            """)
+        let mixed = contract_inventory_run(dir, id, ["proof", "--strict", "src/extra.blood"])?
+        assert mixed.code == 1
+        let method = std.json.decode<ContractReport>(mixed.text.trim())?
+        assert method.skipped >= 1 && method.scope.any(|m| m.reason == "unverified impl body")
+        assert method.scope.any(|m| m.name == "app.plain" && m.coverage == "trivial")
+        let rows: Vec<(Vec<str>, u8, str)> = [
+            (["proof", "--strict", "app.idle"], 0, "trivial")
+            (["proof", "--strict", "app.step"], 1, "unknown")
+            (["proof", "app.step"], 0, "unknown")
+            (["proof", "--strict", "app.generic"], 1, "specialization")
+            (["proof", "--strict", "app.absent"], 2, "not_found")
+            (["proof", "--strict", "--instance", "absent", "app.idle"], 2, "invalid_scope")
+            (["proof", "--solver", "$dir/missing", "app.idle"], 2, "solver_unavailable")
+            (["proof", "--strict", "--solver", "$dir/missing", "app.step"], 2, "solver_unavailable")
+        ]
+        for (args, code, part) in rows {
+            let out = contract_inventory_run(dir, id, args)?
+            if out.code != code || !out.text.contains(part) { let _ = dbg(out.text.clone()); assert false; return }
+            if code != 2 { policy_codes(std.json.decode<ContractReport>(out.text.trim())?, code) }
+        }
+    }
+}

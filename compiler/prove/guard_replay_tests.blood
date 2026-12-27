@@ -19,3 +19,210 @@ pub fn guard_replay_unit(divisor: u32 = 3) -> compiler.UnitInput fails { compile
         callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: []
     }
 }
+
+/// Construct even a self-consistent digest. An invalid rule instance must
+/// fail during independent replay, regardless of the producer.
+priv fn guard_refused(u: compiler.UnitInput) {
+    assert guard_evidence(u, 0, 2) is .None
+    assert replay_guard(u, guard_ticket(u, 0, 2, 1)) is .None
+}
+
+test "guard replay independently checks the full U32 literal range and retains the checked instruction" {
+    for divisor in [1u32, 3u32, std.u32.MAX] {
+        let u = guard_replay_unit(divisor)?
+        compiler.verify_unit_input(u)?
+        check_direct_unit(u)?
+        let ticket = guard_evidence(u, 0, 2).get()?
+        assert ticket.len() == 44
+        assert replay_guard(u, ticket) == .Some((0u32, 2u32))
+        assert u.function.blocks[0].insts[2].op is .Binary { op: .IntDivChecked, .. }
+        assert replay_guard(u, guard_ticket(u, 0, 2, 0)) is .None
+        assert replay_guard(u, guard_ticket(u, 0, 2, 2)) is .None
+    }
+    guard_refused(guard_replay_unit(0)?)
+    let wide = guard_replay_unit()?
+    wide.function.blocks[0].insts[1].op = .Const { dst: 1, value: .Scalar { scalar: .U32, bits: 4294967296u64 } }
+    guard_refused(wide)
+}
+
+test "guard replay rejects every single byte edit, truncation, extra byte and opaque solver response" {
+    let u = guard_replay_unit()?
+    let ticket = guard_evidence(u, 0, 2).get()?
+    for i in 0..ticket.len() {
+        assert replay_guard(u, ticket.slice(0, i)) is .None
+        let altered = ticket.clone()
+        altered[i] = altered[i] ^ 1u8
+        assert replay_guard(u, altered) is .None
+    }
+    ticket.push(0)
+    assert replay_guard(u, ticket) is .None
+    assert replay_guard(u, [117, 110, 115, 97, 116]) is .None
+    assert replay_guard(u, guard_ticket(u, std.u32.MAX, 2, 1)) is .None
+    assert replay_guard(u, guard_ticket(u, 0, std.u32.MAX, 1)) is .None
+    assert replay_guard(u, guard_ticket(u, 0, 2, std.u32.MAX)) is .None
+}
+
+test "guard replay requires the right checked operation, register, width and sole literal definition" {
+    let u = guard_replay_unit()?
+    let ticket = guard_evidence(u, 0, 2).get()?
+    let flip = u.clone()
+    flip.function.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 1, op: .IntDivChecked, lhs: 1, rhs: 0 }
+    assert replay_guard(flip, ticket) is .None
+    assert guard_evidence(flip, 0, 2) is .Some
+    assert replay_guard(flip, guard_ticket(flip, 0, 2, 1)) is .None
+    for kind in [compiler.BirBinOp.IntDivNonZero, .IntRemChecked, .IntMulChecked] {
+        let other = u.clone()
+        other.function.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 1, op: kind, lhs: 0, rhs: 1 }
+        guard_refused(other)
+    }
+    for ty in [compiler.BirScalar.I32, .U64, .U16] {
+        let other = u.clone()
+        other.types[1] = .Scalar { scalar: ty }
+        other.function.blocks[0].insts[0].op = .Const { dst: 0, value: .Scalar { scalar: ty, bits: 84 } }
+        other.function.blocks[0].insts[1].op = .Const { dst: 1, value: .Scalar { scalar: ty, bits: 3 } }
+        guard_refused(other)
+    }
+    let copy = u.clone()
+    copy.function.blocks[0].insts[1].op = .Copy { dst: 1, src: 0 }
+    guard_refused(copy)
+    let duplicate = u.clone()
+    duplicate.function.blocks[0].insts[0].op = .Const { dst: 1, value: .Scalar { scalar: .U32, bits: 0 } }
+    guard_refused(duplicate)
+    let absent = u.clone()
+    absent.function.counted = .None
+    guard_refused(absent)
+}
+
+priv fn guard_after(move u: compiler.UnitInput, op: compiler.BirBinOp) -> compiler.UnitInput {
+    u.function.reg_types.push(1)
+    u.function.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 1, op, lhs: 0, rhs: 1 }
+    u.function.blocks[0].insts.push(vt_inst(.Binary { dst: 3, operand_ty: 1, op: .IntDivChecked, lhs: 2, rhs: 1 }))
+    u.function.blocks[0].term = .Return { value: 3, origin: .None }
+    u.function = vt_const_counted(u.function.clone())
+    move u
+}
+
+test "adjacent divisions remain distinct and an earlier overflow cannot become the checked site" {
+    let pair = guard_after(guard_replay_unit()?, .IntDivChecked)
+    let first = guard_evidence(pair, 0, 2).get()?
+    let second = guard_evidence(pair, 0, 3).get()?
+    assert replay_guard(pair, first) == .Some((0u32, 2u32))
+    assert replay_guard(pair, second) == .Some((0u32, 3u32))
+    first[4] = 3
+    assert replay_guard(pair, first) is .None
+    let trap = guard_after(guard_replay_unit(std.u32.MAX)?, .IntAddChecked)
+    assert guard_evidence(trap, 0, 2) is .None
+    assert replay_guard(trap, second) is .None
+    let supported = guard_evidence(trap, 0, 3).get()?
+    assert replay_guard(trap, supported) == .Some((0u32, 3u32))
+    assert trap.function.blocks[0].insts[2].op is .Binary { op: .IntAddChecked, .. }
+}
+
+test "guard replay binds control flow and never moves a later block's evidence into the entry" {
+    let u = guard_replay_unit()?
+    let ticket = guard_evidence(u, 0, 2).get()?
+    let divergent = u.clone()
+    divergent.function.blocks[0].term = .Jump { target: 1 }
+    divergent.function.blocks.push(vt_blk(1, [], .Jump { target: 1 }))
+    divergent.function = vt_const_counted(divergent.function.clone())
+    assert replay_guard(divergent, ticket) is .None
+    let fresh = guard_evidence(divergent, 0, 2).get()?
+    assert replay_guard(divergent, fresh) == .Some((0u32, 2u32))
+    divergent.function.blocks[1].term = .Jump { target: 0 }
+    guard_refused(divergent)
+    let later = u.clone()
+    later.function.blocks = [
+        vt_blk(0, [], .Jump { target: 1 })
+        vt_blk(1, u.function.blocks[0].insts, u.function.blocks[0].term)
+    ]
+    later.function = vt_const_counted(later.function.clone())
+    check_direct_unit(later)?
+    assert guard_evidence(later, 1, 2) is .None
+    assert replay_guard(later, guard_ticket(later, 1, 2, 1)) is .None
+    assert replay_guard(later, ticket) is .None
+}
+
+priv fn guard_storing(move u: compiler.UnitInput, src: u32) -> compiler.UnitInput {
+    let entry = u.function.blocks[0].clone()
+    u.function.slots = [vt_slot(0, 1)]
+    u.function.blocks[0].insts = [
+        entry.insts[0].clone()
+        entry.insts[1].clone()
+        vt_inst(.StorePlace { place: compiler.BirPlace { root: 0, projections: [] }, src })
+        entry.insts[2].clone()
+    ]
+    u.function = vt_const_counted(u.function.clone())
+    move u
+}
+
+test "guard evidence binds the prior scalar write even when neither value can change the literal" {
+    let a = guard_storing(guard_replay_unit()?, 0)
+    let b = guard_storing(guard_replay_unit()?, 1)
+    let ticket = guard_evidence(a, 0, 3).get()?
+    assert replay_guard(b, ticket) is .None
+    assert guard_evidence(b, 0, 3) is .Some
+    let read = a.clone()
+    read.function.blocks[0].insts[1].op = .LoadPlace { dst: 1, place: compiler.BirPlace { root: 0, projections: [] } }
+    assert guard_evidence(read, 0, 3) is .None
+    assert replay_guard(read, guard_ticket(read, 0, 3, 1)) is .None
+}
+
+test "guard replay binds caller count, target settings, type dependencies, owner identity and specialization" {
+    let u = guard_replay_unit()?
+    let ticket = guard_evidence(u, 0, 2).get()?
+    let changed = u.clone()
+    changed.internal_call_sites = 2
+    let deps = u.clone()
+    deps.types.push(.Bool)
+    let owner = u.clone()
+    owner.self_sym = compiler.symbol_fn_syms_labeled(
+        compiler.symbol_hash(compiler.public_symbol("fixture.other")), .Infallible, .None)?
+    let specialized = u.clone()
+    specialized.function.def = 1
+    let config = u.clone()
+    config.optimized = !u.optimized
+    for other in [move changed, move deps, move owner, move specialized, move config] {
+        assert replay_guard(other, ticket) is .None
+        assert guard_evidence(other, 0, 2) is .Some
+    }
+}
+
+test "guard replay refuses untrusted boundaries, alternate modes and incomplete direct context" {
+    let u = guard_replay_unit()?
+    let other = u.clone()
+    other.internal_call_sites = 0
+    guard_refused(other)
+    other = u.clone()
+    other.function.export_name = .Some("public_divide")
+    guard_refused(other)
+    other = u.clone()
+    other.function.signal_safe = true
+    guard_refused(other)
+    other = u.clone()
+    other.target = "x86_64-apple-darwin"
+    guard_refused(other)
+    other = u.clone()
+    other.steps = .Shared
+    guard_refused(other)
+    other = u.clone()
+    other.rt_mode = .Library
+    guard_refused(other)
+    other = u.clone()
+    other.unchecked_bounds = true
+    guard_refused(other)
+    other = u.clone()
+    other.recoverable_handles = true
+    guard_refused(other)
+    other = u.clone()
+    other.function.overflow = .Some(.Wrap)
+    guard_refused(other)
+    other = u.clone()
+    other.never_static_params = 1
+    guard_refused(other)
+    other = u.clone()
+    other.leaves.push(compiler.UnitLeaf { sym: "@leaf", function: u.function.clone() })
+    guard_refused(other)
+    other = u.clone()
+    other.function.blocks[0].insts[0].op = .BlackBox { dst: 0, ty: 1, src: 1 }
+    guard_refused(other)
+}

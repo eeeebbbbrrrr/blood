@@ -1,0 +1,118 @@
+/// Opt-in, solver-independent replay for unsigned division by a literal.
+/// This file never rewrites BIR or mints a VerifiedUnit. The caller must
+/// compare the returned site to its proposed rewrite and reverify it.
+namespace blood.prove
+
+/// The planner owns the internal-call count and the complete direct input.
+/// Neither a caller's precondition nor a memory load can justify this rule.
+/// Admit scalar locals and later control flow, including a trap or a loop.
+/// New operations do not enter the fragment by default.
+priv fn guard_scalar(types: Vec<compiler.BirTypeNode>, id: u32) -> bool {
+    id.to_u64() < types.len() && (types[id.to_u64()] is .Unit | .Bool | .Scalar { scalar: .U32 })
+}
+
+priv fn guard_operation(op: compiler.BirOp) -> bool {
+    match op {
+        .Const | .Copy | .ContractBegin | .ContractEnd => true
+        .Binary { op: kind, .. } => (kind is .IntAddChecked | .IntSubChecked | .IntMulChecked | .IntDivChecked) ||
+            (kind is .IntRemChecked | .ShlChecked | .ShrChecked | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .BitAnd | .BitOr | .BitXor)
+        .LoadPlace { place, .. } => place.projections.len() == 0
+        .StorePlace { place, .. } => place.projections.len() == 0
+        _ => false
+    }
+}
+
+priv fn guard_context(u: compiler.UnitInput) -> bool {
+    let f = u.function
+    if u.target != "aarch64-apple-darwin" || u.internal_call_sites == 0 || !(u.steps is .Off) ||
+        !(u.rt_mode is .Program) || !(u.sanitizer is .None) || u.unchecked_bounds || u.recoverable_handles ||
+        u.apple_objc || u.monotonic_contracts || u.elide_heap_deadline || u.never_static_params != 0 ||
+        u.leaves.len() != 0 || u.callees.len() != 0 || u.services.len() != 0 || u.quotes.len() != 0 ||
+        !(u.clmul.self_mode is .Auto) || u.clmul.twin_callees.len() != 0 || u.clmul.emit_leaf_twins.len() != 0 ||
+        f.export_name is .Some || f.signal_safe || f.target_features != 0 || f.target_mask != 255 ||
+        f.fails is .Some || f.budget is .Some || f.uses_arena || !(f.overflow is .Some(.Trap)) ||
+        f.needs.len() != 0 || f.wired.len() != 0 || f.call_caps.len() != 0 || f.call_muts.len() != 0 ||
+        f.counted is .None || !guard_scalar(u.types, f.return_type) { return false }
+    for param in f.params {
+        if !(param.convention is .Read) || !guard_scalar(u.types, param.ty) { return false }
+    }
+    for slot in f.slots {
+        if !(slot.kind is .Local | .Temp | .ParamValue) || !guard_scalar(u.types, slot.ty) { return false }
+    }
+    for ty in f.reg_types { if !guard_scalar(u.types, ty) { return false } }
+    true
+}
+
+/// Three little-endian u32 coordinates followed by a domain-separated
+/// 32-byte digest of the coordinates and *all* canonical UnitInput bytes.
+/// This binds the types, paths, ownership, dependencies and emission modes.
+/// The digest detects stale data. It is never evidence of nonzero by itself.
+priv fn guard_ticket(u: compiler.UnitInput, block: u32, step: u32, definition: u32) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    raw.items.push_le(block.to_u64(), 4)
+    raw.items.push_le(step.to_u64(), 4)
+    raw.items.push_le(definition.to_u64(), 4)
+    bind.Pack.pack(u, mut raw.items)
+    let hash = blood.digest("blood.prove.u32-divisor.v1", raw.view_of())
+    let ticket = raw.slice(0, 12)
+    for byte in blood.hash_to_bytes(hash) { ticket.push(byte) }
+    ticket
+}
+
+/// Validate the named definition without inferring a new proof or looking
+/// up a prior verdict. In this fragment a U32 divide has exactly one guard.
+/// On every execution reaching the site, the preceding sole definition in
+/// the entry block has already executed. It cannot be an alias or a load.
+priv fn guard_valid(u: compiler.UnitInput, block: u32, step: u32, definition: u32) -> bool {
+    let f = u.function
+    if block != 0 || definition >= step || f.blocks.len() == 0 || f.blocks[0].id != 0 ||
+        step.to_u64() >= f.blocks[0].insts.len() || !guard_context(u) { return false }
+    let entry = f.blocks[0]
+    let .Binary { op: .IntDivChecked, operand_ty, dst, lhs, rhs } = entry.insts[step.to_u64()].op else { return false }
+    if operand_ty.to_u64() >= u.types.len() || !(u.types[operand_ty.to_u64()] is .Scalar { scalar: .U32 }) { return false }
+    for reg in [dst, lhs, rhs] {
+        if reg.to_u64() >= f.reg_types.len() || f.reg_types[reg.to_u64()] != operand_ty { return false }
+    }
+    let .Const { dst: source, value: .Scalar { scalar: .U32, bits } } = entry.insts[definition.to_u64()].op else { return false }
+    if source != rhs || bits == 0 || bits > std.u32.MAX.to_u64() { return false }
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.term is .Interrupt || compiler.successors(b.term).contains(0u32) { return false }
+        for i in 0..b.insts.len() {
+            let inst = b.insts[i]
+            if inst.ownership is .Some || !guard_operation(inst.op) { return false }
+            if bi == 0 && i == definition.to_u64() { continue }
+            let (one, two) = compiler.op_defs(inst.op)
+            if one == .Some(rhs) || two == .Some(rhs) { return false }
+        }
+    }
+    if (try compiler.verify_unit_input(u)) is .Err { return false }
+    (try check_direct_unit(u)) is .Ok
+}
+
+/// Discover one candidate definition. Only the independent replay predicate
+/// can authorize issuance, even when the caller already has a solver result.
+pub fn guard_evidence(u: compiler.UnitInput, block: u32, step: u32) -> Option<Vec<u8>> {
+    if block != 0 || u.function.blocks.len() == 0 { return .None }
+    let insts = u.function.blocks[0].insts
+    if step.to_u64() >= insts.len() { return .None }
+    let .Binary { op: .IntDivChecked, rhs, .. } = insts[step.to_u64()].op else { return .None }
+    for i in 0..step.to_u64() {
+        if insts[i].op is .Const { dst, .. } && dst == rhs {
+            if !guard_valid(u, block, step, i.to_u32()) { return .None }
+            return .Some(guard_ticket(u, block, step, i.to_u32()))
+        }
+    }
+    .None
+}
+
+/// The input unit comes from the compiler. The ticket may be arbitrary.
+/// Parse no variable-sized or executable data from the ticket.
+pub fn replay_guard(u: compiler.UnitInput, evidence: Vec<u8>) -> Option<(u32, u32)> {
+    if evidence.len() != 44 { return .None }
+    let block = std.bytes.load_u32_le(evidence.view_of(), 0)
+    let step = std.bytes.load_u32_le(evidence.view_of(), 4)
+    let definition = std.bytes.load_u32_le(evidence.view_of(), 8)
+    if !guard_valid(u, block, step, definition) || guard_ticket(u, block, step, definition) != evidence { return .None }
+    .Some((block, step))
+}

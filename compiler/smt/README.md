@@ -2,6 +2,8 @@
 
 > Status: normative — invariants and rationale only; inspect live definitions with `blood map compiler/smt --sig --deps` and `blood show`.
 
+See [Verification claims and evidence](verification.md) for the limits of current advice and the proposed strict policy.
+
 `blood proof [FILE|DIR|SYM...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
 any input. `compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood`) and reads the
 answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` finds the functions and

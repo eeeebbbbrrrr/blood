@@ -1,0 +1,25 @@
+/// Relocate a checked scalar body for interpreter replay. The replay
+/// driver has already assigned each direct call a module-local callee.
+/// Only referenced scalar types may make it into the private module.
+namespace blood.link;
+
+pub fn append_replay_body(mut m: compiler.BirModule, types: Vec<compiler.BirTypeNode>,
+                          move f: compiler.BirFunction) -> bool {
+    let map: Vec<Option<u32>> = []
+    for ty in types {
+        if !(ty is .Unit | .Bool) && !(ty is .Scalar { scalar } && !compiler.is_float(scalar)) {
+            map.push(.None)
+            continue
+        }
+        let id = m.types.find_index(|t: compiler.BirTypeNode| t == ty) ?? m.types.len()
+        if id == m.types.len() { m.types.push(ty.clone()) }
+        map.push(.Some(id.to_u32()))
+    }
+    if map.len() == 0 { return false }
+    let def = m.functions.len().to_u32()
+    let moved = try { relocate(move f, Reloc.of(move map, [], def))? } catch { _ => return false }
+    let sym = compiler.symbol_hash(compiler.public_symbol("replay.f$def"))
+    m.refs.push(.Callee { sym })
+    m.functions.push(compiler.BirFunctionEntry { def, function: move moved })
+    true
+}

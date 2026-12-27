@@ -9,7 +9,8 @@ priv const EDIT_BOUND: u64 = 256
 priv struct SequenceEdit {
     priv storage: ValueId
     priv guard: str
-    priv index: str
+    /// None means a summary changed an unknown element of this storage.
+    priv index: Option<str>
     priv value: Val
 }
 
@@ -46,7 +47,15 @@ priv fn observes_element(mut fr: Frame, f: compiler.BirFunction, dst: u32) -> bo
 /// Input observations form a finite function. Distinct index expressions
 /// need not denote distinct elements. Do not constrain unrelated sources.
 priv fn selected_element(mut ex: Ex, types: Vec<compiler.BirTypeNode>, elem: u32, id: ValueId, key: str, index: str) -> Val {
+    if ex.slices.contains(id) {
+        let .Some(t) = primitive_element(types, elem) else { return lost("unsupported slice element") }
+        return slice_read(mut ex, id, t, index)
+    }
     let v = leaf(mut ex, types, elem, "$key[$index]", true, .Element { base: id, index: index.clone() })
+    coherent_read(mut ex, id, index, move v)
+}
+
+priv fn coherent_read(mut ex: Ex, id: ValueId, index: str, move v: Val) -> Val {
     if !(v is .Int | .Bool) { return v }
     for old in ex.selected { if old.source == id && old.index == index { return old.value.clone() } }
     if ex.selected.len() >= EDIT_BOUND || ex.selected.len() > ex.remaining_fields { return lost("input selection budget") }
@@ -68,7 +77,7 @@ priv fn sequence_version(mut ex: Ex, storage: ValueId, stop: u64, index: str, or
     for k in 0..stop {
         if ex.edits[k].storage != storage { continue }
         let edit = ex.edits[k].clone()
-        let equal = define_bool(mut ex, "(= $index ${edit.index})")
+        let equal = if edit.index is .Some(i) { define_bool(mut ex, "(= $index $i)") } else { "true" }
         let here = both(mut ex, edit.guard, equal)
         if here == "true" { value = edit.value.clone() }
         else if here != "false" { value = join(mut ex, here, edit.value, value) }
@@ -91,9 +100,23 @@ priv fn writable_source(ex: Ex, pr: Proc, ty: u32, v: Val, place: compiler.BirPl
     v is .Obj || (v is .Window { data } && data.frozen is .None)
 }
 
-/// No write rule for an arbitrary borrowed slice, a nested projection or a
-/// value with hidden mutable fields. The caller retires unknown aliases.
+priv fn sequence_scalar(pr: Proc, elem: u32, value: Val) -> bool {
+    match (node(pr.types, elem), value) {
+        (.Bool, .Bool) => true
+        (.Scalar { scalar }, .Int { bits, signed, .. }) => machine_sort(scalar) == .Machine { bits, signed }
+        _ => false
+    }
+}
+
 priv fn record_element(mut ex: Ex, pr: Proc, fr: Frame, st: State, ty: u32, v: Val, index: u32, value: Val) -> bool {
+    if !ex.probes.safety { return false }
+    let i = index_bits(mut ex, fr.regs[index.to_u64()])
+    record_offset(mut ex, pr, st, ty, v, i, value)
+}
+
+/// Appends and copies derive an absolute slot without allocating a BIR
+/// register. Record them on exactly the same timeline as ordinary stores.
+priv fn record_offset(mut ex: Ex, pr: Proc, st: State, ty: u32, v: Val, i: str, value: Val) -> bool {
     if !ex.probes.safety || ex.elements_retired || ex.edits.len() >= EDIT_BOUND || st.uncertain is .Some { return false }
     if st.pc == "false" { return true }
     let shape = node(pr.types, ty)
@@ -102,20 +125,16 @@ priv fn record_element(mut ex: Ex, pr: Proc, fr: Frame, st: State, ty: u32, v: V
         .Array { elem, .. } | .Buf { elem } | .Slice { elem } => elem
         _ => return false
     }
-    let typed = match (node(pr.types, elem), value) {
-        (.Bool, .Bool) => true
-        (.Scalar { scalar }, .Int { bits, signed, .. }) => machine_sort(scalar) == .Machine { bits, signed }
-        _ => false
-    }
-    if !typed { return false }
-    let i = index_bits(mut ex, fr.regs[index.to_u64()])
+    if !sequence_scalar(pr, elem, value) || !live_borrows(ex, v) { return false }
     let (storage, absolute) = match v {
         .Obj { id, .. } if !(shape is .Slice) => (id, i.clone())
         .Window { data } if data.frozen is .None && (!(shape is .Slice) || data.writable) =>
             (data.storage ?? data.id, define_bv(mut ex, 64, "(bvadd ${data.start} $i)"))
         _ => return false
     }
-    ex.edits.push(SequenceEdit { storage, guard: st.pc.clone(), index: move absolute, value: value.clone() })
+    end_region(mut ex, storage)
+    write_region(mut ex, storage, st.pc, absolute)
+    ex.edits.push(SequenceEdit { storage, guard: st.pc.clone(), index: .Some(move absolute), value: value.clone() })
     true
 }
 

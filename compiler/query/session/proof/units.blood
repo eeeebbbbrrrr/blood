@@ -67,6 +67,18 @@ priv fn proof_source(
     let sealed = cs.output_nocache(product, .CheckedUnit)? ?? return false
     let access = decode_answer<AccessUnit>(sealed.view_of()) ?? return false
     if !proof_access(id, shell.row.def_hash, facts, access, body) { return false }
+    // A generic template, lifted closure or value has no checked one-to-one
+    // correspondence between these formals and the linked BIR parameters.
+    if binding.plain && body_kind is .Fn && access is .Solved(s) && s.kind is .Concrete {
+        let .Some(sig) = move facts.sig else { return false }
+        let loan = blood.ProofLoan {
+            reads: move sig.reads, changes: move sig.changes,
+            result_origins: move sig.result_origins, escapes: move sig.escapes,
+        }
+        if loan.covers(cfg.header.param_count.to_u64(), cfg.header.fails.len() + 1) {
+            binding.loan = .Some(move loan)
+        }
+    }
     bind.Pack.pack(blood_core.ready_digest(.Signature, header.view_of()), mut evidence.items)
     bind.Pack.pack(blood_core.ready_digest(.TypedCore, typed.view_of()), mut evidence.items)
     binding.hidden = shell.is_private
@@ -107,10 +119,10 @@ priv fn proof_instance(
     for call in calls {
         if by_key.lookup(call.key) != .Some(call.id) { return .Err("unresolved or stale checked call") }
     }
+    binding.plain = raw.origin is .Plain && row.key.specialization is .None && raw.id == close_identity(row.key.id)
     if !proof_source(mut cs, prog, row.key.id, raw, mut evidence, mut binding)? {
         return .Err("missing or inconsistent final types, effects or loan")
     }
-    binding.plain = raw.origin is .Plain && row.key.specialization is .None && raw.id == close_identity(row.key.id)
     binding.targets = [call.key for call in calls]
     binding.reads.concrete = blood_core.ready_digest(.CheckedUnit, bytes.view_of())
     binding.reads.calls = blood_core.ready_digest(.Calls, edges.view_of())
@@ -178,6 +190,7 @@ pub struct ProofUnitBinding {
     pub name: blood_core.DefName
     pub plain: bool = false
     pub hidden: bool = true
+    pub loan: Option<blood.ProofLoan> = .None
     pub targets: Vec<DevKey> = []
     pub reads: ProofReads = ProofReads {}
 }

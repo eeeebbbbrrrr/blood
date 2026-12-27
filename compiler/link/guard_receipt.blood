@@ -61,7 +61,9 @@ pub fn guard_memory_bounds(op: compiler.BirOp) -> Option<compiler.Bounds> {
         | .LaneGet { bounds, .. } | .CryptoSha1Blocks { bounds, .. } | .CryptoSha256Blocks { bounds, .. }
         | .CryptoSha512Blocks { bounds, .. } | .CryptoAesCtrXor { bounds, .. } | .CryptoGhashBlocks { bounds, .. } => .Some(bounds)
         .LaneOp { kind, bounds, .. } if kind is .Load | .LoadSlice | .Store | .StoreSlice | .Alignr => .Some(bounds)
-        .CheckBounds => .Some(.Checked)
+        // The backing allocation must represent the entire initialized
+        // prefix. A truncate still consumes a live allocation.
+        .CheckBounds | .BufFilled | .BufPush | .BufTruncate => .Some(.Checked)
         _ => .None
     }
 }
@@ -213,7 +215,7 @@ priv fn guard_seal(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, move bef
         runs.push(move row)
     }
     let bytes = blood_core.packed(GuardReceipt { routes, runs, inventory, before, unit })
-    let digest = blood.digest("blood.proof.guards.v2", bytes)
+    let digest = blood.digest("blood.proof.guards.v3", bytes)
     bind.Pack.pack(digest, mut bytes.items)
     bytes
 }
@@ -231,7 +233,7 @@ priv fn guard_open(bytes: [u8], actual: blood.Hash) -> Option<GuardReceipt> fail
     let cursor = bind.reader(bytes) ?? return .None
     let r: GuardReceipt = bind.Pack.unpack(bytes, mut cursor)?
     if r.unit != actual { return .None }
-    let digest = blood.digest("blood.proof.guards.v2", bytes[0..cursor.at])
+    let digest = blood.digest("blood.proof.guards.v3", bytes[0..cursor.at])
     let stored: blood.Hash = bind.Pack.unpack(bytes, mut cursor)?
     if cursor.at != bytes.len() || stored != digest { return .None }
     .Some(move r)

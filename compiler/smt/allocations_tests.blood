@@ -1,0 +1,94 @@
+namespace blood.smt;
+
+priv fn leased_bytes(mut ex: Ex) -> SequenceWindow {
+    let id = value_id(mut ex)
+    ex.arrays.insert(id, [.Int { t: bv(42, 8), bits: 8, signed: false }])
+    let data = SequenceWindow { id, start: bv(0, 64), len: bv(2, 64), key: .None, stride: 1 }
+    assert buffer_create(mut ex, mut data, bv(4, 64))
+    data
+}
+
+test "reserve preserves initialized edits and invalidates views on address reuse" {
+    let q = probe([.Buf { elem: 2 }], [], [])
+    let data = leased_bytes(mut q.ex)
+    let cell = Val.Int { t: bv(37, 8), bits: 8, signed: false }
+    q.ex.edits.push(SequenceEdit { storage: data.id, guard: "true", index: .Some(bv(1, 64)), value: cell.clone() })
+    let old = data.clone()
+    let win = sub_window(mut q.ex, q.program.procs[0], 4, .Window { data: old.clone() }, bv(0, 64), bv(2, 64), true)
+    assert win is .Window && live_borrows(q.ex, win)
+    assert !buffer_relocate(mut q.ex, mut data, bv(1, 64))
+    assert data == old && live_borrows(q.ex, win)
+    assert buffer_relocate(mut q.ex, mut data, bv(16, 64))
+    assert buffer_live(q.ex, data) && data.len == bv(2, 64) && !buffer_live(q.ex, old)
+    assert !live_borrows(q.ex, win)
+    assert sequence_item(mut q.ex, q.program.procs[0], win, 2, bv(1, 64)) is .Lost
+    let owned = Val.Window { data: data.clone() }
+    assert sequence_item(mut q.ex, q.program.procs[0], owned, 2, bv(1, 64)) == cell
+    let .Some(a) = old.lease else { assert false; return }
+    let .Some(b) = data.lease else { assert false; return }
+    assert a.generation != b.generation && a.storage == b.storage && b.capacity == bv(16, 64)
+    assert q.ex.term_error is .None
+}
+
+test "transfer and cleanup retire earlier rights without reinitializing spare capacity" {
+    let ex = Ex {}
+    let data = leased_bytes(mut ex)
+    let old = data.clone()
+    assert buffer_move(mut ex, mut data)
+    assert !buffer_live(ex, old) && !buffer_drop(mut ex, old)
+    let .Some(a) = old.lease else { assert false; return }
+    let .Some(b) = data.lease else { assert false; return }
+    assert a.generation == b.generation && a.owner != b.owner
+    let view = data.clone()
+    view.lease = buffer_view(data)
+    assert !buffer_drop(mut ex, view) && !buffer_move(mut ex, mut view)
+    assert !buffer_resize(mut ex, mut data, bv(5, 64))
+    assert buffer_resize(mut ex, mut data, bv(1, 64))
+    assert !buffer_live(ex, view)
+    let stale = data.clone()
+    stale.len = bv(4, 64)
+    assert !buffer_live(ex, stale)
+    stale.lease = .None
+    assert !buffer_live(ex, stale)
+    assert buffer_drop(mut ex, data)
+    assert !buffer_drop(mut ex, data) && !buffer_live(ex, data)
+    assert !buffer_create(mut ex, mut stale, bv(8, 64))
+    let fresh = leased_bytes(mut ex)
+    assert fresh.id != data.id && buffer_live(ex, fresh)
+}
+
+test "views are bounded by the live prefix even when capacity is larger" {
+    let ex = Ex {}
+    let data = leased_bytes(mut ex)
+    let view = data.clone()
+    view.lease = buffer_view(data)
+    view.start = input(mut ex, "start", "(_ BitVec 64)", 64, false, false, [])
+    view.len = input(mut ex, "len", "(_ BitVec 64)", 64, false, false, [])
+    let ok = buffer_domain(mut ex, view)
+    let enc = export_terms(ex)
+    assert enc.term_error is .None && request_fits(enc)
+    for start in [0u64, 1, 2, 3, 4, std.u64.MAX] {
+        for length in [0u64, 1, 2, 3, 4, std.u64.MAX] {
+            assert ev_holds(enc, [start, length], ok) == (start <= 2 && length <= 2 - start)
+        }
+    }
+}
+
+test "allocation bounds include target offsets, trailing guard, reserved capacities and zero-sized elements" {
+    for ptr in [compiler.PtrWidth.B32, .B64] {
+        for stride in [0u64, 1, 2, 3, 8, 4096, 65536, std.u64.MAX] {
+            let ex = Ex { probes: Feasibility { ptr_width: ptr } }
+            let n = input(mut ex, "cap", "(_ BitVec 64)", 64, false, false, [])
+            let ok = buffer_capacity(mut ex, n, stride)
+            let enc = export_terms(ex)
+            assert request_fits(enc)
+            let limit = buffer_limit(ptr, stride)
+            for cap in [0u64, 1, 2, 4096, limit, limit + 1, compiler.CAP_LIMIT, std.u64.MAX] {
+                let count = if cap == 0 { 1u64 } else { cap }
+                let span = compiler.max_type_bytes(ptr) - compiler.RT_BUF_GUARD_BYTES
+                let expected = cap < compiler.CAP_LIMIT && stride <= span / count
+                assert ev_holds(enc, [cap], ok) == expected
+            }
+        }
+    }
+}

@@ -642,6 +642,39 @@ the edit budget of 256 or losing an alias leaves affected observations
 unresolved. [Slice checks](windows.blood) account for parent offsets,
 element size and target byte limits.
 
+### Owned primitive buffers
+
+The [buffer rules](buffers.blood) cover buffers of integer or Boolean
+elements created in the current execution. A single-field wrapper such
+as a vector or box can use these rules when lowered to the supported
+operations. Arbitrary buffer parameters, hidden owners, owning elements
+and calls lacking a checked body or adequate contract stay unresolved.
+
+Each [lease](allocations.blood) names a storage history, an allocation
+generation and a right to observe an initialized prefix. A move, release,
+resize or relocation retires earlier rights. This conservative policy can
+reject a view on an unrelated control-flow arm. Byte growth exposes space
+to the runtime. The verifier accepts it only when an immediate trim
+restores the initialized prefix before anything else can observe it.
+
+A [bulk copy](buffers/copy.blood) checks the destination against guaranteed
+capacity, requires the source to be live and writes no uninitialized gap.
+An allocator may provide more space. Failure of a capacity obligation
+means the request exceeds the guarantee, even if a particular allocation
+could hold it. Copy counts must be literal and at most 64. All source
+elements are read from one snapshot before any destination update.
+Overlapping moves use the same owner. Transfers from another slice
+require a separate backing. Higher-level vector moves must also check
+the live destination length.
+
+This model assumes successful allocation, preservation of the initialized
+prefix, correct primitive destruction and overlap-safe transfer. It proves
+neither allocator success nor code generation. The implementation
+references are the Git blobs for the [runtime](../../std/rt/buf.blood)
+`69c9497b68cf4b4460cd7c1174d8374aa10e26b9`, [native resize](../llvm/buf/resize.blood)
+`8b1d512b3f3e3e4f7b2c3d839b5389ebb3bc77e8`, and [interpreter](../eval/interp_seq_bytes.blood)
+`085bbb011ee8122689d7746e66285eed320ee078`.
+
 ## What a verdict covers
 
 - `ensures` is proved for the function's own body, assuming its `requires` and its parameters' refined

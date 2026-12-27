@@ -1,0 +1,52 @@
+namespace app;
+
+/// Use the live length for a slice or vector copy, the physical capacity
+/// for a buffer append, and the source length for a read. No sum is formed
+/// until the subtraction guards have established the range.
+pub fn copy_end(limit: u64, at: u64, count: u64) -> u64
+    requires at <= limit && count <= limit - at
+    ensures { end => at <= end && end <= limit && end - at == count }
+{ at + count }
+
+/// A bulk move can grow a contiguous initialized prefix only when there
+/// is no hole before the destination. A zero-length move preserves it.
+pub fn initialized(used: u64, capacity: u64, at: u64, count: u64) -> u64
+    requires used <= capacity && at <= used && count <= capacity - at
+    ensures { n => used <= n && n <= capacity }
+    ensures { n => n == used || n == at + count }
+    ensures { n => at + count <= n }
+{
+    let end = copy_end(capacity, at, count)
+    if end <= used { used } else { end }
+}
+
+/// A position before either committed cut cannot be a destination.
+/// The second committed prefix includes the first.
+pub fn protected(first: u64, second: u64, at: u64, i: u64) -> bool
+    requires first <= second && second <= at
+    ensures { unchanged => i >= first || unchanged }
+    ensures { unchanged => i >= second || unchanged }
+{ i < at }
+
+/// Forward left moves can read every later source. Backward right moves
+/// can read every earlier one. The order is strict at arbitrary offsets.
+pub fn forward(at: u64, source: u64, i: u64, j: u64) -> u64
+    @proof {
+        requires at < source && i < j;
+        requires source <= 18446744073709551615u64 - j;
+        ensures { base => base + i < source + j };
+    }
+{ at }
+
+pub fn backward(at: u64, source: u64, i: u64, j: u64) -> u64
+    @proof {
+        requires at > source && i > j;
+        requires at <= 18446744073709551615u64 - i;
+        ensures { base => base + i > source + j };
+    }
+{ at }
+
+/// One element fits in spare capacity but lies outside the live vector.
+pub fn one_too_many(live: u64) -> u64
+    requires live > 0
+{ copy_end(live, 1, live) }

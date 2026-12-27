@@ -48,12 +48,12 @@ priv fn loop_term_matches(t: Term, term: compiler.BirTerminator) -> bool {
 
 /// Request the actual surviving terminator. A release or a cold-block
 /// permutation can change coordinates without changing the edge identity.
-priv fn loop_locations(g: Cfg, f: compiler.BirFunction, emitted: GuardEmission) -> Option<LoopLocations> {
+priv fn loop_locations(g: Cfg, f: compiler.BirFunction, emitted: GuardEmission) -> Result<LoopLocations, str> {
     let loc = LoopLocations {}
-    if g.locals.rows.len() > f.slots.len() || g.header.param_count.to_u64() != f.params.len() { return .None }
+    if g.locals.rows.len() > f.slots.len() || g.header.param_count.to_u64() != f.params.len() { return .Err("loop local or parameter count changed during emission") }
     for i in 0..g.locals.rows.len() {
-        if f.slots[i].id.to_u64() != i || g.locals.rows[i].pres_local != f.slots[i].pres_local { return .None }
-        if i < f.params.len() && f.params[i].slot.to_u64() != i { return .None }
+        if f.slots[i].id.to_u64() != i || g.locals.rows[i].pres_local != f.slots[i].pres_local { return .Err("loop local slot identity changed") }
+        if i < f.params.len() && f.params[i].slot.to_u64() != i { return .Err("loop parameter slot identity changed") }
     }
     let used = Set.new<u32>()
     for bi in 0..g.blocks.rows.len() {
@@ -61,42 +61,42 @@ priv fn loop_locations(g: Cfg, f: compiler.BirFunction, emitted: GuardEmission) 
         for row in emitted.positions(bi.to_u32(), .None) {
             match row {
                 .Emitted { block, inst: .None } => {
-                    if terminal is .Some { return .None }
+                    if terminal is .Some { return .Err("loop terminator split during emission") }
                     terminal = .Some(block)
                 }
                 .Emitted => ()
-                _ => return .None
+                _ => return .Err("loop terminator was removed or lost during emission")
             }
         }
-        let id = terminal?
-        if id.to_u64() >= f.blocks.len() || !used.insert(id) { return .None }
+        let id = terminal ?? return .Err("missing emitted loop terminator")
+        if id.to_u64() >= f.blocks.len() || !used.insert(id) { return .Err("loop terminator block is absent or duplicated") }
         let b = f.blocks[id.to_u64()]
         let raw = g.blocks.rows[bi]
-        if b.id != id || raw.loop_head != b.loop_origin || !loop_term_matches(raw.term, b.term) { return .None }
+        if b.id != id || raw.loop_head != b.loop_origin || !loop_term_matches(raw.term, b.term) { return .Err("loop branch or origin changed during emission") }
         loc.blocks.push(id)
     }
-    if blood.Ordinal.index(g.entry) >= loc.blocks.len() || loc.blocks[blood.Ordinal.index(g.entry)] != 0 { return .None }
+    if blood.Ordinal.index(g.entry) >= loc.blocks.len() || loc.blocks[blood.Ordinal.index(g.entry)] != 0 { return .Err("loop entry label changed") }
     for bi in 0..loc.blocks.len() {
         let from_block = loc.blocks[bi]
         let targets = term_targets(g.blocks.rows[bi].term)
         let actual = compiler.successors(f.blocks[from_block.to_u64()].term)
-        if targets.len() != actual.len() { return .None }
+        if targets.len() != actual.len() { return .Err("loop successor count changed") }
         for i in 0..targets.len() {
             let ti = blood.Ordinal.index(targets[i])
-            if ti >= loc.blocks.len() { return .None }
+            if ti >= loc.blocks.len() { return .Err("loop successor outside the selected graph") }
             let to = loc.blocks[ti]
             let mid = actual[i]
             if mid == to { continue }
             // Ownership splits a critical edge with a dedicated jump.
             // Include its retirements before checking the outgoing state.
-            if mid.to_u64() >= f.blocks.len() || !used.insert(mid) { return .None }
+            if mid.to_u64() >= f.blocks.len() || !used.insert(mid) { return .Err("loop edge crosses a shared or invalid bridge") }
             let b = f.blocks[mid.to_u64()]
-            if b.id != mid || b.loop_origin is .Some || !(b.term is .Jump { target } && target == to) { return .None }
+            if b.id != mid || b.loop_origin is .Some || !(b.term is .Jump { target } && target == to) { return .Err("loop edge crosses a nontrivial bridge") }
             loc.bridges.insert((from_block, i.to_u32()), mid)
         }
     }
-    if used.len() != f.blocks.len() { return .None }
-    .Some(move loc)
+    if used.len() != f.blocks.len() { return .Err("unmapped emitted blocks in loop body") }
+    .Ok(move loc)
 }
 
 priv fn loop_location(loc: LoopLocations, bb: BlockId) -> Option<u32> {
@@ -147,11 +147,17 @@ priv fn loop_project(g: Cfg, site: LoopSite, loc: LoopLocations, f: compiler.Bir
 
 /// Require a complete correspondence with the selected replay. Unsupported
 /// tiling, split exits, detached blocks and irreducible cycles remain open.
-pub fn loop_cuts(g: Cfg, trace: LoopTrace, f: compiler.BirFunction, emitted: GuardEmission) -> Option<Vec<LoopCut>> {
-    if trace.dropped.len() != 0 { return .None }
-    let loc = loop_locations(g, f, emitted)?
+pub fn loop_cuts(g: Cfg, trace: LoopTrace, f: compiler.BirFunction, emitted: GuardEmission) -> Result<Vec<LoopCut>, str> {
+    if trace.dropped.len() != 0 { return .Err("loop sites missing from the checked graph") }
+    let loc = match loop_locations(g, f, emitted) {
+        .Ok(result) => move result
+        .Err(why) => return .Err(move why)
+    }
     let out: Vec<LoopCut> = []
-    for site in trace.sites { out.push(loop_project(g, site, loc, f)?) }
-    if !loop_coverage(f, out) { return .None }
-    .Some(move out)
+    for site in trace.sites {
+        let cut = loop_project(g, site, loc, f) ?? return .Err("loop origin, slot or edge projection failed")
+        out.push(move cut)
+    }
+    if !loop_coverage(f, out) { return .Err("loop boundaries do not cover the emitted control flow") }
+    .Ok(move out)
 }

@@ -1,0 +1,96 @@
+/// Entry-fixed permissions on external writes. The absence of a clause
+/// imposes no restriction. A present clause of arity zero allows no writes.
+namespace blood.smt;
+
+priv struct WritePermission {
+    priv path: blood.ParamPath
+    priv position: Option<str> = .None
+    priv valid: str = "true"
+}
+
+priv fn mutable_formal(pr: Proc, n: blood.codec.ProofNode) -> Option<u32> {
+    if !(n.code is .Name) || n.arity != 0 { return .None }
+    let .Binding { role: .Parameter, scope: 0, index } = n.resolved.referent else { return .None }
+    if index.to_u64() >= pr.f.params.len() || !(pr.f.params[index.to_u64()].convention is .Inout) {
+        return .None
+    }
+    .Some(index)
+}
+
+priv fn write_permission(mut ex: Ex, pr: Proc, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>,
+                         args: Vec<Val>, out: Outcome, entry: bool = true, depth: u64 = 0) -> Option<WritePermission> {
+    if depth >= 128 || frame.at >= nodes.len() || frame.fuel == 0 { return .None }
+    frame.fuel -= 1
+    let n = nodes[frame.at]
+    frame.at += 1
+    if n.code is .Name {
+        let input = mutable_formal(pr, n)?
+        return .Some(WritePermission { path: blood.ParamPath { input, steps: [] } })
+    }
+    if frame.at >= nodes.len() { return .None }
+    if n.code is .Field && n.arity == 1 {
+        let .Field { owner, index } = n.resolved.referent else { return .None }
+        if owner != nodes[frame.at].resolved.ty { return .None }
+        let parent = write_permission(mut ex, pr, mut frame, nodes, args, out, entry, depth + 1)?
+        if parent.position is .Some { return .None }
+        parent.path.steps.push(.Field { index })
+        return .Some(move parent)
+    }
+    if !(n.code is .Index) || n.arity != 2 { return .None }
+    let input = mutable_formal(pr, nodes[frame.at])?
+    let seq = sequence_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    let pos = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    if !(pos.ty is .Natural | .Machine { signed: false, .. }) || seq.elem.key != n.resolved.ty { return .None }
+    let valid = finite_bound(mut ex, seq, pos)
+    .Some(WritePermission { path: blood.ParamPath { input, steps: [.Element] }, position: .Some(move pos.value), valid })
+}
+
+/// Only an actual prefix grants permission. May-alias is enough to forget
+/// facts but is never enough to authorize a write.
+priv fn allows_write(mut ex: Ex, permission: WritePermission, event: FrameWrite) -> str {
+    let p = permission.path
+    let q = event.path
+    if p.input != q.input || p.steps.len() > q.steps.len() { return "false" }
+    for k in 0..p.steps.len() { if p.steps[k] != q.steps[k] { return "false" } }
+    if permission.position is .Some(pos) {
+        let actual = event.offset ?? return "false"
+        return define_bool(mut ex, "(= (ubv_to_int $actual) $pos)")
+    }
+    "true"
+}
+
+priv fn modifies_test(mut ex: Ex, pr: Proc, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>,
+                      args: Vec<Val>, out: Outcome, count: u64) -> Option<str> {
+    if !ex.trace.enabled || count > frame.fuel { return .None }
+    let allowed: Vec<WritePermission> = []
+    let ok = "true"
+    for _ in 0..count {
+        let permission = write_permission(mut ex, pr, mut frame, nodes, args, out)?
+        ok = both(mut ex, ok, permission.valid)
+        allowed.push(move permission)
+    }
+    let respected = check_write_history(mut ex, allowed)?
+    .Some(both(mut ex, ok, respected))
+}
+
+priv fn check_write_history(mut ex: Ex, allowed: Vec<WritePermission>, blocks: Option<Set<u64>> = .None) -> Option<str> {
+    if !ex.trace.enabled { return .None }
+    let ok = "true"
+    for k in 0..ex.trace.events.len() {
+        if ex.trace.remaining == 0 { return .None }
+        ex.trace.remaining -= 1
+        if blocks is .Some(selected) && !selected.contains(ex.trace.events[k].block) { continue }
+        if allowed.len() > ex.trace.remaining { return .None }
+        ex.trace.remaining -= allowed.len()
+        let event = ex.trace.events[k].clone()
+        let permitted = "false"
+        for p in allowed {
+            let here = allows_write(mut ex, p, event)
+            if here == "true" { permitted = "true"; break }
+            if here != "false" { permitted = define_bool(mut ex, "(or $permitted $here)") }
+        }
+        let violation = both(mut ex, event.pc, negate(permitted))
+        ok = both(mut ex, ok, negate(violation))
+    }
+    .Some(ok)
+}

@@ -1,0 +1,266 @@
+/// Check the signed and unsigned integer encodings against mathematical integers.
+/// Only the SMT interpreter uses machine-width intermediates for overflow predicates.
+namespace blood.smt;
+
+priv fn max_word(bits: u64) -> u64 { std.u64.MAX >> (64 - bits) }
+
+priv fn integer(n: u64, bits: u64, signed: bool) -> std.bigint.BigInt {
+    let a = std.bigint.BigInt.from_u64(n)
+    if signed && n >= 1u64 << (bits - 1) { a.sub(std.bigint.BigInt.one().shl(bits)) } else { a }
+}
+
+priv fn low_bits(n: std.bigint.BigInt, bits: u64) -> Expected {
+    .Bits(n.to_u64_wrapping() & max_word(bits))
+}
+
+/// The sign bit leaves bits - 1 magnitude bits. For negative n, measure -1 - n
+/// so the most negative integer fits while its negation overflows.
+priv fn exact_result(n: std.bigint.BigInt, bits: u64, signed: bool, wrap: bool, proved: bool) -> Expected {
+    let fits = if signed {
+        (if n.is_neg() { n.bit_not().bit_len() } else { n.bit_len() }) < bits
+    } else { !n.is_neg() && n.bit_len() <= bits }
+    if wrap || fits { low_bits(n, bits) } else if proved { .Undefined } else { .Trap }
+}
+
+priv fn exact_binary(op: compiler.BirBinOp, bits: u64, signed: bool, x: u64, y: u64) -> Expected {
+    let a = integer(x, bits, signed)
+    let b = integer(y, bits, signed)
+    match op {
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap => exact_result(a.add(b), bits, signed, op is .IntAddWrap, op is .IntAddNoWrap)
+        .IntSubChecked | .IntSubWrap | .IntSubNoWrap => exact_result(a.sub(b), bits, signed, op is .IntSubWrap, op is .IntSubNoWrap)
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap => exact_result(a.mul(b), bits, signed, op is .IntMulWrap, op is .IntMulNoWrap)
+        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => {
+            let proved = op is .IntDivNonZero | .IntRemNonZero
+            if b.is_zero() { return if proved { .Undefined } else { .Trap } }
+            let (q, r) = a.div_rem(b) ?? { assert false; return .Undefined }
+            let quotient = exact_result(q, bits, signed, false, proved)
+            if op is .IntRemChecked | .IntRemNonZero && quotient is .Bits { low_bits(r, bits) } else { quotient }
+        }
+        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap => {
+            if y >= bits && !(op is .ShlWrap | .ShrWrap) {
+                return if op is .ShlInRange | .ShrInRange { .Undefined } else { .Trap }
+            }
+            let count = y % bits
+            if op is .ShlChecked | .ShlInRange | .ShlWrap { low_bits(a.shl(count), bits) }
+            else { low_bits(a.shr(count), bits) }
+        }
+        .BitAnd => low_bits(a.bit_and(b), bits)
+        .BitOr => low_bits(a.bit_or(b), bits)
+        .BitXor => low_bits(a.bit_xor(b), bits)
+        .Eq => .Truth(a == b)
+        .Ne => .Truth(a != b)
+        .Lt => .Truth(a.cmp(b) is .Less)
+        .Le => .Truth(a.cmp(b) is .Less | .Equal)
+        .Gt => .Truth(a.cmp(b) is .Greater)
+        .Ge => .Truth(a.cmp(b) is .Greater | .Equal)
+        _ => { assert false; .Undefined }
+    }
+}
+
+/// The last square that fits in a signed integer and its successor straddle the
+/// multiplication threshold. The same is true of 2^(bits/2) - 1 for unsigned integers.
+priv fn edge_values(bits: u64) -> Vec<u64> {
+    let root: u64 = match bits { 8 => 11, 16 => 181, 32 => 46340, 64 => 3037000499, _ => { assert false; 0 } }
+    let half = 1u64 << (bits / 2)
+    let high = 1u64 << (bits - 1)
+    let last = max_word(bits)
+    [0, 1, 2, 3, bits - 1, bits, bits + 1, root, root + 1, half - 1, half, half + 1,
+        high - 2, high - 1, high, high + 1, last - 1, last]
+}
+
+test "all integer binary rules agree at the boundaries of every machine width" {
+    let rules = byte_rules()
+    let count = 0u64
+    let traps = 0u64
+    let undefined = 0u64
+    let extra = 0u64
+    for id in 2u32..10 {
+        let ty = compiler.BirTypeNode.Scalar { scalar: scalar_type(id) }
+        let bits = scalar_width(id)
+        let signed = id % 2 == 1
+        let edges = edge_values(bits)
+        for i in 0..rules.len() {
+            let (op, _, _) = rules[i]
+            assert compiler.bir_binary_accepts(op, ty)
+            let dst = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge { 1 } else { id }
+            let e = scalar_instruction(id, dst, et_bin(2, id, op, 0, 1))
+            for x in edges { for y in edges {
+                let want = exact_binary(op, bits, signed, x, y)
+                if bits == 8 { assert want == reference(op, signed, x, y) }
+                if want is .Trap { traps += 1 }
+                if want is .Undefined { undefined += 1 }
+                else if signed && y >= 1u64 << (bits - 1) && (op is .IntDivNonZero | .IntRemNonZero) { extra += 1 }
+                let vm = blood.eval.scalar_fold_binary(ty, op, .Bits(x), .Bits(y))
+                let vm_ok = vm_agrees(vm, want)
+                let smt_ok = terms_agree(mut e, .N { n: x, bits }, .N { n: y, bits }, want, bits)
+                if !vm_ok || !smt_ok {
+                    let _ = dbg("binary rule $i bits=$bits signed=$signed x=$x y=$y vm_ok=$vm_ok smt_ok=$smt_ok")
+                    assert vm_ok && smt_ok
+                }
+                count += 1
+            } }
+        }
+    }
+    assert count == 8 * 28 * 18 * 18
+    assert traps == 1639 + 1629 + 1627 + 1627 && undefined == traps
+    assert extra == 4 * 2 * (18 * 4 - 1)
+}
+
+test "all integer unary rules handle sign boundaries at each machine width" {
+    let ops: Vec<compiler.BirUnaryOp> = [.IntNegChecked, .IntNegWrap, .IntNegNoWrap, .BitNot]
+    for id in 2u32..10 {
+        let ty = compiler.BirTypeNode.Scalar { scalar: scalar_type(id) }
+        let bits = scalar_width(id)
+        let signed = id % 2 == 1
+        for op in ops {
+            if !signed && !(op is .BitNot) { continue }
+            let e = scalar_instruction(id, id, .Unary { dst: 2, ty: id, op, src: 0 })
+            for x in edge_values(bits) {
+                let want = if op is .BitNot { Expected.Bits(max_word(bits) - x) }
+                    else { exact_result(integer(x, bits, true).neg(), bits, true, op is .IntNegWrap, op is .IntNegNoWrap) }
+                assert vm_agrees(blood.eval.scalar_fold_unary(ty, op, .Bits(x)), want)
+                assert terms_agree(mut e, .N { n: x, bits }, byte_bits(0), want, bits)
+            }
+        }
+    }
+}
+
+test "all integer cast pairs preserve the source value modulo the destination width" {
+    for src in 2u32..10 { for dst in 2u32..10 {
+        let from = scalar_width(src)
+        let bits = scalar_width(dst)
+        let signed = src % 2 == 1
+        let kind: compiler.BirCastKind = if from == bits { .Bitcast } else if from > bits { .IntTrunc }
+            else if signed { .IntExtendSigned } else { .IntExtendUnsigned }
+        assert compiler.bir_cast_ok(kind, scalar_type(src), scalar_type(dst))
+        let e = scalar_instruction(src, dst, .Cast { dst: 2, src_ty: src, dst_ty: dst, kind, src: 0 })
+        for n in edge_values(from) {
+            let want = low_bits(integer(n, from, signed), bits)
+            assert vm_agrees(blood.eval.scalar_fold_cast(scalar_type(src), scalar_type(dst), kind, .Bits(n)), want)
+            assert terms_agree(mut e, .N { n, bits: from }, byte_bits(0), want, bits)
+        }
+    } }
+}
+
+/// The checker widens only a narrower unsigned count. The BIR shift itself requires
+/// both operands to have the same type, so exercise the actual two-instruction form.
+test "mixed unsigned shifts widen counts before checking or reducing them" {
+    let ops: Vec<compiler.BirBinOp> = [.ShlChecked, .ShrChecked, .ShlInRange, .ShrInRange, .ShlWrap, .ShrWrap]
+    let count = 0u64
+    let traps = 0u64
+    let undefined = 0u64
+    for src in [2u32, 4, 6] { for id in [4u32, 6, 8] {
+        if src >= id { continue }
+        let from = scalar_width(src)
+        let bits = scalar_width(id)
+        let sign = 1u64 << (bits - 1)
+        let high = 1u64 << (from - 1)
+        let ty = compiler.BirTypeNode.Scalar { scalar: scalar_type(id) }
+        for op in ops {
+            let q = scalar_probe(id, src, id)
+            feed(mut q, [.Cast { dst: 3, src_ty: src, dst_ty: id, kind: .IntExtendUnsigned, src: 1 }])
+            let widened = scalar_terms(q.ex, q.st.pc, q.fr.regs[3])
+            feed(mut q, [et_bin(2, id, op, 0, 3)])
+            let e = scalar_result(q)
+            for y in [0u64, 1, bits - 1, bits, bits + 1, high - 1, high, max_word(from)] {
+                let arg = Sv.N { n: y, bits: from }
+                assert terms_agree(mut widened, .N { n: 0, bits }, arg, .Bits(y), bits)
+                let cast = blood.eval.scalar_fold_cast(scalar_type(src), scalar_type(id), .IntExtendUnsigned, .Bits(y))
+                let .Some(.Bits(amount)) = cast else { assert false; continue }
+                assert amount == y
+                for x in [0u64, 1, sign - 1, sign, sign + 1, max_word(bits)] {
+                    let want = exact_binary(op, bits, false, x, y)
+                    if want is .Trap { traps += 1 }
+                    if want is .Undefined { undefined += 1 }
+                    assert vm_agrees(blood.eval.scalar_fold_binary(ty, op, .Bits(x), .Bits(amount)), want)
+                    assert terms_agree(mut e, .N { n: x, bits }, arg, want, bits)
+                    count += 1
+                }
+            }
+        }
+    } }
+    assert count == 6 * 6 * 8 * 6 && traps == 6 * 2 * 5 * 6 && undefined == traps
+}
+
+test "a plausible result cannot hide an invalid definition or mismatched SMT operand sorts" {
+    for def in [
+        "(define-fun t () Bool x)"
+        "(define-fun t () (_ BitVec 16) x)"
+        "(define-fun t () (_ BitVec 8) true)"
+        "(define-fun t () (_ Bits 8) x)"
+        "(define-fun t () (_ BitVec 8) (bvadd x (_ bv0 16)))"
+        "(define-fun t () (_ BitVec 8) (bvshl x (_ bv1 16)))"
+        "(define-fun t () (_ BitVec 8) (ite true x false))"
+        "(define-fun t () (_ BitVec 8) ((_ extract 8 1) x))"
+        "(define-fun t () Bool (= true x))"
+        "(define-fun t () Bool (= ((_ zero_extend 57) x) ((_ zero_extend 58) y)))"
+        "(define-fun t () Bool (and t false))"
+        "(define-fun t () Bool true) (define-fun t () Bool false)"
+    ] {
+        let e = Eval { env: Map.new(), toks: ev_tokens("$def x true"), at: 0 }
+        assert !terms_agree(mut e, byte_bits(0), byte_bits(0), .Bits(0), 8)
+    }
+}
+
+test "a dropped carry or upper product word cannot hide a 64-bit overflow" {
+    let cases: Vec<(compiler.BirBinOp, compiler.BirBinOp, u64, u64)> = [
+        (.IntAddChecked, .IntAddWrap, std.u64.MAX, 1)
+        (.IntSubChecked, .IntSubWrap, 0, 1)
+        (.IntMulChecked, .IntMulWrap, 4294967296, 4294967296)
+    ]
+    for (checked, wrapping, a, b) in cases {
+        let x = Sv.N { n: a, bits: 64 }
+        let y = Sv.N { n: b, bits: 64 }
+        let good = scalar_instruction(8, 8, et_bin(2, 8, checked, 0, 1))
+        let wrong = scalar_instruction(8, 8, et_bin(2, 8, wrapping, 0, 1))
+        assert terms_agree(mut good, x, y, .Trap, 64)
+        assert !terms_agree(mut wrong, x, y, .Trap, 64)
+    }
+}
+
+test "literal operands preserve arithmetic and guards after constant folding" {
+    for id in 2u32..10 {
+        let scalar = scalar_type(id)
+        let bits = scalar_width(id)
+        let high = 1u64 << (bits - 1)
+        let last = max_word(bits)
+        let pairs: Vec<(u64, u64)> = [(0, last), (last, 0), (last, 1), (high, last), (high - 1, 1), (high, 2)]
+        for (op, _, _) in byte_rules() {
+            let dst = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge { 1 } else { id }
+            for (x, y) in pairs {
+                let want = exact_binary(op, bits, id % 2 == 1, x, y)
+                if want is .Undefined { continue }
+                let q = scalar_probe(id, id, dst)
+                feed(mut q, [
+                    .Const { dst: 0, value: .Scalar { scalar, bits: x } }
+                    .Const { dst: 1, value: .Scalar { scalar, bits: y } }
+                    et_bin(2, id, op, 0, 1)
+                ])
+                let e = scalar_result(q)
+                assert terms_agree(mut e, byte_bits(0), byte_bits(0), want, bits)
+            }
+        }
+    }
+}
+
+test "unsupported scalar integer operations taint equality with a known operand" {
+    let unary: Vec<compiler.BirUnaryOp> = [.TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes]
+    let binary: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul, .RotateLeft, .RotateRight]
+    let count = 0u64
+    for id in 2u32..10 {
+        let ops = [compiler.BirOp.Unary { dst: 3, ty: id, op, src: 0 } for op in unary]
+        for op in binary {
+            if compiler.bir_binary_accepts(op, .Scalar { scalar: scalar_type(id) }) {
+                ops.push(et_bin(3, id, op, 0, 1))
+            }
+        }
+        for inst in ops {
+            let q = scalar_probe(id, id, 1)
+            feed(mut q, [inst.clone(), et_bin(2, id, .Eq, 3, 0)])
+            assert q.fr.regs[3] is .Lost && q.st.pc == "true"
+            assert q.fr.regs[2] is .Bool { t } && taint_of(q.ex, t) is .Some(_)
+            count += 1
+        }
+    }
+    assert count == 8 * 6 + 4 + 1
+}

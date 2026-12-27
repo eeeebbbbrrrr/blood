@@ -1,0 +1,422 @@
+/// Exercise the encoder's control-flow joins with independently selected concrete values.
+namespace blood.smt;
+
+priv fn nested_field(i: u64) -> compiler.BirPlace {
+    let hops: Vec<compiler.BirProj> = if i == 2 { [.Field { field_idx: 1, field_ty: 2 }] } else {
+        [.Field { field_idx: 0, field_ty: 4 }, .Field { field_idx: i, field_ty: 2 }]
+    }
+    compiler.BirPlace { root: 1, projections: hops }
+}
+
+/// If x, set y.0.0 twice, ending at 11. Otherwise optionally set y.0.1 to 22.
+/// The check compares one of the three leaves of y with z.
+priv fn nested_store(i: u64, both: bool) -> Encoding {
+    let other: Vec<compiler.BirOp> = []
+    if both { other.push(.StorePlace { place: nested_field(1), src: 2 }) }
+    let f = et_fn(3, 0, 2, [1, 2, 2, 2, 2, 1], [
+        et_block(0, [et_load(0, 0), .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 11 } },
+            .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 22 } }], et_branch(0, 1, 2))
+        et_block(1, [.StorePlace { place: nested_field(0), src: 2 },
+            .StorePlace { place: nested_field(0), src: 1 }], .Jump { target: 3 })
+        et_block(2, other, .Jump { target: 3 })
+        et_block(3, [.LoadPlace { dst: 3, place: nested_field(i) }, et_load(4, 2),
+            et_bin(5, 2, .Eq, 3, 4)], et_branch(5, 4, 5))
+        et_block(4, [], .Return { value: 3, origin: .None })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    f.params[0].ty = 1
+    f.slots[0].ty = 1
+    f.params[1].ty = 5
+    f.slots[1].ty = 5
+    let p = et_proc("update", f, [])
+    p.types.push(.Tuple { items: [2, 2] })
+    p.types.push(.Tuple { items: [4, 2] })
+    encode(Program { procs: [move p] }, 0, et_params())
+}
+
+test "nested stores merge disjoint updates without changing the other branch or the outer sibling" {
+    for both in [false, true] { for i in 0u64..3 {
+        let enc = nested_store(i, both)
+        assert enc.goals.len() == 1
+        let goal = enc.goals[0]
+        assert goal.blocked is .None && goal.inexact is .None
+        for x in 0u64..2 {
+            let leaves: Vec<u64> = [if x == 1 { 11 } else { 31 }, if x == 0 && both { 22 } else { 41 }, 51]
+            for z in [leaves[i], leaves[i] + 1] {
+                let values: Vec<u64> = []
+                for v in enc.inputs {
+                    values.push(match v.key {
+                        "x" => x, "z" => z, "y.0.0" => 31, "y.0.1" => 41, "y.1" => 51
+                        _ => { assert false; 0 }
+                    })
+                }
+                assert ev_holds(enc, values, goal.reach)
+                assert ev_holds(enc, values, goal.bad) == (z != leaves[i])
+            }
+        }
+    } }
+}
+
+/// The two exits return (flag, text, variant(byte)). Merging distinct variants must keep
+/// each payload under its own tag. Equal variants merge their payloads by the exit guard.
+test "multiple returns join Boolean fields, byte lengths, enum tags and payloads" {
+    for right_tag in 0u32..2 {
+        let f = et_fn(1, 0, 1, [1, 1, 4, 2, 5, 6, 1, 4, 2, 5, 6], [
+            et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+            et_block(1, [
+                .Const { dst: 1, value: .Bool(true) }
+                .StrConst { dst: 2, value: "abc" }
+                .Const { dst: 3, value: .Scalar { scalar: .U8, bits: 17 } }
+                .MakeEnum { dst: 4, enum_hash: 0, variant_idx: 0, fields: [3] }
+                .MakeTuple { dst: 5, ty: 6, elems: [1, 2, 4] }
+            ], .Return { value: 5, origin: .None })
+            et_block(2, [
+                .Const { dst: 6, value: .Bool(false) }
+                .StrConst { dst: 7, value: "d" }
+                .Const { dst: 8, value: .Scalar { scalar: .U8, bits: 23 } }
+                .MakeEnum { dst: 9, enum_hash: 0, variant_idx: right_tag, fields: [8] }
+                .MakeTuple { dst: 10, ty: 6, elems: [6, 7, 9] }
+            ], .Return { value: 10, origin: .None })
+        ])
+        f.return_type = 6
+        let p = et_proc("pick", f, [])
+        p.types.push(.Str)
+        p.types.push(.Enum { def: 0 })
+        p.types.push(.Tuple { items: [1, 4, 5] })
+        let ex = Ex {}
+        let out = run(mut ex, Program { procs: [p.clone()] }, 0, [.Bool { t: "x" }], "true", .None, false, [0])
+        let flag = field(mut ex, p, 6, out.value, 0, 1)
+        let text = field(mut ex, p, 6, out.value, 1, 4)
+        let choice = field(mut ex, p, 6, out.value, 2, 5)
+        let len = len_of(mut ex, p.types, 4, text)
+        let tag = tag_of(mut ex, p, 5, choice)
+        let flags = scalar_terms(ex, out.pc, flag)
+        let lengths = scalar_terms(ex, out.pc, .Int { t: len, bits: 64, signed: false })
+        let tags = scalar_terms(ex, out.pc, .Int { t: tag, bits: 32, signed: false })
+        for x in [false, true] {
+            let which: u32 = if x { 0 } else { right_tag }
+            let v = payload(mut ex, p, 5, choice, which, 0, 2)
+            let bytes = scalar_terms(ex, out.pc, v)
+            assert terms_agree(mut flags, .B(x), .B(false), .Truth(x), 0)
+            assert terms_agree(mut lengths, .B(x), .B(false), .Bits(if x { 3 } else { 1 }), 64)
+            assert terms_agree(mut tags, .B(x), .B(false), .Bits(which.to_u64()), 32)
+            assert terms_agree(mut bytes, .B(x), .B(false), .Bits(if x { 17 } else { 23 }), 8)
+        }
+        assert payload(mut ex, p, 5, choice, 2, 0, 2) is .Lost
+    }
+}
+
+test "element writes forget elements, resize loses length and an indirect call widens every slot" {
+    let q = probe([.Buf { elem: 2 }, .Scalar { scalar: .U64 }, .Fn { params: [], ret: 2 }],
+        [5, 2, 5, 6, 2, 2, 4], [4, 2])
+    q.st.slots[0] = .Obj { key: "buf", vague: false }
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
+        et_store(1, 1)
+        .BufLen { dst: 2, source: .Place { place: et_place(0) } }
+        .BufSet { place: et_place(0), index: 0, elem: 1, bounds: .Checked, taken: false }
+    ])
+    assert q.fr.regs[2] is .Int { t, .. } && q.st.slots[0] is .Seq { len } && t == len
+    assert q.st.slots[1] == q.fr.regs[1]
+    let after_set = q.st.pc.clone()
+    feed(mut q, [.BufPush { place: et_place(0), elem: 1 }])
+    assert q.st.slots[0] is .Lost && q.st.slots[1] == q.fr.regs[1]
+    feed(mut q, [
+        .MakeFn { dst: 3, code: 0, captures: [] }
+        .CallFn { dst: 4, callee: 3, args: [] }
+        et_load(5, 1), et_load(6, 0)
+    ])
+    assert q.fr.regs[4] is .Lost && q.fr.regs[5] is .Lost && q.fr.regs[6] is .Lost
+    assert q.fr.escaped[0] is .Some(_) && q.fr.escaped[1] is .Some(_)
+    let t = as_bits(mut q.ex, q.fr.regs[5], 8)
+    assert taint_of(q.ex, t) is .Some(_) && q.st.pc == after_set
+}
+
+priv fn buffer_access(store: bool, bounds: compiler.Bounds, take: bool) -> compiler.BirOp {
+    if store {
+        .BufSet { place: et_place(0), index: 0, elem: 1, bounds, taken: false }
+    } else {
+        .BufGet { dst: 2, source: .Place { place: et_place(0) }, index: 0, bounds, take }
+    }
+}
+
+/// Access element zero, return the length and check it against zero. Empty buffers
+/// trap before the postcondition. A nonempty buffer still refutes the reversed check.
+priv fn buffer_postcondition(store: bool, reversed: bool) -> Encoding {
+    let f = et_fn(1, 0, 4, [5, 2, 2, 5, 1], [
+        et_block(0, [
+            .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }
+            .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
+            buffer_access(store, .Checked, false)
+            .BufLen { dst: 3, source: .Place { place: et_place(0) } }
+            et_bin(4, 5, if reversed { .Eq } else { .Gt }, 3, 0)
+        ], et_branch(4, 1, 2))
+        et_block(1, [], .Return { value: 3, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    f.return_type = 5
+    f.params[0].convention = if store { .Inout } else { .Read }
+    f.slots[0].kind = if store { .ParamInout } else { .ParamBorrow }
+    let p = et_proc("access", f, [])
+    p.types.push(.Buf { elem: 2 })
+    p.types.push(.Scalar { scalar: .U64 })
+    encode(Program { procs: [move p] }, 0, et_params())
+}
+
+priv fn check_buffer_postcondition(store: bool) {
+    for reversed in [false, true] {
+        let enc = buffer_postcondition(store, reversed)
+        assert enc.inputs.len() == 1 && enc.inputs[0].key == "x.len()"
+        assert enc.goals.len() == 1
+        let g = enc.goals[0]
+        assert g.kind is .Ensures && g.blocked is .None && g.inexact is .None
+        for n in [0u64, 1, 2] {
+            let bad = ev_holds(enc, [n], g.bad)
+            let reached = ev_holds(enc, [n], g.reach)
+            if bad != (n > 0 && reversed) || reached != (n > 0) {
+                let _ = dbg("store=$store reversed=$reversed len=$n bad=$bad reached=$reached")
+                assert false
+            }
+        }
+    }
+}
+
+test "a checked buffer read cannot refute a postcondition on an empty buffer" { check_buffer_postcondition(false) }
+test "a checked buffer write cannot refute a postcondition on an empty buffer" { check_buffer_postcondition(true) }
+
+test "LLVM compares unsigned buffer indices with the live length unless proved" {
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 255 }, .Proved]
+    for bounds in modes { for store in [false, true] {
+        let (ctx, fe, memo, m) = compiler.buf_op_ctx()
+        let op: compiler.BirOp = if store {
+            .BufSet { place: et_place(0), index: 0, elem: 0, bounds, taken: false }
+        } else {
+            .BufGet { dst: 0, source: .Place { place: et_place(0) }, index: 0, bounds, take: false }
+        }
+        let ir = ""
+        compiler.push_buf_op(mut ir, mut fe, ctx, m, mut memo, op)?
+        let prefix = if store { "bs" } else { "bg" }
+        let checked = !(bounds is .Proved)
+        assert ir.contains("icmp uge i64 %r_0, %${prefix}0_l") == checked
+        assert ir.contains("label %${prefix}_trap_") == checked
+    } }
+}
+
+test "buffer accesses use unsigned indices and only runtime guards produce precondition traps" {
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 255 }, .Proved]
+    for bounds in modes { for (store, view, take) in [(false, false, false), (false, true, false), (false, false, true), (true, false, false)] {
+        let q = probe([.Buf { elem: 2 }, .View { elem: 4 }], [2, 2, 2], [if view { 5 } else { 4 }])
+        q.st.slots[0] = .Seq { len: "y" }
+        q.fr.regs[0] = .Int { t: "x", bits: 8, signed: false }
+        q.fr.regs[1] = .Int { t: "(_ bv17 8)", bits: 8, signed: false }
+        let op = buffer_access(store, bounds, take)
+        feed(mut q, [op.clone()])
+        if store { assert q.st.slots[0] == .Seq { len: "y" } }
+        else {
+            assert q.fr.regs[2] is .Lost
+            assert (q.fr.escaped[0] is .Some(_)) == take
+        }
+        let proved = bounds is .Proved
+        assert q.ex.goals.len() == (if proved { 0 } else { 1 })
+        let e = scalar_terms(q.ex, q.st.pc, q.fr.regs[1])
+        for n in [0u64, 3, 256] { for i in [0u64, 2, 3, 4, 255] {
+            if proved && i >= n { continue }
+            let want: Expected = if i < n { .Bits(17) } else { .Trap }
+            let heap = blood.eval.heap_new()
+            let buf = blood.eval.heap_put(mut heap, .Bytes { bytes: Vec.filled(n, 5) })
+            let f = blood.eval.eval_frame_with([.Bits(i), .Bits(17), .Unit], [move buf], 0, 0)
+            let traps = try {
+                blood.eval.seq_step(op, mut f, mut heap)?
+                false
+            } catch { blood.eval.Trap { kind: .BoundsCheck } => true, _ => ? }
+            assert traps == (i >= n)
+            assert terms_agree(mut e, byte_bits(i), .N { n, bits: 64 }, want, 8)
+        } }
+    } }
+}
+
+test "unknown buffer lengths taint the guard without assuming the pre-resize length" {
+    for (store, constant) in [(false, false), (true, false), (false, true)] {
+        let q = probe([.Buf { elem: 2 }], [2, 2, 2], [4])
+        q.st.slots[0] = .Seq { len: "(_ bv3 64)" }
+        q.fr.regs[0] = .Int { t: "(_ bv3 8)", bits: 8, signed: false }
+        q.fr.regs[1] = .Int { t: "(_ bv17 8)", bits: 8, signed: false }
+        if !constant {
+            feed(mut q, [.BufPush { place: et_place(0), elem: 1 }])
+            assert q.st.slots[0] is .Lost
+        }
+        if store {
+            feed(mut q, [.BufSet { place: et_place(0), index: 0, elem: 1, bounds: .Checked, taken: false }])
+        } else {
+            let source: compiler.BirBufRead = if constant { .Const { def: 0, fields: [] } } else { .Place { place: et_place(0) } }
+            feed(mut q, [.BufGet { dst: 2, source: move source, index: 0, bounds: .Checked, take: false }])
+        }
+        assert taint_of(q.ex, q.st.pc) is .Some(_)
+        assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
+        let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
+        assert verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+    }
+}
+
+/// Register 0 holds the slice, 1 the index, 2 the vector or word and 3 the result.
+/// The extent is in bytes for raw loads and stores, in elements for typed slices.
+priv struct SpanCase { op: compiler.BirOp, extent: u64, seq: u32, value: u32, result: u32 }
+
+priv fn span_cases(bounds: compiler.Bounds) -> Vec<SpanCase> {
+    [
+        SpanCase { op: .LoadLe { dst: 3, is_u64: false, src: 0, index: 1, bounds }, extent: 4, seq: 7, value: 2, result: 5 }
+        SpanCase { op: .LoadLe { dst: 3, is_u64: true, src: 0, index: 1, bounds }, extent: 8, seq: 7, value: 2, result: 6 }
+        SpanCase { op: .StoreLe { place: et_place(0), width: .U16, value: 2, index: 1, bounds }, extent: 2, seq: 7, value: 4, result: 0 }
+        SpanCase { op: .StoreLe { place: et_place(0), width: .U32, value: 2, index: 1, bounds }, extent: 4, seq: 7, value: 5, result: 0 }
+        SpanCase { op: .StoreLe { place: et_place(0), width: .U64, value: 2, index: 1, bounds }, extent: 8, seq: 7, value: 6, result: 0 }
+        SpanCase { op: .LaneGet { dst: 3, ty: 9, src: 2, index: 1, bounds }, extent: 8, seq: 7, value: 9, result: 4 }
+        SpanCase { op: .LaneGet { dst: 3, ty: 11, src: 2, index: 1, bounds }, extent: 16, seq: 7, value: 11, result: 1 }
+        SpanCase { op: .LaneOp { dst: .Some(3), ty: 10, kind: .Alignr, args: [2, 2, 1], place: .None, bounds }, extent: 16, seq: 7, value: 10, result: 10 }
+        SpanCase { op: .LaneOp { dst: .Some(3), ty: 9, kind: .Load, args: [0, 1], place: .None, bounds }, extent: 16, seq: 7, value: 9, result: 9 }
+        SpanCase { op: .LaneOp { dst: .Some(3), ty: 9, kind: .LoadSlice, args: [0, 1], place: .None, bounds }, extent: 8, seq: 8, value: 9, result: 9 }
+        SpanCase { op: .LaneOp { dst: .None, ty: 9, kind: .Store, args: [2, 1], place: .Some(et_place(0)), bounds }, extent: 16, seq: 7, value: 9, result: 0 }
+        SpanCase { op: .LaneOp { dst: .None, ty: 9, kind: .StoreSlice, args: [2, 1], place: .Some(et_place(0)), bounds }, extent: 8, seq: 8, value: 9, result: 0 }
+    ]
+}
+
+priv fn span_probe(c: SpanCase) -> Probe {
+    let align = c.op is .LaneOp { kind: .Alignr, .. }
+    let q = probe([
+        .Scalar { scalar: .U16 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }
+        .Slice { elem: 2 }, .Slice { elem: 4 }
+        .Simd { lane: .U16, width: 8 }, .Simd { lane: .U8, width: 16 }, .Array { elem: 1, len: 16 }
+    ], [c.seq, if align { 5 } else { 6 }, c.value, c.result], [c.seq])
+    q.fr.regs[0] = .Seq { len: "y" }
+    q.fr.regs[1] = .Int { t: "x", bits: if align { 32 } else { 64 }, signed: false }
+    q.fr.regs[2] = lost("the vector contents")
+    q.st.slots[0] = .Seq { len: "y" }
+    q
+}
+
+priv fn span_module(c: SpanCase, p: Proc) -> compiler.BirModule {
+    let f = et_fn(3, 0, c.seq, p.f.reg_types.clone(), [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_load(2, 2), c.op.clone()], .Return { value: 1, origin: .None })
+    ])
+    f.return_type = f.reg_types[1]
+    for i in 0..3 {
+        f.slots[i].ty = f.reg_types[i]
+        f.params[i].ty = f.reg_types[i]
+        f.slots[i].kind = .ParamBorrow
+    }
+    if c.result == 0 {
+        f.slots[0].kind = .ParamInout
+        f.params[0].convention = .Inout
+    }
+    let m = blood.eval.interp_module([compiler.BirFunctionEntry { def: 0, function: move f }])
+    m.types = p.types.clone()
+    m
+}
+
+priv fn span_vm_traps(m: compiler.BirModule, c: SpanCase, i: u64, n: u64) -> bool fails { blood.eval.Gap, blood.eval.Trap } {
+    let h = blood.eval.heap_new()
+    let buf = blood.eval.heap_put(mut h, .Buf { items: [blood.eval.Val.Bits(5) for _ in 0..n] })
+    let v: blood.eval.Val = match c.value {
+        9 => blood.eval.heap_put(mut h, .Record { fields: [blood.eval.Val.Bits(1) for _ in 0..8] })
+        10 => blood.eval.heap_put(mut h, .Record { fields: [blood.eval.Val.Bits(1) for _ in 0..16] })
+        11 => blood.eval.heap_put(mut h, .Record { fields: [blood.eval.Val.Bool(true) for _ in 0..16] })
+        _ => .Bits(1)
+    }
+    try {
+        let _ = blood.eval.run(m, 0, [move buf, .Bits(i), move v], mut h, blood.eval.Budget { max_steps: 256 })?
+        false
+    } catch { blood.eval.Trap { kind: .BoundsCheck } => true, _ => ? }
+}
+
+test "lane and word bounds agree with the VM at exact, short, past-end and wrapping offsets" {
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: std.u64.MAX }, .Proved]
+    for bounds in modes { for c in span_cases(bounds) {
+        let q = span_probe(c)
+        let m = span_module(c, q.program.procs[0])
+        feed(mut q, [c.op.clone()])
+        let proved = bounds is .Proved
+        let align = c.op is .LaneOp { kind: .Alignr, .. }
+        let fixed = align || c.op is .LaneGet
+        let width: u64 = if align { 32 } else { 64 }
+        let k = c.extent
+        let cases: Vec<(u64, u64)> = if fixed { [(k - 1, 0u64), (k, 0), (k + 1, 0), (ev_mask(width), 0)] }
+            else { [(0u64, k - 1), (0, k), (2, k + 2), (3, k + 2), (k + 3, k + 2), (std.u64.MAX, k)] }
+        let e = scalar_terms(q.ex, q.st.pc, .Int { t: "(_ bv17 8)", bits: 8, signed: false })
+        for (i, n) in cases {
+            let ok = if align { i <= k } else if fixed { i < k } else { k <= n && i <= n - k }
+            if proved && !ok { continue }
+            assert span_vm_traps(m, c, i, n)? == !ok
+            let want: Expected = if ok { .Bits(17) } else { .Trap }
+            if !terms_agree(mut e, .N { n: i, bits: width }, .N { n, bits: 64 }, want, 8) {
+                let _ = dbg("${compiler.bir_op_name(c.op)} extent=$k i=$i n=$n ok=$ok")
+                assert false
+            }
+        }
+        assert q.ex.goals.len() == (if proved { 0 } else { 1 })
+        if c.result == 0 { assert q.st.slots[0] == .Seq { len: "y" } }
+        else { assert q.fr.regs[3] is .Lost }
+    } }
+}
+
+test "unknown offsets and lengths taint lane and word checks" {
+    for c in span_cases(.Checked) { for offset in [true, false] {
+        if !offset && c.op is .LaneGet | .LaneOp { kind: .Alignr, .. } { continue }
+        let q = span_probe(c)
+        if offset { q.fr.regs[1] = lost("unknown index") }
+        else if c.result == 0 { q.st.slots[0] = lost("unknown slot length") }
+        else { q.fr.regs[0] = lost("unknown register length") }
+        feed(mut q, [c.op.clone()])
+        assert taint_of(q.ex, q.st.pc) is .Some(_)
+        assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
+        let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
+        assert verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+    } }
+}
+
+test "a register-only lane operation has an unknown result without an access guard" {
+    let q = probe([.Simd { lane: .U8, width: 16 }], [4, 4], [])
+    q.fr.regs[0] = lost("the vector contents")
+    feed(mut q, [.LaneOp { dst: .Some(1), ty: 4, kind: .PopCount, args: [0], place: .None, bounds: .Checked }])
+    assert q.st.pc == "true" && q.ex.goals.len() == 0
+    assert q.fr.regs[1] is .Lost
+}
+
+test "LLVM guards match the scalar limits and lane extents under the checked bounds policy" {
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: std.u64.MAX }, .Proved]
+    for bounds in modes { for c in span_cases(bounds) {
+        let q = span_probe(c)
+        let p = q.program.procs[0]
+        let (m, ctx, fe) = compiler.check_emit_ctx(p.types, [])
+        ctx.f = p.f.clone()
+        fe.frame.regs = ["%seq", "%i", "%v", "%out"]
+        fe.frame.slots = [.SsaSlice { ptr: "%ptr", len: "%n" }]
+        let memo = compiler.emit_memo(m)
+        let ir = ""
+        let k = c.extent
+        let checked = !(bounds is .Proved)
+        match c.op {
+            .LaneGet { ty, src, .. } => {
+                let .Some(parts) = compiler.lane_emit_parts(m, ty) else { assert false; continue }
+                compiler.emit_lane_get(mut ir, mut fe, parts, "%out", src, "%i", bounds)
+                assert ir.contains("icmp uge i64 %i, $k\n") == checked
+            }
+            .LaneOp { dst, ty, kind, args, place, .. } => {
+                compiler.emit_lane_op(mut ir, mut fe, ctx, m, mut memo, dst, ty, kind, args, place, bounds)?
+                if kind is .Alignr { assert ir.contains("icmp ugt i32 %i, $k\n") == checked }
+                else {
+                    assert ir.contains("icmp ugt i64 %i, ") == checked
+                    assert ir.contains("icmp ult i64 %ls_r_") == checked
+                    assert ir.contains(", $k\n  %ls_c_") == checked
+                }
+            }
+            .LoadLe | .StoreLe => {
+                compiler.push_rt_view(mut ir, mut fe, ctx, m, mut memo, c.op)?
+                assert ir.contains("icmp ult i64 ") == checked
+                assert ir.contains("icmp ugt i64 %i, ") == checked
+                assert ir.contains(", $k\n") == checked
+            }
+            _ => assert false
+        }
+        assert ir.contains("br i1 ") == checked
+    } }
+}

@@ -1,0 +1,78 @@
+/// Compare the constraints a solver actually receives with the signed byte domain.
+namespace blood.smt;
+
+/// The ordinary case checks x != -1. A tautology leaves the refinement as the only
+/// reason to retain the input declaration when slicing the script.
+priv fn refined_identity(rule: ParamRule, tautology: bool) -> Encoding {
+    let f = et_fn(1, 0, 3, [3, 3, 1], [
+        et_block(0, [
+            et_load(0, 0),
+            .Const { dst: 1, value: .Scalar { scalar: .I8, bits: 255 } },
+            if tautology { et_bin(2, 3, .Eq, 0, 0) } else { et_bin(2, 3, .Ne, 0, 1) }
+        ], et_branch(2, 1, 2))
+        et_block(1, [], .Return { value: 0, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(8) })
+    ])
+    let enc = encode(Program { procs: [et_proc("id", f, [])] }, 0, [Param { name: "x", rule }])
+    assert enc.goals.len() == 1 && enc.goals[0].blocked is .None
+    assert enc.inputs.len() == 1 && enc.inputs[0].signed && enc.inputs[0].bits == 8
+    enc
+}
+
+priv fn refinement_assertions(script_text: str) -> Vec<str> {
+    let claims: Vec<str> = []
+    let prelude = true
+    for line in script_text.lines() {
+        if line.starts_with("(echo ") { prelude = false }
+        if line.starts_with("(assert ") {
+            assert prelude == (claims.len() == 0)
+            claims.push(line[8..line.len() - 1].clone())
+        }
+    }
+    claims
+}
+
+test "signed bounds crossing zero survive slicing and an unread parity clause prevents refutation" {
+    for exact in [true, false] {
+        let enc = refined_identity(.Span { lo: 253, hi: 2, exact }, false)
+        assert enc.inputs[0].vague == !exact
+        assert (enc.goals[0].inexact is .Some(_)) == !exact
+        let text = script(enc, [])
+        assert text.contains("(declare-const i0 (_ BitVec 8))")
+        assert text.contains("(get-value ") == exact
+        let claims = refinement_assertions(text)
+        assert claims.len() == 3 && claims[1] == enc.goals[0].bad && claims[2] == enc.goals[0].reach
+        let sent = Encoding { text: text.clone(), ..enc.clone() }
+        for raw in 0u64..256 {
+            let x = if raw < 128 { raw.to_i64() } else { raw.to_i64() - 256 }
+            assert ev_holds(sent, [raw], claims[0]) == (x >= -3 && x <= 2)
+            assert ev_holds(sent, [raw], claims[1]) == (x == -1)
+            assert ev_holds(sent, [raw], claims[2])
+        }
+        // Both intervals admit -1. The even-only source type rejects it.
+        let pair = if exact { "((i0 #xff))\n" } else { "" }
+        let answer = "@bad 0\nsat\n${pair}@all\nsat\n@end\n"
+        assert reply_matches(text, answer)
+        let verdict = verdicts(enc, answer)[0]
+        if exact { assert verdict == .Refuted { inputs: [("x", "-1")] } }
+        else { assert verdict is .Unknown }
+    }
+}
+
+test "an impossible signed input domain survives even when the postcondition folds away" {
+    let enc = refined_identity(.Span { lo: 1, hi: 255, exact: true }, true)
+    assert enc.goals[0].bad == "false"
+    let text = script(enc, [])
+    assert !text.contains("@bad") && text.contains("(declare-const i0 (_ BitVec 8))")
+    let claims = refinement_assertions(text)
+    assert claims.len() == 2 && claims[1] == "true"
+    for raw in 0u64..256 { assert !ev_holds(enc, [raw], claims[0]) }
+    let first = "@all\nunsat\n@end\n"
+    assert reply_matches(text, first) && verdicts(enc, first) == [.Open]
+    let pending = unreached(enc, first)
+    assert pending == [0]
+    let follow = reaches(enc, pending)
+    assert follow.contains("(declare-const i0 (_ BitVec 8))") && refinement_assertions(follow) == claims
+    let second = "@reach 0\nunsat\n@end\n"
+    assert reply_matches(follow, second) && verdicts(enc, "$first$second") == [.Unreachable]
+}

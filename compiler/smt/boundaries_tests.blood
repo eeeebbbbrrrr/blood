@@ -143,3 +143,73 @@ test "unsupported arithmetic taints dependent goals and an explicit trap stops t
     assert q.st.pc == "false"
     assert q.ex.goals.len() == 1 && q.ex.goals[0].bad == "true"
 }
+
+test "lazy input fields reuse their symbols and enum and length assumptions reject out-of-domain values" {
+    let q = probe([.Enum { def: 0 }, .Struct { def: 1 }, .Slice { elem: 2 }, .Scalar { scalar: .U32 },
+        .Scalar { scalar: .U64 }], [4, 5, 7, 2, 2, 8, 2, 7], [6])
+    q.program.procs[0].nominals.insert(0, Nominal { variants: ["A", "B"] })
+    q.program.procs[0].nominals.insert(1, Nominal { fields: ["item"] })
+    q.fr.regs[0] = .Obj { key: "choice", vague: false }
+    q.fr.regs[1] = .Obj { key: "box", vague: false }
+    q.st.slots[0] = .Obj { key: "s", vague: false }
+    feed(mut q, [
+        .ExtractEnumTag { dst: 2, enum_hash: 0, src: 0 }
+        .ExtractEnumField { dst: 3, enum_hash: 0, variant_idx: 1, field_idx: 0, src: 0 }
+        .ExtractField { dst: 4, base_ty: 5, base: 1, field_idx: 0 }
+        .SliceLen { dst: 5, place: et_place(0) }
+        .ExtractField { dst: 6, base_ty: 5, base: 1, field_idx: 0 }
+        .ExtractEnumTag { dst: 7, enum_hash: 0, src: 0 }
+    ])
+    assert q.fr.regs[4] == q.fr.regs[6] && q.fr.regs[2] == q.fr.regs[7]
+    assert [i.key.clone() for i in q.ex.inputs] == ["choice (variant)", "choice.B.0", "box.item", "s.len()"]
+    let enc = Encoding { text: q.ex.text.clone(), inputs: q.ex.inputs.clone(), goals: [] }
+    let constraints: Vec<str> = []
+    for line in enc.text.lines() {
+        if line.starts_with("(assert ") { constraints.push(line[8..line.len() - 1].clone()) }
+    }
+    assert constraints.len() == 2
+    let limit = 1u64 << 48
+    for tag in 0u64..3 { for n in [0u64, limit - 1, limit, std.u64.MAX] {
+        let vals: Vec<u64> = [tag, 8, 12, n]
+        let valid = ev_holds(enc, vals, constraints[0]) && ev_holds(enc, vals, constraints[1])
+        assert valid == (tag < 2 && n < limit)
+    } }
+    let unknown = leaf_tag(mut q.ex, "opaque", false, [])
+    assert taint_of(q.ex, unknown) is .Some(_)
+}
+
+test "checked element stores preserve the length and forget the old contents" {
+    let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 3 }, .Slice { elem: 2 }],
+        [4, 2, 2, 6], [5])
+    q.st.slots[0] = .Obj { key: "a", vague: false }
+    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds: .Checked }] }
+    feed(mut q, [
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
+        .StorePlace { place: place.clone(), src: 1 }
+    ])
+    assert q.st.slots[0] == .Seq { len: "(_ bv3 64)" }
+    let e = scalar_terms(q.ex, q.st.pc, q.fr.regs[1])
+    for n in [0u64, 2, 3, std.u64.MAX] {
+        let want: Expected = if n < 3 { .Bits(17) } else { .Trap }
+        assert terms_agree(mut e, .N { n, bits: 64 }, byte_bits(0), want, 8)
+    }
+    feed(mut q, [.LoadPlace { dst: 2, place }, .LendPlace { dst: 3, place: et_place(0) }])
+    assert q.fr.regs[2] is .Lost && q.fr.regs[3] == .Seq { len: "(_ bv3 64)" }
+}
+
+test "shared views preserve input values but pointers and mutable references lose precision" {
+    let q = probe([.View { elem: 2 }, .Mut { elem: 2 }, .Scalar { scalar: .U64 }], [2, 2, 2], [4, 5, 6])
+    let types = q.program.procs[0].types
+    let x = leaf(mut q.ex, types, 2, "x", false)
+    q.st.slots[0] = leaf(mut q.ex, types, 4, "x", false)
+    q.st.slots[1] = leaf(mut q.ex, types, 5, "y", false)
+    q.st.slots[2] = .Int { t: "(_ bv16 64)", bits: 64, signed: false }
+    assert q.st.slots[1] is .Lost
+    for root in 0u32..3 {
+        let place = compiler.BirPlace { root, projections: [.Deref { elem_ty: 2, mutable: root == 1 }] }
+        feed(mut q, [.LoadPlace { dst: root, place }])
+    }
+    assert q.fr.regs[0] == x && q.fr.regs[1] is .Lost && q.fr.regs[2] is .Lost
+    assert q.ex.inputs.len() == 1
+}

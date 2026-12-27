@@ -1,0 +1,72 @@
+/// Check the boundary between linked generic and lifted functions and the SMT encoder
+/// using actual source bodies. Both identity calls return their argument. The closure
+/// can be analyzed in isolation, but its argument and capture have no known relationship.
+namespace blood.drive;
+
+test "concrete generic identity calls preserve inputs and lifted contracts keep unknown arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-lowering")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 103)?
+        let disk = blood.drive_core.system_disk()
+        let lib = staged_open_std("lowering std", mut disk, dir, id)
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/identity.blood", """
+            namespace app;
+            pub fn keep<T>(move x: T) -> T { x }
+            pub fn keep_byte(x: u8) -> u8 ensures { r => r == x } { keep(x) }
+            pub fn keep_flag(x: bool) -> bool ensures { r => r == x } { keep(x) }
+            pub fn take(b: u8, n: u8) -> u8 requires n <= b { b - n }
+            pub fn apply(n: u8, f: |u8| -> u8) -> u8 { f(n) }
+            pub fn hidden(b: u8) -> u8 { apply(b, |n: u8| -> u8 { take(b, n) }) }
+            pub fn main() -> u8 { if keep_flag(true) { hidden(keep_byte(7)) } else { 0 } }
+            """)
+        let prof = qv2_test_profile()
+        let inv = b2b_inv("$dir/db", .Profile { req: ProfileRequest { entry: "app.main", mode: .Prove {} } })
+        let read = match qv2_b2b_prepare_at(inv, "$dir/ws", mut lib, id, inv.cmd, .Named(["app.main"]), .None, [], mut prof)? {
+            .Ok(r) => r
+            .Err(why) => { let _ = dbg(why.text.clone()); assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.roots.len() == 1
+        let root = read.roots[0].product
+        let prog = read.cs.closed(root)?
+        let link = read.cs.selected_link(root)?
+        // A single main root has no library export list. Request that same entry as the proof root.
+        let .Some(main) = blood.query.QuerySession.member_id(root) else { assert false; return }
+        link.request.exports = [blood.query.as_lineage(main)]
+        let sites = ImportSites {}
+        let rep = ContractReport { ok: true, targets: ["app.main"], target: prog.target.clone() }
+        let .Ok(units) = contract_scope(link, prog, sites, mut rep) else { assert false; return }
+        let .Ok(bodies) = contract_bodies(prog, units, sites, mut rep) else { assert false; return }
+        let jobs = contract_jobs(prog, units, bodies, sites, rep)
+        let wrappers: Set<str> = []
+        let instances: Set<str> = []
+        let closures = 0u64
+        for member in rep.scope {
+            if member.name == "app.keep" && member.kind == "specialization" { assert instances.insert(member.id.clone()) }
+        }
+        for job in jobs {
+            let name = job.def
+            let lifted = rep.scope[job.member].kind == "closure"
+            if !lifted && name.label != "keep_flag" && name.label != "keep_byte" { continue }
+            let enc = job.enc
+            assert enc.goals.len() == 1
+            let g = enc.goals[0]
+            assert g.blocked is .None
+            if lifted {
+                assert g.kind is .Requires { callee } && callee == "app.take"
+                assert enc.inputs.len() == 2 && enc.inputs[0].vague && enc.inputs[1].vague
+                assert g.inexact is .Some(_) && g.bad != "false"
+                assert blood.smt.verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+                closures += 1
+            } else {
+                assert wrappers.insert(name.label.clone())
+                assert g.kind is .Ensures && g.inexact is .None && g.bad == "false" && g.reach == "true"
+            }
+        }
+        assert closures == 1 && wrappers.len() == 2 && instances.len() == 2
+    }
+}

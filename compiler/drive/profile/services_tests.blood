@@ -25,8 +25,7 @@ test "a closed ground service requirement binds the exact provider and signature
 
 test "read-only observations and typed write policies are explicit exit records" {
     let ok = blood.drive_core.parse_exit_file(
-        "[Exits { member: \"app.Time.read\", observation: \"clock\", post: returned.value > 0 }," +
-        " Exits { member: \"app.Device.store\", writes: [arg0], errors: [Failure { variant: 1, writes: [] }] }]")?
+        "[Exits { member: \"app.Time.read\", observation: \"clock\", post: returned.value > 0 }, Exits { member: \"app.Device.store\", writes: [arg0], errors: [Failure { variant: 1, writes: [] }] }]")?
     assert ok.specs.len() == 2 && ok.specs[0].post is .Some && ok.specs[0].observation == "clock"
     assert ok.specs[1].writes == .Some(["arg0"])
     assert ok.specs[1].errors is .Some(rows) && rows.len() == 1 && rows[0].writes == .Some([])

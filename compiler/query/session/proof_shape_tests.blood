@@ -92,8 +92,10 @@ test "refuse incompatible proof wire tags, truncation, trailing data and invalid
     let .Some(decoded) = decode_proof_interface(bytes.view_of()) else { assert false; return }
     assert decoded.owner == id && decoded.result is .Unavailable(.NotFunction)
     let wire = decode_answer<ProofWire>(bytes.view_of())?
-    wire.version += 1
-    assert decode_proof_interface(blood_core.packed(wire).view_of()) is .None
+    for version in [PROOF_WIRE - 1, PROOF_WIRE + 1] {
+        wire.version = version
+        assert decode_proof_interface(blood_core.packed(wire).view_of()) is .None
+    }
     wire.version = PROOF_WIRE
     wire.digest = blood.zero_hash()
     assert decode_proof_interface(blood_core.packed(wire).view_of()) is .None

@@ -1,0 +1,99 @@
+/// Run with --engine native with and without --release on a host that
+/// supports TrapChild. The interpreter checks the same cases in-process.
+namespace blood.smt;
+
+test "native traps at the 8-bit arithmetic boundaries" {
+    let min = std.i8.black_box(std.i8.MIN)
+    let max = std.i8.black_box(std.i8.MAX)
+    let last = std.u8.black_box(std.u8.MAX)
+    let one = std.u8.black_box(1)
+    let zero = std.u8.black_box(0)
+    let width = std.u8.black_box(8)
+    let negative = std.i8.black_box(-1)
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = last + one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = zero - one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = max + 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min - 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = -min })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min / negative })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min % negative })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one / zero })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one % zero })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = one << width })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> width.to_i8() })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> negative })
+    }
+}
+
+test "native traps at the 16-bit arithmetic boundaries" {
+    let min = std.i16.black_box(std.i16.MIN)
+    let max = std.i16.black_box(std.i16.MAX)
+    let last = std.u16.black_box(std.u16.MAX)
+    let one = std.u16.black_box(1)
+    let zero = std.u16.black_box(0)
+    let width = std.u16.black_box(16)
+    let negative = std.i16.black_box(-1)
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = last + one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = zero - one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = max + 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min - 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = -min })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min / negative })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min % negative })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one / zero })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one % zero })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = one << width })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> width.to_i16() })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> negative })
+    }
+}
+
+test "native traps at the 32-bit arithmetic boundaries" {
+    let min = std.i32.black_box(std.i32.MIN)
+    let max = std.i32.black_box(std.i32.MAX)
+    let last = std.u32.black_box(std.u32.MAX)
+    let one = std.u32.black_box(1)
+    let zero = std.u32.black_box(0)
+    let width = std.u32.black_box(32)
+    let negative = std.i32.black_box(-1)
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = last + one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = zero - one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = max + 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min - 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = -min })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min / negative })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min % negative })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one / zero })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one % zero })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = one << width })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> width.to_i32() })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> negative })
+    }
+}
+
+test "native traps at the 64-bit arithmetic boundaries" {
+    let min = std.i64.black_box(std.i64.MIN)
+    let max = std.i64.black_box(std.i64.MAX)
+    let last = std.u64.black_box(std.u64.MAX)
+    let one = std.u64.black_box(1)
+    let zero = std.u64.black_box(0)
+    let width = std.u64.black_box(64)
+    let negative = std.i64.black_box(-1)
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = last + one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = zero - one })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = max + 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min - 1 })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = -min })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min / negative })
+        std.r#test.expect_trap_kind(.IntegerOverflow, || { let _ = min % negative })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one / zero })
+        std.r#test.expect_trap_kind(.DivisionByZero, || { let _ = one % zero })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = one << width })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> width.to_i64() })
+        std.r#test.expect_trap_kind(.ShiftOutOfBounds, || { let _ = min >> negative })
+    }
+}

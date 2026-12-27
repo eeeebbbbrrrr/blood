@@ -1,0 +1,136 @@
+/// A deliberately narrow cost model over verified, closed BIR. Charge
+/// each unsigned byte comparison. Only fixed scalars and an input view
+/// are live. No accepted instruction allocates, invokes a callee or can
+/// hide a second data comparison. Index arithmetic is a separate cost.
+namespace blood.smt;
+
+priv fn search_type(types: Vec<compiler.BirTypeNode>, id: u32) -> bool {
+    if id.to_u64() >= types.len() { return false }
+    match types[id.to_u64()] {
+        .Unit | .Bool | .Scalar { scalar: .U8 } | .Scalar { scalar: .U64 } => true
+        .Slice { elem } => node(types, elem) is .Scalar { scalar: .U8 }
+        _ => false
+    }
+}
+
+priv fn search_charge(types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> Option<u64> {
+    match op {
+        .Const | .Copy | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot |
+        .ContractBegin | .ContractEnd | .CheckBounds | .SliceLen | .BufGet { take: false, .. } | .BufLen => .Some(0)
+        .Unary { op: .BoolNot, .. } => .Some(0)
+        .Binary { operand_ty, op: operation, .. } => match node(types, operand_ty) {
+            .Scalar { scalar: .U8 } if operation is .Lt => .Some(1)
+            .Scalar { scalar: .U64 } | .Bool => .Some(0)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Cut all backedges in the already validated single-loop graph. All
+/// paths to a block must have paid the same amount since the last cut.
+/// On every returning path the final, non-continuing segment costs zero.
+/// Reject mixed counts at joins, even if an unproved branch seems dead.
+priv fn search_paths(f: compiler.BirFunction, cut: blood.cfg.LoopCut, charges: Vec<u64>) -> bool {
+    if cut.back.len() == 0 || f.blocks.len() == 0 || charges.len() != f.blocks.len() { return false }
+    let edges = [compiler.successors(b.term) for b in f.blocks]
+    let heads = Set.new<(u32, u32)>()
+    for a in cut.back { let _ = heads.insert((a.from_block, a.edge)) }
+    let before = Vec.filled(f.blocks.len(), std.u64.MAX)
+    before[0] = 0
+    let checked = 0u64
+    for b in order(edges) {
+        if before[b] > 1 || charges[b] > 1 { return false }
+        let cost = before[b] + charges[b]
+        if cost > 1 || (b == cut.head.to_u64() && before[b] != 0) { return false }
+        if f.blocks[b].term is .Return && cost != 0 { return false }
+        for j in 0..edges[b].len() {
+            let dst = edges[b][j].to_u64()
+            if dst >= before.len() { return false }
+            if heads.contains((b.to_u32(), j.to_u32())) {
+                if dst != cut.head.to_u64() || cost != 1 { return false }
+                checked += 1
+            } else {
+                if before[dst] != std.u64.MAX && before[dst] != cost { return false }
+                before[dst] = cost
+            }
+        }
+    }
+    checked == cut.back.len()
+}
+
+priv fn search_shape(pr: Proc, cut: blood.cfg.LoopCut) -> Option<str> {
+    let f = pr.f
+    let scope = "search bound requires one closed ([u8], u64, u8) -> u64 function"
+    if pr.callback || f.params.len() != 3 || f.params.any(|p| !(p.convention is .Read)) ||
+        f.fails is .Some || f.uses_arena || f.budget is .Some || f.call_caps.len() != 0 ||
+        f.needs.len() != 0 || f.wired.len() != 0 ||
+        !(node(pr.types, f.return_type) is .Scalar { scalar: .U64 }) ||
+        !(node(pr.types, f.params[1].ty) is .Scalar { scalar: .U64 }) ||
+        !(node(pr.types, f.params[2].ty) is .Scalar { scalar: .U8 }) { return .Some(scope) }
+    let .Slice { elem } = node(pr.types, f.params[0].ty) else { return .Some(scope) }
+    if !(node(pr.types, elem) is .Scalar { scalar: .U8 }) { return .Some(scope) }
+    let charges: Vec<u64> = []
+    for block in f.blocks {
+        if !(block.term is .Jump | .Branch | .Trap | .Return) { return .Some("search bound excludes this terminator") }
+        let sum = 0u64
+        for inst in block.insts {
+            let .Some(amount) = search_charge(pr.types, inst.op) else {
+                return .Some("search bound excludes ${compiler.bir_op_name(inst.op)} in block ${block.id}")
+            }
+            sum += amount
+        }
+        charges.push(sum)
+    }
+    if f.reg_types.any(|t| !search_type(pr.types, t)) || f.slots.any(|s| !search_type(pr.types, s.ty)) {
+        return .Some("search bound excludes aggregate storage and owning values")
+    }
+    if !search_paths(f, cut, charges) {
+        return .Some("search bound requires one byte comparison per continuation and none on the entry and return paths")
+    }
+    .None
+}
+
+/// Bind the optional claim to this body's checked loop and measure.
+/// Missing coverage produces an explicit unsupported inventory entry.
+pub fn bind_search_bound(mut pr: Proc) -> Option<str> {
+    let .Some(plan) = pr.induction.clone() else { return .Some("search bound requires a checked loop") }
+    if plan.cuts.len() != 1 || plan.headers.measures.len() != 1 ||
+        plan.headers.measures[0].components.len() != 1 || !induction_order(pr.f, plan.cuts) {
+        return .Some("search bound requires one loop and one natural measure")
+    }
+    if search_shape(pr, plan.cuts[0]) is .Some(why) { return .Some(why.clone()) }
+    plan.search_bound = true
+    pr.induction = .Some(move plan)
+    .None
+}
+
+/// B_0 <= len(xs) and 2*B_next <= B. Together with strict descent in
+/// the naturals these imply at most bit_length(len(xs)) continuations.
+/// In particular len=0 admits none. Never double a wrapping machine word.
+priv fn search_start(mut ex: Ex, args: Vec<Val>, rank: MeasureValue) -> Option<str> {
+    if args.len() != 3 || rank.values.len() != 1 { return .None }
+    let .Window { data } = args[0] else { return .None }
+    if ex.slices.get_view(data.id)?.window != data { return .None }
+    let n = slice_lift(mut ex, data.len, 64)
+    let bound = slice_compare(mut ex, "<=", rank.values[0], n)
+    .Some(both(mut ex, rank.valid, bound))
+}
+
+priv fn search_half(mut ex: Ex, before: MeasureValue, after: MeasureValue) -> Option<str> {
+    if before.values.len() != 1 || after.values.len() != 1 { return .None }
+    let a = before.values[0]
+    let b = after.values[0]
+    let ok = both(mut ex, before.valid, after.valid)
+    if ex.words.get_cloned(a) is .Some(x) && ex.words.get_cloned(b) is .Some(y) && x.bits == y.bits {
+        // The wide operands are exact signed (w+1)-bit ranks, including
+        // possibly negative differences. Sign-extend once more before
+        // doubling. The comparison cannot overflow even at u64::MAX.
+        let u = "((_ sign_extend 1) ${x.wide})"
+        let v = "((_ sign_extend 1) ${y.wide})"
+        let bound = define_bool(mut ex, "(bvsle (bvadd $v $v) $u)")
+        return .Some(both(mut ex, ok, bound))
+    }
+    let bound = define_bool(mut ex, "(<= (* 2 $b) $a)")
+    .Some(both(mut ex, ok, bound))
+}

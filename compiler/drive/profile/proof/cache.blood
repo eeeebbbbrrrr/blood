@@ -231,6 +231,7 @@ priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, selected: Res
     let .Ok(solvers) = selected else { return .None }
     let raw = proof_cache_tools(cache, solvers) ?? return .None
     bind.Pack.pack(opts.list, mut raw.items)
+    bind.Pack.pack(opts.search_bound, mut raw.items)
     bind.Pack.pack(opts.instance, mut raw.items)
     bind.Pack.pack(opts.no_wrap, mut raw.items)
     bind.Pack.pack(facts, mut raw.items)

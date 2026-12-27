@@ -60,6 +60,7 @@ priv fn proof_run_receipt(rep: ContractReport, r: ProofReviewRequest, cache: Pro
     }
     let request = blood_core.packed(opts.strict)
     bind.Pack.pack(opts.list, mut request.items)
+    bind.Pack.pack(opts.search_bound, mut request.items)
     bind.Pack.pack(opts.cache_mode, mut request.items)
     bind.Pack.pack(opts.solver != "", mut request.items)
     bind.Pack.pack(rep.targets, mut request.items)

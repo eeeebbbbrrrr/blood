@@ -9,6 +9,7 @@ priv struct ProofPolicy {
     target: str = ""
     ptr_width: compiler.PtrWidth = .B64
     strict: bool = false
+    search_bound: bool = false
     modular: bool = false
     verifier: u32 = 1
     theory: u32 = 7

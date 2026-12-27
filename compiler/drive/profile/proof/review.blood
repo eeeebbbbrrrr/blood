@@ -17,6 +17,7 @@ priv struct ReviewManifest {
 
 priv struct ProofReviewRequest {
     active: bool = false
+    search_bound: bool = false
     resources: ProofResources = ProofResources {}
     requirement: str = ""
     compare: str = ""
@@ -81,7 +82,8 @@ priv fn open_proof_review(root: str, targets: Vec<str>, opts: ContractOptions, s
     if active && (opts.list || opts.explain != "" || opts.minimize || opts.replay != "" || opts.reproduce != "") {
         return .Err("review and comparison require an independent proof request")
     }
-    let r = ProofReviewRequest { active, requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
+    let r = ProofReviewRequest { active, search_bound: opts.search_bound,
+        requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
     if opts.timeout_ms != 0 && opts.replay == "" {
         if (!opts.strict && opts.review != "strict") || opts.timeout_ms > SOLVER_MAX_MS {
             return .Err("custom solver deadline requires strict policy")

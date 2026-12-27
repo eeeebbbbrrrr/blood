@@ -64,10 +64,26 @@ priv struct SolverCharges {
     priv replies: u64 = 0
 }
 
+/// For a small batch with different reach conditions, ask each question
+/// in its own push/pop scope on the first pass. A single conjunction can
+/// otherwise require a second process even for complementary branches.
+/// Keep the cheaper shared query for equal guards and large batches.
+priv fn solver_questions(enc: blood.smt.Encoding, req: SolverRequest) -> Vec<u64> {
+    if req.goal is .Some(g) { return [g] }
+    if enc.goals.len() > 8 { return [] }
+    let selected: Vec<u64> = []
+    let distinct = false
+    for i in 0..enc.goals.len() {
+        if enc.goals[i].blocked is .Some { continue }
+        if selected.len() != 0 && enc.goals[i].reach != enc.goals[selected[0]].reach { distinct = true }
+        selected.push(i)
+    }
+    if distinct { move selected } else { [] }
+}
+
 priv fn solver_script(enc: blood.smt.Encoding, req: SolverRequest) -> str {
     if req.previous is .Some(first) { return blood.smt.reaches(enc, first.pending()) }
-    if req.goal is .Some(g) { return blood.smt.script(enc, [g]) }
-    blood.smt.script(enc, [])
+    blood.smt.script(enc, solver_questions(enc, req))
 }
 
 /// Build one request at a time. No scripts or copies of encodings accumulate

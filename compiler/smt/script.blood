@@ -60,6 +60,7 @@ pub fn script(enc: Encoding, only: Vec<u64>) -> str {
     if !request_fits(enc, only) { return "" }
     let out = ""
     let all = ""
+    let reaches = Set.new<str>()
     for i in if only.len() == 0 { [i for i in 0..enc.goals.len()] } else { only.clone() } {
         let g = enc.goals[i]
         if g.blocked is .Some(_) { continue }
@@ -70,9 +71,12 @@ pub fn script(enc: Encoding, only: Vec<u64>) -> str {
             if ask != "" { out.push("(get-value ($ask))\n") }
             out.push("(pop 1)\n")
         }
-        if only.len() != 0 { out.push(ask_reach(i, g)) } else { all.push("(assert ${g.reach})\n") }
+        if only.len() != 0 { out.push(ask_reach(i, g)) }
+        else if reaches.insert(g.reach.clone()) && g.reach != "true" { all.push("(assert ${g.reach})\n") }
     }
-    if all != "" { out.push("(echo \"@all\")\n(push 1)\n$all(check-sat)\n(pop 1)\n") }
+    // An all-true batch still needs a feasibility check against the
+    // declaration's assertions. The empty conjunction is true.
+    if reaches.len() != 0 { out.push("(echo \"@all\")\n(push 1)\n$all(check-sat)\n(pop 1)\n") }
     asking(enc, out)
 }
 

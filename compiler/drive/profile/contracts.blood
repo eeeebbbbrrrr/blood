@@ -171,7 +171,7 @@ priv fn contract_body(prog: blood.query.ClosedBundle, u: ContractUnit, index: Ma
                 return .Err("unit reference ${h.hex()} from `$name` is outside the ready proof scope")
             }
             match prog.nominals.get_view(blood.link.layout_id_content(h)) {
-                .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [f.name.clone() for f in fields] })
+                .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [field.name.clone() for field in fields] })
                 .Some(.Enum { variants, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { variants: [v.name.clone() for v in variants] })
                 .None => ()
             }

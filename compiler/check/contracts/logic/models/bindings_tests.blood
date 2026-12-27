@@ -1,0 +1,77 @@
+/// Review fence for local primitive-owner model revision 1. Parse actual
+/// declarations before comparing their complete text. A body-only change
+/// requires checking the corresponding rule and its positive and negative
+/// examples before replacing a fingerprint. This test grants no axiom.
+namespace blood.check;
+
+priv fn wrapper_revision(tree: blood.Surface, src: str, name: str) -> str {
+    let result = ""
+    for item in tree.items {
+        if item.name != name { continue }
+        if result != "" || !(item.kind is .Fn | .Sig) { return "" }
+        let text = src[item.span.lo.to_u64()..item.span.hi.to_u64()]
+        result = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+    }
+    result
+}
+
+test "body changes revoke only the affected wrapper fingerprint" {
+    let source = "namespace std; fn selected(n: u64) -> u64 { n } priv fn unrelated() -> bool { false }"
+    let stale = "namespace std; fn selected(n: u64) -> u64 { n + 1 } priv fn unrelated() -> bool { false }"
+    let other = "namespace std; fn selected(n: u64) -> u64 { n } priv fn unrelated() -> bool { true }"
+    let id = wrapper_revision(blood.parse(source)?, source, "selected")
+    assert id != ""
+    assert wrapper_revision(blood.parse(stale)?, stale, "selected") != id
+    assert wrapper_revision(blood.parse(other)?, other, "selected") == id
+    assert wrapper_revision(blood.parse(other)?, other, "missing") == ""
+}
+
+test "reviewed primitive owner operations in std/vec.blood match model revision 1" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("std/vec.blood")?
+        let tree = blood.parse(src)?
+        assert wrapper_revision(tree, src, "std.buf.new") == "d8c0ebdabf83b445589a5f13de493fa4635c12c1ad803d6b774c34386151f612"
+        assert wrapper_revision(tree, src, "std.buf.filled") == "4fe65ca58e993056bc3cbf05c1bf8461333974c0440cf627bf2284cc47e83bde"
+        assert wrapper_revision(tree, src, "std.buf.get") == "65cbbbfb903fad630743ffda72eff9f3ff3b2ff50fae31e8fbdee89ac22d0cb8"
+        assert wrapper_revision(tree, src, "std.buf.len") == "9f0e650efbbc75cec5782939a5e81043d758ceb41530b0481857fbde30e312ea"
+        assert wrapper_revision(tree, src, "std.buf.set") == "e5d59a34a0512f0e9f82989f5d5f6f1e939021aaf59e2fc6caec2db1447d6d9a"
+        assert wrapper_revision(tree, src, "std.buf.push") == "e9c505f461588c3cce96a42a2d8ab8f17bf0734237deb20fe9dd04a6a3f379c5"
+        assert wrapper_revision(tree, src, "std.buf.pop") == "3054446ff779bd15b145653e56bd2e9a414644bd6e555921e7ef3ef31d6cbe02"
+        assert wrapper_revision(tree, src, "grow") == "2180b9391a155bcf52c848dfd7fef32adefe0984208f52809118e96f6df50539"
+        assert wrapper_revision(tree, src, "truncate_len_raw") == "c1baefc79318ab746d0791f832595bf168f3d2137cbb9d50659275e3f922e3cc"
+        assert wrapper_revision(tree, src, "std.buf.reserve") == "5445efbb9c9d9c37b4c6f003de0369a419601b379d62fa5ceb00112f7f47e098"
+        assert wrapper_revision(tree, src, "std.buf.truncate") == "f3654ee28ca9ad89b9bf8e03358f43a63561d1bd87d773707ccd79c877bf7f1c"
+        assert wrapper_revision(tree, src, "std.buf.copy_within") == "89e6253a42eb2ffa3a7860dd45ed11ddfd31d57441402af1f9887bf69a64c70c"
+        assert wrapper_revision(tree, src, "std.buf.copy_from_slice") == "9c34987e8867d93bc36909f9b0eac1e92a234a0958d45cf8036129e29e1d77c0"
+        assert wrapper_revision(tree, src, "std.buf.slice") == "b839bbe632f9f00014f813a9b7b46b45e0643fb5a10959c17fea83f292d04272"
+        assert wrapper_revision(tree, src, "std.buf.slice_mut") == "a8fe2d68f426dccc2fdc601fee6bade6b0ab05db790803b6dbdb766df8c55099"
+        assert wrapper_revision(tree, src, "std.Vec.filled") == "36fa43505ba1875376d4054ec798b586cad5a673d6dd5cadc2124085446de218"
+        assert wrapper_revision(tree, src, "std.Vec.len") == "085721e87a7fb3a5ab562399019be9135a1edf2e320367e72bba2ae12acf97a6"
+        assert wrapper_revision(tree, src, "std.Vec.push") == "0b7029abe4836dadc2096b5e7ff0c68370fc3140c973c342fa146faa89dcbb36"
+        assert wrapper_revision(tree, src, "std.Vec.reserve") == "70a5e253610528fc6fcb442dc32c85398a9e5c49b6de5afca21ca64124d71434"
+        assert wrapper_revision(tree, src, "std.Vec.with_capacity") == "7001e3230f20f7094d9ed3c392e0c8d2adaf6f45f2c1853e16036edf0b1e8a5a"
+        assert wrapper_revision(tree, src, "std.Vec.truncate") == "57d1de578a5acf8dfd170a74430b7bf416a40fa5e3a6cfdb329663f6f560f9aa"
+        assert wrapper_revision(tree, src, "std.Vec.copy_within") == "0c751cc8d16842bc35c7df8e19212155609daba3bf4a05384d4260a9ad85d81e"
+        assert wrapper_revision(tree, src, "std.Vec.append_copy") == "bc34d181bcbfec141ee0b73af48bc71ed129f106ae915b4151aaf341f8caf652"
+    }
+}
+
+test "reviewed primitive owner operations in std/mem/box.blood match model revision 1" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("std/mem/box.blood")?
+        let tree = blood.parse(src)?
+        assert wrapper_revision(tree, src, "std.Box.new") == "99342483ce54260e1ca2270e993efcfb9cd1f458dbf743c1a5031931783f3e65"
+        assert wrapper_revision(tree, src, "std.Box.is_empty") == "e0b61023b20fae4b713b1aa37985ad0302bac307373321d90e1273d3ec912ac8"
+        assert wrapper_revision(tree, src, "std.Box.set") == "defe3f80ddfaafe0f4b80faf7a15f24831b853983b24a5b8ba1dd4ac1b9afd1c"
+        assert wrapper_revision(tree, src, "std.Box.take") == "6f8560e8a1b2b39b259268749ec57c5e7208f53640fa53976469a40ab434ff5c"
+    }
+}
+
+test "reviewed primitive owner operations in std/slice.blood match model revision 1" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("std/slice.blood")?
+        let tree = blood.parse(src)?
+        assert wrapper_revision(tree, src, "std.slice.copy_within") == "be9c3f4f8496595c0dfdf7454083d6df0124e05dd16d7357cd0c6320bed9aaaa"
+        assert wrapper_revision(tree, src, "std.slice.copy_from") == "bf1e6c469deea4d4dfeb34f989c8af12b649ca3e68a11fb6c23d690be6b9f5bc"
+    }
+}

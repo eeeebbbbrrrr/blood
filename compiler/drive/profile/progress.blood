@@ -73,7 +73,7 @@ priv fn progress_terminator(mut plan: ProgressPlan, term: compiler.BirTerminator
 priv fn progress_requirements(rep: ContractReport) -> bool {
     for i in 0..rep.scope.len() {
         let m = rep.scope[i]
-        if m.kind != "function" { continue }
+        if !contract_function(m) { continue }
         if m.progress is .Some(plan) {
             if plan.required && (i >= rep.discharge.len() || rep.discharge[i].progress != "proved") { return false }
         } else if rep.exit_digest != "" { return false }

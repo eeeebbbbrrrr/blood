@@ -61,7 +61,7 @@ priv fn conditional_derivation(m: ContractMember, rep: ContractReport, d: Option
         row.closed = true
         return row
     }
-    if rep.listed || m.kind != "function" || m.limitation != "" || m.source is .None ||
+    if rep.listed || !contract_function(m) || m.limitation != "" || m.source is .None ||
         m.body == "" || m.signature == "" || m.body == blood.zero_hash().hex() ||
         m.signature == blood.zero_hash().hex() { return row }
     if m.coverage == "trivial" {

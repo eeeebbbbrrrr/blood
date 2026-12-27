@@ -48,3 +48,15 @@ items, with no writes outside the destination. These tests target
 [`std/vec.blood`](../../std/vec.blood) at Git blob `18cf4ae8058d5e6893dfe0d7d4afd4fe596c7e15`
 and [`std/slice.blood`](../../std/slice.blood) at `67fa760f199a5ded91dd3e83211f9d1e61847cb9`.
 They give no proof credit to opaque transfers, allocation or raw addresses.
+
+The [binding tests](../../compiler/check/contracts/logic/models/bindings_tests.blood)
+parse the vector, box and slice modules and check the complete declarations
+for 29 model dependencies. When a declaration changes, review its failure
+paths, initialization, overlap and ownership rules against the corresponding
+model before updating its digest. A change elsewhere in the file leaves
+the declaration unchanged. The tests reject duplicate declarations.
+
+The [owner examples](src/owners.blood) exercise reserved capacity, prefix
+growth and reuse of empty owner slots. The accompanying [native tests](src/owners_tests.blood)
+compare the models with the public APIs. A matching digest is a review
+check. Only discharged obligations count as proof.

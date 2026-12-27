@@ -60,7 +60,9 @@ priv fn live_borrows(ex: Ex, v: Val, depth: u64 = 0) -> bool {
 }
 
 priv fn borrowed_value(mut ex: Ex, mut st: State, v: Val) -> Val {
-    if v is .Borrow { ticket } && live_borrows(ex, v) { return ex.lenders[ticket].value.clone() }
+    if v is .Borrow { ticket } {
+        if live_borrows(ex, v) { return ex.lenders[ticket].value.clone() }
+    }
     uncertain_path(mut ex, mut st, "dereference of a stale borrow")
     lost("a stale borrow")
 }

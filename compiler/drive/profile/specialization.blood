@@ -1,0 +1,152 @@
+/// A specialization proves only the linked request, never the template.
+/// The public argument labels aid review. The request, including the closed
+/// dictionary graph, identifies the substitution even for identical ABIs.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractSpecialization {
+    pub request: str
+    pub template: str
+    pub arguments: Vec<str>
+    pub evidence: Vec<str>
+    pub constants: str
+    pub identity: str
+}
+
+priv fn contract_function(m: ContractMember) -> bool {
+    if m.kind == "function" { return m.specialization is .None }
+    let .Some(s) = m.specialization else { return false }
+    m.kind == "specialization" && m.source is .Some(src) && src.owner == s.template &&
+        m.id == s.request && m.id.starts_with("inst-") && s.arguments.len() != 0 &&
+        (try blood.Hash.from_hex(s.identity)).ok() is .Some(h) && h != blood.zero_hash()
+}
+
+/// The key names the template, whose checked signature remains in the
+/// linked rows. The separately addressed body has no signature of its own.
+priv fn contract_signature_row(prog: blood.query.ClosedBundle, u: ContractUnit) -> Option<u32> {
+    let cu = prog.units[u.ui]
+    if cu.unit.origin is .Instance { key } && key.op is .None {
+        return prog.def_rows.lookup(blood.DefSubject.id(key.def))
+    }
+    prog.def_rows.lookup(cu.content)
+}
+
+priv fn specialization_label(k: blood.link.CanonInstKey, arg: blood.TyId) -> str {
+    let t = k.types.nodes[blood.Ordinal.index(arg)]
+    match t {
+        .Bool => "bool"
+        .Unit => "()"
+        .Int { signed, bits } => if signed { "i$bits" } else { "u$bits" }
+        .Array { len, elem } => "[${self(k, elem)}; $len]"
+        .Slice { elem } => "[${self(k, elem)}]"
+        .Buf { elem } => "buf<${self(k, elem)}>"
+        _ => "type-${blood.Ordinal.index(arg)}"
+    }
+}
+
+/// Handle each Param in the template's own pool before reading argument
+/// nodes. A named argument indexes the request's closed definitions, not
+/// a coincidentally equal slot in the generic signature.
+priv fn specialization_rule(prog: blood.query.ClosedBundle, row: u32, k: blood.link.CanonInstKey,
+    pr: blood.smt.Proc, ty: blood.TyId, machine: u32, closed: bool = false, depth: u64 = 0,
+) -> Option<blood.smt.ParamRule> {
+    let sig = prog.sigs.sig_view(row.to_u64())
+    let i = blood.Ordinal.index(ty)
+    if depth > 32 || machine.to_u64() >= pr.types.len() { return .None }
+    let t = if closed {
+        if i >= k.types.nodes.len() { return .None }
+        k.types.nodes[i].clone()
+    } else {
+        if i >= sig.types.nodes.len() { return .None }
+        sig.types.nodes[i].clone()
+    }
+    let concrete = pr.types[machine.to_u64()]
+    match (t, concrete) {
+        (.Param { index }, _) if !closed && index.to_u64() < k.args.len() =>
+            self(prog, row, k, pr, k.args[index.to_u64()], machine, true, depth + 1)
+        (.Unit, .Unit) | (.Bool, .Bool) => .Some(.Any)
+        (.Int, .Scalar { scalar }) if blood.link.bir_scalar_of(t) == .Some(scalar) => .Some(.Any)
+        (.Named { args, slot }, .Scalar { scalar }) if args.len() == 0 => {
+            let def = if closed {
+                if slot.forwarded || slot.slots.len() != 1 { return .None }
+                let index = slot.slots[0].to_u64()
+                if index >= k.defs.len() { return .None }
+                let at = prog.def_rows.lookup(blood.DefSubject.id(k.defs[index]))?
+                if at.to_u64() >= prog.sigs.sig_count() || prog.sigs.sig_view(at.to_u64()).hash != k.sigs[index] { return .None }
+                at
+            } else { blood.row_from(prog.sigs, row, slot)? }
+            let law = contract_law(prog.sigs, def, .Some(scalar))
+            if law is .Span { exact: true, .. } { .Some(law) } else { .None }
+        }
+        (.Slice { elem }, .Slice { elem: item }) | (.Buf { elem }, .Buf { elem: item }) =>
+            if self(prog, row, k, pr, elem, item, closed, depth + 1)? is .Any { .Some(.Any) } else { .None }
+        (.Array { elem, len }, .Array { elem: item, len: n }) if len == n =>
+            if self(prog, row, k, pr, elem, item, closed, depth + 1)? is .Any { .Some(.Any) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn specialization_laws(prog: blood.query.ClosedBundle, row: u32, k: blood.link.CanonInstKey,
+    pr: blood.smt.Proc) -> Option<blood.smt.Refinements>
+{
+    let sig = prog.sigs.sig_view(row.to_u64())
+    let .Fn { params, ret, needs, fails: errors, forwards_fails, intrinsic, .. } = sig.node else { return .None }
+    if intrinsic is .Some || errors.len() != 0 || forwards_fails || needs.len() != 0 || pr.f.fails is .Some ||
+        sig.generics.len() != k.args.len() || params.len() != pr.f.params.len() ||
+        !contract_signature(prog.sigs, .Some(row), pr.f) { return .None }
+    for i in 0..sig.generics.len() {
+        if sig.generics[i].bounds.len() != k.bounds[i].len() { return .None }
+    }
+    let laws = blood.smt.Refinements {}
+    for i in 0..params.len() {
+        let p = pr.f.params[i]
+        if blood.binder_convention(params[i].binder) != p.convention { return .None }
+        laws.params.push(specialization_rule(prog, row, k, pr, params[i].ty, p.ty)?)
+    }
+    laws.result = specialization_rule(prog, row, k, pr, ret, pr.f.return_type)?
+    .Some(move laws)
+}
+
+/// Concrete constants are separate from the type substitution. Record just
+/// those referenced by this body, in linked slot order, with their values.
+priv fn specialization_constants(refs: Vec<Option<blood.Hash>>, scalars: Map<blood.Hash, u64>) -> str {
+    let bytes: Vec<u8> = []
+    for r in refs {
+        if r is .Some(h) && scalars.lookup(h) is .Some(n) {
+            bind.Pack.pack(h, mut bytes.items)
+            bind.Pack.pack(n, mut bytes.items)
+        }
+    }
+    blood.digest("blood.proof.specialization-constants.v1", bytes).hex()
+}
+
+priv fn specialization(prog: blood.query.ClosedBundle, u: ContractUnit, member: ContractMember, pr: blood.smt.Proc,
+    scalars: Map<blood.Hash, u64>) -> Option<(ContractSpecialization, blood.smt.Refinements)>
+{
+    if member.limitation != "" { return .None }
+    let cu = prog.units[u.ui]
+    let .Instance { key } = cu.unit.origin else { return .None }
+    let dev = blood.query.proof_specialization(key)?
+    let request = contract_node_id(blood.query.close_node(dev))
+    if member.id != request || cu.content != blood.link.inst_hash_canonical(key) { return .None }
+    let row = contract_signature_row(prog, u)?
+    if contract_call_id(prog.sigs, row) != .Some(dev.id) { return .None }
+    let laws = specialization_laws(prog, row, key, pr)?
+    let template = contract_node_id(.Member { def: blood.query.as_lineage(dev.id) })
+    let arguments = [specialization_label(key, a) for a in key.args]
+    let evidence: Vec<str> = []
+    for selected in key.impls {
+        let index = selected.def.to_u64()
+        let .Definition { hi, lo } = key.defs[index] else { return .None }
+        evidence.push("def-$hi-$lo@${key.sigs[index].hex()}")
+    }
+    let constants = specialization_constants(pr.refs, scalars)
+    let raw = blood_core.packed(key)
+    bind.Pack.pack(cu.unit.inst_digest?, mut raw.items)
+    bind.Pack.pack(member.signature, mut raw.items)
+    bind.Pack.pack(prog.target, mut raw.items)
+    bind.Pack.pack(constants, mut raw.items)
+    bind.Pack.pack(laws, mut raw.items)
+    let identity = blood.digest("blood.proof.specialization.v1", raw).hex()
+    .Some((ContractSpecialization { request, template, arguments, evidence, constants, identity }, move laws))
+}

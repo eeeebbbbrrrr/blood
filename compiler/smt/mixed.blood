@@ -24,7 +24,7 @@ priv struct NumericFrame {
 priv fn integer_value(mut ex: Ex, text: str) -> str { define(mut ex, .MathInt, text) }
 
 priv fn integer_range(mut ex: Ex, ty: blood.check.LogicSort, value: str) -> str {
-    if ty is .Natural { return define_bool(mut ex, "(>= $value 0)") }
+    if ty is .Natural { return slice_nonnegative(mut ex, value) }
     if ty is .Machine { bits, signed } {
         let width = bits.to_u64()
         let max = std.u64.MAX >> (64 - width)
@@ -42,8 +42,8 @@ priv fn integer_bound(mut ex: Ex, v: Val, ty: blood.check.LogicSort) -> Option<N
     let .Machine { bits, signed } = ty else { return .None }
     let .Int { t, bits: width, signed: negative } = v else { return .None }
     if width != bits.to_u64() || signed != negative { return .None }
-    let op = if signed { "sbv_to_int" } else { "ubv_to_int" }
-    .Some(NumericTerm { ty, value: integer_value(mut ex, "($op $t)") })
+    let value = if signed { integer_value(mut ex, "(sbv_to_int $t)") } else { slice_lift(mut ex, t, width) }
+    .Some(NumericTerm { ty, value })
 }
 
 priv fn integer_literal(n: blood.codec.ProofNode, ty: blood.check.LogicSort) -> Option<NumericTerm> {
@@ -89,7 +89,7 @@ priv fn integer_binary(mut ex: Ex, op: std.meta.BinOp, ty: blood.check.LogicSort
             .Ge => ">="
             _ => return .None
         }
-        let pred = define_bool(mut ex, "($name $a $b)")
+        let pred = slice_compare(mut ex, name, a, b)
         return .Some(NumericTerm { ty, value: if op is .Ne { negate(pred) } else { move pred }, valid })
     }
     if ty != lhs.ty { return .None }
@@ -109,6 +109,7 @@ priv fn integer_binary(mut ex: Ex, op: std.meta.BinOp, ty: blood.check.LogicSort
         }
         _ => return .None
     }
+    if op is .Sub && ty is .Natural && ex.words.len() != 0 { slice_difference(mut ex, value, a, b) }
     let fits = integer_range(mut ex, ty, value)
     .Some(NumericTerm { ty, value, valid: both(mut ex, valid, fits) })
 }

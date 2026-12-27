@@ -51,13 +51,14 @@ priv fn contract_call_type(sigs: blood.Sigs, row: u32, p: blood.query.ProofInter
 }
 
 priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, row: u32,
-    pr: blood.smt.Proc, source: ContractSource, p: blood.query.ProofInterface, declared: bool) -> Option<blood.smt.CallSpec>
+    pr: blood.smt.Proc, source: ContractSource, p: blood.query.ProofInterface, declared: bool,
+    specialized: bool) -> Option<blood.smt.CallSpec>
 {
     let f = pr.f
     let sig = prog.sigs.sig_view(row.to_u64())
     let .Fn { params, ret, needs, fails: errors, forwards_fails, from: escapes, intrinsic, .. } = sig.node else { return .None }
     let q = p.promises
-    if p.generics.len() != 0 || sig.generics.len() != 0 || intrinsic is .Some ||
+    if (sig.generics.len() != 0) != specialized || blood_core.packed(sig.generics) != blood_core.packed(p.generics) || intrinsic is .Some ||
         p.dispatches.len() != 0 || p.selections.len() != 0 ||
         params != p.params || ret != p.ret || sig.types.nodes != p.types.nodes ||
         needs.len() != 0 || q.needs.len() != 0 || forwards_fails || q.forwards_failures ||
@@ -69,13 +70,13 @@ priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, 
     for i in 0..params.len() {
         let arg = f.params[i]
         if blood.binder_convention(params[i].binder) != arg.convention ||
-            !contract_call_type(prog.sigs, row, p, params[i].ty, pr, arg.ty) { return .None }
+            (!specialized && !contract_call_type(prog.sigs, row, p, params[i].ty, pr, arg.ty)) { return .None }
     }
     let result = if f.fails is .Some(decl) {
         if !blood.smt.failure_abi(pr) { return .None }
         decl.variants[0].fields[0].ty
     } else { f.return_type }
-    if !contract_call_type(prog.sigs, row, p, ret, pr, result) { return .None }
+    if !specialized && !contract_call_type(prog.sigs, row, p, ret, pr, result) { return .None }
     let fields: Vec<Vec<blood.smt.ExitField>> = []
     for i in 0..errors.len() {
         let _ = contract_call_dependency(prog.sigs, row, errors[i], p, q.failures[i])?
@@ -97,8 +98,19 @@ priv fn contract_call_relation(prog: blood.query.ClosedBundle, content: blood.Ha
     external: bool) -> (str, Option<blood.smt.CallSpec>)
 {
     let owner = contract_node_id(.Member { def: blood.query.as_lineage(publication.owner) })
-    if contract_call_id(prog.sigs, row) != .Some(publication.owner) || member.id != owner ||
-        prog.def_rows.lookup(content) != .Some(row) { return ("unsupported", .None) }
+    if contract_call_id(prog.sigs, row) != .Some(publication.owner) || !contract_function(member) {
+        return ("unsupported", .None)
+    }
+    if member.specialization is .Some(s) {
+        let ui = prog.unit_by_hash.lookup(content) ?? return ("unsupported", .None)
+        if ui >= prog.units.len() || s.template != owner { return ("unsupported", .None) }
+        let .Instance { key } = prog.units[ui].unit.origin else { return ("unsupported", .None) }
+        let dev = blood.query.proof_specialization(key) ?? return ("unsupported", .None)
+        if dev.id != publication.owner || contract_node_id(blood.query.close_node(dev)) != s.request ||
+            blood.link.inst_hash_canonical(key) != content { return ("unsupported", .None) }
+        let laws = specialization_laws(prog, row, key, pr) ?? return ("unsupported", .None)
+        if blood_core.packed(laws) != blood_core.packed(pr.laws) { return ("unsupported", .None) }
+    } else if member.id != owner || prog.def_rows.lookup(content) != .Some(row) { return ("unsupported", .None) }
     match publication.result {
         .Unavailable(.Inaccessible) => ("inaccessible", .None)
         .Unavailable(_) => ("unavailable", .None)
@@ -107,7 +119,7 @@ priv fn contract_call_relation(prog: blood.query.ClosedBundle, content: blood.Ha
             let declared = publication.result is .Declared
             let .Some(source) = member.source else { return ("unsupported", .None) }
             if source.owner != owner { return ("unsupported", .None) }
-            let spec = contract_call_spec(prog, content, row, pr, source, p, declared)
+            let spec = contract_call_spec(prog, content, row, pr, source, p, declared, member.specialization is .Some)
             if spec is .None { return ("unsupported", .None) }
             (if declared { "declared" } else { "missing" }, move spec)
         }
@@ -157,11 +169,13 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
         if u.ui >= prog.units.len() || u.member >= rep.scope.len() { return .Err("invalid call target") }
         let m = rep.scope[u.member]
         let cu = prog.units[u.ui]
-        if m.kind != "function" || m.reason != "" || !(cu.unit.origin is .Plain) { continue }
-        let row = prog.def_rows.lookup(cu.content) ?? return .Err("missing callee signature")
+        if !contract_function(m) || m.reason != "" { continue }
+        if m.specialization is .None && !(cu.unit.origin is .Plain) { continue }
+        let row = contract_signature_row(prog, u) ?? return .Err("missing callee signature")
         let id = contract_call_id(prog.sigs, row) ?? return .Err("missing callee identity")
         let def = cs.binding(id) ?? return .Err("missing callee binding")
-        if def != u.def || m.id != contract_node_id(.Member { def: blood.query.as_lineage(id) }) {
+        let owner = if m.specialization is .Some(s) { s.template.clone() } else { m.id.clone() }
+        if def != u.def || owner != contract_node_id(.Member { def: blood.query.as_lineage(id) }) {
             return .Err("inconsistent callee identity")
         }
         selected.push((i, row, id, external))
@@ -199,6 +213,9 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
                 continue
             }
             let digest = publication.digest()
+            if m.specialization is .Some(s) {
+                digest = blood.digest("blood.proof.specialized-publication.v1", blood_core.packed((digest, s.identity.clone())))
+            }
             let (status, spec) = contract_call_relation(prog, prog.units[u.ui].content, row,
                 bodies.program.procs[i], m, publication, external)
             bodies.program.procs[i].contract = move spec

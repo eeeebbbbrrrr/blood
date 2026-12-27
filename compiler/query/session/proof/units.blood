@@ -2,6 +2,16 @@
 /// contains the same unmodified bodies used for structural and proof checks.
 namespace blood.query;
 
+/// Reconstruct a concrete, non-lifted request. The lineage hash intentionally
+/// omits dependency signatures. The request digest includes them.
+pub fn proof_specialization(k: blood.link.CanonInstKey) -> Option<DevKey> {
+    let .Definition { hi, lo } = k.def else { return .None }
+    if k.op is .Some || k.args.len() == 0 || k.bounds.len() != k.args.len() ||
+        !blood.link.is_canonical_key(k) { return .None }
+    let bytes = blood_core.packed(InstRequest { key: k.clone() })
+    .Some(DevKey { id: blood_core.DefId { hi, lo }, specialization: .Some(inst_memo_of(bytes.view_of())) })
+}
+
 /// A loan can be visible while an SCC is settling. Only a final Access unit
 /// can endorse the summary, and its own identity must match the signature.
 priv fn proof_access(

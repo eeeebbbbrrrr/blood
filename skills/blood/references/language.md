@@ -211,6 +211,9 @@ The exit status still covers the whole scope. The `--json` view includes `goal`,
 the dependency chain and `navigation`. Editor ranges use one-based lines and Unicode scalar
 columns with an exclusive end. Item-relative positions stay out of navigation. List again if
 the inventory changes.
+For modular proofs, `discharge.closed` describes the enclosing function, including its callees.
+Its local checks can pass even when an implementation proof remains open. Inspect `calls` for
+the affected targets in first-call order.
 
 For encodable checks, `blood --json proof --replay MANIFEST/ID [ROOT...]` reruns one solver
 question and exports private SMT scripts in `queries[].script`. Confirm `manifest` and `goal`

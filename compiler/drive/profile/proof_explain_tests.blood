@@ -16,6 +16,23 @@ test "an explanation is a report view and cannot request an evidence export" {
     }
 }
 
+test "a proved local goal names an outstanding implementation once even across repeated calls" {
+    let rep = discharge_fixture()
+    let edge = rep.scope[0].calls[0].clone()
+    rep.scope[0].calls.push(ContractCall { instruction: 2, ..edge })
+    rep.scope[1].name = "app.helper"
+    rep.defs[1].goals[1].verdict = "refuted"
+    rep.discharge = discharge_calls(rep)
+    let d = rep.defs[0].clone()
+    let .Some(view) = proof_explanation(rep, d, d.goals[1]) else { assert false; return }
+    assert view.goal.verdict == "proved" && view.discharge is .Some(row) && row.conditional && !row.closed
+    assert view.calls.len() == 1 && view.calls[0].name == "app.helper" && view.calls[0].outstanding
+    rep.defs[1].goals[1].verdict = "proved"
+    rep.discharge = discharge_calls(rep)
+    let .Some(done) = proof_explanation(rep, d, d.goals[1]) else { assert false; return }
+    assert done.discharge is .Some(row) && row.closed && !done.calls[0].outstanding
+}
+
 test "an explanation keeps scope failure, anchored destinations and explicit missing evidence" {
     let rep = answer_fixture()
     let span = ContractSpan { file: "example.blood", line: 2, col: 7, end_line: 2, end_col: 13, anchored: true, text: "r == x" }

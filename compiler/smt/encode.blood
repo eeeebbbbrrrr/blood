@@ -28,11 +28,13 @@ priv struct Ex {
     root_block: u64 = 0
     root_inst: u64 = 0
     text: str = ""
-    next: u64 = 0
+    bindings: Bindings = Bindings {}
+    term_error: Option<str> = .None
     blocks: u64 = 0
     /// `blocks` at which calls below the current direct call stop being followed.
     limit: u64 = 0
-    leaves: Map<str, Val> = Map.new()
+    next_value: u64 = 0
+    leaves: Map<LeafSource, Val> = Map.new()
     inputs: Vec<Input> = []
     goals: Vec<Goal> = []
     /// Names whose value depends on something not followed, and the first reason why.
@@ -42,15 +44,36 @@ priv struct Ex {
 /// Where a `requires` failure below the proved function is blamed.
 priv struct Blame { callee: str, at: u64, site: Option<u32> }
 
-priv struct State { slots: Vec<Val>, pc: str }
+/// Frame-local registers already have SSA identities. A local can change many
+/// times and an unseen writer can outlive a branch, so version both together.
+priv struct SlotValue { id: ValueId, value: Val, escaped: Option<str> }
+
+priv struct State { slots: Vec<SlotValue>, pc: str, consumed: Set<u32> = Set.new() }
+
+priv fn value_id(mut ex: Ex) -> ValueId {
+    let id = ValueId { raw: ex.next_value }
+    ex.next_value += 1
+    id
+}
+
+priv fn slot_value(mut ex: Ex, move value: Val, escaped: Option<str> = .None) -> SlotValue {
+    if escaped is .Some(why) { value = lost(why) }
+    SlotValue { id: value_id(mut ex), value, escaped: escaped.clone() }
+}
+
+priv fn set_slot(mut ex: Ex, mut st: State, s: u64, move value: Val) {
+    st.slots[s] = slot_value(mut ex, move value, st.slots[s].escaped)
+}
+
+priv fn escape_slot(mut ex: Ex, mut st: State, s: u64, why: str) {
+    st.slots[s] = slot_value(mut ex, .Unit, .Some(why.clone()))
+}
 
 /// One way into a block: the state it brings, and the path condition before the branch taken.
 priv struct Way { state: State, from: str }
 
 priv struct Frame {
     regs: Vec<Val>
-    /// By slot: what may still write it unseen, such as a live `mut` borrow. Reads of it are lost.
-    escaped: Vec<Option<str>>
     blame: Option<Blame>
 }
 
@@ -82,23 +105,31 @@ priv fn taint_of(ex: Ex, expr: str) -> Option<str> {
 priv fn is_plain(t: str) -> bool { !t.starts_with("(") || t.starts_with("(_ ") || (t.starts_with("(not ") && t.byte(5) != '(') }
 
 /// Names the simplified `expr`, carrying its inexactness along. One that is plain needs no name.
-priv fn define(mut ex: Ex, sort: str, whole: str) -> str {
-    let expr = fold(whole)
-    if is_plain(expr) { return expr }
-    let name = "t${ex.next}"
-    ex.next += 1
-    ex.text.push("(define-fun $name () $sort $expr)\n")
+priv fn define(mut ex: Ex, sort: LogicalSort, whole: str) -> str {
+    let term = checked_term(mut ex, sort, whole) ?? return "invalid"
+    let expr = fold(term.text)
+    if is_plain(expr) {
+        let checked = checked_term(mut ex, term.sort, expr) ?? return "invalid"
+        return checked.text
+    }
+    let name = "t${ex.bindings.next}"
+    let wire = wire_sort(term.sort) ?? return "invalid"
+    if !emit_binding(mut ex, "(define-fun $name () ${sort_text(wire)} $expr)") { return "invalid" }
     if taint_of(ex, expr) is .Some(why) { ex.taint.insert(name.clone(), why) }
     name
 }
 
-priv fn define_bool(mut ex: Ex, expr: str) -> str { define(mut ex, "Bool", expr) }
-priv fn define_bv(mut ex: Ex, bits: u64, expr: str) -> str { define(mut ex, "(_ BitVec $bits)", expr) }
+priv fn define_bool(mut ex: Ex, expr: str) -> str { define(mut ex, .Bool, expr) }
+priv fn define_bv(mut ex: Ex, bits: u64, expr: str) -> str { define(mut ex, .Bits { width: bits }, expr) }
 
 priv fn fresh(mut ex: Ex, sort: str, why: str) -> str {
-    let name = "u${ex.next}"
-    ex.next += 1
-    ex.text.push("(declare-const $name $sort)\n")
+    let at = 0u64
+    if sort.len() > SMT_LINE_LIMIT || !(read_sort(sort, mut at) is .Some(wire) && sort_text(wire) == sort) {
+        term_fault(mut ex, "unsupported fresh symbolic sort")
+        return "invalid"
+    }
+    let name = "u${ex.bindings.next}"
+    if !emit_binding(mut ex, "(declare-const $name $sort)") { return "invalid" }
     ex.taint.insert(name.clone(), why.clone())
     name
 }
@@ -118,82 +149,109 @@ priv fn node(types: Vec<compiler.BirTypeNode>, ty: u32) -> compiler.BirTypeNode 
 }
 
 priv fn input(mut ex: Ex, key: str, sort: str, bits: u64, signed: bool, vague: bool, move names: Vec<str>) -> str {
+    let expected: LogicalSort = if bits == 0 && !signed { .Bool } else { .Machine { bits, signed } }
+    if !(wire_sort(expected) is .Some(wire) && sort_text(wire) == sort) {
+        term_fault(mut ex, "invalid symbolic input type")
+        return "invalid"
+    }
     let sym = "i${ex.inputs.len()}"
-    ex.text.push("(declare-const $sym $sort)\n")
-    if vague { ex.taint.insert(sym.clone(), "`$key` is part of a value whose refined type is not modelled") }
     ex.inputs.push(Input { key: key.clone(), sym: sym.clone(), bits, signed, vague, names: move names })
+    if !emit_binding(mut ex, "(declare-const $sym $sort)") { return "invalid" }
+    if vague { ex.taint.insert(sym.clone(), "`$key` is part of a value whose refined type is not modelled") }
     sym
 }
 
-/// The part of an input called `key`, of type `ty`: a solver variable for a scalar, else a value
-/// to take apart later. The same key always gives the same variable.
-priv fn leaf(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, key: str, vague: bool) -> Val {
-    match node(types, ty) {
-        .Unit => .Unit
-        // A read borrow is the value it points at, which cannot change while it is borrowed.
-        .View { elem } => leaf(mut ex, types, elem, key, vague)
-        .Mut => lost("a value behind a `mut` reference")
-        .Bool => {
-            if ex.leaves.get_cloned(key) is .Some(v) { return v }
-            let v: Val = .Bool { t: input(mut ex, key, "Bool", 0, false, vague, []) }
-            ex.leaves.insert(key.clone(), v.clone())
-            v
+/// The parameter ordinal and a typed chain of projections determine
+/// identity. A copy keeps its object's identity until a write replaces it.
+@derive(Eq, Hash)
+priv enum LeafSource {
+    Parameter { index: u64 }
+    Field { base: ValueId, index: u64 }
+    Payload { base: ValueId, variant: u32, index: u64 }
+    Element { base: ValueId, index: str }
+    Length { base: ValueId }
+    Tag { base: ValueId }
+}
+
+priv fn object(mut ex: Ex, key: str, vague: bool) -> Val {
+    .Obj { id: value_id(mut ex), key: key.clone(), vague }
+}
+
+priv fn leaf(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, key: str, vague: bool, move source: LeafSource) -> Val {
+    let shape = node(types, ty)
+    if shape is .View { elem } { return leaf(mut ex, types, elem, key, vague, move source) }
+    if shape is .Mut { return lost("a value behind a `mut` reference") }
+    if ex.leaves.get_cloned(source) is .Some(v) {
+        let compatible = match (shape, v) {
+            (.Bool, .Bool) | (.Unit, .Unit) => true
+            (.Scalar { scalar }, .Int { bits, signed, .. }) => machine_sort(scalar) == .Machine { bits, signed }
+            (_, .Obj) => !(shape is .Unit | .Bool | .Scalar)
+            _ => false
         }
-        .Scalar { scalar } => {
-            if compiler.is_float(scalar) { return lost("floating-point values") }
-            if ex.leaves.get_cloned(key) is .Some(v) { return v }
-            let bits = compiler.bit_width(scalar)
-            let signed = compiler.is_signed_int(scalar)
-            let v: Val = .Int { t: input(mut ex, key, "(_ BitVec $bits)", bits, signed, vague, []), bits, signed }
-            ex.leaves.insert(key.clone(), v.clone())
-            v
+        if !compatible {
+            term_fault(mut ex, "a symbolic input changed type")
+            return lost("a symbolic input changed type")
         }
-        _ => .Obj { key: key.clone(), vague }
+        return v
     }
+    let v: Val = match shape {
+        .Unit => .Unit
+        .Bool => .Bool { t: input(mut ex, key, "Bool", 0, false, vague, []) }
+        .Scalar { scalar } => {
+            let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point values") }
+            .Int { t: input(mut ex, key, "(_ BitVec $bits)", bits, signed, vague, []), bits, signed }
+        }
+        _ => object(mut ex, key, vague)
+    }
+    ex.leaves.insert(move source, v.clone())
+    v
 }
 
 /// The length of the input called `key`.
-priv fn leaf_len(mut ex: Ex, key: str, vague: bool) -> str {
+priv fn leaf_len(mut ex: Ex, key: str, vague: bool, base: ValueId) -> str {
     let k = "$key.len()"
-    if ex.leaves.get_cloned(k) is .Some(.Seq { len }) { return len }
+    if ex.leaves.get_cloned(.Length { base }) is .Some(.Seq { len }) { return len }
     let sym = input(mut ex, k, "(_ BitVec 64)", 64, false, vague, [])
-    ex.text.push("(assert (= ((_ extract 63 $LEN_BITS) $sym) (_ bv0 ${64 - LEN_BITS})))\n")
-    ex.leaves.insert(k, Val.Seq { len: sym.clone() })
+    let _ = emit_binding(mut ex, "(assert (= ((_ extract 63 $LEN_BITS) $sym) (_ bv0 ${64 - LEN_BITS})))")
+    ex.leaves.insert(.Length { base }, Val.Seq { len: sym.clone() })
     sym
 }
 
 /// Which variant the enum input called `key` holds.
-priv fn leaf_tag(mut ex: Ex, key: str, vague: bool, names: Vec<str>) -> str {
+priv fn leaf_tag(mut ex: Ex, key: str, vague: bool, names: Vec<str>, base: ValueId) -> str {
     let k = "$key$TAG_SUFFIX"
-    if ex.leaves.get_cloned(k) is .Some(.Int { t, .. }) { return t }
+    if ex.leaves.get_cloned(.Tag { base }) is .Some(.Int { t, .. }) { return t }
     let n = names.len()
     let sym = input(mut ex, k, "(_ BitVec 32)", 32, false, vague || n == 0, names.clone())
-    if n != 0 { ex.text.push("(assert (bvult $sym ${bv(n, 32)}))\n") }
-    ex.leaves.insert(k, Val.Int { t: sym.clone(), bits: 32, signed: false })
+    if n != 0 { let _ = emit_binding(mut ex, "(assert (bvult $sym ${bv(n, 32)}))") }
+    ex.leaves.insert(.Tag { base }, Val.Int { t: sym.clone(), bits: 32, signed: false })
     sym
 }
 
 // --- reading values ---
 
 priv fn as_bool(mut ex: Ex, v: Val) -> str {
-    match v {
-        .Bool { t } => t.clone()
-        .Lost { why } => fresh(mut ex, "Bool", why)
-        _ => fresh(mut ex, "Bool", "a value of unexpected shape")
-    }
+    if term_value(mut ex, v, .Bool) is .Some(t) { return t.clone() }
+    let why = if v is .Lost { why } { why.clone() } else { "invalid Boolean operand" }
+    fresh(mut ex, "Bool", why)
 }
 
-/// `v` as `bits` bits, widened or cut when a shift count or tag was held at another width.
-priv fn as_bits(mut ex: Ex, v: Val, bits: u64) -> str {
-    match v {
-        .Int { t, bits: have, .. } => {
-            if have == bits { t.clone() }
-            else if have < bits { define_bv(mut ex, bits, "((_ zero_extend ${bits - have}) $t)") }
-            else { define_bv(mut ex, bits, "((_ extract ${bits - 1} 0) $t)") }
-        }
-        .Lost { why } => fresh(mut ex, "(_ BitVec $bits)", why)
-        _ => fresh(mut ex, "(_ BitVec $bits)", "a value of unexpected shape")
+/// BIR gives shifts two operands of the same type. A narrower count
+/// must have gone through a separate cast. Indices are unsigned words.
+priv fn as_bits(mut ex: Ex, v: Val, bits: u64, signed: bool = false) -> str {
+    if term_value(mut ex, v, .Machine { bits, signed }) is .Some(t) { return t.clone() }
+    let why = if v is .Lost { why } { why.clone() } else { "invalid integer operand" }
+    fresh(mut ex, "(_ BitVec $bits)", why)
+}
+
+/// The deterministic verifier permits any unsigned integer as an index.
+/// Comparing it with a 64-bit length therefore needs explicit zero extension.
+priv fn index_bits(mut ex: Ex, v: Val) -> str {
+    if v is .Int { bits } && (bits == 8 || bits == 16 || bits == 32) {
+        let raw = as_bits(mut ex, v, bits)
+        return define_bv(mut ex, 64, "((_ zero_extend ${64 - bits}) $raw)")
     }
+    as_bits(mut ex, v, 64)
 }
 
 priv fn len_of(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, v: Val) -> str {
@@ -204,7 +262,7 @@ priv fn len_of(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, v: Val) ->
     }
     match v {
         .Seq { len } => len.clone()
-        .Obj { key, vague } => leaf_len(mut ex, key, vague)
+        .Obj { id, key, vague } => leaf_len(mut ex, key, vague, id)
         .Lost { why } => fresh(mut ex, "(_ BitVec 64)", why)
         _ => fresh(mut ex, "(_ BitVec 64)", "a value of unexpected shape")
     }
@@ -224,9 +282,9 @@ priv fn nominal_of(pr: Proc, ty: u32) -> Option<Nominal> {
 priv fn field(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, i: u64, field_ty: u32) -> Val {
     match v {
         .Rec { fields } if i < fields.len() => fields[i].clone()
-        .Obj { key, vague } => {
+        .Obj { id, key, vague } => {
             let label = if nominal_of(pr, base_ty) is .Some(n) && i < n.fields.len() { n.fields[i].clone() } else { "$i" }
-            leaf(mut ex, pr.types, field_ty, "$key.$label", vague)
+            leaf(mut ex, pr.types, field_ty, "$key.$label", vague, .Field { base: id, index: i })
         }
         .Upd { base, sets } => {
             for s in sets { if s.i == i { return s.now.clone() } }
@@ -244,10 +302,10 @@ priv fn payload(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, variant: u32, i: u64
             // No path built this variant, so the read cannot run.
             lost("a payload no path builds")
         }
-        .Obj { key, vague } => {
+        .Obj { id, key, vague } => {
             let vi = variant.to_u64()
             let label = if nominal_of(pr, base_ty) is .Some(n) && vi < n.variants.len() { n.variants[vi].clone() } else { "$vi" }
-            leaf(mut ex, pr.types, field_ty, "$key.$label.$i", vague)
+            leaf(mut ex, pr.types, field_ty, "$key.$label.$i", vague, .Payload { base: id, variant, index: i })
         }
         .Lost => v.clone()
         _ => lost("a payload of a value of unexpected shape")
@@ -257,9 +315,9 @@ priv fn payload(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, variant: u32, i: u64
 priv fn tag_of(mut ex: Ex, pr: Proc, ty: u32, v: Val) -> str {
     match v {
         .Var { tag, .. } => tag.clone()
-        .Obj { key, vague } => {
+        .Obj { id, key, vague } => {
             let names: Vec<str> = if nominal_of(pr, ty) is .Some(n) { n.variants.clone() } else { [] }
-            leaf_tag(mut ex, key, vague, names)
+            leaf_tag(mut ex, key, vague, names, id)
         }
         .Lost { why } => fresh(mut ex, "(_ BitVec 32)", why)
         _ => fresh(mut ex, "(_ BitVec 32)", "a value of unexpected shape")
@@ -269,11 +327,16 @@ priv fn tag_of(mut ex: Ex, pr: Proc, ty: u32, v: Val) -> str {
 // --- joining paths ---
 
 priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
+    let _ = term_value(mut ex, .Bool { t: cond.clone() }, .Bool)
     if a == b { return a.clone() }
     match (a, b) {
         (.Bool { t: x }, .Bool { t: y }) => .Bool { t: define_bool(mut ex, "(ite $cond $x $y)") }
-        (.Int { t: x, bits, signed }, .Int { t: y, bits: other, .. }) if bits == other =>
+        (.Int { t: x, bits, signed }, .Int { t: y, bits: other, signed: sign }) if bits == other && signed == sign =>
             .Int { t: define_bv(mut ex, bits, "(ite $cond $x $y)"), bits, signed }
+        (.Int, .Int) | (.Int, .Bool) | (.Bool, .Int) => {
+            term_fault(mut ex, "incompatible machine sorts at control-flow join")
+            lost("incompatible machine sorts at control-flow join")
+        }
         (.Seq { len: x }, .Seq { len: y }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond $x $y)") }
         (.Rec { fields: xs }, .Rec { fields: ys }) if xs.len() == ys.len() =>
             .Rec { fields: [join(mut ex, cond, xs[i], ys[i]) for i in 0..xs.len()] }
@@ -296,8 +359,8 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
             .Var { tag, alts: move alts }
         }
         (.Upd { base, sets }, .Upd { base: other, sets: more }) if base == other => join_puts(mut ex, cond, base, sets, more)
-        (.Upd { base, sets }, _) if base[0] == b => join_puts(mut ex, cond, base, sets, [])
-        (_, .Upd { base, sets }) if base[0] == a => join_puts(mut ex, cond, base, [], sets)
+        (.Upd { base, sets }, _) if base.len() == 1 && base[0] == b => join_puts(mut ex, cond, base, sets, [])
+        (_, .Upd { base, sets }) if base.len() == 1 && base[0] == a => join_puts(mut ex, cond, base, [], sets)
         (.Lost, _) => a.clone()
         (_, .Lost) => b.clone()
         _ => lost("a value two paths build differently")
@@ -318,17 +381,27 @@ priv fn join_puts(mut ex: Ex, cond: str, base: Vec<Val>, xs: Vec<Put>, ys: Vec<P
     .Upd { base: base.clone(), sets: move sets }
 }
 
-/// Joins every way into a block. The ways exclude each other, so the last one needs no test.
+/// Join shared versions once. Two independent writes get a new identity even
+/// if folding happens to give them the same value. A possible escape persists.
+priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
+    for s in 0..dst.slots.len() {
+        let a = src.slots[s]
+        let b = dst.slots[s]
+        if a.id == b.id { continue }
+        let escaped = if a.escaped is .Some(_) { a.escaped.clone() } else { b.escaped.clone() }
+        let v = join(mut ex, src.pc, a.value, b.value)
+        dst.slots[s] = slot_value(mut ex, move v, escaped)
+    }
+    for r in src.consumed.items_view() { let _ = dst.consumed.insert(r) }
+    dst.pc = define_bool(mut ex, "(or ${src.pc} ${dst.pc})")
+}
+
+/// The incoming paths exclude each other, so the last needs no test.
 priv fn enter(mut ex: Ex, ways: Vec<Way>) -> State {
     let last = ways.len() - 1
-    let slots = ways[last].state.slots.clone()
-    let pc = ways[last].state.pc.clone()
-    for k in 0..last {
-        let w = ways[last - 1 - k]
-        for s in 0..slots.len() { slots[s] = join(mut ex, w.state.pc, w.state.slots[s], slots[s]) }
-        pc = define_bool(mut ex, "(or ${w.state.pc} $pc)")
-    }
-    State { slots: move slots, pc }
+    let state = ways[last].state.clone()
+    for k in 0..last { merge_state(mut ex, mut state, ways[last - 1 - k].state) }
+    state
 }
 
 // --- graph shape ---
@@ -406,6 +479,27 @@ priv fn writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, op: co
     }
 }
 
+/// Ownership can retire a value even when the adjacent BIR operation is a load.
+/// The loop summary and the instruction walk must agree on what it retires.
+priv enum Retired {
+    None
+    Place { place: compiler.BirPlace }
+    Scope { slots: Vec<u32> }
+    Register { reg: u32 }
+}
+
+priv fn retired(row: compiler.OwnershipOp) -> Retired {
+    match row {
+        .Take { access, .. } | .Drop { access, .. } | .BeginEdit { access, .. } =>
+            .Place { place: compiler.access_place(access) }
+        .ScopeEnd { slots } => .Scope { slots: slots.clone() }
+        .Fill { src, .. } | .Replace { src, .. } | .CommitEdit { src, .. }
+        | .CopyReg { src, .. } | .DropValue { src } =>
+            if src is .Consume { reg } { .Register { reg } } else { .None }
+        .Read | .Copy | .Lend | .LendValue | .End => .None
+    }
+}
+
 /// Every slot the function may write anywhere, which is what a loop header must forget.
 priv fn all_writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Vec<bool> {
     let out: Vec<bool> = [false for _ in 0..f.slots.len()]
@@ -414,6 +508,13 @@ priv fn all_writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) ->
             match writes(types, f, inst.op) {
                 .Some(ws) => for s in ws { out[s.to_u64()] = true }
                 .None => return [true for _ in 0..f.slots.len()]
+            }
+            if inst.ownership is .Some(row) {
+                match retired(row) {
+                    .Place { place } => out[place.root.to_u64()] = true
+                    .Scope { slots } => for s in slots { out[s.to_u64()] = true }
+                    .None | .Register => ()
+                }
             }
         }
     }
@@ -461,7 +562,7 @@ priv fn read_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compil
 
 priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, count: u64) -> Val {
     let root = place.root.to_u64()
-    let v: Val = if fr.escaped[root] is .Some(why) { lost(why) } else { st.slots[root].clone() }
+    let v = st.slots[root].value.clone()
     let ty = pr.f.slots[root].ty
     for k in 0..count {
         let hop = place.projections[k]
@@ -469,7 +570,7 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
             .Field { field_idx, field_ty } => v = field(mut ex, pr, ty, v, field_idx, field_ty)
             .Variant { variant_idx, field_idx, field_ty } => v = payload(mut ex, pr, ty, v, variant_idx, field_idx, field_ty)
             .Index { index, elem_ty, bounds } => {
-                let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
+                let i = index_bits(mut ex, fr.regs[index.to_u64()])
                 if !(bounds is .Proved) {
                     let n = len_of(mut ex, pr.types, ty, v)
                     let ok = define_bool(mut ex, "(bvult $i $n)")
@@ -477,7 +578,7 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
                 }
                 // Equal terms name one element. Different terms may too, so the value is inexact.
                 v = match v {
-                    .Obj { key, .. } => leaf(mut ex, pr.types, elem_ty, "$key[$i]", true)
+                    .Obj { id, key, .. } => leaf(mut ex, pr.types, elem_ty, "$key[$i]", true, .Element { base: id, index: i.clone() })
                     _ => lost("an element of a sequence")
                 }
             }
@@ -527,9 +628,9 @@ priv fn stored(mut ex: Ex, pr: Proc, ty: u32, cur: Val, place: compiler.BirPlace
 /// Update a place whose projections were already checked by `read_place`.
 priv fn replace_place(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, v: Val) {
     let root = place.root.to_u64()
-    let cur = st.slots[root].clone()
+    let cur = st.slots[root].value.clone()
     let next = stored(mut ex, pr, pr.f.slots[root].ty, cur, place, 0, v)
-    st.slots[root] = next
+    set_slot(mut ex, mut st, root, move next)
 }
 
 priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
@@ -555,14 +656,14 @@ priv fn place_len(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compile
 }
 
 priv fn check_index(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str) {
-    let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
+    let i = index_bits(mut ex, fr.regs[index.to_u64()])
     let ok = define_bool(mut ex, "(bvult $i $len)")
     assume(mut ex, fr, mut st, ok)
 }
 
 /// The VM checks the remaining length. Adding the span to the index can wrap.
 priv fn check_span(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, span: str) {
-    let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
+    let i = index_bits(mut ex, fr.regs[index.to_u64()])
     let ok = define_bool(mut ex, "(and (bvule $i $len) (bvule $span (bvsub $len $i)))")
     assume(mut ex, fr, mut st, ok)
 }
@@ -674,11 +775,9 @@ priv fn binary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: comp
             .Bool { t: define_bool(mut ex, expr) }
         }
         .Scalar { scalar } => {
-            if compiler.is_float(scalar) { return lost("floating-point arithmetic") }
-            let bits = compiler.bit_width(scalar)
-            let signed = compiler.is_signed_int(scalar)
-            let a = as_bits(mut ex, lhs, bits)
-            let b = as_bits(mut ex, rhs, bits)
+            let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point arithmetic") }
+            let a = as_bits(mut ex, lhs, bits, signed)
+            let b = as_bits(mut ex, rhs, bits, signed)
             match op {
                 .IntAddChecked => arith(mut ex, fr, mut st, "bvadd", a, b, bits, signed, true)
                 .IntSubChecked => arith(mut ex, fr, mut st, "bvsub", a, b, bits, signed, true)
@@ -708,12 +807,17 @@ priv fn binary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: comp
 }
 
 priv fn unary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: compiler.BirUnaryOp, src: Val) -> Val {
-    if op is .BoolNot { let a = as_bool(mut ex, src); return .Bool { t: define_bool(mut ex, "(not $a)") } }
+    if op is .BoolNot {
+        if !(node(pr.types, ty) is .Bool) {
+            term_fault(mut ex, "Boolean negation with a non-Boolean type")
+            return lost("invalid negation")
+        }
+        let a = as_bool(mut ex, src)
+        return .Bool { t: define_bool(mut ex, "(not $a)") }
+    }
     let .Scalar { scalar } = node(pr.types, ty) else { return lost("an unsupported unary operation") }
-    if compiler.is_float(scalar) { return lost("floating-point arithmetic") }
-    let bits = compiler.bit_width(scalar)
-    let signed = compiler.is_signed_int(scalar)
-    let a = as_bits(mut ex, src, bits)
+    let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point arithmetic") }
+    let a = as_bits(mut ex, src, bits, signed)
     match op {
         .IntNegChecked => arith(mut ex, fr, mut st, "bvsub", bv(0, bits), a, bits, signed, true)
         .IntNegWrap | .IntNegNoWrap => arith(mut ex, fr, mut st, "bvsub", bv(0, bits), a, bits, signed, false)
@@ -729,7 +833,11 @@ priv fn cast(mut ex: Ex, pr: Proc, kind: compiler.BirCastKind, src_ty: u32, dst_
     let from = compiler.bit_width(s)
     let bits = compiler.bit_width(d)
     let signed = compiler.is_signed_int(d)
-    let a = as_bits(mut ex, src, from)
+    if !compiler.bir_cast_ok(kind, s, d) {
+        term_fault(mut ex, "invalid integer cast")
+        return lost("invalid integer cast")
+    }
+    let a = as_bits(mut ex, src, from, compiler.is_signed_int(s))
     let t = if bits == from { a }
         else if bits < from { define_bv(mut ex, bits, "((_ extract ${bits - 1} 0) $a)") }
         else if kind is .IntExtendSigned { define_bv(mut ex, bits, "((_ sign_extend ${bits - from}) $a)") }
@@ -747,6 +855,9 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
             .ByValue { reg, convention } => vals.push(if convention is .Inout { lost("a `mut` argument") } else { fr.regs[reg.to_u64()].clone() })
             .ByPlace { place, .. } => vals.push(read_place(mut ex, pr, fr, mut st, place))
         }
+    }
+    for a in args {
+        if a is .ByValue { reg, convention: .Move } { let _ = st.consumed.insert(reg) }
     }
     // A body that could not be read has no blocks. That says nothing about whether it returns.
     let readable = target is .Some(t) && p.procs[t].f.blocks.len() != 0 && p.procs[t].f.params.len() == args.len()
@@ -775,7 +886,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         for i in 0..args.len() {
             if args[i] is .ByPlace { place, convention } {
                 if convention is .Inout { replace_place(mut ex, pr, mut st, place, out.finals[i]) }
-                else if convention is .Move && place.projections.len() == 0 { st.slots[place.root.to_u64()] = lost("a moved value") }
+                else if convention is .Move { replace_place(mut ex, pr, mut st, place, lost("a moved value")) }
             }
         }
         return
@@ -795,6 +906,14 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
 
 priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst: compiler.BirInst, clause: bool, stack: Vec<u64>) {
     let pr = p.procs[at]
+    if st.consumed.len() != 0 {
+        let operands = compiler.local_operands(inst.op)
+        if operands.reads.any(|r| st.consumed.contains(r)) {
+            term_fault(mut ex, "reuse of a moved register")
+            for dst in operands.defs { fr.regs[dst.to_u64()] = lost("a moved register") }
+            return
+        }
+    }
     match inst.op {
         .Const { dst, value } => fr.regs[dst.to_u64()] = match value {
             .Unit => Val.Unit
@@ -854,15 +973,15 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     fr.regs[dst.to_u64()] = .Seq { len: n.clone() }
                     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
-                _ => fr.escaped[place.root.to_u64()] = .Some("a value lent out for writing")
+                _ => escape_slot(mut ex, mut st, place.root.to_u64(), "a value lent out for writing")
             }
         }
         .StorePlace { place, src } => write_place(mut ex, pr, fr, mut st, place, fr.regs[src.to_u64()])
         .TakeSlot { dst, slot } => {
-            fr.regs[dst.to_u64()] = if fr.escaped[slot.to_u64()] is .Some(why) { lost(why) } else { st.slots[slot.to_u64()].clone() }
-            st.slots[slot.to_u64()] = lost("a moved value")
+            fr.regs[dst.to_u64()] = st.slots[slot.to_u64()].value.clone()
+            set_slot(mut ex, mut st, slot.to_u64(), lost("a moved value"))
         }
-        .DropSlot { slot } => st.slots[slot.to_u64()] = lost("a dropped value")
+        .DropSlot { slot } => set_slot(mut ex, mut st, slot.to_u64(), lost("a dropped value"))
         .CheckBounds { place, index } => {
             let n = place_len(mut ex, pr, fr, mut st, place)
             check_index(mut ex, fr, mut st, index, n)
@@ -923,7 +1042,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     .Alignr if args.len() == 3 => {
                         // Aligning by the whole width selects the second vector.
                         let n = lane_extent(mut ex, pr, ty, false)
-                        let k = as_bits(mut ex, fr.regs[args[2].to_u64()], 64)
+                        let k = index_bits(mut ex, fr.regs[args[2].to_u64()])
                         let ok = define_bool(mut ex, "(bvule $k $n)")
                         assume(mut ex, fr, mut st, ok)
                     }
@@ -942,8 +1061,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = .Int { t, bits: 64, signed: false }
         }
         .SliceSub { dst, src, start, end, bounds, .. } => {
-            let a = as_bits(mut ex, fr.regs[start.to_u64()], 64)
-            let b = as_bits(mut ex, fr.regs[end.to_u64()], 64)
+            let a = index_bits(mut ex, fr.regs[start.to_u64()])
+            let b = index_bits(mut ex, fr.regs[end.to_u64()])
             if !(bounds is .Proved) {
                 let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
                 let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
@@ -964,8 +1083,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = v
         }
         .BufSlice { dst, place, start, end, writable, bounds, .. } => {
-            let a = as_bits(mut ex, fr.regs[start.to_u64()], 64)
-            let b = as_bits(mut ex, fr.regs[end.to_u64()], 64)
+            let a = index_bits(mut ex, fr.regs[start.to_u64()])
+            let b = index_bits(mut ex, fr.regs[end.to_u64()])
             let v = read_place(mut ex, pr, fr, mut st, place)
             if writable || !(bounds is .Proved) {
                 let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
@@ -986,6 +1105,18 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             forget(mut ex, mut fr, mut st, pr, op)
         }
     }
+    if inst.ownership is .Some(row) { ownership_update(mut ex, pr, mut st, row) }
+}
+
+/// Transfers annotate the ordinary BIR operation. Read the original value
+/// first, then retire the source on this path without rewriting its SSA term.
+priv fn ownership_update(mut ex: Ex, pr: Proc, mut st: State, row: compiler.OwnershipOp) {
+    match retired(row) {
+        .Place { place } => replace_place(mut ex, pr, mut st, place, lost("a transferred value"))
+        .Scope { slots } => for s in slots { set_slot(mut ex, mut st, s.to_u64(), lost("an expired local")) }
+        .Register { reg } => { let _ = st.consumed.insert(reg) }
+        .None => ()
+    }
 }
 
 /// Loses whatever `op` may write.
@@ -1005,10 +1136,8 @@ priv fn forget(mut ex: Ex, mut fr: Frame, mut st: State, pr: Proc, op: compiler.
         _ => ()
     }
     match writes(pr.types, pr.f, op) {
-        .Some(ws) => for s in ws { st.slots[s.to_u64()] = lost("a value changed by `$what`") }
-        .None => for s in 0..fr.escaped.len() {
-            if fr.escaped[s] is .None { fr.escaped[s] = .Some("a value `$what` may change") }
-        }
+        .Some(ws) => for s in ws { set_slot(mut ex, mut st, s.to_u64(), lost("a value changed by `$what`")) }
+        .None => for s in 0..st.slots.len() { escape_slot(mut ex, mut st, s, "a value `$what` may change") }
     }
 }
 
@@ -1063,9 +1192,9 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     } }
     let written = all_writes(pr.types, f)
     let clauses: Vec<bool> = if blame is .Some(_) { clause_blocks(f, rpo) } else { [false for _ in 0..f.blocks.len()] }
-    let slots: Vec<Val> = [lost("a local with no value yet") for _ in 0..f.slots.len()]
-    for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = args[i].clone() } }
-    let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], escaped: [Option<str>.None for _ in 0..f.slots.len()], blame: .None }
+    let slots = [slot_value(mut ex, lost("a local with no value yet")) for _ in 0..f.slots.len()]
+    for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = slot_value(mut ex, args[i].clone()) } }
+    let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], blame: .None }
     let ways: Vec<Vec<Way>> = [[] for _ in 0..f.blocks.len()]
     if rpo.len() != 0 { ways[0].push(Way { state: State { slots: move slots, pc: pc.clone() }, from: pc.clone() }) }
     let exits: Vec<(State, Val)> = []
@@ -1075,7 +1204,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         let st = enter(mut ex, ways[b])
         if header[b] {
             witness_gap(mut ex, "a control-flow loop")
-            for s in 0..st.slots.len() { if written[s] { st.slots[s] = lost("a value a loop changes") } }
+            for s in 0..st.slots.len() { if written[s] { set_slot(mut ex, mut st, s, lost("a value a loop changes")) } }
         }
         let in_clause = clause || clauses[b]
         fr.blame = if in_clause { blame.clone() } else { .None }
@@ -1085,6 +1214,11 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // A dead call can have no symbolic return value. There is no result
             // to lose when the execution has already stopped.
             if st.pc != "false" { witness_step(mut ex, fr, f.blocks[b].insts[i].op) }
+        }
+        match f.blocks[b].term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>
+                if st.consumed.contains(r) { term_fault(mut ex, "terminator reads a moved register") }
+            .Jump | .Trap | .Interrupt => ()
         }
         let go: Vec<(u32, str)> = []
         match f.blocks[b].term {
@@ -1104,7 +1238,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             }
             .Switch { discr, discr_ty, cases, default_bb } => {
                 let w = compiler.bit_width(discr_ty)
-                let d = as_bits(mut ex, fr.regs[discr.to_u64()], w)
+                let d = as_bits(mut ex, fr.regs[discr.to_u64()], w, compiler.is_signed_int(discr_ty))
                 let none = "true"
                 for c in cases {
                     let k = bv(if w == 64 { c.case } else { c.case & ((1u64 << w) - 1) }, w)
@@ -1132,7 +1266,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             let next = both(mut ex, st.pc, cond)
             // No input takes this way. Only a check that is reported needs to be seen to say so.
             if next == "false" && !top && !clause && !clauses[t.to_u64()] { continue }
-            ways[t.to_u64()].push(Way { state: State { slots: st.slots.clone(), pc: next }, from: st.pc.clone() })
+            ways[t.to_u64()].push(Way { state: State { pc: next, ..st.clone() }, from: st.pc.clone() })
         }
     }
     if ex.probes.enabled() {
@@ -1151,13 +1285,12 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     for k in 0..last {
         let (s, v) = exits[last - 1 - k]
         value = join(mut ex, s.pc, v, value)
-        for i in 0..end.slots.len() { end.slots[i] = join(mut ex, s.pc, s.slots[i], end.slots[i]) }
-        end.pc = define_bool(mut ex, "(or ${s.pc} ${end.pc})")
+        merge_state(mut ex, mut end, s)
     }
     let finals: Vec<Val> = []
     for q in f.params {
         let s = q.slot.to_u64()
-        finals.push(if fr.escaped[s] is .Some(why) { lost(why) } else { end.slots[s].clone() })
+        finals.push(end.slots[s].value.clone())
     }
     Outcome { pc: end.pc.clone(), value, finals: move finals }
 }
@@ -1172,20 +1305,20 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     for i in 0..pr.f.params.len() {
         let q = pr.f.params[i]
         let (name, rule): (str, ParamRule) = if i < params.len() { (params[i].name.clone(), params[i].rule) } else { (q.name.clone(), .Vague) }
-        // Inputs are told apart by name, and two parameters may both be called `_`.
+        // Disambiguate repeated parameter labels in diagnostics only.
         for j in 0..i { if j < params.len() && params[j].name == name { name = "$name (parameter ${i + 1})"; break } }
         let vague = rule is .Vague || rule is .Span { exact: false, .. }
-        let v = leaf(mut ex, pr.types, q.ty, name, vague)
+        let v = leaf(mut ex, pr.types, q.ty, name, vague, .Parameter { index: i })
         if vague || q.ty.to_u64() >= pr.types.len() || !(v is .Unit | .Int | .Bool) ||
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }
             let le = if signed { "bvsle" } else { "bvule" }
-            ex.text.push("(assert (and ($le ${bv(lo, bits)} $t) ($le $t ${bv(hi, bits)})))\n")
+            let _ = emit_binding(mut ex, "(assert (and ($le ${bv(lo, bits)} $t) ($le $t ${bv(hi, bits)})))")
         }
         args.push(move v)
     }
     let result = run(mut ex, p, at, move args, "true", .None, false, [at])
     if probes.normal_exit { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
-    Encoding { text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone() }
+    export_terms(ex)
 }

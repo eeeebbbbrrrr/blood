@@ -200,8 +200,8 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
             .Domain => ("domain", "")
             .NormalExit => ("exit", "")
             .Requires { callee } => ("requires", callee.clone())
-            .RequiresTrap { callee } => ("evaluation", callee.clone())
-            .CallEntry { callee } => ("entry", callee.clone())
+            .RequiresTrap { callee, ordinal } => ("evaluation/$ordinal", callee.clone())
+            .CallEntry { callee, expected } => ("entry/$expected", callee.clone())
         }
         bind.Pack.pack((role, callee), mut out.items)
         if g.kind is .Safety { point } { bind.Pack.pack(point, mut out.items) }

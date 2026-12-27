@@ -1,0 +1,85 @@
+/// Recover executable clause order from linked control flow. Block numbers
+/// are layout choices, including after the cold trap blocks have moved.
+namespace blood.smt;
+
+priv struct ClauseWalk {
+    priv pre: Vec<u32> = []
+    priv post: Vec<u32> = []
+    priv entry: Vec<bool>
+}
+
+priv fn clause_trap(t: compiler.BirTerminator) -> bool {
+    t is .Trap { kind: .RequiresViolation } | .Trap { kind: .EnsuresViolation }
+}
+
+/// All paths arriving at a block agree on how many checks already passed.
+/// Only the true edge advances. A failure edge must end at its own trap.
+/// An early return must have passed every clause, even on an edge the
+/// current solver would consider dead. Check other terminations separately.
+priv fn clause_walk(f: compiler.BirFunction, edges: Vec<Vec<u32>>) -> Option<ClauseWalk> {
+    let n = f.blocks.len()
+    let out = ClauseWalk { entry: [false for _ in 0..n] }
+    let pre = 0u64
+    let total = 0u64
+    for b in f.blocks {
+        if clause_trap(b.term) { total += 1 }
+        if b.term is .Trap { kind: .RequiresViolation } { pre += 1 }
+    }
+    if total == 0 { return .Some(move out) }
+    let phase = [std.u64.MAX for _ in 0..n]
+    let queue: Vec<u64> = [0]
+    let traps = Set.new<u32>()
+    phase[0] = 0
+    let pos = 0u64
+    while pos < queue.len() {
+        let b = queue[pos]
+        pos += 1
+        let passed = phase[b]
+        let term = f.blocks[b].term
+        out.entry[b] = passed < pre
+        if clause_trap(term) || (term is .Return && passed != total) { return .None }
+        let stop: Option<u32> = .None
+        if term is .Branch { then_bb, else_bb, .. } {
+            let trap = else_bb.to_u64()
+            if trap >= n { return .None }
+            let failed = f.blocks[trap]
+            if clause_trap(failed.term) {
+                if then_bb == else_bb || failed.insts.len() != 0 || !traps.insert(else_bb) { return .None }
+                if passed != out.pre.len() + out.post.len() { return .None }
+                if failed.term is .Trap { kind: .RequiresViolation } {
+                    if passed >= pre { return .None }
+                    out.pre.push(else_bb)
+                    out.entry[trap] = true
+                } else {
+                    if passed < pre { return .None }
+                    out.post.push(else_bb)
+                }
+                stop = .Some(else_bb)
+                passed += 1
+            }
+        }
+        for target in edges[b] {
+            if stop == .Some(target) { continue }
+            let t = target.to_u64()
+            if t >= n { return .None }
+            if phase[t] == std.u64.MAX {
+                phase[t] = passed
+                queue.push(t)
+            } else if phase[t] != passed { return .None }
+        }
+    }
+    if traps.len() != total { return .None }
+    .Some(move out)
+}
+
+/// Ordered trap block IDs to compare against the independent typed source.
+pub fn clause_order(f: compiler.BirFunction) -> Option<(Vec<u32>, Vec<u32>)> {
+    let shape = clause_walk(f, [compiler.successors(b.term) for b in f.blocks])?
+    .Some((shape.pre, shape.post))
+}
+
+priv fn entry_fault(mut ex: Ex, blame: Blame) -> GoalKind {
+    let ordinal = ex.entry_guards
+    ex.entry_guards += 1
+    .RequiresTrap { callee: blame.callee.clone(), ordinal }
+}

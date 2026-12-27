@@ -6,8 +6,8 @@
 /// depends on it is inconclusive. Unbounded effects, omitted control and
 /// unknown traps also block affected checks and the enclosing postcondition.
 /// - A path that traps ends there, so the code after a check may rely on it.
-/// - A direct call runs its callee's body in place. A `requires` the call breaks is the caller's
-///   goal; any other trap in the callee is the callee's own business and ends the path.
+/// - A direct call runs its callee's body in place. The caller owes both safe evaluation
+///   and truth of each precondition. Traps in the body belong to the callee.
 /// - A loop header forgets every slot the function may write, which covers any number of turns.
 namespace blood.smt;
 
@@ -31,6 +31,9 @@ priv struct Ex {
     /// While following a call, retain the instruction in the caller being proved.
     root_block: u64 = 0
     root_inst: u64 = 0
+    /// Reset at each direct call. Nested precondition helpers contribute
+    /// to the same count, with one diagnostic route per emitted guard.
+    priv entry_guards: u64 = 0
     no_wrap: Set<(u64, u64)> = Set.new()
     priv route: Vec<GoalSite> = []
     text: str = ""
@@ -95,7 +98,11 @@ priv struct Frame {
     literals: Map<u32, str> = Map.new()
 }
 
-priv struct Outcome { pc: str, value: Val, finals: Vec<Val>, uncertain: Option<str> = .None }
+priv struct Outcome {
+    pc: str, value: Val, finals: Vec<Val>
+    uncertain: Option<str> = .None
+    priv entry_gap: Option<str> = .None
+}
 
 // --- terms ---
 
@@ -484,21 +491,6 @@ priv fn order(edges: Vec<Vec<u32>>) -> Vec<u64> {
     [post[post.len() - 1 - i] for i in 0..post.len()]
 }
 
-/// Blocks from which a `requires` trap can still be reached: the ones that evaluate the clauses.
-priv fn clause_blocks(f: compiler.BirFunction, edges: Vec<Vec<u32>>, rpo: Vec<u64>) -> Vec<bool> {
-    let out = [b.term is .Trap { kind: .RequiresViolation, .. } for b in f.blocks]
-    for _ in 0..rpo.len() {
-        let changed = false
-        for k in 0..rpo.len() {
-            let b = rpo[rpo.len() - 1 - k]
-            if out[b] { continue }
-            for t in edges[b] { if out[t.to_u64()] { out[b] = true; changed = true } }
-        }
-        if !changed { break }
-    }
-    out
-}
-
 /// The slots `op` may write, or `None` when that is not known. Every op missing from the first
 /// arm is assumed to write anything.
 priv fn writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, op: compiler.BirOp) -> Option<Vec<u32>> {
@@ -581,12 +573,12 @@ priv fn assume(mut ex: Ex, fr: Frame, mut st: State, ok: str, condition: GuardCo
         push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior, .Some((role, condition)))
         if ok != "true" && st.pc != "false" { st.prior = .Some(point.key()) }
     }
-    if ok == "true" { return }
-    if fr.blame is .Some(b) {
+    if fr.blame is .Some(b) && (ok != "true" || ex.probes.normal_exit) {
         let bad = both(mut ex, st.pc, negate(ok))
-        push_goal(mut ex, .RequiresTrap { callee: b.callee.clone() }, b.site, .Some((b.at, .None)), st.pc, bad, 0, st.uncertain, .None, .Some((role, condition)))
+        let kind = entry_fault(mut ex, b)
+        push_goal(mut ex, kind, b.site, .Some((b.at, .None)), st.pc, bad, 0, st.uncertain, .None, .Some((role, condition)))
     }
-    st.pc = both(mut ex, st.pc, ok)
+    if ok != "true" { st.pc = both(mut ex, st.pc, ok) }
 }
 
 priv fn Feasibility.enabled(probes: Feasibility) -> bool { probes.domain || probes.normal_exit }
@@ -984,7 +976,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
                 if a is .ByPlace { place, .. } && place.projections.len() != 0 { witness_gap(mut ex, "a projected call argument") }
             }
         }
-        if top { ex.limit = ex.blocks + MAX_BLOCKS }
+        if top { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
         // The proved function's direct calls answer for the callee's `requires`. Further down, that
         // is the callee's own proof, unless the call is itself part of a clause being blamed.
         let blame: Option<Blame> = if top { .Some(Blame { callee: label.clone(), at: t, site: origin }) } else if clause { fr.blame.clone() } else { .None }
@@ -994,7 +986,8 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         let out = run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next)
         if top && ex.probes.normal_exit && p.procs[t].f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. }) {
             // st.pc still describes entry, before a clause could trap or reject the call.
-            push_goal(mut ex, .CallEntry { callee: label.clone() }, origin, .Some((t, .None)), st.pc, "false", 0, ex.gap.clone())
+            let expected = ex.entry_guards
+            push_goal(mut ex, .CallEntry { callee: label.clone(), expected }, origin, .Some((t, .None)), st.pc, "false", 0, out.entry_gap)
         }
         // Nested walks emit only this direct call's precondition obligations.
         // Their incoming path already passed the caller's argument checks.
@@ -1004,6 +997,9 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         }
         st.pc = out.pc
         if st.uncertain is .None { st.uncertain = out.uncertain }
+        // A helper can lose a path without returning along it. Its entry
+        // evaluation still owes coverage of that path to the direct caller.
+        if !top && clause && st.uncertain is .None { st.uncertain = out.entry_gap }
         fr.regs[dst.to_u64()] = out.value
         for i in 0..args.len() {
             if args[i] is .ByPlace { place, convention } {
@@ -1019,10 +1015,14 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         else { "the call block limit at `$label`" }
     uncertain_path(mut ex, mut st, why)
     if top && target is .Some(t) {
+        let start = ex.goals.len()
         for b in 0..p.procs[t].f.blocks.len() {
             if p.procs[t].f.blocks[b].term is .Trap { kind: .RequiresViolation, origin: expr } {
                 ex.goals.push(Goal { prior: st.prior.clone(), key: requires_key(ex.root_block, ex.root_inst, b), kind: .Requires { callee: label.clone() }, site: origin, clause: .Some((t, expr)), known: ex.inputs.len(), reach: st.pc.clone(), bad: "false", blocked: .Some("$why is not followed") })
             }
+        }
+        if ex.probes.normal_exit && ex.goals.len() > start {
+            push_goal(mut ex, .CallEntry { callee: label.clone(), expected: 0 }, origin, .Some((t, .None)), st.pc, "false", 0, .Some(why.clone()), st.prior)
         }
     }
     fr.regs[dst.to_u64()] = lost(why)
@@ -1336,9 +1336,8 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             if q.convention is .Inout { witness_gap(mut ex, "a mutable parameter") }
         }
     }
-    let admitted = "true"
+    let admitted = pc.clone()
     let entry_gap = ex.gap.clone()
-    let matched: Set<u32> = []
     let pos: Vec<u64> = [0 for _ in 0..f.blocks.len()]
     for i in 0..rpo.len() { pos[rpo[i]] = i }
     let header: Vec<bool> = [false for _ in 0..f.blocks.len()]
@@ -1347,12 +1346,20 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             let why = "invalid control-flow target"
             uncertain_path(mut ex, mut entry, why)
             if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, pc, "false", 0, ex.gap.clone()) }
-            return Outcome { pc: pc.clone(), value: lost(why), finals: [lost(why) for _ in f.params], uncertain: entry.uncertain }
+            return Outcome { pc: pc.clone(), value: lost(why), finals: [lost(why) for _ in f.params], uncertain: entry.uncertain, entry_gap: .Some(why) }
         }
         if pos[t.to_u64()] <= pos[b] { header[t.to_u64()] = true }
     } }
     let written = all_writes(pr.types, f)
-    let clauses: Vec<bool> = if blame is .Some(_) { clause_blocks(f, edges, rpo) } else { [false for _ in 0..f.blocks.len()] }
+    let clauses = match clause_walk(f, edges) {
+        .Some(shape) => shape.entry
+        .None => {
+            let why = "incomplete or unordered contract path"
+            uncertain_path(mut ex, mut entry, why)
+            entry_gap = .Some(why)
+            [false for _ in 0..f.blocks.len()]
+        }
+    }
     let slots = [slot_value(mut ex, lost("a local with no value yet")) for _ in 0..f.slots.len()]
     for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = slot_value(mut ex, args[i].clone()) } }
     let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], blame: .None, safety: top && ex.probes.safety }
@@ -1390,13 +1397,11 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             .Jump { target } => go.push((target, "true"))
             .Branch { cond, then_bb, else_bb, .. } => {
                 let c = as_bool(mut ex, fr.regs[cond.to_u64()])
-                if ex.probes.enabled() && f.blocks[else_bb.to_u64()].term is .Trap { kind: .RequiresViolation, .. } {
-                    // requires_clause emits one distinct false trap per ordered clause.
-                    // Include the incoming PC, since evaluating the condition can trap.
-                    if then_bb == else_bb || !matched.insert(else_bb) { witness_gap(mut ex, "ambiguous entry clause") }
-                    let passed = both(mut ex, st.pc, c)
-                    admitted = both(mut ex, admitted, passed)
-                    entry_gap = ex.gap.clone()
+                if clauses[b] && f.blocks[else_bb.to_u64()].term is .Trap { kind: .RequiresViolation, .. } {
+                    // The successful edge already contains all earlier checks.
+                    // Capture it before evaluating the next clause or the body.
+                    admitted = both(mut ex, st.pc, c)
+                    if entry_gap is .None { entry_gap = ex.gap.clone() }
                 }
                 go.push((then_bb, c.clone()))
                 go.push((else_bb, negate(c)))
@@ -1439,12 +1444,16 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                 }
                 else if fr.blame is .Some(w) {
                     if kind is .RequiresViolation && !clause { push_goal(mut ex, .Requires { callee: w.callee.clone() }, w.site, .Some((w.at, origin)), from, st.pc, b, st.uncertain) }
-                    else { push_goal(mut ex, .RequiresTrap { callee: w.callee.clone() }, w.site, .Some((w.at, .None)), from, st.pc, 0, st.uncertain) }
+                    else {
+                        let fault = entry_fault(mut ex, w)
+                        push_goal(mut ex, fault, w.site, .Some((w.at, .None)), from, st.pc, 0, st.uncertain)
+                    }
                 }
                 if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
             }
             .Interrupt => uncertain_path(mut ex, mut st, "an interruption")
         }
+        if in_clause && entry_gap is .None { entry_gap = st.uncertain.clone() }
         for (t, cond) in go {
             // A back edge adds nothing: its header already forgot whatever this turn changed.
             if pos[t.to_u64()] <= pos[b] { continue }
@@ -1454,17 +1463,8 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             ways[t.to_u64()].push(Way { state: State { pc: next, ..st.clone() }, from: st.pc.clone() })
         }
     }
-    if ex.probes.enabled() {
-        for b in 0..f.blocks.len() {
-            if f.blocks[b].term is .Trap { kind: .RequiresViolation, .. } &&
-                (!matched.contains(b.to_u32()) || ways[b].len() != 1) {
-                witness_gap(mut ex, "incomplete entry clause")
-                entry_gap = ex.gap.clone()
-            }
-        }
-        if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
-    }
-    if exits.len() == 0 { return Outcome { pc: "false", value: lost("a call that never returns"), finals: [lost("a call that never returns") for _ in 0..f.params.len()] } }
+    if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
+    if exits.len() == 0 { return Outcome { pc: "false", value: lost("a call that never returns"), finals: [lost("a call that never returns") for _ in 0..f.params.len()], entry_gap } }
     let last = exits.len() - 1
     let (end, value) = exits[last].clone()
     for k in 0..last {
@@ -1477,7 +1477,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         let s = q.slot.to_u64()
         finals.push(end.slots[s].value.clone())
     }
-    Outcome { pc: end.pc.clone(), value, finals: move finals, uncertain: end.uncertain }
+    Outcome { pc: end.pc.clone(), value, finals: move finals, uncertain: end.uncertain, entry_gap }
 }
 
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`

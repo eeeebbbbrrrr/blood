@@ -22,13 +22,14 @@ pub struct ContractOptions {
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractInput { name: str, value: str }
 
-/// One expected check and its result. Only verdict, note and inputs change after discovery.
+/// One expected check and its result. Evidence is separate from the frozen inventory.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractGoal {
     /// Snapshot-local key used by the BIR encoder.
     id: str = ""
     /// Durable source key for typed clauses and feasibility probes.
     origin: str = ""
+    pub diagnostic: ContractDiagnostic = ContractDiagnostic {}
     ordinal: Option<u64> = .None
     call: Option<u64> = .None
     occurrence: u64 = 0
@@ -51,6 +52,11 @@ pub struct ContractGoal {
     declared: str = ""
     /// `proved`, `refuted`, `unreachable`, `empty-domain`, `no-exit`, `unknown` or `unchecked`.
     verdict: str
+    /// For an unknown verdict distinguish absent coverage, no usable answer and
+    /// an explicit inconclusive result. Never infer the distinction from prose.
+    pub gap: str = ""
+    /// One refuted check's exact call chain ending in its failing operation.
+    pub failure: Vec<ContractStep> = []
     /// Why the verdict is `unknown`, or how a clause itself fails.
     note: str = ""
     /// An input that breaks the contract.
@@ -58,13 +64,24 @@ pub struct ContractGoal {
 }
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
-pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal>, id: str = "" }
+pub struct ContractDef {
+    name: str
+    file: str
+    goals: Vec<ContractGoal>
+    id: str = ""
+    pub declaration: Option<ContractSpan> = .None
+    pub generated_from: Option<ContractSpan> = .None
+    /// One shortest dependency chain of member IDs from a selected root.
+    pub dependency_chain: Vec<str> = []
+}
 
 /// The complete request and its linked scope. Skipped members have an explicit reason.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
     pub metrics: ProofMetrics = ProofMetrics {}
+    pub diagnostics_version: u64 = 1
+    pub guarantee: str = "advisory"
     ok: bool
     strict: bool = false
     listed: bool = false
@@ -229,7 +246,11 @@ priv fn contract_missing_body() -> compiler.BirFunction {
 }
 
 /// A function with contracts to prove, encoded and waiting for the solver.
-priv struct ContractJob { member: u64, enc: blood.smt.Encoding }
+priv struct ContractJob {
+    member: u64
+    enc: blood.smt.Encoding
+    priv routes: Vec<Vec<ContractStep>> = []
+}
 
 /// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
 priv struct ContractPlan {
@@ -278,7 +299,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     for at in 0..units.len() {
         let u = units[at]
         let .Some(domain) = wanted.lookup(rep.scope[u.member].id) else { continue }
-        let plan = contract_plan(at, u.member, bodies.rules[at], sites.context(u.def))
+        let plan = contract_plan(at, u.member, bodies.rules[at], contract_context(sites, u.def, rep.scope[u.member]))
         plan.domain = domain
         for row in rep.scope[u.member].guards {
             if row.can_check_wrap && row.goal != "" && row.bir_block is .Some(b) && row.bir_inst is .Some(i) {
@@ -296,8 +317,20 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
         })
     }
     let out: Vec<ContractJob> = []
+    let trace = ContractTrace {}
+    for i in 0..rep.defs.len() {
+        for j in 0..rep.defs[i].goals.len() {
+            let g = rep.defs[i].goals[j]
+            if g.clause == "safety" { trace.guards.insert(g.id.clone(), (i, j)) }
+        }
+    }
     for i in 0..plans.len() {
-        if encoded[i].goals.len() != 0 { out.push(ContractJob { member: plans[i].member, enc: encoded[i].clone() }) }
+        if encoded[i].goals.len() == 0 { continue }
+        let routes: Vec<Vec<ContractStep>> = []
+        for g in encoded[i].goals {
+            routes.push(contract_route(g.route, program, units, sites, rep, mut trace))
+        }
+        out.push(ContractJob { member: plans[i].member, enc: encoded[i].clone(), routes: move routes })
     }
     out
 }
@@ -308,7 +341,9 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
 /// does not establish completeness of those guards, so absence of a witness stays open.
 priv fn contract_answer(mut goal: ContractGoal, answer: blood.smt.Verdict, guard: bool) {
     if guard && (goal.verdict == "refuted" || answer is .Proved | .Unreachable) { return }
+    if guard && answer is .Open && goal.gap == "inconclusive" { return }
     goal.note = ""
+    goal.gap = ""
     match answer {
         .Proved => goal.verdict = "proved"
         .Unreachable => goal.verdict = "unreachable"
@@ -317,13 +352,14 @@ priv fn contract_answer(mut goal: ContractGoal, answer: blood.smt.Verdict, guard
             if guard { goal.note = "evaluating the precondition traps" }
             goal.inputs = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in inputs]
         }
-        .Unknown { why } => { goal.verdict = "unknown"; goal.note = why.clone() }
-        .Open => { goal.verdict = "unknown"; goal.note = "solver deadline expired" }
+        .Unknown { why } => { goal.verdict = "unknown"; goal.gap = "inconclusive"; goal.note = why.clone() }
+        .Open => { goal.verdict = "unknown"; goal.gap = "timeout"; goal.note = "solver deadline expired" }
     }
 }
 
-priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Vec<blood.smt.Verdict>) -> Result<(), str> {
+priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Vec<blood.smt.Verdict>, routes: Vec<Vec<ContractStep>>) -> Result<(), str> {
     if answers.len() != enc.goals.len() { return .Err("wrong answer count for ${d.id}") }
+    if routes.len() != 0 && routes.len() != answers.len() { return .Err("wrong route count for ${d.id}") }
     let by_id = Map.with_capacity<str, u64>(d.goals.len())
     for i in 0..d.goals.len() { by_id.insert(d.goals[i].id.clone(), i) }
     let seen: Set<u64> = []
@@ -354,14 +390,22 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
         let guard = g.kind is .RequiresTrap
         if !guard && !seen.insert(at) { return .Err("duplicate proof goal $id") }
         if g.kind is .CallEntry {
+            if answers[i] is .Refuted { return .Err("unexpected call-entry counterexample for $id") }
+            if answers[i] is .Unknown | .Open { contract_answer(mut d.goals[at], answers[i], true) }
             if answers[i] is .Unreachable && d.goals[at].verdict != "refuted" {
                 d.goals[at].verdict = "unreachable"
+                d.goals[at].gap = ""
                 d.goals[at].note = "the call is never entered"
             }
             continue
         }
         if guard && d.goals[at].verdict == "unreachable" && !(answers[i] is .Refuted) { continue }
         if g.kind is .Domain | .NormalExit && answers[i] is .Refuted { return .Err("unexpected feasibility counterexample for $id") }
+        // Keep the same counterexample, input and instruction across all the
+        // checks contributing to one precondition evaluation.
+        if answers[i] is .Refuted && d.goals[at].verdict != "refuted" && routes.len() != 0 {
+            d.goals[at].failure = routes[i].clone()
+        }
         contract_answer(mut d.goals[at], answers[i], guard)
         if answers[i] is .Unreachable {
             if g.kind is .Domain {
@@ -392,6 +436,10 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
         let d = rep.defs[i].clone()
         for g in mut d.goals {
             g.verdict = "unknown"
+            g.gap = "missing"
+            g.inputs = []
+            g.failure = []
+            g.after_guard = .None
             g.note = match g.clause {
                 "requires-safety" => "coverage of precondition evaluation is incomplete"
                 "safety" => "no independent safety verdict for this guard"
@@ -402,7 +450,7 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
             }
         }
         if indices.lookup(d.id) is .Some(j) {
-            if contract_record(mut d, jobs[j].enc, answers[j]) is .Err(why) { return .Err(why) }
+            if contract_record(mut d, jobs[j].enc, answers[j], jobs[j].routes) is .Err(why) { return .Err(why) }
             used += 1
         }
         contract_tally(mut rep, d)
@@ -461,6 +509,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
     let code: u8 = if rep.ok { 0 } else { 1 }
     if fmt is .Json { return blood.diag.Rendered.json(rep, code) }
     let text = ""
+    text.push("guarantee  ${rep.guarantee}\n")
     if rep.target != "" { text.push("target ${rep.target}\n") }
     for premise in rep.premises { text.push("premise  $premise\n") }
     for item in rep.scope {
@@ -475,6 +524,11 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
     }
     for d in rep.defs {
         text.push("${d.name}\n")
+        contract_related(mut text, d)
+        let guards = Map.new<str, u64>()
+        for j in 0..d.goals.len() {
+            if d.goals[j].clause == "safety" { guards.insert(d.goals[j].id.clone(), j) }
+        }
         for g in d.goals {
             let at = if g.located { "${g.file}:${g.line}:${g.col}" } else { g.file.clone() }
             let what = if g.clause == "ensures" { "ensures" }
@@ -482,6 +536,14 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
                 else if g.clause != "requires" { if g.mode == "" { "${g.clause} ${g.operation}" } else { "${g.clause} ${g.operation} (${g.mode})" } }
                 else if g.declared == "" { "requires of ${g.callee}" } else { "requires of ${g.callee} (${g.declared})" }
             text.push("  ${g.verdict.upper()}  $at  $what\n")
+            contract_explain(mut text, g)
+            if g.after_guard is .Some(id) && guards.lookup(id) is .Some(j) {
+                let prior = d.goals[j]
+                text.push("    preceding guard ${prior.diagnostic.key}  ${prior.verdict}")
+                if prior.diagnostic.original is .Some(s) { text.push(" at ${contract_location(s)}") }
+                else if prior.located { text.push(" at ${prior.file}:${prior.line}:${prior.col}") }
+                text.push("\n")
+            }
             if g.inputs.len() != 0 { text.push("    when ${std.text.join(["${v.name} = ${v.value}" for v in g.inputs], ", ")}\n") }
             if g.verdict == "unreachable" && g.note == "" { text.push("    no admitted input reaches this check\n") }
             if g.note != "" { text.push("    ${g.note}\n") }

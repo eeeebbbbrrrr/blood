@@ -44,6 +44,7 @@ test "signed division has one incoming goal even with two failure modes and a pr
         let enc = encode(et_op_fn(3, op), 0, et_params(), SAFETY)
         assert request_fits(enc) && enc.goals.len() == 2
         let g = safety_row(enc, "op/0/3/binary")
+        assert g.route == [GoalSite { proc: 0, block: 0, inst: .Some(3), guard: .Some((.Binary, .Division { bits: 8 })) }]
         for x in [0u64, 1, 127, 128, 255] { for y in [0u64, 1, 2, 255] {
             assert ev_holds(enc, [x, y, 0], g.bad) == (y == 0 || (x == 128 && y == 255))
         } }
@@ -90,6 +91,7 @@ test "a failed built-in test check stops this test, a returning custom provider 
         let enc = encode(p, 0, [], Feasibility { safety: true, normal_exit: true })
         assert request_fits(enc)
         let last = safety_row(enc, "op/0/3/test")
+        assert last.route == [GoalSite { proc: 0, block: 0, inst: .Some(3), guard: .Some((.TestCheck, .TestCheck)) }]
         assert (last.reach == "false") == builtin && last.bad == last.reach
         if builtin {
             assert safety_row(enc, "op/0/2/test").bad == "true"
@@ -151,6 +153,7 @@ test "caller projections use the right operand and hop without inheriting callee
     assert request_fits(caller)
     assert caller.goals.len() == 5
     let g = safety_row(caller, "op/0/2/index/0/1")
+    assert g.route.len() == 1 && g.route[0].guard is .Some((.Index { place: 0, hop: 1 }, _))
     assert g.reach == "true" && g.bad == "true"
     assert safety_row(caller, "op/0/2/index/0/0").bad == "false"
     assert safety_row(caller, "op/0/2/index/1/0").prior == .Some(g.key.clone())

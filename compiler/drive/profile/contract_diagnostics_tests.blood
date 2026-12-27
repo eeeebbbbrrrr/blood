@@ -1,0 +1,250 @@
+namespace blood.drive;
+
+test "diagnostic path keeps a unique block sequence and refuses to invent one at a join or cycle" {
+    assert contract_block_path([4, 0, 1, 2], 3) == [0, 1, 2, 3]
+    assert contract_block_path([4, 0, 0, 5], 3).len() == 0
+    assert contract_block_path([4, 0, 3, 2], 3).len() == 0
+    assert contract_block_path([3, 0, 0, 1], 3).len() == 0
+}
+
+test "open results distinguish no encoding, no answer, inconclusive evidence and an unreachable check" {
+    let rep = answer_fixture()
+    let job = answer_job([blood.smt.ensures_key(4), blood.smt.ensures_key(5)])
+    assert contract_resolve(mut rep, [job.clone()], [[.Unknown { why: "imprecise" }, .Open]]) is .Ok
+    assert contract_reconciled(rep)
+    let goals = rep.defs[0].goals
+    assert goals[0].gap == "inconclusive" && goals[1].gap == "timeout" && goals[2].gap == "missing"
+    assert goals[0].diagnostic.key != goals[1].diagnostic.key && goals[0].diagnostic.fallback
+    let other = answer_fixture()
+    assert contract_resolve(mut other, [job], [[.Unreachable, .Proved]]) is .Ok
+    assert other.unreachable == 1 && other.defs[0].goals[0].gap == "" && other.defs[0].goals[0].verdict == "unreachable"
+    assert other.manifest == rep.manifest
+}
+
+priv fn diagnostic_reject(rep: ContractReport, manifest: str) {
+    let text = blood.diag.Rendered.json(rep, 0).text
+    assert decode_contract_report(text, manifest) is .Err
+}
+
+/// Inject answers at the solver boundary to check projection independently
+/// of installed solvers. The call, clauses, expressions and BIR are real.
+test "a specialized call and its trapping precondition round trip with exact locations and one matching failed operation" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-diagnostic")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let identity = contract_inventory_seed(dir, 126)?
+        let disk = blood.drive_core.system_disk()
+        let lib = staged_open_std("diagnostics std", mut disk, dir, identity)
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/trap.blood", """
+            namespace app;
+            pub fn bounded<T>(x: u8, tag: T) -> u8
+                requires x + 1 > 0
+                requires x * 2 > 0
+            { x }
+            pub fn wrap(n: u8) -> u8 { bounded(n, true) }
+            pub fn main() -> u8 { wrap(255) }
+            """)
+        let prof = qv2_test_profile()
+        let inv = b2b_inv("$dir/db", .Profile { req: ProfileRequest { entry: "app.main", mode: .Prove {} } })
+        let read = match qv2_b2b_prepare_at(inv, "$dir/ws", mut lib, identity, inv.cmd, .Named(["app.main"]), .None, [], mut prof)? {
+            .Ok(r) => r
+            .Err(why) => { let _ = dbg(why.text.clone()); assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.roots.len() == 1
+        let root = read.roots[0].product
+        let prog = read.cs.closed(root)?
+        let link = read.cs.selected_link(root)?
+        let .Some(main) = blood.query.QuerySession.member_id(root) else { assert false; return }
+        link.request.exports = [blood.query.as_lineage(main)]
+        let rep = ContractReport { ok: true, targets: ["app.main"], target: prog.target.clone() }
+        let .Ok(units) = contract_scope(link, prog, read.sites, mut rep) else { assert false; return }
+        let validated = read.cs.validate_proof_units(link, prog, [u.ui for u in units])?
+        let .Ok((_, checked)) = validated else { assert false; return }
+        let .Ok(bodies) = contract_bodies(prog, units, move checked, read.sites, mut rep) else { assert false; return }
+        let origins = contract_manifest(mut read.cs, prog, units, bodies, read.sites, mut rep)?
+        contract_generated(origins, read.sites, mut rep)
+        contract_freeze(mut rep)
+        let jobs = contract_jobs(units, bodies, read.sites, rep)
+        let answers: Vec<Vec<blood.smt.Verdict>> = []
+        let traps = 0u64
+        for job in jobs {
+            let batch: Vec<blood.smt.Verdict> = []
+            for k in 0..job.enc.goals.len() {
+                let g = job.enc.goals[k]
+                if g.kind is .RequiresTrap {
+                    assert g.route.len() == 2
+                    let value = if traps == 0 { "255" } else { "128" }
+                    batch.push(.Refuted { inputs: [("n", value)] })
+                    traps += 1
+                } else if g.kind is .Safety && job.routes[k].len() == 1 && job.routes[k][0].operation == "int_add" {
+                    batch.push(.Refuted { inputs: [("x", "255")] })
+                } else { batch.push(.Open) }
+            }
+            answers.push(move batch)
+        }
+        assert traps == 2
+        assert contract_resolve(mut rep, jobs, answers) is .Ok
+        let json = render_contract_report(rep, .Json)
+        assert json.code == 1 && rep.refuted == 2
+        let .Ok(decoded) = decode_contract_report(json.text, rep.manifest) else { assert false; return }
+        assert decoded == rep && decoded.guarantee == "advisory"
+        assert decode_contract_report(json.text.replace("\"diagnostics_version\"", "\"omitted\"")) is .Err
+        let callers = [i for i in 0..decoded.defs.len() if decoded.defs[i].name == "app.wrap"]
+        assert callers.len() == 1
+        let i = callers[0]
+        let d = decoded.defs[i]
+        assert d.dependency_chain.len() == 2 && d.dependency_chain[1] == d.id
+        assert d.declaration is .Some(s) && s.line == 6 && s.anchored
+        assert d.goals.any(|g| g.clause == "requires" && g.diagnostic.property == "x + 1 > 0" &&
+            g.diagnostic.declaration is .Some(s) && s.line == 3 && s.end_line == 3 && s.end_col == s.col + 9)
+        let traps_at = [j for j in 0..d.goals.len() if d.goals[j].clause == "requires-safety"]
+        assert traps_at.len() == 1
+        let j = traps_at[0]
+        let g = d.goals[j]
+        assert g.verdict == "refuted" && g.inputs[0].value == "255"
+        assert g.diagnostic.site is .Some(s) && s.text == "bounded(n, true)" && s.line == 6
+        assert g.diagnostic.key == g.origin && !g.diagnostic.fallback
+        assert g.failure.len() == 2 && g.failure[0].member == d.id && g.failure[1].member == g.callee_id
+        assert g.failure[1].operation == "int_add" && g.failure[1].site is .Some(s) && s.text == "x + 1" && s.line == 3
+        assert g.failure[1].condition == "result fits u8"
+        let guard_id = g.failure[1].guard_id
+        let callees = [c.clone() for c in rep.defs if c.id == g.callee_id]
+        assert guard_id != "" && callees.len() == 1
+        let callee = callees[0]
+        let checks = [h.clone() for h in callee.goals if h.diagnostic.key == guard_id]
+        assert checks.len() == 1
+        let check = checks[0]
+        assert check.origin == guard_id && check.clause == "safety" && check.verdict == "refuted"
+        assert check.inputs[0].name == "x" && check.failure.len() == 1 && check.failure[0] == g.failure[1]
+        assert callee.goals.any(|h| h.after_guard == .Some(check.id.clone()))
+        let shown = render_contract_report(decoded, .Compact)
+        assert shown.text.contains("preceding guard $guard_id  refuted at ") && shown.text.contains("trap.blood:3:")
+        for word in ["dependency chain", "x + 1 > 0", "failed operation", "int_add", "n = 255", "block path"] {
+            assert shown.text.contains(word)
+        }
+        let broken = rep.clone()
+        broken.defs[i].goals[j].diagnostic.key = ""
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.defs[i].goals[j].failure[0].member = g.callee_id.clone()
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.defs[i].goals[j].failure[1].function = "other"
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.defs[i].goals[j].failure[1].guard_id = g.diagnostic.key.clone()
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.defs[i].file = "unrelated.blood"
+        broken.manifest = contract_fingerprint(broken)
+        assert !contract_reconciled(broken)
+        broken = rep.clone()
+        broken.defs[i].goals[j].diagnostic.property = "true"
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.diagnostics_version += 1
+        diagnostic_reject(broken, rep.manifest)
+        broken = rep.clone()
+        broken.defs[i].goals = [other.clone() for other in d.goals if other.id != g.id]
+        broken.refuted -= 1
+        broken.expected -= 1
+        for m in mut broken.scope { if m.id == d.id { m.expected -= 1 } }
+        broken.manifest = contract_fingerprint(broken)
+        assert contract_reconciled(broken)
+        diagnostic_reject(broken, rep.manifest)
+        assert decode_contract_report("{") is .Err
+    }
+}
+
+test "an expanded guard reports the original expression and the site that received the copy" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-inline")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let identity = contract_inventory_seed(dir, 127)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/apply.blood", """
+            namespace app;
+            @inline fn apply(n: u8, body: |u8| -> u8) -> u8 { body(n + 1) }
+            pub fn wrap(x: u8) -> u8 { apply(x, |y: u8| -> u8 { y }) }
+            """)
+        let out = contract_inventory_run(dir, identity, ["proof", "--list", "app.wrap"])?
+        if out.code != 0 { let _ = dbg(out.text.clone()); assert false; return }
+        let .Ok(rep) = decode_contract_report(out.text) else { assert false; return }
+        assert rep.guarantee == "inventory"
+        let found = false
+        for d in rep.defs {
+            if d.name != "app.wrap" { continue }
+            for g in d.goals {
+                if g.operation != "int_add" { continue }
+                found = true
+                if g.diagnostic.original is .None { let _ = dbg(out.text.clone()) }
+                assert g.diagnostic.original is .Some(s) && s.text == "n + 1" && s.line == 2
+                assert g.diagnostic.site is .Some(s) && s.line == 3 && s.text.contains("apply(x")
+                assert g.diagnostic.property.contains("n + 1")
+            }
+        }
+        assert found
+    }
+}
+
+test "an inconclusive call entry is retained across unanswered guards and never certifies evaluation" {
+    let d = ContractDef { id: "wrap", name: "app.wrap", file: "app.blood", goals: [] }
+    let point = ContractPoint { file: d.file.clone(), line: 0, col: 0, located: false }
+    let key = blood.smt.evaluation_key(0, 1)
+    contract_expect(mut d, point, key, .RequiresSafety, "precondition evaluation")
+    d.goals[0].verdict = "unknown"
+    d.goals[0].gap = "missing"
+    let enc = blood.smt.Encoding { text: "", inputs: [], goals: [
+        blood.smt.Goal { key: key.clone(), kind: .CallEntry { callee: "check" }, site: .None, known: 0, bad: "false", reach: "true" }
+        blood.smt.Goal { key, kind: .RequiresTrap { callee: "check" }, site: .None, known: 0, bad: "false", reach: "true" }
+    ] }
+    assert contract_record(mut d, enc, [.Unknown { why: "imprecise call" }, .Open], []) is .Ok
+    assert d.goals[0].gap == "inconclusive" && d.goals[0].note == "imprecise call"
+    assert contract_record(mut d, enc, [.Refuted { inputs: [] }, .Open], []) is .Err
+    assert contract_record(mut d, enc, [.Unreachable, .Open], []) is .Ok
+    assert d.goals[0].verdict == "unreachable" && d.goals[0].gap == ""
+}
+
+test "a textless derived companion points at its owner without fabricating an expression" {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-derive")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 128 }, "")?
+        b2b_put("$dir/ws", "workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n")
+        b2b_put("$dir/ws", "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put("$dir/ws", "std/probe.blood", blood.query.LIVE_DERIVER_STD_SRC)
+        b2b_put("$dir/ws", "src/make.blood", blood.query.guard_companion_deriver())
+        b2b_put("$dir/ws", "src/todo.blood", """
+            namespace app.a;
+            @derive(app.Make)
+            pub struct S.Todo { priv x: u64 }
+            pub fn construct() -> S.Todo { S.Todo.make() }
+            """)
+        let inv = parse_args(["proof", "--list", "app.a.construct"], "$dir/db", .Json)?
+        let .Profile { req } = inv.cmd.clone() else { assert false; return }
+        let lib = QueryStd {}
+        let prof = qv2_test_profile()
+        let out = profile_prove_k2(inv, "$dir/ws", mut lib, id, req, mut prof)?
+        if out.code != 0 { let _ = dbg(out.text.clone()); assert false; return }
+        let .Ok(rep) = decode_contract_report(out.text) else { assert false; return }
+        let generated = [d.clone() for d in rep.defs if d.name == "app.a.S.Todo.make"]
+        if generated.len() != 1 { let _ = dbg(out.text.clone()); assert false; return }
+        let d = generated[0]
+        if d.generated_from is .None { let _ = dbg(out.text.clone()) }
+        assert d.generated_from is .Some(s) && s.file.ends_with("todo.blood") && s.anchored && s.line >= 2 && s.line <= 3
+        assert d.goals.any(|g| g.operation == "int_add" && g.diagnostic.site is .None && !g.located)
+        assert render_contract_report(rep, .Compact).text.contains("generated from")
+    }
+}

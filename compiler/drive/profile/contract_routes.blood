@@ -1,0 +1,122 @@
+/// A trace follows actual symbolic execution through nested calls. A merged
+/// state has no unique branch history unless a model is replayed.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractStep {
+    pub member: str
+    pub function: str
+    pub block: u64
+    pub inst: Option<u64>
+    pub operation: str
+    /// The durable key of the corresponding check in this member, if any.
+    pub guard_id: str = ""
+    pub condition: str = ""
+    pub site: Option<ContractSpan>
+    /// The unique entry-to-operation path, or empty if unavailable.
+    pub blocks: Vec<u64>
+}
+
+priv fn contract_condition(c: blood.smt.GuardCondition) -> str {
+    match c {
+        .Index => "index < length"
+        .Projection { hop } => "index < length at projection $hop"
+        .Span => "offset <= length and span <= length - offset"
+        .Fits { bits, signed } => if signed { "result fits i$bits" } else { "result fits u$bits" }
+        .Nonzero => "divisor != 0"
+        .SignedDivision { bits } => "dividend != i${bits}.MIN or divisor != -1"
+        .Division { bits } => "divisor != 0 and (dividend != i${bits}.MIN or divisor != -1)"
+        .Shift { bits } => "unsigned shift count < $bits"
+        .Align => "alignment offset <= lane count"
+        .Slice => "start <= end and end <= length"
+        .Utf8 => "start and end are UTF-8 character boundaries"
+        .TestCheck => "test condition is true"
+        .Trap => "explicit trap is unreachable"
+    }
+}
+
+priv struct ContractTrace {
+    priv predecessors: Map<u64, Vec<u64>> = Map.new()
+    priv contexts: Map<u64, Option<blood.diag.StoreSpanContext>> = Map.new()
+    priv guards: Map<str, (u64, u64)> = Map.new()
+}
+
+/// Distinguish a unique predecessor from a join. At a join neither the
+/// traversal order nor the first incoming edge identifies a witness.
+priv fn contract_predecessors(f: compiler.BirFunction) -> Vec<u64> {
+    let n = f.blocks.len()
+    let pred = Vec.filled(n, n)
+    let successors: Vec<u32> = []
+    for b in 0..n {
+        successors.clear()
+        compiler.term_push_succs(f.blocks[b].term, mut successors)
+        for t in successors.view_of() {
+            let j = t.to_u64()
+            if j < n { pred[j] = if pred[j] == n { b } else { n + 1 } }
+        }
+    }
+    pred
+}
+
+/// Bound per-goal storage even for long linear functions.
+priv fn contract_block_path(pred: Vec<u64>, block: u64) -> Vec<u64> {
+    let n = pred.len()
+    if n == 0 || pred[0] != n { return [] }
+    let out: Vec<u64> = []
+    let at = block
+    while at < n && out.len() < n && out.len() < 64 {
+        out.push(at)
+        if at == 0 { out.reverse(); return out }
+        at = pred[at]
+    }
+    []
+}
+
+priv fn contract_route(
+    route: Vec<blood.smt.GoalSite>, program: blood.smt.Program, units: Vec<ContractUnit>,
+    sites: ImportSites, rep: ContractReport, mut trace: ContractTrace,
+) -> Vec<ContractStep> {
+    let out: Vec<ContractStep> = []
+    for site in route {
+        let at = site.proc
+        if at >= program.procs.len() || at >= units.len() { return [] }
+        let f = program.procs[at].f
+        if site.block >= f.blocks.len() || units[at].member >= rep.scope.len() { return [] }
+        let b = f.blocks[site.block]
+        let op = ""
+        let expr: Option<u32> = .None
+        if site.inst is .Some(i) {
+            if i >= b.insts.len() { return [] }
+            let inst = b.insts[i]
+            expr = inst.origin
+            op = compiler.bir_op_name(inst.op)
+            if inst.op is .Binary { op: binary, .. } && prove_binary_site(binary) is .Some((what, _)) { op = what.clone() }
+        } else if b.term is .Trap { kind, origin } {
+            op = compiler.trap_name(kind)
+            expr = origin
+        } else { return [] }
+        let m = rep.scope[units[at].member]
+        if !trace.contexts.contains(at) {
+            trace.contexts.insert(at, contract_context(sites, units[at].def, m))
+            trace.predecessors.insert(at, contract_predecessors(f))
+        }
+        let ctx = trace.contexts.get_view(at) ?? return []
+        let pred = trace.predecessors.get_view(at) ?? return []
+        let span = contract_point(m.file, expr, ctx).span
+        let condition = ""
+        let guard_id = ""
+        if site.guard is .Some((role, check)) {
+            condition = contract_condition(check)
+            let inst: Option<u32> = if site.inst is .Some(i) { .Some(i.to_u32()) } else { .None }
+            let point = blood.smt.SafetyPoint { block: site.block.to_u32(), inst, role }
+            if trace.guards.lookup("${m.id}/${point.key()}") is .Some((i, j)) {
+                let guard = rep.defs[i].goals[j]
+                guard_id = guard.diagnostic.key.clone()
+                if guard.diagnostic.original is .Some(original) { span = .Some(original.clone()) }
+            }
+        }
+        out.push(ContractStep { member: m.id.clone(), function: m.name.clone(), block: site.block,
+            inst: site.inst, operation: op, condition, guard_id, site: span, blocks: contract_block_path(pred, site.block) })
+    }
+    out
+}

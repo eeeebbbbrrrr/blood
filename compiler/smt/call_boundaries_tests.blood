@@ -130,5 +130,10 @@ test "a helper called inside a precondition keeps the outer call site when it tr
     let g = traps[0]
     assert g.kind is .RequiresTrap { callee } && callee == "guard"
     assert g.site is .Some(7) && g.clause is .Some((1, .None))
+    assert g.route == [
+        GoalSite { proc: 0, block: 0, inst: .Some(1) }
+        GoalSite { proc: 1, block: 0, inst: .Some(1) }
+        GoalSite { proc: 2, block: 0, inst: .Some(2), guard: .Some((.Binary, .Nonzero)) }
+    ]
     assert ev_holds(enc, [0], g.bad) && !ev_holds(enc, [1], g.bad)
 }

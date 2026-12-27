@@ -31,6 +31,7 @@ priv struct Ex {
     root_block: u64 = 0
     root_inst: u64 = 0
     no_wrap: Set<(u64, u64)> = Set.new()
+    priv route: Vec<GoalSite> = []
     text: str = ""
     bindings: Bindings = Bindings {}
     term_error: Option<str> = .None
@@ -571,17 +572,17 @@ priv fn all_writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) ->
 /// after recording it may following instructions assume successful execution.
 /// Nested calls answer separately for their bodies. Traps during a direct
 /// callee's preconditions are also the caller's evaluation obligation.
-priv fn assume(mut ex: Ex, fr: Frame, mut st: State, ok: str, role: SafetyRole = .Bounds) {
+priv fn assume(mut ex: Ex, fr: Frame, mut st: State, ok: str, condition: GuardCondition, role: SafetyRole = .Bounds) {
     if fr.safety {
         let point = SafetyPoint { block: ex.root_block.to_u32(), inst: .Some(ex.root_inst.to_u32()), role }
         let bad = both(mut ex, st.pc, negate(ok))
-        push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior)
+        push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior, .Some((role, condition)))
         if ok != "true" && st.pc != "false" { st.prior = .Some(point.key()) }
     }
     if ok == "true" { return }
     if fr.blame is .Some(b) {
         let bad = both(mut ex, st.pc, negate(ok))
-        push_goal(mut ex, .RequiresTrap { callee: b.callee.clone() }, b.site, .Some((b.at, .None)), st.pc, bad, 0, st.uncertain)
+        push_goal(mut ex, .RequiresTrap { callee: b.callee.clone() }, b.site, .Some((b.at, .None)), st.pc, bad, 0, st.uncertain, .None, .Some((role, condition)))
     }
     st.pc = both(mut ex, st.pc, ok)
 }
@@ -601,7 +602,9 @@ priv fn uncertain_path(mut ex: Ex, mut st: State, why: str) {
     witness_gap(mut ex, why)
 }
 
-priv fn push_goal(mut ex: Ex, move kind: GoalKind, site: Option<u32>, clause: Option<(u64, Option<u32>)>, reach: str, bad: str, trap: u64 = 0, blocked: Option<str> = .None, prior: Option<str> = .None) {
+priv fn push_goal(mut ex: Ex, move kind: GoalKind, site: Option<u32>, clause: Option<(u64, Option<u32>)>, reach: str, bad: str,
+                  trap: u64 = 0, blocked: Option<str> = .None, prior: Option<str> = .None,
+                  guard: Option<(SafetyRole, GuardCondition)> = .None) {
     let key = match kind {
         .Safety { point } => point.key()
         .Ensures => ensures_key(trap)
@@ -613,7 +616,11 @@ priv fn push_goal(mut ex: Ex, move kind: GoalKind, site: Option<u32>, clause: Op
     let probe = kind is .Domain | .NormalExit | .CallEntry
     let reason = if probe && blocked is .None { taint_of(ex, reach) } else { blocked.clone() }
     let known = if probe { 0u64 } else { ex.inputs.len() }
-    ex.goals.push(Goal { key, kind: move kind, site, clause, prior: prior.clone(), known, reach: reach.clone(), bad: bad.clone(), blocked: reason, inexact: taint_of(ex, bad) })
+    let route: Vec<GoalSite> = if probe { [] } else { ex.route.clone() }
+    let depth = route.len()
+    if depth != 0 && guard is .Some { route[depth - 1].guard = guard }
+    ex.goals.push(Goal { key, kind: move kind, site, clause, route, prior: prior.clone(), known,
+        reach: reach.clone(), bad: bad.clone(), blocked: reason, inexact: taint_of(ex, bad) })
 }
 
 priv fn slot_ty(f: compiler.BirFunction, slot: u32) -> u32 { f.slots[slot.to_u64()].ty }
@@ -636,7 +643,7 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
                 if check_bounds(ex, bounds) {
                     let n = len_of(mut ex, pr.types, ty, v)
                     let ok = define_bool(mut ex, "(bvult $i $n)")
-                    assume(mut ex, fr, mut st, ok, .Index { place: fr.place, hop: k.to_u32() })
+                    assume(mut ex, fr, mut st, ok, .Projection { hop: k }, .Index { place: fr.place, hop: k.to_u32() })
                 }
                 // Equal terms name one element. Different terms may too, so the value is inexact.
                 v = match v {
@@ -725,14 +732,14 @@ priv fn check_bounds(ex: Ex, bounds: compiler.Bounds) -> bool {
 priv fn check_index(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, role: SafetyRole = .Bounds) {
     let i = index_bits(mut ex, fr.regs[index.to_u64()])
     let ok = define_bool(mut ex, "(bvult $i $len)")
-    assume(mut ex, fr, mut st, ok, role)
+    assume(mut ex, fr, mut st, ok, .Index, role)
 }
 
 /// The VM checks the remaining length. Adding the span to the index can wrap.
 priv fn check_span(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, span: str) {
     let i = index_bits(mut ex, fr.regs[index.to_u64()])
     let ok = define_bool(mut ex, "(and (bvule $i $len) (bvule $span (bvsub $len $i)))")
-    assume(mut ex, fr, mut st, ok)
+    assume(mut ex, fr, mut st, ok, .Span)
 }
 
 priv fn lane_extent(mut ex: Ex, pr: Proc, ty: u32, bytes: bool) -> str {
@@ -786,14 +793,14 @@ priv fn fits(mut ex: Ex, op: str, a: str, b: str, bits: u64, signed: bool) -> st
 priv fn arith(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bits: u64, signed: bool, checked: bool, role: SafetyRole = .Binary) -> Val {
     if checked {
         let ok = fits(mut ex, op, a, b, bits, signed)
-        assume(mut ex, fr, mut st, ok, role)
+        assume(mut ex, fr, mut st, ok, .Fits { bits, signed }, role)
     } else if fr.safety && ex.no_wrap.contains((ex.root_block, ex.root_inst)) {
         // This stronger property is observational. Even when it fails,
         // following code receives the actual modular result.
         let ok = fits(mut ex, op, a, b, bits, signed)
         let point = SafetyPoint { block: ex.root_block.to_u32(), inst: .Some(ex.root_inst.to_u32()), role }
         let bad = both(mut ex, st.pc, negate(ok))
-        push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior)
+        push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior, .Some((role, .Fits { bits, signed })))
     }
     .Int { t: define_bv(mut ex, bits, "($op $a $b)"), bits, signed }
 }
@@ -804,12 +811,13 @@ priv fn divide(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bi
         let ok = define_bool(mut ex, "(not (= $b $zero))")
         // A signed operation has one guard with two failure modes. Keep
         // caller-side evaluation diagnostics separate when blaming a callee.
-        if !signed || !fr.safety { assume(mut ex, fr, mut st, ok, .Binary) }
+        if !signed || !fr.safety { assume(mut ex, fr, mut st, ok, .Nonzero, .Binary) }
         if signed {
             let min = bv(1u64 << (bits - 1), bits)
             let whole = define_bool(mut ex, "(not (and (= $a $min) (= $b (bvnot $zero))))")
             let safe = if fr.safety { both(mut ex, ok, whole) } else { whole }
-            assume(mut ex, fr, mut st, safe, .Binary)
+            let condition: GuardCondition = if fr.safety { .Division { bits } } else { .SignedDivision { bits } }
+            assume(mut ex, fr, mut st, safe, condition, .Binary)
         }
     }
     .Int { t: define_bv(mut ex, bits, "($op $a $b)"), bits, signed }
@@ -818,7 +826,7 @@ priv fn divide(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bi
 priv fn shift(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bits: u64, signed: bool, checked: bool, masked: bool) -> Val {
     if checked {
         let ok = define_bool(mut ex, "(bvult $b ${bv(bits, bits)})")
-        assume(mut ex, fr, mut st, ok, .Binary)
+        assume(mut ex, fr, mut st, ok, .Shift { bits }, .Binary)
     }
     let by = if masked { "(bvand $b ${bv(bits - 1, bits)})" } else { b.clone() }
     .Int { t: define_bv(mut ex, bits, "($op $a $by)"), bits, signed }
@@ -1164,7 +1172,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                         let n = lane_extent(mut ex, pr, ty, false)
                         let k = index_bits(mut ex, fr.regs[args[2].to_u64()])
                         let ok = define_bool(mut ex, "(bvule $k $n)")
-                        assume(mut ex, fr, mut st, ok)
+                        assume(mut ex, fr, mut st, ok, .Align)
                     }
                     _ => ()
                 }
@@ -1195,13 +1203,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             if check_bounds(ex, bounds) {
                 let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
                 let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
-                assume(mut ex, fr, mut st, ok)
+                assume(mut ex, fr, mut st, ok, .Slice)
                 if inst.op is .StrSlice {
                     let text = fr.literals.get_cloned(src)
                     let left = char_boundary(mut ex, text, a, n)
                     let right = char_boundary(mut ex, text, b, n)
                     let valid = both(mut ex, left, right)
-                    assume(mut ex, fr, mut st, valid, .Utf8)
+                    assume(mut ex, fr, mut st, valid, .Utf8, .Utf8)
                 }
             }
             fr.regs[dst.to_u64()] = .Seq { len: define_bv(mut ex, 64, "(bvsub $b $a)") }
@@ -1226,7 +1234,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                 let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
                 if check_bounds(ex, bounds) {
                     let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
-                    assume(mut ex, fr, mut st, ok)
+                    assume(mut ex, fr, mut st, ok, .Slice)
                 }
                 if writable { replace_place(mut ex, pr, mut st, place, .Seq { len: n }) }
             }
@@ -1234,9 +1242,9 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .TestCheck { ok, .. } if ex.probes.safety => {
             let pass = as_bool(mut ex, fr.regs[ok.to_u64()])
-            assume(mut ex, fr, mut st, pass, .TestCheck)
+            assume(mut ex, fr, mut st, pass, .TestCheck, .TestCheck)
         }
-        .RtTrap => assume(mut ex, fr, mut st, "false", .Runtime)
+        .RtTrap => assume(mut ex, fr, mut st, "false", .Trap, .Runtime)
         .ContractBegin | .ContractEnd => ()
         .Call { dst, callee, args } => call(mut ex, p, at, mut fr, mut st, dst, callee, args, inst.origin, clause, stack)
         op => {
@@ -1361,7 +1369,10 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         fr.blame = if in_clause { blame.clone() } else { .None }
         for i in 0..f.blocks[b].insts.len() {
             if top { ex.root_block = b; ex.root_inst = i }
+            let site = GoalSite { proc: at, block: b, inst: .Some(i) }
+            ex.route.push(site)
             step(mut ex, p, at, mut fr, mut st, f.blocks[b].insts[i], in_clause, stack)
+            if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
             // A dead call can have no symbolic return value. There is no result
             // to lose when the execution has already stopped.
             if st.pc != "false" { witness_step(mut ex, fr, st, f.blocks[b].insts[i].op) }
@@ -1408,6 +1419,9 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                 if !trap_guard(kind) && !(kind is .RequiresViolation | .EnsuresViolation) {
                     uncertain_path(mut ex, mut st, "an unmodelled runtime trap")
                 }
+                let site = GoalSite { proc: at, block: b, inst: .None }
+                if trap_guard(kind) { site.guard = .Some((.Trap { kind }, .Trap)) }
+                ex.route.push(site)
                 let from = ways[b][0].from.clone()
                 for i in 1..ways[b].len() { from = define_bool(mut ex, "(or $from ${ways[b][i].from})") }
                 if top && kind is .EnsuresViolation { push_goal(mut ex, .Ensures, origin, .None, from, st.pc, b, .None, st.prior) }
@@ -1419,6 +1433,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                     if kind is .RequiresViolation && !clause { push_goal(mut ex, .Requires { callee: w.callee.clone() }, w.site, .Some((w.at, origin)), from, st.pc, b, st.uncertain) }
                     else { push_goal(mut ex, .RequiresTrap { callee: w.callee.clone() }, w.site, .Some((w.at, .None)), from, st.pc, 0, st.uncertain) }
                 }
+                if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
             }
             .Interrupt => uncertain_path(mut ex, mut st, "an interruption")
         }

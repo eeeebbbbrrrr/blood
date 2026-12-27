@@ -204,7 +204,7 @@ test "word receipts bind byte width, alignment, pointer layout and calling conve
         compiler.TargetProfile { c_abi: .SysV64, ..p }
     ] { assert word_layout(bad, "LoadLe", 4, 1) is .None }
     let op = compiler.BirOp.LoadLe { dst: 3, src: 0, index: 2, is_u64: false, bounds: .Checked }
-    let row = BoundaryModel { authority: "modeled", kind: "intrinsic", symbol: "LoadLe", target,
+    let row = BoundaryModel { authority: "modeled", kind: "intrinsic", symbol: "LoadLe", target: target.clone(),
         implementation: blood.digest("test-word", []).hex() }
     boundary_storage(op, mut row)
     assert boundary_word(op, mut row)

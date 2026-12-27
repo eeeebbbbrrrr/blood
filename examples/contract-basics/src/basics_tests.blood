@@ -1,0 +1,11 @@
+namespace app;
+
+test "both endpoints pass construction" {
+    let low: u8 = level(1)
+    let high: u8 = level(5)
+    assert low == 1 && high == 5
+}
+
+test "an ordinary midpoint input misses the overflow" {
+    assert bad_midpoint(2, 6) == 4
+}

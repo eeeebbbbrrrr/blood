@@ -42,6 +42,23 @@ priv fn contract_bounds(bounds: compiler.Bounds) -> str {
     }
 }
 
+/// A projected operand can have safety entries even when the check
+/// required by the operation itself is absent. Require that specific entry.
+priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirOp) -> bool {
+    let role = match op {
+        .Unary => "neg"
+        .Binary => "binary"
+        .RtTrap => "trap"
+        .CheckBounds | .BufSlice | .SliceSub => "bounds"
+        _ => return false
+    }
+    let id = "${d.id}/$key/$role"
+    for i in first..d.goals.len() {
+        if d.goals[i].clause == "safety" && d.goals[i].id == id { return true }
+    }
+    false
+}
+
 /// Check every indexed projection, including call arguments and nested locations.
 priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: blood.smt.Proc, inst: compiler.BirInst) {
     let op = inst.op
@@ -65,15 +82,19 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
         let ty = pr.f.slots[slot.to_u64()].ty
         for j in 0..places[pi].projections.len() {
             let hop = places[pi].projections[j]
-            let gap = match hop {
-                .Index { bounds, .. } => {
-                    contract_expect(mut d, p, "$key/index/$pi/$j", .Safety, "Index", contract_bounds(bounds))
-                    ""
+            let rule = blood.link.proof_projection(pr.types, ty, hop, operands.writes.contains(slot))
+            if hop is .Index { bounds, .. } {
+                contract_expect(mut d, p, "$key/index/$pi/$j", .Safety, "Index", contract_bounds(bounds))
+            }
+            let gap = match rule {
+                .Modeled => ""
+                .Evidence { need: .Guard } if hop is .Index => ""
+                .Evidence | .Unsupported => match hop {
+                    .UnionField => "union field"
+                    .Deref => "pointer or mutable reference"
+                    .Variant => "variant update"
+                    .Index | .Field => "invalid projection"
                 }
-                .UnionField => "union field"
-                .Deref { mutable, .. } if mutable || ty.to_u64() >= pr.types.len() || !(pr.types[ty.to_u64()] is .View) => "pointer or mutable reference"
-                .Variant if operands.writes.contains(slot) => "variant update"
-                _ => ""
             }
             if gap != "" { contract_expect(mut d, p, "$key/gap/$pi/$j", .Unsupported, gap) }
             ty = compiler.proj_ty(hop)
@@ -95,45 +116,6 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
         .StrSlice => contract_expect(mut d, p, "$key/utf8", .Safety, compiler.trap_name(.Utf8Boundary), "checked")
         .RtTrap => contract_expect(mut d, p, "$key/trap", .Safety, "runtime trap")
         _ => ()
-    }
-}
-
-/// Whitelist the operations whose scalar or structural behavior the current pass follows.
-/// A wildcard makes new operations visible as unsupported even before a proof rule exists.
-priv fn contract_modeled(pr: blood.smt.Proc, op: compiler.BirOp) -> bool {
-    match op {
-        .Const { value: .Scalar { scalar, .. }, .. } => !compiler.is_float(scalar)
-        .LoadConstDef { dst, .. } => {
-            if dst.to_u64() >= pr.f.reg_types.len() { return false }
-            let at = pr.f.reg_types[dst.to_u64()].to_u64()
-            at < pr.types.len() && (pr.types[at] is .Bool || (pr.types[at] is .Scalar { scalar } && !compiler.is_float(scalar)))
-        }
-        .Const | .Copy | .BlackBox | .MakeStruct | .MakeTuple | .ExtractField | .MakeEnum
-        | .ExtractEnumTag | .ExtractEnumField | .ReadRecTag | .LoadPlace | .StorePlace
-        | .TakeSlot | .DropSlot | .CheckBounds | .StrConst | .StrLen | .SliceLen
-        | .BufLen { source: .Place, .. } | .BufSlice | .SliceSub | .RtTrap | .ContractBegin | .ContractEnd => true
-        .Unary { op: u, ty, .. } => {
-            let at = ty.to_u64()
-            if at >= pr.types.len() { return false }
-            if pr.types[at] is .Bool { return u is .BoolNot }
-            let .Scalar { scalar } = pr.types[at] else { return false }
-            !compiler.is_float(scalar) && (u is .IntNegChecked | .IntNegWrap | .IntNegNoWrap | .BitNot)
-        }
-        .Binary { op: b, operand_ty, .. } => {
-            let at = operand_ty.to_u64()
-            if at >= pr.types.len() { return false }
-            if pr.types[at] is .Bool { return b is .Eq | .Ne | .BitAnd | .BitOr | .BitXor }
-            let .Scalar { scalar } = pr.types[at] else { return false }
-            !compiler.is_float(scalar) && (prove_binary_site(b) is .Some(_) || b is .IntAddWrap | .IntSubWrap | .IntMulWrap | .ShlWrap | .ShrWrap | .BitAnd | .BitOr | .BitXor | .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
-        }
-        .Cast { src_ty, dst_ty, .. } => {
-            for ty in [src_ty, dst_ty] {
-                let i = ty.to_u64()
-                if i >= pr.types.len() || !(pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)) { return false }
-            }
-            true
-        }
-        _ => false
     }
 }
 
@@ -254,9 +236,11 @@ priv fn contract_discover(
             if inst.ownership is .Some(_) { ownership = true }
             let p = contract_point(d.file, inst.origin, ctx)
             let key = "op/$b/$i"
+            let start = d.goals.len()
             contract_guards(mut d, p, key, pr, inst)
+            let rule = blood.link.proof_op(f, pr.types, inst.op)
             match inst.op {
-                .Call { callee, args, .. } => {
+                .Call { callee, args, .. } if rule is .Evidence { need: .Call } => {
                     // call_muts is a summary table. A row exists even for calls
                     // whose actual arguments are all passed by value or read.
                     for arg in args {
@@ -290,20 +274,25 @@ priv fn contract_discover(
                 }
                 .LoadConstDef { def_hash, .. } => {
                     let known = def_hash.to_u64() < pr.refs.len() && pr.refs[def_hash.to_u64()] is .Some(h) && bodies.program.scalars.contains(h)
-                    if !known || !contract_modeled(pr, inst.op) { contract_expect(mut d, p, key, .Unsupported, "constant value") }
+                    if !known || !(rule is .Evidence { need: .Constant }) { contract_expect(mut d, p, key, .Unsupported, "constant value") }
                 }
-                op => if !contract_modeled(pr, op) { contract_expect(mut d, p, key, .Unsupported, compiler.bir_op_name(op)) }
+                op => match rule {
+                    .Modeled => ()
+                    .Evidence { need: .Guard } if contract_guarded(d, start, key, op) => ()
+                    .Evidence | .Unsupported => contract_expect(mut d, p, key, .Unsupported, compiler.bir_op_name(op))
+                }
             }
         }
+        let exit_rule = blood.link.proof_term(block.term)
         match block.term {
             .Trap { kind, origin } => {
                 let p = contract_point(d.file, origin, ctx)
-                match kind {
-                    .RequiresViolation => {
+                match exit_rule {
+                    .Evidence { need: .Entry } => {
                         domain = true
                         assumptions.push("Entry requires clause in block $b at ${p.file}:${p.line}:${p.col}")
                     }
-                    .EnsuresViolation => {
+                    .Evidence { need: .Post } => {
                         let j = d.goals.len()
                         contract_expect(mut d, p, blood.smt.ensures_key(b), .Ensures, "postcondition")
                         if member.source is .Some(source) && contract_ordinal(source.post, origin) is .Some(rank) {
@@ -311,11 +300,12 @@ priv fn contract_discover(
                             d.goals[j].origin = contract_origin(source.key, "ensures", "", .Some(rank))
                         }
                     }
-                    _ => contract_expect(mut d, p, "trap/$b", .Safety, compiler.trap_name(kind), "explicit")
+                    .Evidence { need: .Guard } => contract_expect(mut d, p, "trap/$b", .Safety, compiler.trap_name(kind), "explicit")
+                    .Unsupported | .Modeled | .Evidence => contract_expect(mut d, p, "trap/$b", .Unsupported, compiler.trap_name(kind), "explicit")
                 }
             }
             .Interrupt => contract_expect(mut d, body, "interrupt/$b", .Unsupported, "interruption")
-            _ => ()
+            _ => if !(exit_rule is .Modeled) { contract_expect(mut d, body, "term/$b", .Unsupported, "terminator") }
         }
     }
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
@@ -334,7 +324,7 @@ priv fn contract_discover(
         }
     }
     contract_control_flow(mut d, f, body)
-    if ownership { assumptions.push("Instruction ownership and cleanup annotations are trusted") }
+    if ownership { assumptions.push("Final ownership and cleanup annotations come from the checked unit. Their runtime effects are trusted") }
     if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }

@@ -40,7 +40,12 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
         let sites = ImportSites {}
         let rep = ContractReport { ok: true, targets: ["app.main"], target: prog.target.clone() }
         let .Ok(units) = contract_scope(link, prog, sites, mut rep) else { assert false; return }
-        let .Ok(bodies) = contract_bodies(prog, units, sites, mut rep) else { assert false; return }
+        let result = read.cs.validate_proof_units(link, prog, [u.ui for u in units])?
+        let checked = match result {
+            .Ok((_, fs)) => move fs
+            .Err(why) => { let _ = dbg(why.clone()); assert false; return }
+        }
+        let .Ok(bodies) = contract_bodies(prog, units, move checked, sites, mut rep) else { assert false; return }
         contract_sources(mut read.cs, units, bodies, mut rep)?
         contract_manifest(prog, units, bodies, sites, mut rep)
         assert contract_reconciled(rep)

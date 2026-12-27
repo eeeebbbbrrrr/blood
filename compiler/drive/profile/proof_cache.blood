@@ -48,6 +48,7 @@ priv fn proof_cache_rows(cache: ProofCache) -> Vec<ProofCacheRow> needs { std.sy
 priv fn proof_cache_tools(cache: ProofCache, solvers: Vec<Solver>) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let out: Vec<u8> = []
     bind.Pack.pack(cache.compiler, mut out.items)
+    bind.Pack.pack("blood.proof.final-units.v1", mut out.items)
     for s in solvers {
         let at = std.sys.Fs.stat(s.path) ?? return .None
         bind.Pack.pack(s.path, mut out.items)

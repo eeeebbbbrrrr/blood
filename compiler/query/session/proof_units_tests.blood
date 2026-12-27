@@ -1,0 +1,102 @@
+namespace blood.query;
+
+test "proof validation uses the selected order and excludes stale units and summaries" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn main() -> u64 { choose(3, true) }
+                pub fn choose<T>(x: u64, tag: T) -> u64 requires x > 0 ensures { r => r == x } { x }
+                """
+            let prepared = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer prepared.close()
+            let main = lr_find_id(mut prepared, IMAGE_WRITER, "main", 8)?
+            let root = member_product(main, .Link)
+            let request = image_request(main, .Link)
+            let cs = real_check(src, request)?
+            defer cs.close()
+            assert cs.is_clean()
+            let inputs = cs.selected_link(root)?
+            let prog = cs.closed(root)?
+            assert prog.units.len() == 2
+            let checked = cs.validate_proof_units(inputs, prog, [1, 0])?
+            if checked is .Err(why) { let _ = dbg(why.clone()); assert false; return }
+            let .Ok((hash, bodies)) = checked else { assert false; return }
+            assert bodies.len() == 2
+            for i in 0..2 {
+                let original = blood.link.decode_unit_body(prog.units[1 - i].unit)?
+                assert compiler.pack_function(bodies[i], .None) == compiler.pack_function(original, .None)
+            }
+            let .Ok((again, _)) = cs.validate_proof_units(inputs, prog, [1, 0])? else { assert false; return }
+            assert hash == again
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer warm.close()
+            let .Ok((replayed, _)) = warm.validate_proof_units(inputs, prog, [1, 0])? else { assert false; return }
+            assert replayed == hash
+            assert cs.validate_proof_units(inputs, prog, [0, 0])? is .Err
+            assert cs.validate_proof_units(inputs, prog, [2])? is .Err
+            let id = main
+            let p = member_product(id, .Access)
+            let .Some(loan) = cs.output_nocache(p, .ControlFlowLoan)? else { assert false; return }
+            let .Some(sealed) = cs.output_nocache(p, .CheckedUnit)? else { assert false; return }
+            let .Some(raw) = cs.output_nocache(DevKey { id }.instance(), .CheckedUnit)? else { assert false; return }
+            let body = decode_instance_body(raw.view_of())?
+            let access = decode_answer<AccessUnit>(sealed.view_of())?
+            let facts = decode_answer<BodyFactsSig>(loan.view_of())?
+            let def = match access { .Solved(s) => s.def_hash, .Value(v) => v.def_hash }
+            assert proof_access(id, def, facts, access, body)
+            facts.is_deferred = true
+            assert !proof_access(id, def, facts, access, body)
+            facts.is_deferred = false
+            let .Some(sig) = facts.sig else { assert false; return }
+            sig.may_interrupt = !sig.may_interrupt
+            facts.sig = .Some(move sig)
+            assert !proof_access(id, def, facts, access, body)
+            let save = inputs.units[0].signature
+            inputs.units[0].signature = blood.zero_hash()
+            assert cs.validate_proof_units(inputs, prog, [0, 1])? is .Err
+            inputs.units[0].signature = save
+            prog.units[0].unit.unit.guard_bytes.push(0)
+            assert cs.validate_proof_units(inputs, prog, [0, 1])? is .Err
+        }
+    }
+}
+
+test "proof validation rejects a field layout substitution at a valid type index" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub struct Pair { pub value: u64, pub flag: bool }
+                pub const ITEM: u64 = 5
+                pub fn fetch(x: Pair) -> u64 { x.value }
+                pub fn main() -> u64 { fetch(Pair { value: ITEM, flag: true }) }
+                """
+            let prepared = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer prepared.close()
+            let main = lr_find_id(mut prepared, IMAGE_WRITER, "main", 8)?
+            let root = member_product(main, .Link)
+            let cs = real_check(src, image_request(main, .Link))?
+            defer cs.close()
+            assert cs.is_clean()
+            let inputs = cs.selected_link(root)?
+            let prog = cs.closed(root)?
+            let all: Vec<u64> = [i for i in 0..prog.units.len()]
+            let good = cs.validate_proof_units(inputs, prog, all)?
+            if good is .Err(why) { let _ = dbg(why.clone()); assert false; return }
+            assert prog.consts.len() != 0
+            let keep = prog.consts[0].baked.root
+            prog.consts[0].baked.root = std.u32.MAX
+            assert cs.validate_proof_units(inputs, prog, all)? is .Err
+            prog.consts[0].baked.root = keep
+            assert prog.nominal_order.len() != 0
+            let id = prog.nominal_order[0]
+            let .Some(layout) = prog.nominals.remove(id) else { assert false; return }
+            let .Struct { fields, field_ranges, types, defs, repr, align, linear, interior_mut, copy, .. } = move layout else { assert false; return }
+            assert fields.len() == 2 && fields[0].ty != fields[1].ty
+            fields[0].ty = fields[1].ty
+            prog.nominals.insert(id, .Struct { id, fields, field_ranges, types, defs, repr, align, linear, interior_mut, copy })
+            assert cs.validate_proof_units(inputs, prog, all)? is .Err
+        }
+    }
+}

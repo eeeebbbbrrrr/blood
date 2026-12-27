@@ -110,6 +110,49 @@ test "a sealed standard library supplies a checked contract but cannot supply pr
     }
 }
 
+test "publication reopens the current SDK and refuses a different valid seal" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-sdk")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_STD_STORE"])
+        defer { bp_restore_env(env) }
+        blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
+        let disk = blood.drive_core.system_disk()
+        let id = contract_inventory_seed(dir, 173)?
+        let args: Vec<str> = ["proof", "--list", "front.run"]
+        let inv = parse_args(args, "$dir/db", .Json)?
+        let disabled = qv2_load_std(mut disk, inv, id.image)?
+        assert disabled.proof_db == .Some(inv.db.clone()) && proof_sdk_current(disabled)
+        assert proof_sdk_current(QueryStd {})
+        let lib = staged_open_std("first SDK", mut disk, dir, id)
+        assert proof_sdk_current(lib)
+        assert !proof_sdk_current(QueryStd { proof_db: disabled.proof_db.clone(), ..lib.clone() })
+        assert proof_sdk_current(QueryStd { dir: "${lib.dir}/.", ..lib.clone() })
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "front" }"#)
+        b2b_put(ws, "src/lib.blood", "namespace front;\npub fn run(n: u64) -> u64 { std.std_helper(n) }\n")
+        let listed = contract_inventory_run(dir, id, args)?
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        let sources = blood.Hash.from_hex(rep.snapshot)?
+        let opts = ContractOptions { list: true }
+        let review = ProofReviewRequest {}
+        assert proof_files_current(ws, sources, false, lib, opts, .None, review)
+        assert staged_std_source("second SDK", "$dir/b", "namespace std;\npub fn std_helper(x: u64) -> u64 { x }\n") == 0u8
+        let other = staged_open_std("replacement SDK", mut disk, "$dir/b", id)
+        assert proof_sdk_current(other) && other.key != lib.key
+        let manifest = "${lib.dir}/$K2_MANIFEST_NAME"
+        let original = std.sys.Fs.read(manifest)?
+        std.sys.Fs.rename("${other.dir}/$K2_MANIFEST_NAME", manifest)?
+        assert !proof_files_current(ws, sources, false, lib, opts, .None, review)
+        std.sys.Fs.remove(manifest)?
+        assert !proof_sdk_current(lib)
+        std.sys.Fs.write(manifest, [0u8])?
+        assert !proof_sdk_current(lib)
+        std.sys.Fs.write(manifest, original)?
+        assert proof_files_current(ws, sources, false, lib, opts, .None, review)
+    }
+}
+
 test "a downstream proof separates dependency version, contract, target and implementation" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-version")?)?

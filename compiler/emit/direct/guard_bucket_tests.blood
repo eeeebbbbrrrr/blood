@@ -36,7 +36,16 @@ test "an uncached direct shard reconstructs a private scalar guard only at the s
     assert std.text.count(selected, "udiv i32") == 1
     assert std.text.count(selected, "define internal fastcc ") == 1
     assert std.text.count(selected, "define hidden fastcc ") == 1
-    let stale = blood.prove.guard_evidence(blood.prove.guard_replay_unit(7)?, 0, 2).get()?
+
+    // Recreate the emitted input including relocation and the disabled
+    // x86 twin plan. Its buffer inlining count remains zero throughout.
+    let dec = emit_decode_fn_unit(leaf.content, leaf.unit, leaf.unit_refs, leaf.refs.clone(), ctx.rt_by_name)?
+    let u = blood.link.direct_unit_input_with_env(uid, dec.function, dec.refs, dec.types, .Off, ctx.opts, ctx.rt_table, ctx.env)?.input
+    u.clmul.self_mode = .Disabled
+    assert u.internal_call_sites == 0
+    let fresh = blood.prove.guard_evidence(u, 0, 2, 1).get()?
+    assert emit_direct_run_bucket(ctx, job.clone(), .Replay { unit: uid, evidence: move fresh })?.ir == selected
+    let stale = blood.prove.guard_evidence(u, 0, 2, 2).get()?
     assert emit_direct_run_bucket(ctx, job.clone(), .Replay { unit: uid, evidence: move stale })?.ir == original_ir
     assert emit_direct_run_bucket(ctx, job.clone(), .Reconstruct { unit: uid, block: 0, step: 1 })?.ir == original_ir
     assert emit_direct_run_bucket(ctx, job.clone(), .Reconstruct { unit: caller_id, block: 0, step: 2 })?.ir == original_ir
@@ -54,4 +63,24 @@ test "an uncached direct shard reconstructs a private scalar guard only at the s
     let alone_ir = emit_direct_run_bucket(ctx, alone.clone())?.ir
     assert alone_ir.contains("dz_trap_")
     assert emit_direct_run_bucket(ctx, move alone, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == alone_ir
+
+    // A raw leaf that takes the address disqualifies the direct target
+    // even when the shard later declines to inline that leaf.
+    let maker_name = "fixture.make_division"
+    let maker_id = blood.link.unit_id_name(compiler.public_symbol(maker_name))
+    let maker = ed_make_fn(1, false)
+    maker.return_type = 1
+    let addressed = job.clone()
+    addressed.leaf_units = [ed_fn_unit_of(maker_name, 8905, maker, [.Here, .Here], [.Some(ed_hash(8905)), .Some(ed_hash(8901))], [
+        .Some(.Unit { id: maker_id }), .Some(.Unit { id: uid })
+    ], [.Scalar { scalar: .U32 }, .Fn { params: [], ret: 0 }])?]
+    let addressed_ir = emit_direct_run_bucket(ctx, addressed.clone())?.ir
+    assert addressed_ir.contains("dz_trap_")
+    assert emit_direct_run_bucket(ctx, move addressed, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == addressed_ir
+
+    let mismatch = ctx.clone()
+    mismatch.target = "x86_64-apple-darwin"
+    let mismatched_ir = emit_direct_run_bucket(mismatch, job.clone())?.ir
+    assert mismatched_ir.contains("dz_trap_")
+    assert emit_direct_run_bucket(mismatch, move job, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == mismatched_ir
 }

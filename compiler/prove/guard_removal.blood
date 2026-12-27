@@ -5,9 +5,9 @@ namespace blood.prove;
 /// Accept evidence for exactly one U32 division in this concrete unit.
 /// No argument, predicate, memory operation or control-flow edge is
 /// folded. A failed proof changes neither diagnostics nor the unit.
-pub fn replay_division(move original: VerifiedUnit, evidence: Vec<u8>) -> VerifiedUnit {
+pub fn replay_division(move original: VerifiedUnit, evidence: Vec<u8>, sites: u64 = 0) -> VerifiedUnit {
     if evidence.is_empty() { return move original }
-    let .Some((block, step)) = replay_guard(original.input, evidence) else { return move original }
+    let .Some((block, step)) = replay_guard(original.input, evidence, sites) else { return move original }
     let b = block.to_u64()
     let i = step.to_u64()
     let f = original.input.function
@@ -21,4 +21,13 @@ pub fn replay_division(move original: VerifiedUnit, evidence: Vec<u8>) -> Verifi
     try { verify_direct_unit(move candidate)? } catch {
         BirFault { .. } => move original
     }
+}
+
+/// Generate a fresh witness after the final shard context is known.
+/// The separate site count is a private-call eligibility fact, never
+/// an instruction to the backend to change linkage or inlining.
+pub fn reconstruct_division(move original: VerifiedUnit, block: u32, step: u32, sites: u64) -> VerifiedUnit {
+    if sites == 0 { return move original }
+    let .Some(bytes) = guard_evidence(original.input, block, step, sites) else { return move original }
+    replay_division(move original, bytes, sites)
 }

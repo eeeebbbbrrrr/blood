@@ -3,7 +3,8 @@ namespace blood.emit;
 priv fn division_rows(move unit: compiler.UnitInput, evidence: Vec<u8>) -> str fails { compiler.BodyGap, std.Malformed } {
     let verified = emit_direct_verify_unit(move unit)?
     let glue: Set<str> = []
-    compiler.rows_text(emit_verified_direct_unit(move verified, 0, mut glue, evidence)?.rows)
+    let final_unit = blood.prove.replay_division(move verified, evidence)
+    compiler.rows_text(emit_verified_direct_unit(move final_unit, 0, mut glue)?.rows)
 }
 
 test "the direct emitter removes only a replayed private unsigned division check" {
@@ -32,5 +33,12 @@ test "a stale witness cannot repair an independently invalid body" {
     let unit = blood.prove.guard_replay_unit()?
     let .Some(witness) = blood.prove.guard_evidence(unit, 0, 2) else { assert false; return }
     unit.function.blocks[0].insts[2].op = .Binary { op: .IntDivChecked, dst: 2, operand_ty: 1, lhs: 0, rhs: 77 }
-    assert (try division_rows(move unit, witness)) is .Err
+    let rejected = try {
+        let _ = division_rows(move unit, witness)?
+        false
+    } catch {
+        compiler.BodyGap { .. } => true
+        std.Malformed { .. } => false
+    }
+    assert rejected
 }

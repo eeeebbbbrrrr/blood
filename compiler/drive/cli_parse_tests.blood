@@ -1356,6 +1356,8 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         return ["rewrite", "--pass", "namespace-semicolon", flag.clone()]
     }
     if verb == "proof" {
+        if flag == "--review" { return ["proof", "--review", "strict", "app.main"] }
+        if flag == "--compare" { return ["proof", "--compare", "review.json", "app.main"] }
         if flag == "--solver" { return ["proof", "--solver", "z3", "app.main"] }
         if flag == "--target" { return ["proof", "--target", "wasm32", "app.main"] }
         if flag == "--instance" { return ["proof", "--instance", "abc", "app.main"] }

@@ -5,6 +5,10 @@ namespace blood.drive;
 
 /// How `blood proof` runs, apart from its targets.
 pub struct ContractOptions {
+    /// Export an unsigned policy inventory without running a proof.
+    review: str = ""
+    /// Require the current inventory to match a workspace policy before solving.
+    compare: str = ""
     /// Project a single obligation after checking the usual scope.
     explain: str = ""
     /// Empty uses the configured cache. Explicit modes never override a global bypass.
@@ -91,6 +95,9 @@ pub struct ContractDef {
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
+    /// Added to completed JSON reports after the last cache publication.
+    pub status: str = ""
+    pub receipt: Option<ProofRunReceipt> = .None
     pub metrics: ProofMetrics = ProofMetrics {}
     pub diagnostics_version: u64 = 2
     pub guarantee: str = "advisory"

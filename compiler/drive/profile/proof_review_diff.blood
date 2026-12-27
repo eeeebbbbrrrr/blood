@@ -1,0 +1,92 @@
+/// Compare typed claims and structural permissions directly. A changed
+/// predicate without a known implication always needs human review.
+namespace blood.drive;
+
+@derive(std.Json)
+priv struct ReviewChange {
+    member: str
+    facet: str
+    slot: str
+    kind: str
+    before: Option<str>
+    after: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReviewDiff {
+    status: str = "review-required"
+    ok: bool = false
+    previous: str
+    current: str
+    changes: Vec<ReviewChange>
+}
+
+priv fn review_kind(facet: str, before: Option<str>, after: Option<str>) -> str {
+    match facet {
+        "requirement" => if after == .Some("advisory") { "strict-disabled" } else { "requirement-changed" }
+        "target" | "selector" | "instance" => if after is .None { "target-removed" } else { "target-changed" }
+        "solver" => if after is .None { "solver-removed" } else { "solver-changed" }
+        "selection" | "limits" => "solver-scope-changed"
+        "member" => if after is .None { "member-removed" } else { "member-changed" }
+        "root" => if after is .None { "root-removed" } else { "root-added" }
+        "visibility" => if before == .Some("public") { "export-removed" } else { "visibility-changed" }
+        "skip" => if after is .Some { "new-skip" } else { "skip-removed" }
+        "coverage" => if after == .Some("unsupported") { "unsupported" } else { "coverage-changed" }
+        "goal" | "no-wrap" => if after is .None { "goal-removed" } else { "goal-changed" }
+        "premise" | "realm" | "limitation" | "dependency" | "call" | "model" | "service" => "trust-changed"
+        "requires" => {
+            if after == .Some("false") { return "empty-domain" }
+            if before is .None && after != .Some("true") { return "input-constraint-added" }
+            if before == .Some("true") && after is .Some { return "input-constraint-added" }
+            "input-domain-changed"
+        }
+        "ensures" | "error-post" => if after is .None || after == .Some("true") { "result-relaxed" } else { "result-changed" }
+        "write" => if before is .None { "frame-broadened" } else { "frame-changed" }
+        "write-default" => if before == .Some("closed") { "frame-broadened" } else { "frame-changed" }
+        "failure" | "forward-failure" => if before is .None { "failure-added" } else { "failure-changed" }
+        "failure-default" => if before == .Some("closed") { "failures-opened" } else { "failure-policy-changed" }
+        "allowed-failure" => if before is .None || after == .Some("always") { "failure-permission-added" } else { "failure-policy-changed" }
+        _ => "unclassified-change"
+    }
+}
+
+priv fn review_change(a: ReviewFact, move before: Option<str>, move after: Option<str>) -> ReviewChange {
+    let kind = review_kind(a.facet, before, after)
+    ReviewChange { member: a.member.clone(), facet: a.facet.clone(), slot: a.slot.clone(), kind,
+        before, after }
+}
+
+priv fn review_diff(old: Vec<ReviewFact>, now: Vec<ReviewFact>) -> Vec<ReviewChange> {
+    let out: Vec<ReviewChange> = []
+    let i = 0u64
+    let j = 0u64
+    while i < old.len() || j < now.len() {
+        if j == now.len() || (i < old.len() && review_order(old[i], now[j]) is .Less) {
+            out.push(review_change(old[i], .Some(old[i].value.clone()), .None))
+            i += 1
+        } else if i == old.len() || review_order(now[j], old[i]) is .Less {
+            out.push(review_change(now[j], .None, .Some(now[j].value.clone())))
+            j += 1
+        } else {
+            if old[i].value != now[j].value {
+                out.push(review_change(now[j], .Some(old[i].value.clone()), .Some(now[j].value.clone())))
+            }
+            i += 1
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn review_render(previous: str, current: str, move changes: Vec<ReviewChange>, fmt: blood.diag.RenderFormat)
+    -> blood.diag.Rendered {
+    if fmt is .Json {
+        return blood.diag.Rendered.json(ReviewDiff { previous: previous.clone(), current: current.clone(), changes }, 1)
+    }
+    let text = "Proof policy changed. Review the differences before rerunning.\n"
+    for c in changes {
+        // Always quote user-supplied policy fields, including control bytes.
+        text.push("  ${c.kind} ${std.json.encode(c.member)} ${std.json.encode(c.facet)} ${std.json.encode(c.slot)}  ${std.json.encode(c.before)} -> ${std.json.encode(c.after)}\n")
+    }
+    blood.diag.Rendered { text, code: 1 }
+}

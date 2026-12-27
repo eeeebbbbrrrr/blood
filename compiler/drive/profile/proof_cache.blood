@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, answers: Vec<blood.query.ProofRecord> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v22"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v23"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -215,7 +215,8 @@ priv fn proof_report_rows(cache: ProofCache) -> Vec<ProofReportRow> needs { std.
 priv fn proof_report_keep(cache: ProofCache, key: blood_core.ContentDigest, report: ContractReport, receipt: Option<ProofReceipt> = .None) needs { ProofInterrupt, std.sys.Fs } {
     let .Some(file) = cache.reports else { return }
     if cache.policy.strict || !cache.write || solver_cancelled() { return }
-    if report.strict || report.unknown != 0 || report.unchecked != (if report.listed { report.expected } else { 0 }) { return }
+    if report.receipt is .Some || report.status != "" || report.strict || report.unknown != 0 ||
+        report.unchecked != (if report.listed { report.expected } else { 0 }) { return }
     let lock = proof_publication_lock(file) ?? return
     defer std.sys.close_quiet(move lock)
     let keep: Vec<ProofReportRow> = [ProofReportRow { key, report: report.clone(), receipt: receipt.clone() }]

@@ -108,7 +108,8 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: 
     let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
     let .Some(base) = who else {
         let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
-        let results = match solver_run(solvers, dir, encs, width, mut metrics) {
+        let charges = SolverCharges { first_ms: cache.resources.first_ms, retry_ms: cache.resources.retry_ms }
+        let results = match solver_schedule(solvers, dir, encs, width, mut metrics, false, mut charges) {
             .Ok(a) => move a
             .Err(why) => return .Err(why)
         }

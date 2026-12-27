@@ -11,6 +11,9 @@ priv const SOLVER_FIRST_MS: u64 = 1000
 /// A longer deadline per backend for each remaining single-goal retry.
 priv const SOLVER_RETRY_MS: u64 = 5000
 
+/// Strict and diagnostic runs can choose a bounded deadline per solver attempt.
+priv const SOLVER_MAX_MS: u64 = 30000
+
 priv struct Solver { path: str, args: Vec<str> }
 
 /// The flags `program` needs to answer several questions and print models. An unknown solver gets
@@ -70,6 +73,8 @@ priv struct SolverCharges {
     priv attempts: u64 = 0
     priv scripts: u64 = 0
     priv replies: u64 = 0
+    priv first_ms: u64 = SOLVER_FIRST_MS
+    priv retry_ms: u64 = SOLVER_RETRY_MS
     priv replay_ms: u64 = 0
     priv started_ns: u64 = 0
     priv timings: Vec<ReplayTiming> = []
@@ -114,7 +119,7 @@ priv fn solver_start(s: Solver, enc: blood.smt.Encoding, req: SolverRequest, pat
     }
     charges.attempts += 1
     let limit = if charges.replay_ms > 0 { charges.replay_ms }
-        else if req.goal is .Some { SOLVER_RETRY_MS } else { SOLVER_FIRST_MS }
+        else if req.goal is .Some { charges.retry_ms } else { charges.first_ms }
     if charges.replay_ms > 0 {
         charges.timings[req.batch].attempts += 1
         charges.started_ns = std.rt.monotonic_ns()
@@ -210,8 +215,12 @@ priv fn solver_schedule(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Enco
     -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     if solvers.len() == 0 { return .Err("no solver selected") }
     if width == 0 { return .Err("no solver workers") }
+    if charges.first_ms == 0 || charges.first_ms > SOLVER_MAX_MS ||
+        charges.retry_ms == 0 || charges.retry_ms > SOLVER_MAX_MS { return .Err("invalid solver deadline") }
+    metrics.first_limit_ms = charges.first_ms
+    metrics.retry_limit_ms = charges.retry_ms
     if charges.replay_ms > 0 {
-        if !single || width != 1 || charges.replay_ms > REPLAY_MAX_MS { return .Err("invalid replay resource policy") }
+        if !single || width != 1 || charges.replay_ms > SOLVER_MAX_MS { return .Err("invalid replay resource policy") }
         charges.timings = Vec.filled(encs.len(), ReplayTiming {})
     }
     if solver_budget(encs) is .Some(why) { return .Err(why) }

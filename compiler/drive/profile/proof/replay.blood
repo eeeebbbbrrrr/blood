@@ -2,8 +2,6 @@
 /// is a local diagnostic and never an acceptance record for the scope.
 namespace blood.drive;
 
-priv const REPLAY_MAX_MS: u64 = 30000
-
 @derive(std.Json)
 priv struct ReplayQuery {
     variant: str
@@ -137,7 +135,7 @@ priv fn replay_base(enc: blood.smt.Encoding) -> Option<blood.smt.Encoding> {
 
 priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs: Vec<blood.smt.Encoding>,
                    compiler_id: blood.Hash, deadline_ms: u64) -> Result<ReplayReport, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    if deadline_ms == 0 || deadline_ms > REPLAY_MAX_MS { return .Err("invalid replay deadline") }
+    if deadline_ms == 0 || deadline_ms > SOLVER_MAX_MS { return .Err("invalid replay deadline") }
     if encs[0].difference is .Some {
         let audit = blood.smt.replacement_query(encs[0])
         encs.push(move audit)

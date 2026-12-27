@@ -8,7 +8,7 @@ pub struct InductiveCase {
     pub fields: Vec<Option<blood.Hash>> = []
 }
 
-priv fn ModelLayout.ty(layout: ModelLayout) -> LogicType { layout.ty }
+pub fn ModelLayout.ty(layout: ModelLayout) -> LogicType { layout.ty }
 
 /// Bind the recursion markers before substituting the resulting type key.
 /// Requiring a base constructor rules out declarations with no finite value.

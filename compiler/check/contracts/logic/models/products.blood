@@ -35,7 +35,7 @@ priv fn logic_layout(owner: blood.Hash, cases: Vec<ModelCase>) -> Option<ModelLa
     .Some(ModelLayout { ty: LogicType { key, sort: .Nominal }, cases: cases.clone() })
 }
 
-priv fn LogicModel.product(layout: ModelLayout, tag: Option<u64>, fields: Vec<LogicModel>) -> Option<LogicModel> {
+pub fn LogicModel.product(layout: ModelLayout, tag: Option<u64>, fields: Vec<LogicModel>) -> Option<LogicModel> {
     for c in layout.cases {
         if c.tag != tag { continue }
         if fields.len() != c.fields.len() { return .None }
@@ -45,7 +45,7 @@ priv fn LogicModel.product(layout: ModelLayout, tag: Option<u64>, fields: Vec<Lo
     .None
 }
 
-priv fn LogicModel.optional(element: blood.Hash, value: Option<LogicModel>) -> Option<LogicModel> {
+pub fn LogicModel.optional(element: blood.Hash, value: Option<LogicModel>) -> Option<LogicModel> {
     let ty = logic_collection(.Optional { element })?
     if value is .Some(x) {
         if x.ty.key != element { return .None }
@@ -74,7 +74,7 @@ priv fn model_replace(x: LogicModel, tag: Option<u64>, i: u64, value: LogicModel
     .Some(LogicModel { ty: x.ty, data: .Ordered { tag, fields: move now } })
 }
 
-priv fn LogicModel.with_field(x: LogicModel, tag: Option<u64>, i: u64, value: LogicModel) -> Option<LogicModel> {
+pub fn LogicModel.with_field(x: LogicModel, tag: Option<u64>, i: u64, value: LogicModel) -> Option<LogicModel> {
     if !(x.ty.sort is .Nominal | .Optional) { return .None }
     model_replace(x, tag, i, value)
 }

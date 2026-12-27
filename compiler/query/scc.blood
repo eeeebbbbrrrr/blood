@@ -1696,7 +1696,8 @@ priv fn solve_access_outcome(members: Vec<blood_core.Product>, fence: blood_core
                 fallback: [],
             })
         }
-        _ => return .Fallback
+        blood.own.SccGap { .. } => return .Fallback
+        blood.Unsupported { .. } => return .Fallback
     }
     let solve_ns = std.rt.monotonic_ns() - solve_begin
     if order.len() != 0 {

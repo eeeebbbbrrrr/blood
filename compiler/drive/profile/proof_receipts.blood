@@ -109,7 +109,7 @@ priv fn proof_receipt_root(cs: blood.query.QuerySession, owner: blood.store_v2.S
     let selection = proof_receipt_selection(key, evidence, rep)
     let report = blood.query.ProofRecord.Report { selection, members }
     let top = replay.pin_proof(report.clone()) ?? return .None
-    if wanted is .Some(saved) && top != saved { return .None }
+    if wanted is .Some(saved) { if top != saved { return .None } }
     replay.scope = .Roots([top.product()])
     let checked = blood.query.QuerySession.inspect(owner.clone(), replay) ?? return .None
     defer checked.close()

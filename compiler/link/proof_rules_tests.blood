@@ -27,7 +27,7 @@ test "every decoded op has a proof decision, including alternate fields and reje
         match op {
             .Copy => assert rule is .Modeled
             .Call => assert rule == .Evidence { need: .Call }
-            .CheckBounds | .RtTrap => assert rule == .Evidence { need: .Guard }
+            .CheckBounds | .RtTrap | .TestCheck => assert rule == .Evidence { need: .Guard }
             .LoadConstDef => assert rule == .Evidence { need: .Constant }
             .BufLen { source: .Place, .. } => assert rule is .Modeled
             .BufLen { source: .Const, .. } | .LaneBinary | .AtomicRmw | .HostIo

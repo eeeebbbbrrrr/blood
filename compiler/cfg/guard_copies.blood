@@ -51,7 +51,7 @@ pub fn GuardTally.add(mut t: GuardTally, row: GuardCopy) {
 pub fn GuardTally.finish(move t: GuardTally) -> blood.Hash {
     if t.invalid { return blood.zero_hash() }
     bind.Pack.pack(t.count, mut t.bytes.items)
-    blood.digest("blood.proof.copies.v1", t.bytes)
+    blood.digest("blood.proof.copies.v2", t.bytes)
 }
 
 priv fn guard_intact(g: Cfg) -> bool {

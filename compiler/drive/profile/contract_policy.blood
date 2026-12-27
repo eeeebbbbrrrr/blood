@@ -7,7 +7,7 @@ namespace blood.drive;
 priv fn contract_terminal(g: ContractGoal) -> bool {
     if g.verdict == "unchecked" || g.verdict == "unknown" { return true }
     match g.clause {
-        "requires" | "ensures" => g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "refuted"
+        "requires" | "ensures" | "safety" => g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "refuted"
         "requires-safety" => g.verdict == "unreachable" || g.verdict == "refuted"
         "domain" => g.verdict == "proved" || g.verdict == "empty-domain"
         "exit" => g.verdict == "proved" || g.verdict == "no-exit"

@@ -1,0 +1,64 @@
+/// One guard per checked BIR operation, operand projection or explicit trap.
+/// The key never depends on a printed label, span or simplified formula.
+namespace blood.smt;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum SafetyRole {
+    Binary
+    Neg
+    Bounds
+    Index { place: u32, hop: u32 }
+    Utf8
+    Runtime
+    TestCheck
+    Trap { kind: compiler.BirTrapKind }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct SafetyPoint {
+    pub block: u32
+    pub inst: Option<u32>
+    pub role: SafetyRole
+}
+
+/// Only language-level traps are candidates. Resource limits and runtime
+/// violations are outside the execution model, and contracts have their own goals.
+priv fn trap_guard(kind: compiler.BirTrapKind) -> bool {
+    match kind {
+        .IntegerOverflow | .DivisionByZero | .ShiftOutOfBounds | .BoundsCheck
+        | .AssertionFailed | .Utf8Boundary => true
+        .RequiresViolation | .EnsuresViolation | .ArenaOutOfMemory | .StepBudgetExceeded
+        | .HeapBudgetExceeded | .HostMemoryLimit | .HostDepthLimit | .CallbackOffThread | .Deadlock => false
+    }
+}
+
+pub fn SafetyPoint.key(point: SafetyPoint) -> str {
+    if point.role is .Trap { kind } {
+        return if point.inst is .None && trap_guard(kind) { "trap/${point.block}" } else { "" }
+    }
+    let i = point.inst ?? return ""
+    let op = "op/${point.block}/$i"
+    match point.role {
+        .Binary => "$op/binary"
+        .Neg => "$op/neg"
+        .Bounds => "$op/bounds"
+        .Index { place, hop } => "$op/index/$place/$hop"
+        .Utf8 => "$op/utf8"
+        .Runtime => "$op/trap"
+        .TestCheck => "$op/test"
+        .Trap => ""
+    }
+}
+
+/// On an unknown string the start and end are known boundaries. Interior
+/// offsets require the actual bytes. Abstract those choices independently.
+priv fn char_boundary(mut ex: Ex, text: Option<str>, i: str, n: str) -> str {
+    if text is .Some(s) && fold_literal(i) is .Some((at, _)) {
+        return if at <= s.len() && std.text.is_char_boundary(s, at) { "true" } else { "false" }
+    }
+    let edge = define_bool(mut ex, "(or (= $i (_ bv0 64)) (= $i $n))")
+    if edge == "true" { return edge }
+    witness_gap(mut ex, "an unknown UTF-8 boundary")
+    let interior = fresh(mut ex, "Bool", "an unknown UTF-8 boundary")
+    define_bool(mut ex, "(or $edge $interior)")
+}

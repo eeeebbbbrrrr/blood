@@ -49,6 +49,7 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
         .Unary => "neg"
         .Binary => "binary"
         .RtTrap => "trap"
+        .TestCheck => "test"
         .CheckBounds | .BufSlice | .SliceSub => "bounds"
         _ => return false
     }
@@ -115,6 +116,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
         // Both endpoints must be character boundaries even for a proved byte range.
         .StrSlice => contract_expect(mut d, p, "$key/utf8", .Safety, compiler.trap_name(.Utf8Boundary), "checked")
         .RtTrap => contract_expect(mut d, p, "$key/trap", .Safety, "runtime trap")
+        .TestCheck => contract_expect(mut d, p, "$key/test", .Safety, "test assertion", "explicit")
         _ => ()
     }
 }
@@ -309,7 +311,7 @@ priv fn contract_discover(
         }
     }
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
-    if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires") {
+    if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety") {
         contract_expect(mut d, body, "exit", .Exit, "possible successful return")
     }
     if member.source is .Some(source) {
@@ -335,7 +337,7 @@ priv fn contract_discover(
     let n = d.goals.len()
     rep.scope[u.member].coverage = if n == 0 { "trivial" }
         else if d.goals.any(|g| g.clause == "unsupported") { "unsupported" }
-        else if d.goals.any(|g| g.clause != "safety") { "contract" }
+        else if d.goals.any(|g| g.clause != "safety" && g.clause != "exit") { "contract" }
         else { "safety" }
     rep.scope[u.member].expected = n
     rep.expected += n
@@ -377,7 +379,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v3", raw).hex()
+    blood.digest("blood.proof.manifest.v4", raw).hex()
 }
 
 priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) {
@@ -423,7 +425,12 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
     for d in rep.defs {
         let .Some(n) = members.lookup(d.id) else { return false }
         if n == 0 || n != d.goals.len() || !seen.insert(d.id.clone()) { return false }
+        let guards: Set<str> = []
         for goal in d.goals {
+            if goal.clause == "safety" { let _ = guards.insert(goal.id.clone()) }
+        }
+        for goal in d.goals {
+            if goal.after_guard is .Some(key) && (key == goal.id || !guards.contains(key) || rep.listed) { return false }
             if !goal.id.starts_with("${d.id}/") || !seen.insert(goal.id.clone()) { return false }
             if goal.callee_id != "" && !members.contains(goal.callee_id) { return false }
             if !contract_terminal(goal) { return false }

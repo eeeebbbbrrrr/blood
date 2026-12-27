@@ -168,6 +168,14 @@ priv fn contract_diagnostic_valid(g: ContractGoal, owner: str, members: Map<str,
     if g.gap != "" && (g.verdict != "unknown" ||
         (g.gap != "missing" && g.gap != "timeout" && g.gap != "inconclusive")) { return false }
     if g.verdict != "refuted" && (g.failure.len() != 0 || g.inputs.len() != 0) { return false }
+    if g.witness is .Some(w) {
+        if g.verdict != "refuted" || w.fields.len() != g.inputs.len() { return false }
+        for i in 0..w.fields.len() {
+            let f = w.fields[i]
+            if f.key != g.inputs[i].name || f.value != g.inputs[i].value { return false }
+            if w.complete_scalars && (f.param != i || f.path.len() != 0 || !(f.kind is .Bool | .Integer)) { return false }
+        }
+    }
     if g.failure.len() == 0 { return true }
     if g.failure[0].member != owner { return false }
     if g.clause == "safety" && (g.failure.len() != 1 || g.failure[0].guard_id != x.key) { return false }

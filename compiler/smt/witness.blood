@@ -1,0 +1,218 @@
+/// Typed observations of a counterexample at function entry. Solver
+/// symbols name leaves, never whole records, buffers or enum payloads.
+namespace blood.smt;
+
+@derive(Copy, Eq, std.Show, std.Json, bind.Pack)
+pub enum WitnessKind { Bool, Integer, Tag, Length }
+
+/// Project from the parameter in declaration order. Element indices are
+/// terms from the encoding and need not be literal source indices.
+@derive(Eq, std.Show, std.Json, bind.Pack)
+pub enum WitnessStep {
+    Field { index: u64 }
+    Payload { variant: u32, index: u64 }
+    Element { index: str }
+}
+
+/// The original model labels are retained in key and value. Raw is the
+/// unsigned bit pattern, including for a negative integer. A logical Bool
+/// has width 1 here and uses 0 or 1. Old marks the entry value of an
+/// inout argument, even when the body later overwrites the same location.
+@derive(Eq, std.Show, std.Json, bind.Pack)
+pub struct WitnessField {
+    pub param: u64
+    pub key: str
+    pub sym: str
+    pub path: Vec<WitnessStep>
+    pub kind: WitnessKind
+    pub bits: u64
+    pub signed: bool
+    pub raw: u64
+    pub value: str
+    pub old: bool
+}
+
+/// Complete scalars cover every parameter directly and satisfy the exact
+/// input ranges. Source visibility, construction and replay still require
+/// a separate check by the caller.
+@derive(Eq, std.Show, std.Json, bind.Pack)
+pub struct Witness {
+    pub fields: Vec<WitnessField>
+    pub complete_scalars: bool
+}
+
+@derive(Copy)
+priv struct WitnessParam {
+    priv old: bool
+    priv scalar: bool
+    priv rule: ParamRule
+}
+
+/// Retain one link per object and one source per symbol. Only a reported
+/// model expands these links into paths. In particular, printing two
+/// fields alike has no effect on which variant or parameter owns them.
+pub struct WitnessOrigins {
+    priv params: Vec<WitnessParam> = []
+    priv parents: Map<ValueId, LeafSource> = Map.new()
+    priv sources: Map<str, (LeafSource, LogicalSort)> = Map.new()
+}
+
+priv fn witness_origins(ex: Ex, pr: Proc, params: Vec<Param>) -> WitnessOrigins {
+    let roots = WitnessOrigins {}
+    for i in 0..pr.f.params.len() {
+        let p = pr.f.params[i]
+        let rule = if i < params.len() { params[i].rule } else { ParamRule.Vague }
+        let ty = node(pr.types, p.ty)
+        let scalar = ty is .Bool || (ty is .Scalar { scalar: s } && !compiler.is_float(s))
+        roots.params.push(WitnessParam { old: p.convention is .Inout, scalar, rule })
+    }
+    ex.leaves.for_each(|source: LeafSource, v: Val| {
+        match v {
+            .Obj { id, .. } => roots.parents.insert(id, source.clone())
+            .Bool { t } => roots.sources.insert(t.clone(), (source.clone(), .Bool))
+            .Int { t, bits, signed } => roots.sources.insert(t.clone(), (source.clone(), .Machine { bits, signed }))
+            .Seq { len } => roots.sources.insert(len.clone(), (source.clone(), .Machine { bits: 64, signed: false }))
+            _ => ()
+        }
+    })
+    roots
+}
+
+/// Inverse of show_value. Accept only its canonical spelling and never
+/// narrow an out-of-range number. A variant must have a unique label.
+priv fn witness_value(v: Input, text: str) -> Option<u64> {
+    if v.names.len() != 0 {
+        if text == "" { return .None }
+        let tag: Option<u64> = .None
+        for i in 0..v.names.len() {
+            if v.names[i] != text { continue }
+            if tag is .Some { return .None }
+            tag = .Some(i)
+        }
+        return tag
+    }
+    if v.bits == 0 { return match text { "false" => .Some(0), "true" => .Some(1), _ => .None } }
+    if !(v.bits == 8 || v.bits == 16 || v.bits == 32 || v.bits == 64) { return .None }
+    let n = if v.signed && text.starts_with("-") {
+        let magnitude = decimal(text[1..text.len()])?
+        if magnitude == 0 || magnitude > (1u64 << (v.bits - 1)) { return .None }
+        if v.bits == 64 { 0u64.wrapping_sub(magnitude) } else { (1u64 << v.bits) - magnitude }
+    } else { decimal(text)? }
+    if v.bits < 64 && n >= (1u64 << v.bits) { return .None }
+    if show_value(v, n) == text { .Some(n) } else { .None }
+}
+
+priv fn witness_range(rule: ParamRule, v: Input, raw: u64) -> bool {
+    if rule is .Any { return true }
+    let .Span { lo, hi, exact: true } = rule else { return false }
+    if v.bits == 0 || (v.bits < 64 && (lo >= (1u64 << v.bits) || hi >= (1u64 << v.bits))) { return false }
+    let sign = if v.signed { 1u64 << (v.bits - 1) } else { 0u64 }
+    (lo ^ sign) <= (raw ^ sign) && (raw ^ sign) <= (hi ^ sign)
+}
+
+/// Check payload presence by the identity of the enclosing enum. A
+/// payload may have been read before the tag, including through a copy.
+priv fn witness_tags(enc: Encoding, known: u64, roots: WitnessOrigins, pairs: Vec<(str, str)>) -> Option<Map<ValueId, u64>> {
+    let positions = Map.new<str, u64>()
+    let bytes = 0u64
+    for i in 0..pairs.len() {
+        let key = pairs[i].0
+        bytes += key.len() + pairs[i].1.len()
+        if bytes > REQUEST_LIMIT || positions.contains(key) { return .None }
+        positions.insert(key.clone(), i)
+    }
+    let tags = Map.new<ValueId, u64>()
+    for i in 0..known {
+        let v = enc.inputs[i]
+        if v.vague || v.names.len() == 0 { continue }
+        let .Some(pos) = positions.lookup(v.key) else { continue }
+        let .Some((.Tag { base }, _)) = roots.sources.get_cloned(v.sym) else { return .None }
+        if tags.contains(base) { return .None }
+        tags.insert(base, witness_value(v, pairs[pos].1)?)
+    }
+    .Some(move tags)
+}
+
+priv enum WitnessPath {
+    Absent
+    Present { param: u64, steps: Vec<WitnessStep> }
+}
+
+priv fn witness_path(roots: WitnessOrigins, tags: Map<ValueId, u64>, move source: LeafSource,
+                     mut budget: u64) -> Option<WitnessPath> {
+    let steps: Vec<WitnessStep> = []
+    let missing = false
+    while budget != 0 {
+        budget -= 1
+        let parent = match source {
+            .Parameter { index } => {
+                if missing || index >= roots.params.len() { return .None }
+                steps.reverse()
+                return .Some(.Present { param: index, steps: move steps })
+            }
+            .Field { base, index } => {
+                steps.push(.Field { index })
+                base
+            }
+            .Payload { base, variant, index } => {
+                if tags.lookup(base) is .Some(n) {
+                    if n != variant.to_u64() { return .Some(.Absent) }
+                } else { missing = true }
+                steps.push(.Payload { variant, index })
+                base
+            }
+            .Element { base, index } => {
+                steps.push(.Element { index: index.clone() })
+                base
+            }
+            .Length { base } | .Tag { base } => base
+        }
+        source = roots.parents.get_cloned(parent)?
+    }
+    .None
+}
+
+/// Decode the pairs produced by a validated refutation in input order.
+/// Missing, repeated, shuffled or mistyped values cannot become examples.
+/// Inexact inputs omitted by the solver request stay omitted. Any such
+/// model, and any projected model, remains an abstract observation.
+pub fn decode_witness(enc: Encoding, g: Goal, pairs: Vec<(str, str)>) -> Option<Witness> {
+    if enc.term_error is .Some || g.blocked is .Some || g.inexact is .Some ||
+        g.kind is .Domain | .NormalExit | .CallEntry || g.known > enc.inputs.len() ||
+        g.known > QUESTION_LIMIT || pairs.len() > g.known { return .None }
+    let .Some(roots) = enc.origins else { return .None }
+    let tags = witness_tags(enc, g.known, roots, pairs)?
+    let complete = pairs.len() == roots.params.len() && pairs.len() == g.known && g.known == enc.inputs.len()
+    let fields: Vec<WitnessField> = []
+    let budget = REQUEST_LIMIT / 32
+    for i in 0..g.known {
+        let v = enc.inputs[i]
+        if v.vague { complete = false; continue }
+        let (source, logical) = roots.sources.get_cloned(v.sym)?
+        if v.sym != "i$i" || !input_sort(v, wire_sort(logical)?) { return .None }
+        let kind: WitnessKind = match source {
+            .Length => .Length
+            .Tag => .Tag
+            _ => if v.bits == 0 { .Bool } else { .Integer }
+        }
+        if (kind is .Tag) != (v.names.len() != 0) { return .None }
+        if logical is .Machine { signed, .. } && signed != v.signed { return .None }
+        let path = witness_path(roots, tags, move source, mut budget)?
+        let .Present { param, steps } = path else { continue }
+        let next = fields.len()
+        if next >= pairs.len() || pairs[next].0 != v.key { return .None }
+        let text = pairs[next].1
+        let raw = witness_value(v, text)?
+        if kind is .Length && raw >= compiler.CAP_LIMIT { return .None }
+        let root = roots.params[param]
+        if steps.len() == 0 && kind is .Integer | .Bool {
+            if !witness_range(root.rule, v, raw) { return .None }
+            if param != i || !root.scalar { complete = false }
+        } else { complete = false }
+        let bits = if kind is .Bool { 1u64 } else { v.bits }
+        fields.push(WitnessField { param, key: v.key.clone(), sym: v.sym.clone(), path: move steps,
+            kind, bits, signed: v.signed, raw, value: text.clone(), old: root.old })
+    }
+    if fields.len() != pairs.len() { return .None }
+    .Some(Witness { fields: move fields, complete_scalars: complete })
+}

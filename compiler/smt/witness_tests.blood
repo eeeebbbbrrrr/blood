@@ -1,0 +1,181 @@
+/// Decode the same input twice, from a solver reply and the ordered pairs
+/// retained by diagnostics. The second path has no raw solver transcript.
+namespace blood.smt;
+
+priv fn witness_reply(enc: Encoding, g: Goal, values: str) -> Vec<(str, str)> {
+    let at = for i in 0..enc.goals.len() {
+        if enc.goals[i].key == g.key { break i }
+    } else { assert false; return [] }
+    let request = script(enc, [at])
+    let reply = st_answer(request, "@bad $at\nsat\n($values)\n@reach $at\nsat\n@end\n")
+    let .Some(answer) = checked_response(enc, [at], reply, 0) else { assert false; return [] }
+    let .Refuted { inputs } = answer.evidence(at).verdict else { assert false; return [] }
+    inputs.clone()
+}
+
+test "checked and wrapping midpoint failures retain the exact arguments and script symbols" {
+    for checked in [true, false] {
+        let f = et_fn(2, 0, 4, [4, 4, 4, 4, 4, 1], [
+            et_block(0, [
+                et_load(0, 0)
+                et_load(1, 1)
+                et_bin(2, 4, if checked { .IntAddChecked } else { .IntAddWrap }, 0, 1)
+                .Const { dst: 3, value: .Scalar { scalar: .U32, bits: 2 } }
+                et_bin(4, 4, .IntDivChecked, 2, 3)
+                et_bin(5, 4, .Le, 0, 4)
+            ], et_branch(5, 1, 2))
+            et_block(1, [], .Return { value: 4, origin: .None })
+            et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(1) })
+        ])
+        let pr = et_proc("midpoint", f, [])
+        pr.types.push(.Scalar { scalar: .U32 })
+        let enc = encode(Program { procs: [pr] }, 0, [
+            Param { name: "lo", rule: .Any }, Param { name: "hi", rule: .Any }
+        ], SAFETY)
+        let g = safety_row(enc, if checked { "op/0/2/binary" } else { ensures_key(2) })
+        let pairs = witness_reply(enc, g, "(i1 #x80000001) (i0 #x80000000)")
+        assert pairs == [("lo", "2147483648"), ("hi", "2147483649")]
+        let .Some(w) = decode_witness(enc, g, pairs) else { assert false; return }
+        assert w.complete_scalars && w.fields.len() == 2
+        for i in 0..2u64 {
+            let v = w.fields[i]
+            assert v.param == i && v.key == pairs[i].0 && v.value == pairs[i].1 && v.sym == "i$i"
+            assert v.kind is .Integer && v.bits == 32 && !v.signed && !v.old && v.path.len() == 0
+            assert v.raw == 2147483648 + i
+        }
+        assert ev_holds(enc, [w.fields[0].raw, w.fields[1].raw], g.bad)
+        assert decode_witness(enc, g, [pairs[1].clone(), pairs[0].clone()]) is .None
+        assert decode_witness(enc, g, [pairs[0].clone(), pairs[0].clone()]) is .None
+        assert decode_witness(enc, g, [pairs[0].clone()]) is .None
+        enc.inputs[0].signed = true
+        assert decode_witness(enc, g, [("lo", "1"), ("hi", "2")]) is .None
+        enc.inputs[0].signed = false
+        enc.inputs[0].bits = 16
+        assert decode_witness(enc, g, [("lo", "1"), ("hi", "2")]) is .None
+    }
+}
+
+priv fn witness_scalar(move ty: compiler.BirTypeNode, rule: ParamRule = .Any) -> Encoding {
+    let f = et_fn(1, 0, 4, [], [et_block(0, [], .Trap { kind: .AssertionFailed, origin: .None })])
+    let pr = et_proc("scalar", f, [])
+    pr.types.push(move ty)
+    encode(Program { procs: [pr] }, 0, [Param { name: "x", rule }], SAFETY)
+}
+
+test "Boolean values and both endpoints of every integer width are canonical and bounded" {
+    for (scalar, low, high) in [
+        (compiler.BirScalar.I8, "-128", "127"), (.U8, "0", "255")
+        (.I16, "-32768", "32767"), (.U16, "0", "65535")
+        (.I32, "-2147483648", "2147483647"), (.U32, "0", "4294967295")
+        (.I64, "-9223372036854775808", "9223372036854775807"), (.U64, "0", "18446744073709551615")
+    ] {
+        let enc = witness_scalar(.Scalar { scalar })
+        let bits = compiler.bit_width(scalar)
+        let signed = compiler.is_signed_int(scalar)
+        let first = if signed { 1u64 << (bits - 1) } else { 0u64 }
+        let last = if signed { first - 1 } else if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+        for (text, raw) in [(low.clone(), first), (high.clone(), last)] {
+            let pairs = witness_reply(enc, enc.goals[0], "(i0 (_ bv$raw $bits))")
+            let .Some(w) = decode_witness(enc, enc.goals[0], pairs) else { assert false; return }
+            assert w.complete_scalars && w.fields[0].value == text && w.fields[0].raw == raw
+            assert w.fields[0].bits == bits && w.fields[0].signed == signed
+        }
+        for bad in ["-0", "00", "+1", "true", "-9223372036854775809", "18446744073709551616", "${high}0"] {
+            assert decode_witness(enc, enc.goals[0], [("x", bad.clone())]) is .None
+        }
+    }
+    let enc = witness_scalar(.Bool)
+    for text in ["true", "false"] {
+        let pairs = witness_reply(enc, enc.goals[0], "(i0 $text)")
+        let .Some(w) = decode_witness(enc, enc.goals[0], pairs) else { assert false; return }
+        let v = w.fields[0]
+        assert w.complete_scalars && v.kind is .Bool && v.bits == 1 && !v.signed && v.value == text
+        assert v.raw == (if text == "true" { 1u64 } else { 0u64 })
+    }
+    for bad in ["0", "1", "TRUE"] { assert decode_witness(enc, enc.goals[0], [("x", bad.clone())]) is .None }
+}
+
+test "entry values before a write respect signed refinements and unresolved inputs stay abstract" {
+    let f = et_fn(1, 0, 3, [3], [
+        et_block(0, [.Const { dst: 0, value: .Scalar { scalar: .I8, bits: 2 } }, et_store(0, 0)],
+            .Trap { kind: .AssertionFailed, origin: .None })
+    ])
+    f.params[0].convention = .Inout
+    let enc = encode(Program { procs: [et_proc("mutate", f, [])] }, 0,
+        [Param { name: "x", rule: .Span { lo: 254, hi: 2, exact: true } }], SAFETY)
+    let pairs = witness_reply(enc, enc.goals[0], "(i0 #xfe)")
+    let .Some(w) = decode_witness(enc, enc.goals[0], pairs) else { assert false; return }
+    assert w.complete_scalars && w.fields[0].old && w.fields[0].raw == 254 && w.fields[0].value == "-2"
+    assert decode_witness(enc, enc.goals[0], [("x", "2")]) is .Some
+    for bad in ["-3", "3", "128", "254"] { assert decode_witness(enc, enc.goals[0], [("x", bad.clone())]) is .None }
+    let partial = witness_scalar(.Scalar { scalar: .I8 }, .Span { lo: 254, hi: 2, exact: false })
+    let .Some(hidden) = decode_witness(partial, partial.goals[0], []) else { assert false; return }
+    assert !hidden.complete_scalars && hidden.fields.len() == 0
+    assert decode_witness(partial, partial.goals[0], [("x", "1")]) is .None
+    assert decode_witness(st_enc([st_goal(.None)]), st_goal(.None), pairs) is .None
+}
+
+test "sparse enum fields retain the selected source path when the tag was observed last" {
+    let f = et_fn(1, 0, 4, [4, 5, 2, 3, 2], [
+        et_block(0, [
+            et_load(0, 0)
+            .ExtractField { dst: 1, base_ty: 4, base: 0, field_idx: 3 }
+            .ExtractEnumField { dst: 2, enum_hash: 1, variant_idx: 0, field_idx: 2, src: 1 }
+            .ExtractEnumField { dst: 3, enum_hash: 1, variant_idx: 2, field_idx: 1, src: 1 }
+            .ExtractEnumTag { dst: 4, enum_hash: 1, src: 1 }
+        ], .Trap { kind: .AssertionFailed, origin: .None })
+    ])
+    let pr = et_proc("project", f, [])
+    pr.types.push(.Struct { def: 0 })
+    pr.types.push(.Enum { def: 1 })
+    pr.nominals.insert(0, Nominal { fields: ["id", "flag", "other", "status"] })
+    pr.nominals.insert(1, Nominal { variants: ["Ready", "Empty", "Failed"] })
+    let enc = encode(Program { procs: [pr] }, 0, et_params(), SAFETY)
+    let g = enc.goals[0]
+    let pairs = witness_reply(enc, g, "(i2 #x00000002) (i1 #xff) (i0 #x07)")
+    assert pairs == [("x.status.Failed.1", "-1"), ("x.status (variant)", "Failed")]
+    let .Some(w) = decode_witness(enc, g, pairs) else { assert false; return }
+    assert !w.complete_scalars && w.fields.len() == 2
+    let value = w.fields[0]
+    assert value.sym == "i1" && value.param == 0 && value.raw == 255 && value.signed
+    assert value.path == [.Field { index: 3 }, .Payload { variant: 2, index: 1 }]
+    let tag = w.fields[1]
+    assert tag.kind is .Tag && tag.bits == 32 && tag.raw == 2 && tag.value == "Failed"
+    assert tag.path == [.Field { index: 3 }]
+    let empty = witness_reply(enc, g, "(i0 #x07) (i1 #xff) (i2 #x00000001)")
+    assert decode_witness(enc, g, empty) is .Some(e) && e.fields.len() == 1 && e.fields[0].raw == 1
+    assert decode_witness(enc, g, [("x.status.Ready.2", "7"), pairs[1].clone()]) is .None
+    assert decode_witness(enc, g, [pairs[0].clone()]) is .None
+    assert decode_witness(enc, g, [("x.status (variant)", "Missing")]) is .None
+    enc.inputs[2].names[0] = "Failed"
+    assert decode_witness(enc, g, pairs) is .None
+}
+
+test "a sequence length is observable without inventing a value at a possibly aliased index" {
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds: .Checked }] }
+    let f = et_fn(1, 0, 4, [5, 2], [
+        et_block(0, [
+            .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }
+            .LoadPlace { dst: 1, place }
+        ], .Trap { kind: .AssertionFailed, origin: .None })
+    ])
+    let pr = et_proc("read", f, [])
+    pr.types.push(.Slice { elem: 2 })
+    pr.types.push(.Scalar { scalar: .U64 })
+    let enc = encode(Program { procs: [pr] }, 0, et_params(), SAFETY)
+    assert enc.inputs.len() == 2 && enc.inputs[1].vague
+    let g = enc.goals[1]
+    let pairs = witness_reply(enc, g, "(i0 (_ bv4 64))")
+    let .Some(w) = decode_witness(enc, g, pairs) else { assert false; return }
+    assert !w.complete_scalars && w.fields.len() == 1
+    let v = w.fields[0]
+    assert v.kind is .Length && v.key == "x.len()" && v.bits == 64 && v.raw == 4
+    assert decode_witness(enc, g, [("x.len()", "${compiler.CAP_LIMIT}")]) is .None
+    assert decode_witness(enc, g, [pairs[0].clone(), (enc.inputs[1].key.clone(), "0")]) is .None
+    let .Some(roots) = enc.origins else { assert false; return }
+    let .Some((source, _)) = roots.sources.get_cloned("i1") else { assert false; return }
+    let budget = 8u64
+    let tags = Map.new<ValueId, u64>()
+    let .Some(.Present { param, steps }) = witness_path(roots, tags, move source, mut budget) else { assert false; return }
+    assert param == 0 && steps == [.Element { index: bv(3, 64) }]
+}

@@ -347,7 +347,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let solvers: Result<Vec<Solver>, str> = .Ok([])
     if req.mode is .Contracts { options, .. } {
         if options.replay != "" && (options.list || options.strict || !(fmt is .Json)) {
-            return contract_error("bad_operand", "use --json proof --replay MANIFEST/ID without --list or --strict", fmt)
+            return contract_error("bad_operand", "use --json proof with --replay or --minimize MANIFEST/ID without --list or --strict", fmt)
         }
         if options.list && options.strict { return contract_error("bad_operand", "--strict and --list cannot be combined", fmt) }
         if !options.list {
@@ -671,6 +671,12 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     return contract_error("invalid_scope", "replay inventory changed, list this scope again", fmt)
                 }
                 let id = opts.replay[contract_rep.manifest.len() + 1..opts.replay.len()]
+                if opts.minimize {
+                    let jobs = contract_jobs(units, bodies, sites, contract_rep, .Raw, id, true)
+                    let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)
+                    let sig = witness_signature(prog, units, jobs[0].member)
+                    return render_minimized(id, contract_rep, move enc, sig, solvers, identity.image)
+                }
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
                 return render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)

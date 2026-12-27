@@ -206,6 +206,9 @@ priv fn contract_discover(
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
     let needs_exit = failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []
+    if member.specialization is .Some {
+        assumptions.push("This proof covers only the concrete instance ${member.id} of ${member.name}. No universal claim is made.")
+    }
     if f.fails is .Some(decl) {
         if !failure_types.contains(f.return_type) || !blood.smt.failure_abi(pr) {
             contract_expect(mut d, body, "failure", .Unsupported, "unsupported typed failure ABI or payload")
@@ -413,7 +416,7 @@ priv fn contract_discover(
     }
     contract_control_flow(mut d, f, body, pr.induction is .Some)
     if ownership { assumptions.push("Final ownership and cleanup annotations come from the checked unit. Their runtime effects are trusted") }
-    if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
+    if member.kind != "closure" && !contract_signature(prog.sigs, contract_signature_row(prog, u), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }
     if d.goals.len() != 0 { d.declaration = contract_span(ctx, .Decl { part: .Header }) }
@@ -475,7 +478,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v5", raw).hex()
+    blood.digest("blood.proof.manifest.v6", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be

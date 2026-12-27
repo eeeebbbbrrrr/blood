@@ -1,0 +1,37 @@
+namespace app;
+
+test "public owning wrappers preserve the live prefix through reserve, growth and trim" {
+    for x in [0u16, 1, 255, 256, 65535] {
+        let y = 65535u16 - x
+        assert reserved_push(x, y)
+        assert appended_prefix(x, y)
+        assert filled_trim(x, y)
+
+        let items = Vec.with_capacity<u16>(1)
+        items.push(x)
+        for spare in [0u64, 1, 5, 64, 4096] {
+            items.reserve(spare)
+            assert items.len() == 1u64 && items[0] == x
+            items.push(y)
+            assert items.len() == 2u64 && items[0] == x && items[1] == y
+            items.truncate(1u64)
+        }
+        assert items.len() == 1u64 && items[0] == x
+    }
+}
+
+test "box transfers and empty-slot reuse agree with the primitive owner" {
+    for x in [0u16, 1, 255, 256, 65535] {
+        let y = 65535u16 - x
+        assert slot_round_trip(x, y)
+        let first = std.Box.new(x)
+        let current = move first
+        assert !current.is_empty()
+        let a = current.take()
+        assert a == x && current.is_empty()
+        current.set(y)
+        assert !current.is_empty()
+        let b = current.take()
+        assert b == y && current.is_empty()
+    }
+}

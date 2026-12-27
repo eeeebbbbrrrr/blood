@@ -38,6 +38,7 @@ priv struct Ex {
     incomplete: Option<str> = .None
     exhausted: bool = false
     shared: Map<str, str> = Map.new()
+    priv words: Map<str, SliceWord> = Map.new()
     /// Over-approximation can rule out violations but cannot establish a witness.
     gap: Option<str> = .None
     /// While following a call, retain the instruction in the caller being proved.

@@ -31,7 +31,7 @@ priv fn contract_success(rep: ContractReport) -> bool {
     let absent = blood.zero_hash().hex()
     for m in rep.scope {
         if m.kind == "declaration" && m.root && m.coverage == "excluded" { continue }
-        if m.limitation != "" || m.kind == "closure" || m.coverage == "excluded" || m.coverage == "unsupported" { return false }
+        if m.limitation != "" || !contract_function(m) || m.coverage == "excluded" || m.coverage == "unsupported" { return false }
         let .Some(source) = m.source else { return false }
         if source.key == "" || source.owner == "" || source.ownership == "" { return false }
         if m.signature == "" || m.body == "" || m.signature == absent || m.body == absent { return false }

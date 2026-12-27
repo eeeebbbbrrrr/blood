@@ -1,0 +1,89 @@
+/// Recover the actual machine operand of an unsigned mathematical lift.
+/// A dynamic read and a logical observation at the same index then share
+/// the same address independently of the input length. Raw replay keeps
+/// the unrestricted integer expressions. Audit compares the optimized
+/// terms to the equivalent signed w+1 lowering of this bounded fragment.
+/// It does not certify that a mixed-theory replay terminated.
+namespace blood.smt;
+
+/// A lift from w unsigned bits and the difference of two such lifts
+/// both fit in w+1 signed bits. This is the raw bounded representation,
+/// including paths where a natural subtraction would be undefined.
+/// The optimized pair represents unsigned(low) minus 2^bits if negative.
+priv struct SliceWord {
+    priv direct: bool = true
+    priv wide: str
+    priv low: str
+    priv bits: u64
+    priv negative: str = "false"
+}
+
+priv fn slice_lift(mut ex: Ex, t: str, width: u64) -> str {
+    let result = integer_value(mut ex, "(ubv_to_int $t)")
+    if ex.slices.len() != 0 && !(ex.probes.rewrites is .Raw) && ex.term_error is .None && !ex.exhausted {
+        ex.words.insert(result.clone(), SliceWord { wide: "((_ zero_extend 1) $t)", low: t.clone(), bits: width })
+    }
+    result
+}
+
+/// Do not chain differences. The operands must both be unsigned lifts.
+priv fn slice_difference(mut ex: Ex, result: str, a: str, b: str) {
+    let .Some(x) = ex.words.get_cloned(a) else { return }
+    let .Some(y) = ex.words.get_cloned(b) else { return }
+    if x.bits != y.bits || !x.direct || !y.direct { return }
+    let negative = define_bool(mut ex, "(bvult ${x.low} ${y.low})")
+    let low = define_bv(mut ex, x.bits, "(bvsub ${x.low} ${y.low})")
+    let wide = define_bv(mut ex, x.bits + 1, "(bvsub ${x.wide} ${y.wide})")
+    ex.words.insert(result.clone(), SliceWord { direct: false, wide, low, bits: x.bits, negative })
+}
+
+priv fn slice_rewrite(mut ex: Ex, raw: str, value: str) -> str {
+    if ex.probes.rewrites is .Audit { note_replacement(mut ex, raw, value) }
+    value.clone()
+}
+
+priv fn slice_index(mut ex: Ex, pos: str) -> str {
+    if ex.words.get_cloned(pos) is .Some(x) && x.bits == 64 {
+        let raw = "((_ extract 63 0) ${x.wide})"
+        return slice_rewrite(mut ex, raw, x.low)
+    }
+    define_bv(mut ex, 64, "((_ int_to_bv 64) $pos)")
+}
+
+priv fn slice_nonnegative(mut ex: Ex, value: str) -> str {
+    if ex.words.get_cloned(value) is .Some(x) {
+        let raw = "(bvsge ${x.wide} (_ bv0 ${x.bits + 1}))"
+        let pred = if x.negative == "false" { "true" } else { negate(x.negative) }
+        return slice_rewrite(mut ex, raw, pred)
+    }
+    define_bool(mut ex, "(>= $value 0)")
+}
+
+/// Within either sign the unsigned order on low words is exact. Between
+/// signs the negative operand is smaller. This holds independently of
+/// any path condition and each expression's validity predicate.
+priv fn slice_compare(mut ex: Ex, relation: str, a: str, b: str) -> str {
+    let fallback = "($relation $a $b)"
+    let .Some(x) = ex.words.get_cloned(a) else { return define_bool(mut ex, fallback) }
+    let .Some(y) = ex.words.get_cloned(b) else { return define_bool(mut ex, fallback) }
+    if x.bits != y.bits { return define_bool(mut ex, fallback) }
+    let (op, signed) = match relation {
+        "=" => ("=", "=")
+        "<" => ("bvult", "bvslt")
+        "<=" => ("bvule", "bvsle")
+        ">" => ("bvugt", "bvsgt")
+        ">=" => ("bvuge", "bvsge")
+        _ => return define_bool(mut ex, fallback)
+    }
+    let raw = "($signed ${x.wide} ${y.wide})"
+    let low = define_bool(mut ex, "($op ${x.low} ${y.low})")
+    if x.negative == y.negative { return slice_rewrite(mut ex, raw, low) }
+    let same = define_bool(mut ex, "(= ${x.negative} ${y.negative})")
+    let cross = match relation {
+        "=" => "false"
+        "<" | "<=" => x.negative.clone()
+        _ => y.negative.clone()
+    }
+    let result = define_bool(mut ex, "(ite $same $low $cross)")
+    slice_rewrite(mut ex, raw, result)
+}

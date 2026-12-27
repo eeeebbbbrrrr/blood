@@ -1,0 +1,45 @@
+/// Counterexamples at an explicitly open environment boundary quantify
+/// over the declared observations. They are not executions of a provider.
+namespace blood.smt;
+
+@derive(Eq, Copy, bind.Pack)
+pub enum ServiceObservation { Clock, Random, External }
+
+pub fn ServiceObservation.name(obs: ServiceObservation) -> str {
+    match obs { .Clock => "clock", .Random => "random", .External => "external" }
+}
+
+/// A fresh input is allocated for each operation, including repeated
+/// calls with the same arguments. Witness reconstruction requires every
+/// input to be a typed entry leaf, which excludes these observations.
+priv fn observation(mut ex: Ex, pr: Proc, source: ServiceObservation, sort: LogicalSort) -> Option<Val> {
+    let .Some(service) = pr.service else { return .None }
+    if sort != service_sort(service.shape.result) || service.shape.params.any(|p| p.writable) ||
+        service.failures.len() != 0 { return .None }
+    let name = "environment.${source.name()}.${service.stamp.hex()}.${ex.inputs.len()}"
+    match sort {
+        .Bool => .Some(.Bool { t: input(mut ex, name, "Bool", 0, false, false, []) })
+        .Machine { bits, signed } => {
+            let symbol = input(mut ex, name, "(_ BitVec $bits)", bits, signed, false, [])
+            .Some(.Int { t: symbol, bits, signed })
+        }
+        _ => .None
+    }
+}
+
+priv fn service_success(mut ex: Ex, pr: Proc, args: Vec<Val>, st: State,
+                        value: Val, claim: ExitClaim) -> Option<str> {
+    let .Some(policy) = pr.promises else { return .None }
+    if pr.service is .None { return .None }
+    if claim is .Writes { variant: 0 } && policy.writes is .Some(allowed) {
+        return frame_test(mut ex, pr.f, st, allowed)
+    }
+    if !(claim is .Post { variant: 0 }) { return .None }
+    let .Some(predicate) = policy.post else { return .None }
+    let result = if pr.f.fails is .Some {
+        let .Var { alts, .. } = value else { return .None }
+        if alts.len() != 1 || alts[0].variant != 0 || alts[0].fields.len() != 1 { return .None }
+        alts[0].fields[0].clone()
+    } else { value.clone() }
+    exit_test(mut ex, predicate, pr.f, args, st, [move result])
+}

@@ -1,0 +1,67 @@
+/// Native measurements for one bounded kernel. Validation, output and
+/// source preparation stay outside the measured interval.
+namespace app;
+
+priv fn prefix(xs: [u8; 17], n: u8, limit: u8) -> bool {
+    let a = filter(xs, n, limit, false)
+    let b = filter(xs, n, limit, true)
+    let used = 0u64
+    for i in 0..n.to_u64() {
+        if xs[i] >= limit { continue }
+        if a[used] != xs[i] || b[used] != xs[i] { return false }
+        used += 1
+    }
+    a[17].to_u64() == used && b[17].to_u64() == used
+}
+
+/// Enumerate every predicate mask before recording any timing. Select
+/// distinct positions across both halves so reversal cannot be hidden.
+priv fn all_masks() -> bool {
+    let xs: [u8; 17] = [0u8; 17]
+    for mask in 0u64..65536u64 {
+        for i in 0..16 {
+            xs[i] = if mask & (1u64 << i) == 0 { (128 + i).to_u8() } else { (i + 1).to_u8() }
+        }
+        if !prefix(xs, 16, 128) { return false }
+    }
+    true
+}
+
+priv fn sample(n: u8, mask: u64, vector: bool, trial: u64) -> bool needs { std.sys.Stdio } {
+    let xs: [u8; 17] = [0u8; 17]
+    for i in 0..17 {
+        xs[i] = if mask & (1u64 << i) == 0 { (128 + i).to_u8() } else { (i + 1).to_u8() }
+    }
+    if !prefix(xs, n, 128) { return false }
+    let kept = filter(xs, n, 128, false)[17]
+    let reps = 65536u64
+    let digest = 0u64
+    let start_allocs = std.perf.heap_allocs()
+    let start_bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    for i in 0..reps {
+        // The threshold always equals 128. Keep the result and dispatch
+        // live without changing which input bytes are selected.
+        let r = filter(xs, n, std.u64.black_box(128).to_u8(), vector)
+        digest += std.u64.black_box(r[i % 17].to_u64() + r[17].to_u64())
+    }
+    let elapsed = std.perf.now_ns() - start
+    let bytes = std.perf.heap_bytes() - start_bytes
+    let allocs = std.perf.heap_allocs() - start_allocs
+    let kind = if vector { "vector" } else { "scalar" }
+    let report = "$trial $kind $n $mask $kept $reps $elapsed $allocs $bytes $digest\n"
+    (try std.sys.Stdio.write_out(report)) is .Ok
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    if !all_masks() { return 1 }
+    for trial in 0u64..5u64 {
+        for n in [15u8, 16, 17] {
+            for mask in [0u64, 0x000f, 0x1e000, 0x15555, 0x1ffff] {
+                let first = trial % 2 == 1
+                if !sample(n, mask, first, trial) || !sample(n, mask, !first, trial) { return 2 }
+            }
+        }
+    }
+    0
+}

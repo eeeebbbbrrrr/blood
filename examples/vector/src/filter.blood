@@ -1,0 +1,88 @@
+namespace app;
+
+/// One 16-byte block with an optional scalar tail. Both choices share a
+/// prefix specification. Slot 17 stores the count. Slots between the count
+/// and 17 are scratch. Each retained source position has its own output
+/// rank even when another source byte has the same value.
+pub fn filter(xs: [u8; 17], n: u8, limit: u8, vector: bool) -> [u8; 18]
+    requires n <= 17
+    ensures { r => {
+        let p0 = 0u8
+        let p1 = p0 + (if n > 0 && xs[0] < limit { 1u8 } else { 0u8 })
+        let p2 = p1 + (if n > 1 && xs[1] < limit { 1u8 } else { 0u8 })
+        let p3 = p2 + (if n > 2 && xs[2] < limit { 1u8 } else { 0u8 })
+        let p4 = p3 + (if n > 3 && xs[3] < limit { 1u8 } else { 0u8 })
+        let p5 = p4 + (if n > 4 && xs[4] < limit { 1u8 } else { 0u8 })
+        let p6 = p5 + (if n > 5 && xs[5] < limit { 1u8 } else { 0u8 })
+        let p7 = p6 + (if n > 6 && xs[6] < limit { 1u8 } else { 0u8 })
+        let p8 = p7 + (if n > 7 && xs[7] < limit { 1u8 } else { 0u8 })
+        let p9 = p8 + (if n > 8 && xs[8] < limit { 1u8 } else { 0u8 })
+        let p10 = p9 + (if n > 9 && xs[9] < limit { 1u8 } else { 0u8 })
+        let p11 = p10 + (if n > 10 && xs[10] < limit { 1u8 } else { 0u8 })
+        let p12 = p11 + (if n > 11 && xs[11] < limit { 1u8 } else { 0u8 })
+        let p13 = p12 + (if n > 12 && xs[12] < limit { 1u8 } else { 0u8 })
+        let p14 = p13 + (if n > 13 && xs[13] < limit { 1u8 } else { 0u8 })
+        let p15 = p14 + (if n > 14 && xs[14] < limit { 1u8 } else { 0u8 })
+        let p16 = p15 + (if n > 15 && xs[15] < limit { 1u8 } else { 0u8 })
+        let p17 = p16 + (if n > 16 && xs[16] < limit { 1u8 } else { 0u8 })
+        r[17] == p17 &&
+            (p0 == p1 || r[p0.to_u64()] == xs[0]) &&
+            (p1 == p2 || r[p1.to_u64()] == xs[1]) &&
+            (p2 == p3 || r[p2.to_u64()] == xs[2]) &&
+            (p3 == p4 || r[p3.to_u64()] == xs[3]) &&
+            (p4 == p5 || r[p4.to_u64()] == xs[4]) &&
+            (p5 == p6 || r[p5.to_u64()] == xs[5]) &&
+            (p6 == p7 || r[p6.to_u64()] == xs[6]) &&
+            (p7 == p8 || r[p7.to_u64()] == xs[7]) &&
+            (p8 == p9 || r[p8.to_u64()] == xs[8]) &&
+            (p9 == p10 || r[p9.to_u64()] == xs[9]) &&
+            (p10 == p11 || r[p10.to_u64()] == xs[10]) &&
+            (p11 == p12 || r[p11.to_u64()] == xs[11]) &&
+            (p12 == p13 || r[p12.to_u64()] == xs[12]) &&
+            (p13 == p14 || r[p13.to_u64()] == xs[13]) &&
+            (p14 == p15 || r[p14.to_u64()] == xs[14]) &&
+            (p15 == p16 || r[p15.to_u64()] == xs[15]) &&
+            (p16 == p17 || r[p16.to_u64()] == xs[16])
+    } }
+    ensures { r => r[17] <= n }
+{
+    let out: [u8; 18] = [0u8; 18]
+    let used = 0u8
+    if vector && n >= 16 {
+        let lanes = std.simd.u8x16.load(xs, 0)
+        let keep = lanes < std.simd.u8x16.splat(limit)
+        let packed = std.simd.u8x16.compress(lanes, keep)
+        std.simd.u8x16.store(packed, mut out, 0)
+        used = std.simd.boolx16.bitmask(keep).popcount().to_u8()
+    } else {
+        if n > 0 && xs[0] < limit { out[used.to_u64()] = xs[0]; used += 1u8 }
+        if n > 1 && xs[1] < limit { out[used.to_u64()] = xs[1]; used += 1u8 }
+        if n > 2 && xs[2] < limit { out[used.to_u64()] = xs[2]; used += 1u8 }
+        if n > 3 && xs[3] < limit { out[used.to_u64()] = xs[3]; used += 1u8 }
+        if n > 4 && xs[4] < limit { out[used.to_u64()] = xs[4]; used += 1u8 }
+        if n > 5 && xs[5] < limit { out[used.to_u64()] = xs[5]; used += 1u8 }
+        if n > 6 && xs[6] < limit { out[used.to_u64()] = xs[6]; used += 1u8 }
+        if n > 7 && xs[7] < limit { out[used.to_u64()] = xs[7]; used += 1u8 }
+        if n > 8 && xs[8] < limit { out[used.to_u64()] = xs[8]; used += 1u8 }
+        if n > 9 && xs[9] < limit { out[used.to_u64()] = xs[9]; used += 1u8 }
+        if n > 10 && xs[10] < limit { out[used.to_u64()] = xs[10]; used += 1u8 }
+        if n > 11 && xs[11] < limit { out[used.to_u64()] = xs[11]; used += 1u8 }
+        if n > 12 && xs[12] < limit { out[used.to_u64()] = xs[12]; used += 1u8 }
+        if n > 13 && xs[13] < limit { out[used.to_u64()] = xs[13]; used += 1u8 }
+        if n > 14 && xs[14] < limit { out[used.to_u64()] = xs[14]; used += 1u8 }
+        if n > 15 && xs[15] < limit { out[used.to_u64()] = xs[15]; used += 1u8 }
+    }
+    if n == 17 && xs[16] < limit { out[used.to_u64()] = xs[16]; used += 1u8 }
+    out[17] = used
+    out
+}
+
+/// Extract a lane without assuming that the index has already been
+/// proved valid by an earlier compiler pass.
+pub fn observe(xs: [u8; 16], lane: u64) -> u8
+    requires lane < 16
+    ensures { r => r == xs[lane] }
+{
+    let v = std.simd.u8x16.load(xs, 0)
+    std.simd.u8x16.lane(v, lane)
+}

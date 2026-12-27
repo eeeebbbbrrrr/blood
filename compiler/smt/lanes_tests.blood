@@ -1,0 +1,90 @@
+namespace blood.smt;
+
+/// A single backing shared by source and destination. Loading first is
+/// essential because the overlapping store starts one byte later.
+priv fn lane_probe(mask: u64) -> Probe {
+    let q = probe([.Array { elem: 2, len: 19 }, .Simd { lane: .U8, width: 16 },
+        .Array { elem: 1, len: 16 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }],
+        [4, 8, 5, 2, 5, 6, 7, 5, 2, 8, 8], [4, 6])
+    q.ex.probes.safety = true
+    let values = Vec.filled(19, Val.Int { t: bv(243, 8), bits: 8, signed: false })
+    for i in 0..16 {
+        let byte = if mask & (1u64 << i) == 0 { i + 128 } else { i + 1 }
+        values[i + 1] = .Int { t: bv(byte, 8), bits: 8, signed: false }
+    }
+    q.fr.regs[0] = array_window(mut q.ex, q.program.procs[0], mut q.st, 4, 19, move values)
+    q.fr.regs[1] = window_word(1)
+    q.fr.regs[9] = window_word(2)
+    q.fr.regs[10] = window_word(0)
+    feed(mut q, [
+        et_store(0, 0), et_load(0, 0)
+        .LaneOp { dst: .Some(2), ty: 5, kind: .Load, args: [0, 1], place: .None, bounds: .Checked }
+        edge_const(3, 128)
+        .LaneSplat { dst: 4, ty: 5, src: 3 }
+        .LaneBinary { dst: 5, ty: 5, op: .Lt, lhs: 2, rhs: 4 }
+        et_store(1, 5), et_load(5, 1)
+        .LaneOp { dst: .Some(6), ty: 6, kind: .Movemask, args: [5], place: .None, bounds: .Proved }
+        .LaneOp { dst: .Some(7), ty: 5, kind: .Compress, args: [2, 5], place: .None, bounds: .Proved }
+        .LaneGet { dst: 8, ty: 5, src: 7, index: 10, bounds: .Checked }
+        .LaneOp { dst: .None, ty: 5, kind: .Store, args: [7, 9], place: .Some(et_place(0)), bounds: .Checked }
+    ])
+    q
+}
+
+test "unsigned compare and compression retain lane order, exact mask bits and neighboring cells" {
+    for mask in [0u64, 1, 2, 3, 8, 11, 15, 0x8001, 0x8000, 0xaaaa, 0x5555, 0xffff] {
+        let q = lane_probe(mask)
+        assert q.st.pc == "true" && q.st.uncertain is .None && q.ex.term_error is .None
+        assert q.fr.regs[6] == .Int { t: bv(mask, 32), bits: 32, signed: false }
+        let selected = [i + 1 for i in 0..16 if mask & (1u64 << i) != 0]
+        let head = if selected.len() == 0 { 0u64 } else { selected[0] }
+        assert q.fr.regs[8] == .Int { t: bv(head, 8), bits: 8, signed: false }
+        for i in 0..19 {
+            let want = if i == 0 || i == 18 { 243u64 }
+                else if i == 1 { if mask & 1 == 1 { 1u64 } else { 128u64 } }
+                else if i - 2 < selected.len() { selected[i - 2] } else { 0u64 }
+            let actual = sequence_item(mut q.ex, q.program.procs[0], q.st.slots[0].value, 2, bv(i, 64))
+            assert actual == .Int { t: bv(want, 8), bits: 8, signed: false }
+        }
+        assert q.ex.edits.len() == 16 && validate(export_terms(q.ex)) is .Ok
+    }
+}
+
+test "a zero mask cannot shorten either footprint and lane sixteen is invalid" {
+    for what in [0u64, 1, 2] {
+        let q = lane_probe(0)
+        q.fr.regs[10] = window_word(if what == 2 { 16 } else { 4 })
+        let op: compiler.BirOp = match what {
+            0 => .LaneOp { dst: .Some(2), ty: 5, kind: .Load, args: [0, 10], place: .None, bounds: .Proved }
+            1 => .LaneOp { dst: .None, ty: 5, kind: .Store, args: [7, 10], place: .Some(et_place(0)), bounds: .Proved }
+            _ => .LaneGet { dst: 8, ty: 5, src: 7, index: 10, bounds: .Proved }
+        }
+        feed(mut q, [move op])
+        assert q.st.pc == "false" && q.ex.edits.len() == 16
+    }
+}
+
+test "a portable load requests a complete read-only byte array witness without logical imports" {
+    let f = et_fn(1, 0, 4, [4, 6, 5], [
+        et_block(0, [
+            et_load(0, 0)
+            .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }
+            .LaneOp { dst: .Some(2), kind: .Load, ty: 5, args: [0, 1], place: .None, bounds: .Checked }
+        ], blood.eval.interp_ret(0))
+    ])
+    let pr = et_proc("read", move f, [])
+    pr.types.push(.Array { elem: 2, len: 16 })
+    pr.types.push(.Simd { lane: .U8, width: 16 })
+    pr.types.push(.Scalar { scalar: .U64 })
+    assert fixed_model_input(pr, 4)
+    let enc = encode(Program { procs: [pr.clone()] }, 0, et_params(), Feasibility { safety: true, domain: true, normal_exit: true })
+    assert validate(enc) is .Ok && enc.inputs.len() == 16 && enc.goals.all(|g| g.blocked is .None)
+    pr.f.params[0].convention = .Inout
+    assert !fixed_model_input(pr, 4)
+    pr.f.params[0].convention = .Read
+    pr.types[4] = .Array { elem: 2, len: 65 }
+    assert !fixed_model_input(pr, 4)
+    pr.types[4] = .Array { elem: 2, len: 16 }
+    pr.types[5] = .Simd { lane: .I8, width: 16 }
+    assert !fixed_model_input(pr, 4)
+}

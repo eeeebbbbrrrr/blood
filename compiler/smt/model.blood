@@ -51,6 +51,7 @@ pub struct Proc {
     /// Populated only for a target-bound policy review. A missing fact
     /// never supplies a default operating system to the symbolic walk.
     pub platform: Option<PlatformFact> = .None
+    pub service: Option<ServiceContract> = .None
     /// None is an unknown footprint, including for unspecialized signatures.
     pub loan: Option<blood.ProofLoan> = .None
     pub ghosts: Vec<blood.codec.ProofAttachment> = []

@@ -47,12 +47,18 @@ priv fn exit_payload(prog: blood.query.ClosedBundle, content: blood.Hash, pr: bl
     let .Some(hash) = pr.refs[def.to_u64()] else { return .None }
     let .Some(.Struct { fields, types, repr: .Default, linear: false, interior_mut: false, .. }) =
         prog.nominals.get_view(blood.link.layout_id_content(hash)) else { return .None }
-    let owner = prog.def_rows.lookup(content) ?? return .None
-    if owner.to_u64() >= prog.sigs.sig_count() { return .None }
-    let .Fn { fails: rows, .. } = prog.sigs.sig_view(owner.to_u64()).node else { return .None }
-    if rows.len() + 1 != decl.variants.len() { return .None }
-    let row = blood.row_from(prog.sigs, owner, rows[i - 1]) ?? return .None
-    if row.to_u64() >= prog.sigs.sig_count() || prog.def_rows.lookup(hash) != .Some(row) { return .None }
+    let row = prog.def_rows.lookup(hash) ?? return .None
+    if row.to_u64() >= prog.sigs.sig_count() { return .None }
+    if pr.service is .Some(op) {
+        if op.failures.len() + 1 != decl.variants.len() || op.failures[i - 1] != hash { return .None }
+    } else {
+        let owner = prog.def_rows.lookup(content) ?? return .None
+        if owner.to_u64() >= prog.sigs.sig_count() { return .None }
+        let .Fn { fails: rows, .. } = prog.sigs.sig_view(owner.to_u64()).node else { return .None }
+        if rows.len() + 1 != decl.variants.len() || blood.row_from(prog.sigs, owner, rows[i - 1]) != .Some(row) {
+            return .None
+        }
+    }
     let sig = prog.sigs.sig_view(row.to_u64())
     let .Struct { fields: declared, .. } = sig.node else { return .None }
     if sig.generics.len() != 0 || fields.len() != declared.len() { return .None }
@@ -78,6 +84,20 @@ priv fn exit_payload(prog: blood.query.ClosedBundle, content: blood.Hash, pr: bl
     .Some((move meta, move payload))
 }
 
+priv fn exit_write_indices(writes: Vec<str>, params: Vec<blood.smt.ExitField>, pr: blood.smt.Proc)
+    -> Vec<u32> fails { blood.smt.InvalidExit } {
+    let allow: Vec<u32> = []
+    for name in writes {
+        let hits = [i for i in 0..params.len() if params[i].name == name]
+        if hits.len() != 1 || !(pr.f.params[hits[0]].convention is .Inout) {
+            fail blood.smt.InvalidExit { reason: "expected a unique mutable parameter '$name'" }
+        }
+        allow.push(hits[0].to_u32())
+    }
+    allow.sort()
+    allow
+}
+
 priv fn contract_exit_policy(
     prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc, names: Vec<blood.smt.Param>, source: ContractExits, spec: blood.drive_core.ExitSpec,
 ) -> blood.smt.ExitPromises fails { blood.smt.InvalidExit } {
@@ -85,10 +105,40 @@ priv fn contract_exit_policy(
     for i in 0..pr.f.params.len() {
         let ty = pr.f.params[i].ty.to_u64()
         if i >= names.len() || ty >= pr.types.len() { fail blood.smt.InvalidExit { reason: "missing typed parameter" } }
-        params.push(blood.smt.ExitField { name: names[i].name.clone(), ty: pr.types[ty].clone() })
+        // A layer's presentation contains multiple method bodies. Use
+        // checked argument ordinals instead of another method's locals.
+        let name = if pr.service is .Some { "arg$i" } else { names[i].name.clone() }
+        params.push(blood.smt.ExitField { name, ty: pr.types[ty].clone() })
     }
     let policy = blood.smt.ExitPromises { stamp: blood.zero_hash(), only_errors: spec.only_errors }
     let tree = source.file.tree
+    if spec.observation != "" || spec.writes is .Some || spec.post is .Some {
+        let .Some(service) = pr.service else {
+            fail blood.smt.InvalidExit { reason: "observation and success post or writes require a checked provider" }
+        }
+        if spec.observation != "" {
+            if service.shape.result is .Unit || service.shape.params.any(|p| p.writable) ||
+                service.failures.len() != 0 {
+                fail blood.smt.InvalidExit { reason: "observations require a read-only scalar service without failures" }
+            }
+            policy.observation = .Some(match spec.observation {
+                "clock" => blood.smt.ServiceObservation.Clock
+                "random" => .Random
+                "external" => .External
+                _ => fail blood.smt.InvalidExit { reason: "unknown environment observation" }
+            })
+        }
+        if spec.writes is .Some(writes) { policy.writes = .Some(exit_write_indices(writes, params, pr)?) }
+        if spec.post is .Some(id) {
+            let result = if pr.f.fails is .Some(decl) {
+                if !blood.smt.failure_abi(pr) { fail blood.smt.InvalidExit { reason: "unknown provider result" } }
+                decl.variants[0].fields[0].ty
+            } else { pr.f.return_type }
+            let ty = pr.types.get_cloned(result.to_u64()) ?? fail blood.smt.InvalidExit { reason: "unknown result type" }
+            let payload: Vec<blood.smt.ExitField> = [blood.smt.ExitField { name: "value", ty, returned: true }]
+            policy.post = .Some(blood.smt.exit_predicate(tree, id, params, .Some(move payload))?)
+        }
+    }
     if spec.success is .Some(id) { policy.success = .Some(blood.smt.exit_predicate(tree, id, params, .None)?) }
     if spec.errors is .Some(rows) {
         if !blood.smt.failure_abi(pr) { fail blood.smt.InvalidExit { reason: "expected a concrete typed failure ABI" } }
@@ -101,16 +151,7 @@ priv fn contract_exit_policy(
             if r.permitted is .Some(id) { promise.permitted = .Some(blood.smt.exit_predicate(tree, id, params, .None)?) }
             if r.post is .Some(id) { promise.post = .Some(blood.smt.exit_predicate(tree, id, params, .Some(move payload))?) }
             if r.writes is .Some(writes) {
-                let allow: Vec<u32> = []
-                for name in writes {
-                    let hits = [i for i in 0..params.len() if params[i].name == name]
-                    if hits.len() != 1 || !(pr.f.params[hits[0]].convention is .Inout) {
-                        fail blood.smt.InvalidExit { reason: "expected a unique mutable parameter '$name'" }
-                    }
-                    allow.push(hits[0].to_u32())
-                }
-                allow.sort()
-                promise.writes = .Some(move allow)
+                promise.writes = .Some(exit_write_indices(writes, params, pr)?)
             }
             errors.push(move promise)
         }
@@ -128,7 +169,8 @@ priv fn contract_bind_exits(
         let found: Option<u64> = .None
         for i in 0..rep.scope.len() {
             let m = rep.scope[i]
-            if m.id == spec.member || m.name == spec.member {
+            if m.id == spec.member || m.name == spec.member ||
+                (m.specialization is .Some(s) && s.service is .Some(op) && "${m.name}.${op.name}" == spec.member) {
                 if found is .Some { return .Err("ambiguous exit selector '${spec.member}', use the exact member ID") }
                 found = .Some(i)
             }

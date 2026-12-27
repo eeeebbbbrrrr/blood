@@ -10,8 +10,8 @@ priv fn proof_builtin(id: blood.intrinsics.IntrinsicId) -> ProofRule {
 }
 
 pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
-    let word_store = r.id is .StoreU16Le | .StoreU32Le | .StoreU64Le
-    if !r.deterministic || r.caps != 0 || r.worker_sync || r.target_abi || r.writes_elements != word_store ||
+    let store = r.id is .StoreU16Le | .StoreU32Le | .StoreU64Le | .SimdStore
+    if !r.deterministic || r.caps != 0 || r.worker_sync || r.target_abi || r.writes_elements != store ||
         r.args.len() != r.types.len() { return .Unsupported }
     if r.id is .BufCopyBytes {
         if r.short != .Some(4) { return .Unsupported }
@@ -57,6 +57,16 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         .BufLen => n == 1 && r.args[0] is .BufRead && r.types[0] is .Buf && r.ret is .Index
         .SliceLen => n == 1 && r.args[0] is .SliceRead && r.types[0] is .Slice && r.ret is .Index
         .StrLen => n == 1 && r.args[0] is .Text && r.types[0] is .Text && r.ret is .Index
+        .SimdSplat => n == 1 && r.args[0] is .AnyView && r.types[0] is .Elem && r.ret is .Simd
+        .SimdMovemask => n == 1 && r.args[0] is .AnyView && r.types[0] is .SimdMask && r.ret is .MaskBits
+        .SimdCompress => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Simd && r.types[1] is .SimdMask && r.ret is .Simd
+        .SimdLane => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Simd && r.types[1] is .Index && r.ret is .Elem
+        .SimdLoad => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .ByteSlice && r.types[1] is .Index && r.ret is .Simd
+        .SimdStore => n == 3 && r.args[0] is .AnyView && r.args[1] is .BufWrite && r.args[2] is .AnyView &&
+            r.types[0] is .Simd && r.types[1] is .ByteSlice && r.types[2] is .Index && r.ret is .Unit
         .StrByte => n == 2 && r.args[0] is .Text && r.args[1] is .Index &&
             r.types[0] is .Text && r.types[1] is .Index && r.ret is .Word { bits: 8 }
         .StrSlice | .StrSliceCopy => n == 3 && r.args[0] is .Text && r.args[1] is .Index && r.args[2] is .Index &&
@@ -85,12 +95,12 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .ParkU32 | .RegionSliceNew | .RtAlloc
         | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtFree | .RtLoadU64 | .RtLoadU8
         | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStoreU64 | .RtStoreU8
-        | .RtStrFromParts | .RtStrParts | .SimdFromArray | .SimdLane | .SimdSplat | .SimdToArray
+        | .RtStrFromParts | .RtStrParts | .SimdFromArray | .SimdToArray
         | .SliceSwap | .StrConcat | .StrFromChar
         | .StrFromUtf8Unchecked | .StrPush | .TargetLinux
         | .TestCheck | .WakeAllU32 | .WakeOneU32 | .WallNs | .SiteHere | .BufTake
         | .BufDropFrom | .HeapBytes | .BufferCopies | .Steps | .VolatileZeroBytes | .RtSliceFromParts
-        | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdMovemask | .SimdSelect | .SimdSwizzle
+        | .SimdLoadSlice | .SimdSelect | .SimdSwizzle
         | .SimdAlignr | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount
         | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .SimdStoreSlice | .RtRootAddr
         | .RtTlsAddr | .CurrentTid | .TargetOs | .TypeIdLo | .TypeIdHi | .StateAbiLo | .StateAbiHi
@@ -99,18 +109,18 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .TryCryptoGhashBlocks | .TryCryptoSha512Blocks | .RtFreeGuarded | .CellDropAt
         | .TryCryptoSha1Blocks | .F32Floor | .F32Ceil | .F32Trunc | .F64Floor | .F64Ceil | .F64Trunc
         | .RtBindBorrow | .VolatileZeroSlice | .SimdUsdot
-        | .SimdCompress | .UnwindBegin | .UnwindEnd | .CpuHas | .InterruptTake | .BufPushWithinCap
+        | .UnwindBegin | .UnwindEnd | .CpuHas | .InterruptTake | .BufPushWithinCap
         | .SliceSplitAtMut => return .Unsupported
     }
     let length = r.id is .BufLen | .SliceLen | .StrLen
     let slice = r.id is .BufSlice | .BufSliceMut | .SliceSub | .StrSlice
-    let transient = length || r.id is .BufCopyBytes | .LoadU32Le | .LoadU64Le | .StrSliceCopy | .StrByte
-    let guarded = slice || word_store || (transient && !length) ||
-        r.id is .RtTrap | .BufPop | .BufGet | .BufSet | .BufPush | .BufTruncate | .BufGrowU8 | .BufFilled
+    let transient = length || r.id is .BufCopyBytes | .LoadU32Le | .LoadU64Le | .StrSliceCopy | .StrByte | .SimdLoad | .SimdStore
+    let guarded = slice || store || (transient && !length) ||
+        r.id is .RtTrap | .BufPop | .BufGet | .BufSet | .BufPush | .BufTruncate | .BufGrowU8 | .BufFilled | .SimdLane
     let result = match r.id {
         .BufNew | .BufFilled => r.result is .Buffer
         .BufGet | .BufPop => r.result is .Elem
-        .BufSet | .BufPush | .BufTruncate | .StoreU16Le | .StoreU32Le | .StoreU64Le => r.result is .Unit
+        .BufSet | .BufPush | .BufTruncate | .StoreU16Le | .StoreU32Le | .StoreU64Le | .SimdStore => r.result is .Unit
         .SliceSub => r.result is .Slice
         .StrByte => r.result is .Byte
         .StrSlice | .StrSliceCopy => r.result is .Text

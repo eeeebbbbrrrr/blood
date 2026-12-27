@@ -1,0 +1,31 @@
+namespace app;
+
+/// Count a mask after dropping every inactive bit. This conversion is
+/// specific to a sixteen-byte block. Index arithmetic stays checked.
+pub fn selected(mask: u32) -> u64
+    requires mask <= 65535
+    ensures { count => count <= 16 && count == mask.popcount().to_u64() }
+{
+    mask.popcount().to_u64()
+}
+
+/// A full store still touches 16 bytes when none of them are selected.
+/// The input and output can share storage when the block is loaded first
+/// and the write ends no later than the unread suffix.
+pub fn advance(read: u64, used: u64, n: u64, count: u64) -> u64
+    requires used <= read && read <= n && n - read >= 16 && count <= 16
+    ensures { next => next == used + count && next <= used + 16 &&
+        used + 16 <= read + 16 && read + 16 <= n }
+{
+    used + count
+}
+
+/// Scalar transitions consume one position, including rejected bytes.
+/// The return value is the new input cursor. A write uses the old count.
+pub fn remainder(read: u64, used: u64, n: u64, keep: bool) -> u64
+    requires used <= read && read < n && n - read < 16
+    ensures { next => next == read + 1 && next <= n && used < n &&
+        (if keep { used + 1 } else { used }) <= next && n - next < n - read }
+{
+    read + 1
+}

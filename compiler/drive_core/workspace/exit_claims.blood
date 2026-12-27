@@ -14,6 +14,9 @@ pub struct ExitSpec {
     member: str
     signature: str
     success: Option<blood.SurfaceExprId>
+    post: Option<blood.SurfaceExprId> = .None
+    writes: Option<Vec<str>> = .None
+    observation: str = ""
     only_errors: bool
     errors: Option<Vec<FailureSpec>>
 }
@@ -28,17 +31,22 @@ priv fn exit_failure(tree: blood.Surface, id: blood.SurfaceExprId) -> FailureSpe
     if !(variant is .Some(n) && n > 0 && n <= 4294967295u64) {
         fail ManifestError.WrongShape { at: e.span, field: "variant", want: "a positive failure variant" }
     }
-    let writes: Option<Vec<str>> = .None
-    if pkg_field(fields, "writes") is .Some {
-        let names: Vec<str> = []
-        for item in pkg_list(tree, fields, "writes", "a list of mutable parameter names")? {
-            let name = pkg_word(tree, item, "writes", "a mutable parameter name")?
-            if names.contains(name) { fail ManifestError.DuplicateKey { at: e.span, field: "writes", key: name } }
-            names.push(move name)
-        }
-        writes = .Some(move names)
-    }
+    let writes = exit_writes(tree, fields)?
     FailureSpec { variant: (variant ?? 0).to_u32(), permitted: pkg_field(fields, "when"), post: pkg_field(fields, "post"), writes }
+}
+
+priv fn exit_writes(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>)
+    -> Option<Vec<str>> fails { ManifestError } {
+    if pkg_field(fields, "writes") is .None { return .None }
+    let names: Vec<str> = []
+    for item in pkg_list(tree, fields, "writes", "a list of mutable parameter names")? {
+        let name = pkg_word(tree, item, "writes", "a mutable parameter name")?
+        if names.contains(name) {
+            fail ManifestError.DuplicateKey { at: tree.exprs[item.index()].span, field: "writes", key: name }
+        }
+        names.push(move name)
+    }
+    .Some(move names)
 }
 
 pub fn parse_exit_file(source: str) -> ExitFile fails { ManifestError, blood.Rejected } {
@@ -50,10 +58,19 @@ pub fn parse_exit_file(source: str) -> ExitFile fails { ManifestError, blood.Rej
 
     let specs: Vec<ExitSpec> = []
     for id in items {
-        let fields = pkg_fields(tree, id, "Exits", ["member", "signature", "success", "only_errors", "errors"])?
+        let fields = pkg_fields(tree, id, "Exits", ["member", "signature", "success", "only_errors", "errors",
+            "post", "writes", "observation"])?
         let member = pkg_text(tree, pkg_need(tree, id, fields, "Exits", "member")?, "member")?
         let signature = pkg_text_or(tree, fields, "signature", "")?
         let success = pkg_field(fields, "success")
+        let post = pkg_field(fields, "post")
+        let writes = exit_writes(tree, fields)?
+        let observation = pkg_text_or(tree, fields, "observation", "")?
+        if pkg_field(fields, "observation") is .Some &&
+            observation != "clock" && observation != "random" && observation != "external" {
+            fail ManifestError.WrongShape { at: tree.exprs[id.index()].span, field: "observation",
+                want: "clock, random or external" }
+        }
         let only_errors = pkg_flag(tree, fields, "only_errors")?
         let errors: Option<Vec<FailureSpec>> = .None
         if pkg_field(fields, "errors") is .Some {
@@ -67,11 +84,12 @@ pub fn parse_exit_file(source: str) -> ExitFile fails { ManifestError, blood.Rej
             }
             errors = .Some(move rows)
         }
-        if member.trim() == "" || (only_errors && (success is .Some || !(errors is .Some(rows) && rows.len() > 0))) ||
-            (success is .None && errors is .None) {
+        let normal = post is .Some || writes is .Some || observation != ""
+        if member.trim() == "" || (only_errors && (success is .Some || normal || !(errors is .Some(rows) && rows.len() > 0))) ||
+            (success is .None && errors is .None && !normal) {
             fail ManifestError.WrongShape { at: tree.exprs[id.index()].span, field: "Exits", want: "a member and a consistent exit policy" }
         }
-        specs.push(ExitSpec { member, signature, success, only_errors, errors })
+        specs.push(ExitSpec { member, signature, success, post, writes, observation, only_errors, errors })
     }
     if specs.len() == 0 || tree.exprs.len() > 4096 { fail ManifestError.WrongShape { at: top.span, field: "exits", want: "at least one policy" } }
     ExitFile { tree: move tree, specs: move specs }

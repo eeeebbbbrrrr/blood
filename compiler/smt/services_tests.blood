@@ -1,0 +1,40 @@
+namespace blood.smt;
+
+priv fn readonly_operation() -> ServiceContract {
+    let ty = blood.check.ServiceValue.Integer { bits: 8, signed: false }
+    let arg = blood.check.ServiceInput { ty, writable: false }
+    ServiceContract { stamp: blood.digest("selected provider", []), failures: [],
+        shape: blood.check.ServiceShape { params: [arg, arg], result: ty, state: ["initial"] } }
+}
+
+test "two different providers implement one full-domain operation with captured state" {
+    for slot in [0u32, 1] {
+        let op = readonly_operation()
+        let f = et_fn(2, 0, 2, [2], [et_block(0, [et_load(0, slot)], .Return { value: 0, origin: .None })])
+        let p = et_proc("provider", move f, [])
+        assert service_contract(p, op, []) is .Some
+        p.f.params[1].convention = .Inout
+        assert service_contract(p, op, []) is .None
+        op.shape.params[1].writable = true
+        assert service_contract(p, op, []) is .None
+        op.shape.params[1].writable = false
+        p.f.params[1].convention = .Read
+        op.shape.result = .Integer { bits: 8, signed: true }
+        assert service_contract(p, op, []) is .None
+    }
+}
+
+test "provider checks reject stronger entry conditions, undeclared writes and hidden effects" {
+    let f = et_fn(2, 0, 2, [2], [
+        et_block(0, [et_load(0, 0), et_store(1, 0)], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("overreach", move f, [])
+    let op = readonly_operation()
+    assert service_contract(pr, op, []) is .None
+    pr.f.blocks[0].insts[1].op = .WallNs { dst: 0 }
+    assert service_contract(pr, op, []) is .None
+    pr.f.blocks[0].insts.truncate(1)
+    assert service_contract(pr, op, []) is .Some
+    pr.f.blocks[0].term = .Trap { kind: .RequiresViolation, origin: .None }
+    assert service_contract(pr, op, []) is .None
+}

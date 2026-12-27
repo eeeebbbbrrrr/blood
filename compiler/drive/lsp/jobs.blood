@@ -1,0 +1,126 @@
+/// One owned proof process per editor. Keep the server responsive while
+/// the compiler checks the saved source and polls its bounded solvers.
+namespace blood.drive;
+
+priv struct EditorProof {
+    priv ticket: str
+    priv uri: str
+    priv version: i64
+    priv path: str
+    priv child: std.sys.CapturedChild
+}
+
+priv fn abort_editor_proof(move job: EditorProof) needs { std.sys.Process } {
+    let EditorProof { ticket: _, uri: _, version: _, path: _, child } = move job
+    std.sys.CapturedChild.abort(move child)
+}
+
+priv fn stop_editor_proof(mut slot: Option<EditorProof>) needs { std.sys.Process } {
+    let current = slot.take()
+    if move current is .Some(job) { abort_editor_proof(move job) }
+}
+
+priv fn keep_editor_proof(mut slot: Option<EditorProof>, move job: EditorProof) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, Option.Some(move job))
+    if move old is .Some(other) { abort_editor_proof(move other) }
+}
+
+/// Never verify a shadowed file, an overlay-only revision or a different
+/// open document from the same workspace than the one the user sees.
+priv fn saved_proof_path(be: LspBackend, req: blood.lsp.ProofStatus) -> Option<str> needs { std.sys.Fs } {
+    let requested = be.open_docs.get_view_str(req.uri)?
+    if requested.version != req.version { return .None }
+    let path = lsp_rel_path(be.cfg.root, req.uri)?
+    if !path.ends_with(".blood") { return .None }
+    for uri in be.open_docs.keys_view() {
+        let doc = be.open_docs.get_view_str(uri)?
+        let rel = lsp_rel_path(be.cfg.root, uri)?
+        let disk = std.sys.Fs.read_text(lsp_normalize_abs(be.cfg.root, rel)) ?? return .None
+        if disk != doc.text { return .None }
+    }
+    .Some(move path)
+}
+
+priv fn editor_proof_command(cfg: LspBackendConfig, image: str, path: str) -> std.sys.Command {
+    let cmd = std.sys.command(image)
+    cmd.cwd = cfg.root.clone()
+    cmd.timeout_ns = 120_000_000_000u64
+    if cfg.db != "" {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, cfg.db)
+    } else if cfg.slot is .Some(slot) {
+        std.sys.arg(mut cmd, "--slot")
+        std.sys.arg(mut cmd, slot)
+    }
+    std.sys.arg(mut cmd, "--store-branch")
+    std.sys.arg(mut cmd, cfg.branch)
+    std.sys.arg(mut cmd, "--json")
+    std.sys.arg(mut cmd, "proof")
+    std.sys.arg(mut cmd, "--strict")
+    std.sys.arg(mut cmd, "./$path")
+    move cmd
+}
+
+priv fn editor_proof_finish(mut req: blood.lsp.ProofStatus, out: std.sys.Output) -> str {
+    let .Code { code } = out.status else { return "failed" }
+    if out.timed_out || code > 1 { return "failed" }
+    let report = std.json.decode<ContractReport>(out.stdout) ?? return "failed"
+    if report.schema_version != 1 || report.receipt is .None ||
+        !report.strict || report.listed || report.ok != (code == 0) ||
+        !proof_run_receipt_matches(report, .None) { return "failed" }
+    req.report = .Some(out.stdout.clone())
+    report.status.clone()
+}
+
+priv fn editor_proof_step(be: LspBackend, mut slot: Option<EditorProof>,
+    mut req: blood.lsp.ProofStatus, op: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if op == "start" {
+        let .Some(path) = saved_proof_path(be, req) else { return "saveRequired" }
+        let image = blood.drive_core.self_image_path() ?? return "unavailable"
+        stop_editor_proof(mut slot)
+        let cmd = editor_proof_command(be.cfg, image, path)
+        let child = std.sys.spawn_captured(cmd, 4_194_304u64) ?? return "failed"
+        keep_editor_proof(mut slot, EditorProof { ticket: req.ticket.clone(), uri: req.uri.clone(),
+            version: req.version, path, child: move child })
+        return "running"
+    }
+    let current = slot.take()
+    let .Some(job) = move current else { return "stale" }
+    if job.uri != req.uri || job.version != req.version || job.ticket != req.ticket {
+        keep_editor_proof(mut slot, move job)
+        return "stale"
+    }
+    if op == "cancel" {
+        abort_editor_proof(move job)
+        return "cancelled"
+    }
+    match try job.child.wait_within(1_000_000u64) {
+        .Ok(.None) => {
+            keep_editor_proof(mut slot, move job)
+            "running"
+        }
+        .Err(_) => {
+            abort_editor_proof(move job)
+            "failed"
+        }
+        .Ok(.Some(_)) => {
+            let out = job.child.close() ?? return "failed"
+            if saved_proof_path(be, req) != .Some(job.path) { return "stale" }
+            editor_proof_finish(mut req, out)
+        }
+    }
+}
+
+priv fn lsp_proof_dispatch(mut be: LspBackend, mut slot: Option<EditorProof>,
+    move action: blood.lsp.LspAction) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if action is .DidOpen | .DidChange | .DidSave | .DidClose { stop_editor_proof(mut slot) }
+    match move action {
+        .Proof { id, request, operation, token, epoch } => {
+            lsp_ensure_roots(mut be)
+            let status = editor_proof_step(be, mut slot, mut request, operation)
+            request.status = move status
+            .Proof { id, result: move request, token, epoch }
+        }
+        other => lsp_backend_handle(mut be, move other)
+    }
+}

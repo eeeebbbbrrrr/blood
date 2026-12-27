@@ -1483,16 +1483,24 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             let bytes = store_le_bytes(mut ex, fr.regs[value.to_u64()], count)
             store_span(mut ex, pr, fr, mut st, place, index, bv(count, 64), bounds, bytes)
         }
+        .LaneBinary { dst, .. } | .LaneSplat { dst, .. } => {
+            let result = lane_result(mut ex, pr, fr, mut st, inst.op)
+            fr.regs[dst.to_u64()] = result
+        }
         .LaneGet { dst, ty, index, bounds, .. } => {
             if check_bounds(ex, bounds) {
                 let n = lane_extent(mut ex, pr, ty, false)
                 check_index(mut ex, fr, mut st, index, n)
             }
-            fr.regs[dst.to_u64()] = lost("the contents of a lane")
+            let result = lane_result(mut ex, pr, fr, mut st, inst.op)
+            fr.regs[dst.to_u64()] = result
         }
         .LaneOp { kind, args, ty, place: .Some(place), bounds, .. } if kind is .Store | .StoreSlice && args.len() == 2 => {
             let span = lane_extent(mut ex, pr, ty, kind is .Store)
-            store_span(mut ex, pr, fr, mut st, place, args[1], span, bounds)
+            let bytes: Vec<Val> = if ex.probes.safety && kind is .Store && node(pr.types, ty) is .Simd { lane: .U8, width: 16 } {
+                byte_lanes(fr.regs[args[0].to_u64()]) ?? []
+            } else { [] }
+            store_span(mut ex, pr, fr, mut st, place, args[1], span, bounds, bytes)
         }
         .LaneOp { kind, args, ty, dst: .Some(dst), place: .None, bounds } => {
             if check_bounds(ex, bounds) {
@@ -1511,7 +1519,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     _ => ()
                 }
             }
-            fr.regs[dst.to_u64()] = lost("the contents of a vector operation")
+            let result = lane_result(mut ex, pr, fr, mut st, inst.op)
+            fr.regs[dst.to_u64()] = result
         }
         .StrConst { dst, value } => {
             fr.regs[dst.to_u64()] = text_literal(mut ex, mut st, value)
@@ -1679,7 +1688,9 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
         .TargetLinux { dst } => fr.regs[dst.to_u64()] is .Bool
         .TestCheck | .StrConst | .StrSlice | .StrLen | .StrByte => ex.probes.safety
         .LoadLe { src, .. } => ex.probes.safety && readable_window(ex, fr.regs[src.to_u64()])
-        .StoreLe { place, .. } => ex.probes.safety && !ex.elements_retired && place.projections.len() == 0 &&
+        .LaneSplat | .LaneBinary | .LaneGet | .LaneOp { kind: .Load | .Movemask | .Compress, .. } => ex.probes.safety
+        .LaneOp { kind: .Store, place: .Some(place), .. } | .StoreLe { place, .. } =>
+            ex.probes.safety && !ex.elements_retired && place.projections.len() == 0 &&
             concrete_window(st.slots[place.root.to_u64()].value)
         .Binary { op: b, .. } => ex.probes.safety || !(b is .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange)
         .Unary { op: u, .. } => ex.probes.safety || !(u is .IntNegNoWrap)
@@ -1965,8 +1976,8 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     let pr = p.procs[at]
     ex.trace.enabled = pr.logical.any(|n| n.code is .Frame) ||
         (pr.induction is .Some(plan) && plan.rows.any(|r| r.kind is .Frame))
-    if pr.promises is .Some(policy) && policy.errors is .Some(errors) {
-        ex.frames = errors.any(|r| r.writes is .Some)
+    if pr.promises is .Some(policy) {
+        ex.frames = policy.writes is .Some || (policy.errors is .Some(errors) && errors.any(|r| r.writes is .Some))
     }
     let args: Vec<Val> = []
     for i in 0..pr.f.params.len() {

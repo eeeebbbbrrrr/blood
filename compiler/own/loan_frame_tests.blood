@@ -1,0 +1,17 @@
+namespace blood.own;
+
+test "a split preserves the untouched cells and never grants twice through a copied half" {
+    let src = """
+        fn f() -> u64 {
+            let words: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+            let (a, b) = std.slice.split_at_mut<u64>(mut words[0..4], 2u64)
+            a[0] = 7u64
+            b[0] = 9u64
+            words[0] * 1000u64 + words[1] * 100u64 + words[2] * 10u64 + words[3]
+        }
+        """
+    assert sp_eval(src, ".f")? == "ok:7294"
+    let source = "fn same(mut xs: [u64]) { let (a, b) = xs.split_at_mut(2u64); let alias = a; take2(mut alias, mut b) }"
+    assert sp_gate(source, ".same") == "ok"
+    assert sp(source.replace("mut b)", "mut a)"), ".same")? == "aliased_call_arguments"
+}

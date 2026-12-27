@@ -1,0 +1,45 @@
+namespace blood.smt;
+
+test "a loop frame includes an exit-only store and excludes a later outer store" {
+    let rows: Vec<InductionRow> = [InductionRow { index: 2, cut: 0, kind: .Frame, row: 0 }]
+    let cut = blood.cfg.LoopCut { origin: 17, head: 1, members: [1, 2, 3] }
+    let plan = Induction { cuts: [cut], rows, no_wrap: [], frames: [], heads: Map.new(),
+        defs: blood.codec.ProofDefinition { scopes: [] }, headers: blood.check.LoopHeaders {} }
+    for which in [0u32, 1] {
+        let ex = Ex {}
+        ex.trace.enabled = true
+        let walk = InductiveState {}
+        walk.permissions.push(IterationPermission { index: 2, pc: "true",
+            allowed: [WritePermission { path: path_input(which) }] })
+        ex.root_block = 3
+        write_event(mut ex, path_input(0), "true")
+        ex.root_block = 4
+        write_event(mut ex, path_input(1), "true")
+        iteration_writes(mut ex, plan, walk)
+        assert ex.goals.len() == 1 && ex.goals[0].key == "logical/2/writes"
+        assert ex.goals[0].inexact == .Some(ITERATION_REASON) && ex.goals[0].blocked is .None
+        assert ex.goals[0].bad == (if which == 0 { "false" } else { "true" })
+        assert check_write_history(mut ex, walk.permissions[0].allowed) == .Some("false")
+        ex.trace.remaining = 0
+        iteration_writes(mut ex, plan, walk)
+        assert ex.goals[1].blocked is .Some
+    }
+}
+
+test "abstract mutable call effects do not silently satisfy a frame" {
+    let ex = Ex {}
+    ex.trace.enabled = true
+    let helper = restored_parameter()
+    let st = State { pc: "true", slots: [slot_value(mut ex, .Int { t: bv(1, 8), bits: 8, signed: false })] }
+    write_roots(mut ex, helper, st, true, [])
+    let args: Vec<compiler.BirCallArg> = [.ByPlace { place: et_place(0), convention: .Inout }]
+    abstract_writes(mut ex, helper, st, args)
+    assert ex.trace.gap is .None && ex.trace.events.len() == 1
+    assert ex.trace.events[0].path == path_input(0)
+    let .Some(denied) = check_write_history(mut ex, []) else { assert false; return }
+    assert taint_of(ex, denied) == .Some(ABSTRACT_EXIT)
+    assert check_write_history(mut ex, [WritePermission { path: path_input(0) }]) == .Some("true")
+    helper.loan = .None
+    abstract_writes(mut ex, helper, st, args)
+    assert ex.trace.gap is .Some
+}

@@ -20,6 +20,7 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    priv trace: WriteTrace = WriteTrace {}
     priv rank: Option<MeasureValue> = .None
     priv concrete_prefix: bool = false
     priv remaining_fields: u64 = 65536
@@ -56,9 +57,13 @@ priv struct Ex {
     next_value: u64 = 0
     /// Fixed literals live once per construction, including array repeats.
     priv arrays: Map<ValueId, Vec<Val>> = Map.new()
+    priv slices: Map<ValueId, SliceInput> = Map.new()
+    priv buffers: Map<ValueId, BufferLease> = Map.new()
     priv edits: Vec<SequenceEdit> = []
     priv selected: Vec<Selection> = []
     priv viewed: Set<ValueId> = Set.new()
+    priv ended: Set<ValueId> = Set.new()
+    priv lenders: Vec<Lender> = []
     /// Unmodelled aliases and writes retire observations conservatively.
     priv elements_retired: bool = false
     leaves: Map<LeafSource, Val> = Map.new()
@@ -73,7 +78,14 @@ priv struct Blame { callee: str, at: u64, site: Option<u32> }
 
 /// Frame-local registers already have SSA identities. A local can change many
 /// times and an unseen writer can outlive a branch, so version both together.
-priv struct SlotValue { id: ValueId, value: Val, escaped: Option<str> }
+priv struct SlotValue {
+    /// Identity of this frame's storage, preserved across assignments.
+    priv home: ValueId
+    /// Identity of this version, independent of equality of values.
+    priv id: ValueId
+    priv value: Val
+    priv escaped: Option<str>
+}
 
 priv struct State {
     priv active: Map<str, u32> = Map.new()
@@ -95,23 +107,29 @@ priv fn value_id(mut ex: Ex) -> ValueId {
     id
 }
 
-priv fn slot_value(mut ex: Ex, move value: Val, escaped: Option<str> = .None) -> SlotValue {
+priv fn slot_value(mut ex: Ex, move value: Val, escaped: Option<str> = .None, home: Option<ValueId> = .None) -> SlotValue {
     if escaped is .Some(why) { value = lost(why) }
-    SlotValue { id: value_id(mut ex), value, escaped: escaped.clone() }
+    let id = value_id(mut ex)
+    SlotValue { home: home ?? id, id, value, escaped: escaped.clone() }
 }
 
-priv fn set_slot(mut ex: Ex, mut st: State, s: u64, move value: Val) {
-    st.slots[s] = slot_value(mut ex, move value, st.slots[s].escaped)
+priv fn set_slot(mut ex: Ex, mut st: State, s: u64, move value: Val, steps: Vec<compiler.BirProj> = []) {
+    if st.pc != "false" && ex.lenders.len() != 0 { end_lenders(mut ex, st.slots[s], steps) }
+    st.slots[s] = slot_value(mut ex, move value, st.slots[s].escaped, .Some(st.slots[s].home))
 }
 
 priv fn escape_slot(mut ex: Ex, mut st: State, s: u64, why: str) {
-    st.slots[s] = slot_value(mut ex, .Unit, .Some(why.clone()))
+    if st.pc != "false" && ex.lenders.len() != 0 { end_lenders(mut ex, st.slots[s], []) }
+    st.slots[s] = slot_value(mut ex, .Unit, .Some(why.clone()), .Some(st.slots[s].home))
 }
 
 /// One way into a block: the state it brings, and the path condition before the branch taken.
 priv struct Way { state: State, from: str }
 
 priv struct Frame {
+    /// An internal byte grow exposes spare storage. Only the matching
+    /// truncate may follow before another observation of the buffer.
+    priv trim: Option<(ValueId, str)> = .None
     priv tags: Map<u32, TagSource> = Map.new()
     priv observed: Vec<bool> = []
     regs: Vec<Val>
@@ -125,6 +143,7 @@ priv struct Frame {
 
 priv struct Outcome {
     pc: str, value: Val, finals: Vec<Val>
+    priv homes: Vec<ValueId> = []
     written: Vec<str> = []
     uncertain: Option<str> = .None
     priv entry_gap: Option<str> = .None
@@ -351,7 +370,13 @@ priv fn len_of(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, v: Val) ->
     }
     match v {
         .Seq { len } => len.clone()
-        .Window { data } => data.len.clone()
+        .Window { data } => {
+            if !buffer_live(ex, data) {
+                term_fault(mut ex, "length of a stale allocation")
+                return fresh(mut ex, "(_ BitVec 64)", "length of a stale allocation")
+            }
+            data.len.clone()
+        }
         .Obj { id, key, vague } => leaf_len(mut ex, key, vague, id, types, ty)
         .Lost { why } => fresh(mut ex, "(_ BitVec 64)", why)
         _ => fresh(mut ex, "(_ BitVec 64)", "a value of unexpected shape")
@@ -484,6 +509,10 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
         }
         (.Seq { len: x }, .Seq { len: y }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond $x $y)") }
         (.Window { data: x }, .Window { data: y }) => join_windows(mut ex, cond, x, y)
+        (.Window { data }, .Seq) | (.Seq, .Window { data }) if data.lease is .Some || !buffer_live(ex, data) => {
+            term_fault(mut ex, "sequence join lost its allocation identity")
+            lost("incompatible allocation histories")
+        }
         (.Window { data }, .Seq { len }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond ${data.len} $len)") }
         (.Seq { len }, .Window { data }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond $len ${data.len})") }
         (.Rec { fields: xs }, .Rec { fields: ys }) if xs.len() == ys.len() =>
@@ -544,7 +573,8 @@ priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
         if a.id == b.id { continue }
         let escaped = if a.escaped is .Some(_) { a.escaped.clone() } else { b.escaped.clone() }
         let v = join(mut ex, src.pc, a.value, b.value)
-        dst.slots[s] = slot_value(mut ex, move v, escaped)
+        let home: Option<ValueId> = if a.home == b.home { .Some(b.home) } else { .None }
+        dst.slots[s] = slot_value(mut ex, move v, escaped, home)
     }
     if ex.frames {
         if dst.written.len() != src.written.len() { witness_gap(mut ex, "incomplete write history") }
@@ -605,10 +635,11 @@ priv fn writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, op: co
         .BufGet { take, source, .. } => if take { .None } else { .Some([]) }
         .StoreLe { place, .. } | .VolatileZero { place } | .CryptoSha1Blocks { state: place, .. } | .CryptoSha256Blocks { state: place, .. }
         | .CryptoSha512Blocks { state: place, .. } | .StorePlace { place, .. } | .BufPush { place, .. } | .BufSet { place, .. } | .StrPush { place, .. }
-        | .BufPop { place, .. } | .BufTruncate { place, .. } => .Some([place.root])
+        | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } => .Some([place.root])
         .DropSlot { slot } | .TakeSlot { slot, .. } => .Some([slot])
+        .SwapPlaces { a, b } => .Some([a.root, b.root])
         .LendPlace { dst, place } => if node(types, f.reg_types[dst.to_u64()]) is .View { .. } { .Some([]) } else { .Some([place.root]) }
-        .Call { args, .. } => {
+        .Call { args, .. } | .MakeStackFn { captures: args, .. } => {
             let out: Vec<u32> = []
             for a in args { if a is .ByPlace { place, convention } && !(convention is .Read) { out.push(place.root) } }
             .Some(out)
@@ -734,6 +765,7 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
             .Field { field_idx, field_ty } => v = field(mut ex, pr, ty, v, field_idx, field_ty)
             .Variant { variant_idx, field_idx, field_ty } => v = checked_payload(mut ex, pr, mut st, ty, v, variant_idx, field_idx, field_ty)
             .Index { index, elem_ty, bounds } => {
+                if !live_borrows(ex, v) { uncertain_path(mut ex, mut st, "indexing a stale view") }
                 let i = index_bits(mut ex, fr.regs[index.to_u64()])
                 if check_bounds(ex, bounds) {
                     let (n, domain) = sequence_extent(mut ex, mut st, pr, ty, v)
@@ -746,6 +778,7 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
             .Deref { mutable, .. } => {
                 if mutable { v = lost("a value behind a `mut` reference") }
                 else if !(node(pr.types, ty) is .View { .. }) { v = lost("a value behind a pointer") }
+                else if v is .Borrow { v = borrowed_value(mut ex, mut st, v) }
             }
             .UnionField => v = lost("a union field")
         }
@@ -802,9 +835,10 @@ priv fn stored(mut ex: Ex, pr: Proc, mut st: State, ty: u32, cur: Val, place: co
 /// Update a place whose projections were already checked by `read_place`.
 priv fn replace_place(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, v: Val) {
     let root = place.root.to_u64()
+    if place.projections.len() == 0 { end_owner(mut ex, pr, st, place.root) }
     let cur = st.slots[root].value.clone()
     let next = stored(mut ex, pr, mut st, pr.f.slots[root].ty, cur, place, 0, v)
-    set_slot(mut ex, mut st, root, move next)
+    set_slot(mut ex, mut st, root, move next, place.projections)
 }
 
 priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
@@ -818,6 +852,13 @@ priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compi
             let ty = if k == 0 { slot_ty(pr.f, place.root) } else { compiler.proj_ty(place.projections[k - 1]) }
             let (n, domain) = sequence_extent(mut ex, mut st, pr, ty, base)
             check_index(mut ex, fr, mut st, index, n, .Index { place: fr.place, hop: k.to_u32() }, domain)
+            if node(pr.types, ty) is .Buf && ex.buffers.len() != 0 {
+                if st.pc != "false" && (k + 1 != place.projections.len() ||
+                    !indexed_buffer_store(mut ex, pr, fr, mut st, place, base, ty, index, v)) {
+                    uncertain_path(mut ex, mut st, "unresolved indexed buffer update")
+                }
+                return
+            }
             if k == 0 && place.projections.len() == 1 && record_element(mut ex, pr, fr, st, ty, base, index, v) { return }
             break
         }
@@ -1076,16 +1117,8 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let pr = p.procs[at]
     let target: Option<u64> = if callee.to_u64() < pr.callees.len() { pr.callees[callee.to_u64()] } else { .None }
     if target is .Some(t) && t >= p.procs.len() { target = .None }
-    let vals: Vec<Val> = []
-    for a in args {
-        match a {
-            .ByValue { reg, convention } => vals.push(if convention is .Inout { lost("a `mut` argument") } else { fr.regs[reg.to_u64()].clone() })
-            .ByPlace { place, .. } => {
-                vals.push(read_place(mut ex, pr, fr, mut st, place))
-                fr.place += 1
-            }
-        }
-    }
+    let vals = actual_arguments(mut ex, pr, mut fr, mut st, args)
+    if !reservations(ex, pr, st, args, vals) { uncertain_path(mut ex, mut st, "overlapping or reused call argument") }
     for a in args {
         if a is .ByValue { reg, convention: .Move } { let _ = st.consumed.insert(reg) }
     }
@@ -1099,7 +1132,11 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let followable = readable && (!recursive || joint) && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit)
     let first_goal = ex.goals.len()
     let abstracted: Option<Outcome> = .None
-    if ex.probes.modular && top && followable && target is .Some(t) && scalar_inout(pr, args) {
+    let projected = args.any(|a| a is .ByPlace { place, .. } && place.projections.len() != 0)
+    let scalar = scalar_inout(pr, args)
+    let split = projected && target is .Some(t) && projected_inout(pr, p.procs[t], args) &&
+        !args.any(|a| a is .ByPlace { place, .. } && st.slots[place.root.to_u64()].escaped is .Some)
+    if ex.probes.modular && top && followable && target is .Some(t) && (scalar || split) {
         ex.entry_guards = 0
         let b = Blame { callee: label.clone(), at: t, site: origin }
         if joint {
@@ -1115,11 +1152,11 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         else { ex.used_contract = true }
     }
     if target is .Some(t) && followable && (!ex.probes.modular || abstracted is .Some) {
-        if !scalar_inout(pr, args) { uncertain_path(mut ex, mut st, "unresolved mutable call argument") }
-        if ex.probes.enabled() {
-            for a in args {
-                if a is .ByPlace { place, .. } && place.projections.len() != 0 { witness_gap(mut ex, "a projected call argument") }
-            }
+        if !scalar && !split {
+            uncertain_path(mut ex, mut st, "unresolved mutable call argument")
+        }
+        if ex.probes.enabled() && projected && (!split || !vals.all(|v| exact_product(v))) {
+            witness_gap(mut ex, "a projected call argument")
         }
         if top && !ex.probes.modular { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
         // The proved function's direct calls answer for the callee's `requires`. Further down, that
@@ -1130,8 +1167,14 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         let start = first_goal
         if top && fr.safety { scalar_call_goals(mut ex, p.procs[t], t, vals, st.pc, origin) }
         let out = match abstracted {
-            .Some(result) => move result
-            .None => run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next)
+            .Some(result) => {
+                abstract_writes(mut ex, p.procs[t], st, args)
+                move result
+            }
+            .None => {
+                let actuals = write_actuals(mut ex, p.procs[t], st, args)
+                run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next, actuals)
+            }
         }
         if top && ex.probes.normal_exit && p.procs[t].f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. }) {
             // st.pc still describes entry, before a clause could trap or reject the call.
@@ -1149,7 +1192,8 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         // A helper can lose a path without returning along it. Its entry
         // evaluation still owes coverage of that path to the direct caller.
         if !top && clause && st.uncertain is .None { st.uncertain = out.entry_gap }
-        fr.regs[dst.to_u64()] = out.value
+        let result = returned_value(mut ex, pr, p.procs[t], fr, mut st, args, out.homes, move out.value)
+        fr.regs[dst.to_u64()] = move result
         for i in 0..args.len() {
             if args[i] is .ByPlace { place, convention } {
                 if convention is .Inout {
@@ -1182,7 +1226,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         }
     }
     fr.regs[dst.to_u64()] = lost(why)
-    for a in args { if a is .ByPlace { place, convention } && !(convention is .Read) { replace_place(mut ex, pr, mut st, place, lost(why)) } }
+    forget_arguments(mut ex, p, at, mut st, target, args, why)
 }
 
 priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst: compiler.BirInst, clause: bool, stack: Vec<u64>) {
@@ -1194,8 +1238,16 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         if dst is .Some(reg) { let _ = fr.tags.remove(reg) }
         if aux is .Some(reg) { let _ = fr.tags.remove(reg) }
     }
-    if st.consumed.len() != 0 || st.masks.len() != 0 {
+    if fr.trim is .Some && !(inst.op is .BufTruncate | .Const) {
+        uncertain_path(mut ex, mut st, "byte reserve without a matching trim")
+        fr.trim = .None
+    }
+    let borrowed = ex.lenders.len() != 0 || ex.ended.len() != 0 || ex.buffers.len() != 0
+    if st.consumed.len() != 0 || st.masks.len() != 0 || borrowed {
         let operands = compiler.local_operands(inst.op)
+        if borrowed && operands.reads.any(|r| !live_borrows(ex, fr.regs[r.to_u64()])) {
+            uncertain_path(mut ex, mut st, "use of a stale borrow")
+        }
         if !(inst.op is .UnwindEnd) && operands.reads.any(|r| st.masks.contains(r)) {
             uncertain_path(mut ex, mut st, "observable cleanup mask depth")
         }
@@ -1215,7 +1267,12 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                 else { .Int { t: bv(if w == 64 { bits } else { bits & ((1u64 << w) - 1) }, w), bits: w, signed: compiler.is_signed_int(scalar) } }
             }
         }
-        .Copy { dst, src } | .BlackBox { dst, src, .. } => fr.regs[dst.to_u64()] = fr.regs[src.to_u64()].clone()
+        .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+            if ex.buffers.len() != 0 && owned_backing(fr.regs[src.to_u64()]) is .Some {
+                uncertain_path(mut ex, mut st, "unmodeled deep copy of a buffer owner")
+            }
+            fr.regs[dst.to_u64()] = fr.regs[src.to_u64()].clone()
+        }
         .Unary { dst, ty, op, src } => {
             let v = unary(mut ex, pr, fr, mut st, ty, op, fr.regs[src.to_u64()].clone())
             fr.regs[dst.to_u64()] = v
@@ -1280,30 +1337,58 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         .LoadPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
             let ty = pr.f.reg_types[dst.to_u64()]
+            if ex.buffers.len() != 0 && inst.ownership is .Some(.Copy) && owned_backing(v) is .Some {
+                uncertain_path(mut ex, mut st, "unmodeled deep copy of a buffer place")
+            }
             fr.regs[dst.to_u64()] = if ex.probes.safety && node(pr.types, ty) is .Array {
                 frozen_array(ex, pr, ty, v, ex.edits.len())
+            } else if inst.ownership is .Some(.Take) {
+                transfer_buffer(mut ex, mut st, v)
             } else { move v }
         }
         .LendPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
             match node(pr.types, pr.f.reg_types[dst.to_u64()]) {
-                .View => fr.regs[dst.to_u64()] = v
+                .View => fr.regs[dst.to_u64()] = lend_value(mut ex, pr, mut st, place, move v)
                 .Slice if is_sequence(pr, place) => {
+                    if owned_backing(v) is .Some {
+                        uncertain_path(mut ex, mut st, "mutable lend loses a buffer lease")
+                        return
+                    }
                     let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
                     ex.elements_retired = true
                     fr.regs[dst.to_u64()] = .Seq { len: n.clone() }
                     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
-                _ => escape_slot(mut ex, mut st, place.root.to_u64(), "a value lent out for writing")
+                _ => {
+                    uncertain_path(mut ex, mut st, "an unresolved mutable reference")
+                    escape_slot(mut ex, mut st, place.root.to_u64(), "a value lent out for writing")
+                }
             }
         }
-        .StorePlace { place, src } => write_place(mut ex, pr, fr, mut st, place, fr.regs[src.to_u64()])
+        .StorePlace { place, src } => {
+            if ex.buffers.len() != 0 && buffer_location(place) {
+                let old = st.slots[place.root.to_u64()].value.clone()
+                release_buffer(mut ex, mut st, old)
+            }
+            let v = transfer_buffer(mut ex, mut st, fr.regs[src.to_u64()])
+            write_place(mut ex, pr, fr, mut st, place, v)
+        }
+        .SwapPlaces { a, b } => swap_places(mut ex, pr, mut fr, mut st, a, b)
         .TakeSlot { dst, slot } => {
             let v = st.slots[slot.to_u64()].value.clone()
-            fr.regs[dst.to_u64()] = initialized_value(mut ex, mut st, move v)
-            set_slot(mut ex, mut st, slot.to_u64(), .Uninit)
+            let taken = transfer_buffer(mut ex, mut st, v)
+            fr.regs[dst.to_u64()] = initialized_value(mut ex, mut st, move taken)
+            clear_slot(mut ex, pr, mut st, slot)
         }
         .DropSlot { slot } => {
+            if ex.buffers.len() != 0 {
+                let old = st.slots[slot.to_u64()].value.clone()
+                if old is .Uninit && (node(pr.types, slot_ty(pr.f, slot)) is .Buf | .Struct) {
+                    uncertain_path(mut ex, mut st, "drop of an empty buffer slot")
+                }
+                release_buffer(mut ex, mut st, old)
+            }
             // A projected drop is applied by ownership_update below. Clearing
             // its root as well would incorrectly destroy live sibling fields.
             if inst.ownership is .Some(.Drop { access, .. }) {
@@ -1312,7 +1397,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     uncertain_path(mut ex, mut st, "indirect or mismatched drop")
                     set_slot(mut ex, mut st, slot.to_u64(), lost("an indirect drop"))
                 }
-            } else { set_slot(mut ex, mut st, slot.to_u64(), .Uninit) }
+            } else { clear_slot(mut ex, pr, mut st, slot) }
         }
         .UnwindBegin { dst } => {
             // The runtime's incoming mask depth is opaque. Only restoring the
@@ -1328,6 +1413,22 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         .CheckBounds { place, index } => {
             let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
             check_index(mut ex, fr, mut st, index, n, .Bounds, domain)
+        }
+        .BufNew { dst, elem_ty } | .BufFilled { dst, elem_ty, .. } if ex.probes.safety => {
+            let filled: Option<(u32, u32)> = if inst.op is .BufFilled { count, elem, .. } { .Some((count, elem)) } else { .None }
+            if buffer_origin(mut ex, pr, fr, mut st, dst, elem_ty, filled) is .Some(v) {
+                fr.regs[dst.to_u64()] = move v
+            } else {
+                uncertain_path(mut ex, mut st, "unsupported allocation or element initialization")
+                fr.regs[dst.to_u64()] = .Uninit
+            }
+        }
+        .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .BufTruncate { place, .. } | .BufPush { place, .. }
+        | .BufPop { place, .. } | .BufSet { place, .. } if ex.probes.safety && ex.buffers.len() != 0 => {
+            if !edit_buffer(mut ex, pr, mut fr, mut st, place, inst.op) {
+                uncertain_path(mut ex, mut st, "unavailable or incompatible buffer edit")
+                if inst.op is .BufPop { dst, .. } { fr.regs[dst.to_u64()] = .Uninit }
+            }
         }
         .BufGet { dst, source, index, bounds, take } => {
             // IndexMax still checks against the runtime length. Proved discharges
@@ -1460,6 +1561,10 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                 let n = if check_bounds(ex, bounds) { range_guard(mut ex, pr, fr, mut st, ty, v, a, b) }
                     else { len_of(mut ex, pr.types, ty, v) }
                 if writable && !writable_source(ex, pr, ty, v, place) {
+                    if owned_backing(v) is .Some {
+                        uncertain_path(mut ex, mut st, "mutable slice loses a buffer lease")
+                        return
+                    }
                     ex.elements_retired = true
                     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
@@ -1474,15 +1579,19 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         .ContractBegin | .ContractEnd => ()
         .Call { dst, callee, args } => call(mut ex, p, at, mut fr, mut st, dst, callee, args, inst.origin, clause, stack)
         op => {
+            if op is .MakeStackFn { captures, .. } { captured_arguments(mut ex, pr, mut fr, mut st, captures) }
             uncertain_path(mut ex, mut st, "unmodelled effects or traps of `${compiler.bir_op_name(op)}`")
             let (first, second) = compiler.op_defs(op)
             if first is .Some(r) { fr.regs[r.to_u64()] = lost("the result of `${compiler.bir_op_name(op)}`") }
             if second is .Some(r) { fr.regs[r.to_u64()] = lost("the result of `${compiler.bir_op_name(op)}`") }
-            forget(mut ex, mut fr, mut st, pr, op)
+            if !(op is .MakeStackFn) { forget(mut ex, mut fr, mut st, pr, op) }
         }
     }
     follow_tag(mut fr, inst.op)
-    if inst.ownership is .Some(row) { ownership_update(mut ex, pr, mut st, row) }
+    if inst.ownership is .Some(row) {
+        if row is .DropValue { src } { release_buffer(mut ex, mut st, fr.regs[compiler.operand_reg(src).to_u64()]) }
+        ownership_update(mut ex, pr, mut st, row)
+    }
 }
 
 /// Transfers annotate the ordinary BIR operation. Read the original value
@@ -1490,7 +1599,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
 priv fn ownership_update(mut ex: Ex, pr: Proc, mut st: State, row: compiler.OwnershipOp) {
     match retired(row) {
         .Place { place } => replace_place(mut ex, pr, mut st, place, .Uninit)
-        .Scope { slots } => for s in slots { set_slot(mut ex, mut st, s.to_u64(), .Uninit) }
+        .Scope { slots } => for s in slots {
+            if ex.buffers.len() != 0 {
+                let old = st.slots[s.to_u64()].value.clone()
+                release_buffer(mut ex, mut st, old)
+            }
+            clear_slot(mut ex, pr, mut st, s)
+        }
         .Register { reg } => { let _ = st.consumed.insert(reg) }
         .None => ()
     }
@@ -1526,20 +1641,29 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
     let exact = match op {
         .LoadPlace { place, dst } => place.projections.len() == 0 ||
             (ex.probes.safety && place.projections.len() == 1 && place.projections[0] is .Index &&
-                concrete_window(st.slots[place.root.to_u64()].value) && exact_product(fr.regs[dst.to_u64()])) ||
+                readable_window(ex, st.slots[place.root.to_u64()].value) && exact_product(fr.regs[dst.to_u64()])) ||
+            (ex.probes.safety && exact_owner(ex, st.slots[place.root.to_u64()].value) &&
+                (exact_owner(ex, fr.regs[dst.to_u64()]) || exact_product(fr.regs[dst.to_u64()]))) ||
             (place.projections.all(|p| p is .Field | .Variant) && exact_product(fr.regs[dst.to_u64()]))
         .StorePlace { place, .. } => place.projections.len() == 0 ||
+            (ex.probes.safety && exact_owner(ex, st.slots[place.root.to_u64()].value)) ||
             (ex.probes.safety && place.projections.len() == 1 && place.projections[0] is .Index &&
                 !ex.elements_retired && concrete_window(st.slots[place.root.to_u64()].value)) ||
             (place.projections.all(|p| p is .Field | .Variant) && exact_product(st.slots[place.root.to_u64()].value, true))
-        .ExtractField { base, .. } => exact_product(fr.regs[base.to_u64()])
+        .ExtractField { base, .. } => exact_product(fr.regs[base.to_u64()]) || exact_owner(ex, fr.regs[base.to_u64()])
         .MakeStruct { dst, .. } | .MakeTuple { dst, .. } | .MakeEnum { dst, .. } | .MakeArrayRepeat { dst, .. } =>
-            exact_product(fr.regs[dst.to_u64()]) || concrete_window(fr.regs[dst.to_u64()])
-        .BufSlice { dst, place, .. } => ex.probes.safety && place.projections.len() == 0 &&
+            exact_product(fr.regs[dst.to_u64()]) || concrete_window(fr.regs[dst.to_u64()]) || exact_owner(ex, fr.regs[dst.to_u64()])
+        .BufNew { dst, .. } | .BufFilled { dst, .. } => ex.probes.safety && exact_owner(ex, fr.regs[dst.to_u64()])
+        .BufPush { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } | .BufGrowU8 { place, .. }
+        | .BufCopyBytes { place, .. }
+        | .BufSet { place, taken: false, .. } | .BufGet { source: .Place { place }, take: false, .. }
+        | .BufLen { source: .Place { place }, .. } =>
+            ex.probes.safety && buffer_location(place) && exact_owner(ex, st.slots[place.root.to_u64()].value)
+        .BufSlice { dst, place, .. } => ex.probes.safety && buffer_location(place) &&
             concrete_window(fr.regs[dst.to_u64()])
         .SliceSub { dst, .. } => ex.probes.safety && concrete_window(fr.regs[dst.to_u64()])
         .SliceLen { place, .. } | .CheckBounds { place, .. } => ex.probes.safety && place.projections.len() == 0 &&
-            concrete_window(st.slots[place.root.to_u64()].value)
+            readable_window(ex, st.slots[place.root.to_u64()].value)
         .ExtractEnumTag { src, .. } | .ExtractEnumField { src, .. } => exact_product(fr.regs[src.to_u64()])
         .ReadRecTag { place, .. } => place.projections.all(|p| p is .Field | .Variant) &&
             exact_product(st.slots[place.root.to_u64()].value)
@@ -1558,7 +1682,8 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
 
 /// Runs procedure `at` on `args` from path condition `pc`. `blame` is set while its `requires` is
 /// the proved function's to answer for, and `clause` when the whole body runs inside such a clause.
-priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move blame: Option<Blame>, clause: bool, stack: Vec<u64>) -> Outcome {
+priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move blame: Option<Blame>,
+            clause: bool, stack: Vec<u64>, actuals: Vec<Option<blood.ParamPath>> = []) -> Outcome {
     let pr = p.procs[at]
     let f = pr.f
     let top = stack.len() == 1
@@ -1575,7 +1700,8 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     }
     if ex.probes.enabled() {
         for q in f.params {
-            if q.convention is .Inout && !(node(pr.types, q.ty) is .Unit | .Bool | .Scalar) {
+            if q.convention is .Inout && !(node(pr.types, q.ty) is .Unit | .Bool | .Scalar) &&
+                !(top && fixed_model_input(pr, q.ty)) {
                 witness_gap(mut ex, "a non-scalar mutable parameter")
             }
         }
@@ -1611,6 +1737,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], blame: .None, safety: top && ex.probes.safety }
     let ways: Vec<Vec<Way>> = [[] for _ in 0..f.blocks.len()]
     entry.slots = move slots
+    write_roots(mut ex, pr, entry, top, actuals)
     if rpo.len() != 0 { ways[0].push(Way { state: move entry, from: pc.clone() }) }
     let exits: Vec<(State, Val)> = []
     let interrupted = "false"
@@ -1619,7 +1746,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         ex.blocks += 1
         let st = enter(mut ex, ways[b])
         if induction && pr.induction is .Some(plan) && plan.heads.lookup(b) is .Some(k) {
-            if clauses[b] || iteration_enter(mut ex, plan, k, args, mut st, mut fr, mut walk) is .None {
+            if clauses[b] || iteration_enter(mut ex, pr, plan, k, args, mut st, mut fr, mut walk) is .None {
                 uncertain_path(mut ex, mut st, "unmodeled loop entry or iteration frame")
             }
         } else if header[b] && !(top && ex.concrete_prefix) {
@@ -1641,7 +1768,9 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             if top { ex.root_block = b; ex.root_inst = i }
             let site = GoalSite { proc: at, block: b, inst: .Some(i) }
             ex.route.push(site)
+            let edits_before = ex.edits.len()
             step(mut ex, p, at, mut fr, mut st, f.blocks[b].insts[i], in_clause, stack)
+            trace_instruction(mut ex, pr, st, f.blocks[b].insts[i], edits_before)
             if ex.frames && st.pc != "false" && !(f.blocks[b].insts[i].op is .Call) {
                 if writes(pr.types, f, f.blocks[b].insts[i].op) is .Some(roots) {
                     let pc_at_write = st.pc.clone()
@@ -1652,6 +1781,10 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // A dead call can have no symbolic return value. There is no result
             // to lose when the execution has already stopped.
             if st.pc != "false" { witness_step(mut ex, fr, st, f.blocks[b].insts[i].op) }
+        }
+        if fr.trim is .Some {
+            uncertain_path(mut ex, mut st, "byte reserve escapes before trimming exposed storage")
+            fr.trim = .None
         }
         if cut { continue }
         match f.blocks[b].term {
@@ -1698,10 +1831,14 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // Capture the return operand with the state at this exit. The
             // remaining blocks may write locals but cannot change that value.
             .Return { value, origin } => {
+                if !live_borrows(ex, fr.regs[value.to_u64()]) { uncertain_path(mut ex, mut st, "return of a stale borrow") }
                 if st.masks.len() != 0 { uncertain_path(mut ex, mut st, "return inside cleanup mask") }
                 if fr.safety {
                     ex.route.push(GoalSite { proc: at, block: b, inst: .None })
                     check_failure(mut ex, pr, args, st, b, origin, fr.regs[value.to_u64()])
+                    if ex.trace.enabled && pr.logical.any(|n| n.code is .Fails) {
+                        error_frame_exit(mut ex, pr, st, b, fr.regs[value.to_u64()])
+                    }
                     refined_return(mut ex, st, pr, b, origin, args, fr.regs[value.to_u64()])
                     if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
                 }
@@ -1754,7 +1891,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                     let child = State { pc: next, ..st.clone() }
                     edge_tag(mut child, fr, f.blocks[b].term, edge)
                     if !(plan.heads.lookup(t.to_u64()) is .Some(k) &&
-                        iteration_back(mut ex, plan, k, b, edge, args, child, walk) is .Some) {
+                        iteration_back(mut ex, pr, plan, k, b, edge, args, child, walk) is .Some) {
                         uncertain_path(mut ex, mut st, "unmodeled loop continuation")
                     }
                 }
@@ -1768,6 +1905,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             ways[t.to_u64()].push(Way { state: move child, from: st.pc.clone() })
         }
     }
+    if induction && pr.induction is .Some(plan) { iteration_writes(mut ex, plan, walk) }
     if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
     let out = finish_exits(mut ex, f, move exits, move entry_gap, move interrupted)
     if top && fr.safety { check_success(mut ex, pr, args, admitted, out.pc) }
@@ -1796,7 +1934,10 @@ priv fn finish_exits(mut ex: Ex, f: compiler.BirFunction, move exits: Vec<(State
         let s = q.slot.to_u64()
         finals.push(end.slots[s].value.clone())
     }
-    Outcome { pc: end.pc.clone(), value, finals: move finals, written: move end.written, uncertain: end.uncertain, entry_gap }
+    let homes: Vec<ValueId> = if ex.lenders.len() == 0 { [] } else {
+        [end.slots[q.slot.to_u64()].home for q in f.params]
+    }
+    Outcome { pc: end.pc.clone(), value, finals: move finals, homes, written: move end.written, uncertain: end.uncertain, entry_gap }
 }
 
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`
@@ -1807,6 +1948,8 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     let ex = Ex { probes }
     for pair in no_wrap { let _ = ex.no_wrap.insert(pair) }
     let pr = p.procs[at]
+    ex.trace.enabled = pr.logical.any(|n| n.code is .Frame) ||
+        (pr.induction is .Some(plan) && plan.rows.any(|r| r.kind is .Frame))
     if pr.promises is .Some(policy) && policy.errors is .Some(errors) {
         ex.frames = errors.any(|r| r.writes is .Some)
     }
@@ -1818,11 +1961,15 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
         for j in 0..i { if j < params.len() && params[j].name == name { name = "$name (parameter ${i + 1})"; break } }
         let vague = rule is .Vague || rule is .Span { exact: false, .. }
         let v = leaf(mut ex, pr.types, q.ty, name, vague, .Parameter { index: i })
-        if rule is .Any && probes.safety && probes.normal_exit && probes.domain && q.convention is .Read &&
+        if rule is .Any && probes.safety && probes.normal_exit && probes.domain && q.convention is .Read | .Inout &&
             fixed_model_input(pr, q.ty) {
             v = fixed_input(mut ex, pr, q.ty, v)
         }
-        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool) && !concrete_window(v)) ||
+        if rule is .Any && probes.safety && probes.normal_exit && probes.domain && q.convention is .Read &&
+            slice_model_input(pr, q.ty) {
+            v = slice_input(mut ex, pr, q.ty, v)
+        }
+        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool) && !readable_window(ex, v)) ||
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }

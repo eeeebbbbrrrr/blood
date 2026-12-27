@@ -1,0 +1,81 @@
+/// Relate a typed loop binding to the same storage observed by BIR reads.
+/// The role and lexical identity are independent of the local slot number.
+namespace blood.smt;
+
+priv fn iteration_sequences(mut ex: Ex, pr: Proc, bindings: Vec<blood.check.LoopBinding>,
+                            args: Vec<Val>, st: State) -> Option<Vec<SequenceBinding>> {
+    let result: Vec<SequenceBinding> = []
+    for b in bindings {
+        let s = blood.Ordinal.index(b.local)
+        if s >= st.slots.len() || s >= pr.f.slots.len() || st.slots[s].escaped is .Some { return .None }
+        let ty = pr.f.slots[s].ty
+        if !(node(pr.types, ty) is .Array | .Slice) { continue }
+        let .Binding { role, index, scope } = b.binding.referent else { return .None }
+        let local: Option<blood.ProofUse> = .None
+        if role is .Parameter {
+            if scope != 0 || index.to_u64() != s || s >= args.len() || s >= pr.f.params.len() ||
+                pr.f.params[s].slot.to_u64() != s || pr.f.params[s].ty != ty { return .None }
+            let initial = bound_sequence(mut ex, pr, ty, args[s], true)?
+            result.push(SequenceBinding { role, index, entry: true, value: move initial })
+        } else if role is .Local { local = .Some(b.binding) }
+        else { return .None }
+        let value = bound_sequence(mut ex, pr, ty, st.slots[s].value, false)?
+        if b.binding.ty != value.ty { return .None }
+        result.push(SequenceBinding { role, index, entry: false, value: move value, local })
+    }
+    .Some(move result)
+}
+
+/// Induction may forget a complete, unaliased local array. Forgetting only
+/// its address would keep the initial contents at every arbitrary header.
+/// A slice, loan or version frozen into a by-value copy needs another rule.
+priv fn iteration_storage(ex: Ex, pr: Proc, st: State, slot: u64) -> Option<(u32, u64)> {
+    if slot >= pr.f.slots.len() || slot >= st.slots.len() || ex.elements_retired ||
+        st.slots[slot].escaped is .Some || pr.f.params.any(|p| p.slot.to_u64() == slot) { return .None }
+    let ty = pr.f.slots[slot].ty
+    let .Array { elem, len } = node(pr.types, ty) else { return .None }
+    let .Window { data } = st.slots[slot].value else { return .None }
+    if data.key is .Some || data.frozen is .Some || data.writable || data.start != bv(0, 64) ||
+        data.len != bv(len.to_u64(), 64) || data.stride != item_size(pr.types, ty, ex.probes.ptr_width)? ||
+        len.to_u64() > MODEL_ELEMENTS || primitive_element(pr.types, elem) is .None ||
+        !ex.arrays.contains(data.id) || sequence_escaped(ex, st.slots[slot].value) { return .None }
+    .Some((elem, len.to_u64()))
+}
+
+priv fn iteration_array(mut ex: Ex, pr: Proc, mut st: State, slot: u64) -> Option<Val> {
+    let (elem, count) = iteration_storage(ex, pr, st, slot)?
+    if count > ex.remaining_fields { return .None }
+    let items: Vec<Val> = []
+    for _ in 0..count {
+        let item: Val = match node(pr.types, elem) {
+            .Bool => .Bool { t: fresh(mut ex, "Bool", ITERATION_REASON) }
+            .Scalar { scalar } => {
+                let .Machine { bits, signed } = machine_sort(scalar) else { return .None }
+                .Int { t: fresh(mut ex, "(_ BitVec $bits)", ITERATION_REASON), bits, signed }
+            }
+            _ => return .None
+        }
+        items.push(move item)
+    }
+    let ty = pr.f.slots[slot].ty
+    let v = array_window(mut ex, pr, mut st, ty, count, move items)
+    if !concrete_window(v) { return .None }
+    .Some(move v)
+}
+
+/// A concrete witness walk reuses exactly the immutable initial backing
+/// of its arguments. No iteration-local fresh arrays or edits cross over.
+priv fn prefix_arrays(mut probe: Ex, ex: Ex, args: Vec<Val>) {
+    for v in args {
+        let .Window { data } = v else { continue }
+        if data.key is .Some && readable_window(ex, v) && ex.slices.get_cloned(data.id) is .Some(source) {
+            probe.slices.insert(data.id, move source)
+            continue
+        }
+        if data.storage is .Some || data.frozen is .Some || data.key is .Some || data.writable { continue }
+        let .Some(values) = ex.arrays.get_view(data.id) else { continue }
+        if values.len() > probe.remaining_fields { probe.exhausted = true; return }
+        probe.remaining_fields -= values.len()
+        probe.arrays.insert(data.id, values.to_owned())
+    }
+}

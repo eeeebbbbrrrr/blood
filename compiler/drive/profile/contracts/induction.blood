@@ -9,8 +9,13 @@ priv fn contract_induction(mut pr: blood.smt.Proc, ctx: Option<blood.diag.StoreS
     let start = source.smap.prefix_bytes.to_u64()
     if start > source.item_text.len() || !std.text.is_char_boundary(source.item_text, start) { return .None }
     let text = source.item_text[start..source.item_text.len()]
-    pr.logical_gap = .Some("loop edges do not match the selected scalar body")
-    let cuts = blood.query.proof_loop_cuts(loops, pr.f, solved, pr.refs)?
+    let cuts = match blood.query.proof_loop_cuts(loops, pr.f, solved, pr.refs) {
+        .Ok(rows) => move rows
+        .Err(why) => {
+            pr.logical_gap = .Some(move why)
+            return .None
+        }
+    }
     pr.logical_gap = .Some("cannot bind loop clauses to the selected typed graph")
     let headers = blood.check.loop_headers(text, loops.cfg, loops.trace, raw, ns, loops.peers)?
     pr.logical_gap = .Some("unmodeled loop frame, control flow or logical header")
@@ -21,12 +26,20 @@ priv fn contract_loop_goals(mut d: ContractDef, point: ContractPoint, key: str, 
     for row in plan.rows {
         if row.index != index { continue }
         let phases: Vec<(str, str)> = []
-        let entry = if row.measure { "loop measure defined and bounded at entry" } else { "loop invariant initialization and definedness" }
+        let entry = match row.kind {
+            .Measure => "loop measure defined and bounded at entry"
+            .Invariant => "loop invariant initialization and definedness"
+            .Frame => "loop modifies locations defined at entry"
+        }
         phases.push(("entry", entry))
-        if row.measure { phases.push(("head", "loop measure defined and bounded at an arbitrary iteration")) }
-        for j in 0..plan.cuts[row.cut].back.len() {
-            let task = if row.measure { "strict loop measure decrease" } else { "loop invariant preservation and definedness" }
-            phases.push(("back/$j", "$task on continuation ${j + 1}"))
+        if row.kind is .Frame {
+            phases.push(("writes", "loop modifies permission through test, body, update and cleanup"))
+        } else {
+            if row.kind is .Measure { phases.push(("head", "loop measure defined and bounded at an arbitrary iteration")) }
+            for j in 0..plan.cuts[row.cut].back.len() {
+                let task = if row.kind is .Measure { "strict loop measure decrease" } else { "loop invariant preservation and definedness" }
+                phases.push(("back/$j", "$task on continuation ${j + 1}"))
+            }
         }
         for (phase, label) in phases {
             contract_expect(mut d, point, "logical/$index/$phase", .Ensures, label)

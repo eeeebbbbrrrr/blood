@@ -65,7 +65,8 @@ test "a field store preserves its sibling, a move, drop or mutable loan loses th
     ])
     assert q.fr.regs[0] is .Int && q.fr.regs[0] == q.fr.regs[2]
     assert q.fr.regs[1] == .Int { t: "(_ bv12 8)", bits: 8, signed: false }
-    assert q.fr.regs[3] == q.fr.regs[1] && q.fr.regs[4] == q.fr.regs[1]
+    assert q.fr.regs[3] is .Borrow { ticket } && q.ex.lenders[ticket].value == q.fr.regs[1]
+    assert !live_borrows(q.ex, q.fr.regs[3]) && q.fr.regs[4] == q.fr.regs[1]
     assert q.st.slots[1].value is .Uninit
     feed(mut q, [et_store(1, 1), .DropSlot { slot: 1 }])
     assert q.st.slots[1].value is .Uninit

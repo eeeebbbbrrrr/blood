@@ -1,0 +1,105 @@
+namespace app;
+
+/// Specify the cut by every element's side and look up the first match
+/// directly. This check never chooses a pivot or calls a search helper.
+priv fn search_matches(xs: [u64], key: u64, cut: u64, found: u64) -> bool {
+    if cut > xs.len { return false }
+    let first = xs.len
+    for i in 0..xs.len {
+        if i > 0 && xs[i - 1] > xs[i] { return false }
+        if (i < cut) != (xs[i] < key) { return false }
+        if xs[i] == key && first == xs.len { first = i }
+    }
+    found == first
+}
+
+priv fn has_key(xs: [u64], key: u64) -> bool {
+    for x in xs { if x == key { return true } }
+    false
+}
+
+priv fn strictly_ordered(xs: [u64]) -> bool {
+    for i in 1..xs.len { if xs[i - 1] >= xs[i] { return false } }
+    true
+}
+
+/// Specify the intersection by two membership implications and strict
+/// order. There is no second merge here to repeat a cursor mistake.
+priv fn merge_matches(xs: [u64], ys: [u64], zs: [u64]) -> bool {
+    if !strictly_ordered(xs) || !strictly_ordered(ys) || !strictly_ordered(zs) { return false }
+    if zs.len > xs.len || zs.len > ys.len { return false }
+    for z in zs { if !has_key(xs, z) || !has_key(ys, z) { return false } }
+    for x in xs { if has_key(ys, x) && !has_key(zs, x) { return false } }
+    true
+}
+
+priv fn sample_keys(code: u64, radix: u64) -> Vec<u64> {
+    let digits = code
+    let values: Vec<u64> = []
+    for k in 0u64..5u64 {
+        let count = digits % radix
+        for _ in 0..count { values.push(k * 2u64) }
+        digits = digits / radix
+    }
+    move values
+}
+
+test "search returns the first duplicate, a gap or the end across every multiplicity" {
+    for code in 0u64..243u64 {
+        let xs = sample_keys(code, 3)
+        for key in 0u64..10u64 {
+            let cut = lower_bound(xs.view_of(), key)
+            let found = binary_search(xs.view_of(), key)
+            assert search_matches(xs.view_of(), key, cut, found)
+        }
+    }
+    let xs: Vec<u64> = [0, std.u64.MAX, std.u64.MAX]
+    assert binary_search(xs.view_of(), std.u64.MAX) == 1
+    assert lower_bound(xs.view_of(), std.u64.MAX - 1u64) == 1
+}
+
+test "reference merge meets the membership specification on every pair of subsets" {
+    for a in 0u64..32u64 {
+        let xs = sample_keys(a, 2)
+        for b in 0u64..32u64 {
+            let ys = sample_keys(b, 2)
+            let zs = intersection(xs.view_of(), ys.view_of())
+            assert merge_matches(xs.view_of(), ys.view_of(), zs.view_of())
+        }
+    }
+    let xs: Vec<u64> = [0, std.u64.MAX]
+    let zs = intersection(xs.view_of(), xs.view_of())
+    assert zs == xs
+}
+
+test "reference checks reject skipped, omitted, duplicated, unordered and extra values" {
+    let xs: Vec<u64> = [1, 3, 5]
+    let ys: Vec<u64> = [1, 3, 7]
+    let duplicate: Vec<u64> = [1, 1, 3]
+    let reverse: Vec<u64> = [3, 1]
+    let short: Vec<u64> = [1]
+    let extra: Vec<u64> = [1, 3, 5]
+    assert !search_matches(duplicate.view_of(), 1, 1, 1)
+    assert !search_matches(duplicate.view_of(), 1, 0, 1)
+    assert !search_matches(xs.view_of(), 2, 4, 3)
+    assert !search_matches(reverse.view_of(), 0, 0, 2)
+    assert !merge_matches(xs.view_of(), ys.view_of(), short.view_of())
+    assert !merge_matches(xs.view_of(), ys.view_of(), extra.view_of())
+    assert !merge_matches(xs.view_of(), ys.view_of(), duplicate.view_of())
+    assert !merge_matches(xs.view_of(), ys.view_of(), reverse.view_of())
+    assert !merge_matches(duplicate.view_of(), ys.view_of(), xs.view_of()[0..2])
+}
+
+test "the shrinking and membership steps include the last representable interval" {
+    let n = std.u64.MAX
+    let i = n - 1u64
+    assert search_probe(i, n, n) == i
+    assert search_step(n, i, n, i, 0, i, 0, 1)
+    assert search_step(n, i, n, i, 1, i, 1, 1)
+    assert search_finish(n, n, 0, n, i, i)
+    assert search_finish(0, 0, 0, 0, 0, 0)
+    assert merge_width(n, n, i, i, i, n, n)
+    assert merge_order(n, n, true, i, n, true, false)
+    assert merge_membership(n, n, n, false, false, false)
+    assert merge_finish(n, n, n, n, true, false, false, true, true)
+}

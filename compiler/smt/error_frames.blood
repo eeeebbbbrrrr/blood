@@ -1,0 +1,82 @@
+/// A singleton typed error has its own final mutable state. The recorded
+/// pc includes every matching return after errdefer and before success
+/// filtering. Neither the row predicate nor its guard can prune that pc.
+namespace blood.smt;
+
+priv struct FailureState {
+    priv pc: str
+    priv finals: Vec<Val>
+}
+
+priv fn bound_error_frame(pr: Proc, nodes: Vec<blood.codec.ProofNode>, key: Option<blood.Hash>) -> bool {
+    let .Some(expected) = key else { return false }
+    if expected == blood.zero_hash() || !failure_abi(pr) ||
+        !(pr.f.fails is .Some(decl) && decl.variants.len() == 2) { return false }
+    let found = false
+    for n in nodes {
+        if !(n.code is .ErrorPost) { continue }
+        if found || n.resolved.ty != expected || !(n.resolved.referent is .Binding { role: .Error, .. }) {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
+priv fn error_frame_exit(mut ex: Ex, pr: Proc, st: State, block: u64, value: Val) {
+    let tag = result_row(pr.f, block)
+    if tag == .Some(0) || st.pc == "false" { return }
+    if tag != .Some(1) || st.uncertain is .Some || !(value is .Var { alts, .. } && alts.len() == 1 &&
+        alts[0].variant == 1 && alts[0].fields.len() == 1 && alts[0].fields[0] is .Rec) ||
+        pr.f.params.len() > ex.trace.remaining {
+        ex.trace.gap = .Some("unknown failure row or cleanup state")
+        return
+    }
+    ex.trace.remaining -= pr.f.params.len()
+    let now = FailureState { pc: st.pc.clone(), finals: [] }
+    for p in pr.f.params {
+        let slot = st.slots[p.slot.to_u64()]
+        if slot.escaped is .Some || !(slot.value is .Unit | .Bool | .Int) {
+            ex.trace.gap = .Some("non-scalar or escaped failure state")
+            return
+        }
+        now.finals.push(slot.value.clone())
+    }
+    if ex.trace.failed.clone() is .Some(prior) {
+        for i in 0..now.finals.len() {
+            now.finals[i] = join(mut ex, st.pc, now.finals[i], prior.finals[i])
+        }
+        now.pc = define_bool(mut ex, "(or ${st.pc} ${prior.pc})")
+    }
+    ex.trace.failed = .Some(move now)
+}
+
+priv fn error_frame_test(mut ex: Ex, pr: Proc, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>,
+                         args: Vec<Val>) -> Option<(str, str)> {
+    if !ex.trace.enabled || pr.induction is .Some || ex.used_contract || frame.at + 2 >= nodes.len() ||
+        nodes[frame.at].arity != 1 { return .None }
+    let row = nodes[frame.at + 1]
+    if !(row.code is .Row) || !(row.arity == 2 || row.arity == 3) { return .None }
+    let failed = ex.trace.failed.clone() ?? FailureState { pc: "false", finals: args.clone() }
+    let out = Outcome { pc: failed.pc.clone(), value: .Unit, finals: move failed.finals }
+    frame.result = .None
+    frame.at += 2
+    let permitted = "true"
+    if row.arity == 3 {
+        if !(nodes[frame.at].code is .When) { return .None }
+        frame.at += 1
+        let guard = numeric_expr(mut ex, mut frame, nodes, args, out, true)?
+        if !(guard.ty is .Bool) { return .None }
+        permitted = both(mut ex, guard.valid, guard.value)
+    }
+    if frame.at >= nodes.len() || !(nodes[frame.at].code is .ErrorPost) { return .None }
+    frame.at += 1
+    let post = numeric_expr(mut ex, mut frame, nodes, args, out, false)?
+    if !(post.ty is .Bool) || frame.at >= nodes.len() || !(nodes[frame.at].code is .Frame) { return .None }
+    let count = nodes[frame.at].arity
+    frame.at += 1
+    let writes = modifies_test(mut ex, pr, mut frame, nodes, args, out, count)?
+    let holds = both(mut ex, post.valid, post.value)
+    let allowed = both(mut ex, permitted, writes)
+    .Some((move failed.pc, both(mut ex, allowed, holds)))
+}

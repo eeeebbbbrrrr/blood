@@ -1,0 +1,161 @@
+/// Each event names a checked mutable formal in the root activation.
+/// Callee slots are transient aliases to caller locations. A writable
+/// window refers to its allocation, even when stored in a local slot.
+namespace blood.smt;
+
+priv struct FrameWrite {
+    priv path: blood.ParamPath
+    priv offset: Option<str> = .None
+    priv pc: str
+    priv block: u64
+}
+
+priv struct WriteTrace {
+    priv enabled: bool = false
+    priv cells: Map<ValueId, blood.ParamPath> = Map.new()
+    priv regions: Map<ValueId, blood.ParamPath> = Map.new()
+    priv events: Vec<FrameWrite> = []
+    priv failed: Option<FailureState> = .None
+    priv remaining: u64 = QUANT_WORK
+    priv gap: Option<str> = .None
+}
+
+/// The pre-call state identifies the caller cells, including field paths.
+/// A permitted write can precede a trap or be restored before return.
+/// Keep it independent of exit selection and never claim it as concrete.
+priv fn abstract_writes(mut ex: Ex, target: Proc, st: State, args: Vec<compiler.BirCallArg>) {
+    if !ex.trace.enabled || ex.concrete_prefix || st.pc == "false" { return }
+    if !target.f.params.all(|p| p.convention is .Read | .Inout) ||
+        !(target.loan is .Some(loan) && loan.result_origins.all(|r| r.len() == 0)) {
+        ex.trace.gap = .Some("no validated frame for an abstract call")
+        return
+    }
+    let actuals = write_actuals(mut ex, target, st, args)
+    for actual in actuals {
+        let .Some(path) = actual else { continue }
+        let may_write = fresh(mut ex, "Bool", ABSTRACT_EXIT)
+        let pc = both(mut ex, st.pc, may_write)
+        write_event(mut ex, path.clone(), pc)
+    }
+}
+
+priv fn write_event(mut ex: Ex, move path: blood.ParamPath, pc: str, offset: Option<str> = .None) {
+    if !ex.trace.enabled || ex.concrete_prefix || pc == "false" { return }
+    if ex.trace.events.len() >= QUESTION_LIMIT || path.steps.len() > 128 {
+        ex.trace.gap = .Some("write history exceeds the model budget")
+        return
+    }
+    ex.trace.events.push(FrameWrite { path, offset: offset.clone(), pc: pc.clone(), block: ex.root_block })
+}
+
+priv fn write_region(mut ex: Ex, storage: ValueId, pc: str, offset: str) {
+    if !ex.trace.enabled { return }
+    if ex.trace.regions.lookup(storage) is .Some(path) {
+        path.steps.push(.Element)
+        write_event(mut ex, move path, pc, .Some(offset.clone()))
+    }
+}
+
+priv fn bind_region(mut ex: Ex, pr: Proc, st: State, slot: u32, path: blood.ParamPath) {
+    if !(node(pr.types, slot_ty(pr.f, slot)) is .Array | .Buf) { return }
+    if allocation(pr, st, slot) is .Some(storage) {
+        if ex.trace.regions.lookup(storage) is .Some(prior) && prior != path {
+            ex.trace.gap = .Some("ambiguous mutable allocation")
+        }
+        ex.trace.regions.insert(storage, path.clone())
+    } else { ex.trace.gap = .Some("unknown mutable allocation") }
+}
+
+priv fn write_roots(mut ex: Ex, pr: Proc, st: State, top: bool, actuals: Vec<Option<blood.ParamPath>>) {
+    if !ex.trace.enabled || ex.concrete_prefix { return }
+    for i in 0..pr.f.params.len() {
+        let q = pr.f.params[i]
+        if !(q.convention is .Inout) { continue }
+        let path = if top { blood.ParamPath { input: i.to_u32(), steps: [] } }
+            else if i < actuals.len() { actuals[i].clone() ?? continue }
+            else { ex.trace.gap = .Some("missing mutable call binding"); return }
+        let home = st.slots[q.slot.to_u64()].home
+        if ex.trace.cells.contains(home) { ex.trace.gap = .Some("duplicate mutable parameter slot") }
+        bind_region(mut ex, pr, st, q.slot, path)
+        ex.trace.cells.insert(home, move path)
+    }
+}
+
+/// Direct slots and field paths are exact. An indexed write is attributed
+/// at the sequence store, with the translated absolute index from that op.
+priv fn external_cell(mut ex: Ex, st: State, place: compiler.BirPlace) -> Option<blood.ParamPath> {
+    let slot = st.slots[place.root.to_u64()]
+    if slot.escaped is .Some || !place.projections.all(|h| h is .Field | .Variant) {
+        ex.trace.gap = .Some("unresolved mutable place")
+        return .None
+    }
+    let path = ex.trace.cells.lookup(slot.home)?
+    for hop in place.projections { path.steps.push(blood.place.bir_step(hop)) }
+    .Some(move path)
+}
+
+priv fn write_actuals(mut ex: Ex, target: Proc, st: State, args: Vec<compiler.BirCallArg>) -> Vec<Option<blood.ParamPath>> {
+    let actuals: Vec<Option<blood.ParamPath>> = []
+    if !ex.trace.enabled || ex.concrete_prefix { return actuals }
+    if !call_loan(target, args) || !(target.loan is .Some(loan) && loan.escapes.len() == 0) {
+        ex.trace.gap = .Some("unresolved callee changes or escaping references")
+        return actuals
+    }
+    for arg in args {
+        match arg {
+            .ByPlace { place, convention: .Inout } => actuals.push(external_cell(mut ex, st, place))
+            .ByValue { convention: .Inout, .. } => {
+                ex.trace.gap = .Some("mutable actual without a place")
+                return []
+            }
+            _ => actuals.push(.None)
+        }
+    }
+    actuals
+}
+
+priv fn written_cell(mut ex: Ex, pr: Proc, st: State, place: compiler.BirPlace) {
+    if external_cell(mut ex, st, place) is .Some(path) {
+        if place.projections.len() == 0 { bind_region(mut ex, pr, st, place.root, path) }
+        write_event(mut ex, move path, st.pc)
+    }
+}
+
+/// Inspect the operation after its guards, before any successor can filter
+/// failures or a later store can restore the old contents. Calls emit their
+/// own events from their bodies or permissions, never from writeback.
+priv fn trace_instruction(mut ex: Ex, pr: Proc, st: State, inst: compiler.BirInst, edits_before: u64) {
+    if !ex.trace.enabled || ex.concrete_prefix || st.pc == "false" { return }
+    let op = inst.op
+    match op {
+        .Call => ()
+        .StorePlace { place, .. } => {
+            if !place.projections.any(|hop| hop is .Index) { written_cell(mut ex, pr, st, place) }
+            else if edits_before == ex.edits.len() { ex.trace.gap = .Some("missing indexed write history") }
+        }
+        .BufSet => if edits_before == ex.edits.len() {
+            ex.trace.gap = .Some("missing indexed write history")
+        }
+        .SwapPlaces { a, b } => {
+            written_cell(mut ex, pr, st, a)
+            written_cell(mut ex, pr, st, b)
+        }
+        // A reservation alone does not change the borrowed elements.
+        .BufSlice | .LendPlace => ()
+        _ => match writes(pr.types, pr.f, op) {
+            .Some(roots) => for root in roots {
+                written_cell(mut ex, pr, st, compiler.BirPlace { root, projections: [] })
+            }
+            .None => ex.trace.gap = .Some("unknown instruction write footprint")
+        }
+    }
+    if inst.ownership is .Some(row) && !(op is .TakeSlot | .DropSlot) {
+        match retired(row) {
+            .Place { place } => written_cell(mut ex, pr, st, place)
+            .Scope { slots } => for s in slots {
+                written_cell(mut ex, pr, st, compiler.BirPlace { root: s, projections: [] })
+            }
+            .Register | .None => ()
+        }
+    }
+}

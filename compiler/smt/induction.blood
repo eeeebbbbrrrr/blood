@@ -3,9 +3,10 @@
 namespace blood.smt;
 
 priv fn iteration_term(mut ex: Ex, nodes: Vec<blood.codec.ProofNode>, start: u64, end: u64,
-                       bindings: Vec<blood.check.LoopBinding>, args: Vec<Val>, st: State) -> Option<NumericTerm> {
+                       bindings: Vec<blood.check.LoopBinding>, args: Vec<Val>, st: State,
+                       move sequences: Vec<SequenceBinding> = []) -> Option<NumericTerm> {
     if start >= end || end > nodes.len() { return .None }
-    let frame = NumericFrame { at: start }
+    let frame = NumericFrame { at: start, sequences: move sequences }
     for b in bindings {
         let slot = blood.Ordinal.index(b.local)
         if slot >= st.slots.len() || st.slots[slot].escaped is .Some { return .None }
@@ -23,10 +24,13 @@ priv fn iteration_term(mut ex: Ex, nodes: Vec<blood.codec.ProofNode>, start: u64
 
 /// Each loop clause has a unique flattened source index. Keep projection
 /// from the checked tree independent of the control-flow walk.
+@derive(Copy, Eq)
+pub enum InductionKind { Invariant, Measure, Frame }
+
 pub struct InductionRow {
     pub index: u64
     pub cut: u64
-    pub measure: bool
+    pub kind: InductionKind
     priv row: u64
 }
 
@@ -74,7 +78,7 @@ pub fn load_induction(mut pr: Proc, raw: [u8], move cuts: Vec<blood.cfg.LoopCut>
     for i in 0..cuts.len() {
         let cut = cuts[i]
         if origins.contains(cut.origin) || !(headers.invariants.any(|r| r.origin == cut.origin) ||
-            headers.measures.any(|r| r.origin == cut.origin)) { return .None }
+            headers.measures.any(|r| r.origin == cut.origin) || headers.permissions.any(|r| r.origin == cut.origin)) { return .None }
         let frame = loop_frame(pr, cut)?
         if frame.opaque {
             pr.logical_gap = .Some("cannot bound the writes of loop ${cut.origin}")
@@ -89,6 +93,7 @@ pub fn load_induction(mut pr: Proc, raw: [u8], move cuts: Vec<blood.cfg.LoopCut>
     let logical: Vec<blood.codec.ProofNode> = []
     let iv = 0u64
     let ms = 0u64
+    let fs = 0u64
     for j in 0..defs.attachments.len() {
         let nodes = defs.attachments[j].nodes
         if nodes.len() < 2 || nodes[0].arity == 0 { return .None }
@@ -102,17 +107,21 @@ pub fn load_induction(mut pr: Proc, raw: [u8], move cuts: Vec<blood.cfg.LoopCut>
         for k in 0..nodes[0].arity {
             if iv < headers.invariants.len() && headers.invariants[iv].attachment == j && headers.invariants[iv].ordinal == k {
                 let cut = origins.lookup(headers.invariants[iv].origin)?
-                rows.push(InductionRow { index, cut, measure: false, row: iv })
+                rows.push(InductionRow { index, cut, kind: .Invariant, row: iv })
                 iv += 1
             } else if ms < headers.measures.len() && headers.measures[ms].attachment == j && headers.measures[ms].ordinal == k {
                 let cut = origins.lookup(headers.measures[ms].origin)?
-                rows.push(InductionRow { index, cut, measure: true, row: ms })
+                rows.push(InductionRow { index, cut, kind: .Measure, row: ms })
                 ms += 1
+            } else if fs < headers.permissions.len() && headers.permissions[fs].attachment == j && headers.permissions[fs].ordinal == k {
+                let cut = origins.lookup(headers.permissions[fs].origin)?
+                rows.push(InductionRow { index, cut, kind: .Frame, row: fs })
+                fs += 1
             } else { return .None }
             index += 1
         }
     }
-    if iv != headers.invariants.len() || ms != headers.measures.len() { return .None }
+    if iv != headers.invariants.len() || ms != headers.measures.len() || fs != headers.permissions.len() { return .None }
     let no_wrap = measure_no_wrap(pr.f, cuts, headers.measures)?
     pr.induction = .Some(Induction { cuts: move cuts, headers: move headers, defs: move defs, rows, frames, heads, no_wrap })
     pr.logical = move logical
@@ -125,6 +134,7 @@ priv const ITERATION_REASON: str = "an arbitrary loop state that may be unreacha
 priv struct InductiveState {
     priv previous: Map<u64, MeasureValue> = Map.new()
     priv live: Map<u64, Vec<u64>> = Map.new()
+    priv permissions: Vec<IterationPermission> = []
 }
 
 priv fn iteration_goal(mut ex: Ex, index: u64, phase: str, st: State, ok: str) {
@@ -135,9 +145,10 @@ priv fn iteration_goal(mut ex: Ex, index: u64, phase: str, st: State, ok: str) {
     if phase != "entry" { ex.goals[last].inexact = .Some(ITERATION_REASON) }
 }
 
-priv fn iteration_predicate(mut ex: Ex, plan: Induction, row: InductionRow, args: Vec<Val>, st: State) -> Option<str> {
+priv fn iteration_predicate(mut ex: Ex, pr: Proc, plan: Induction, row: InductionRow, args: Vec<Val>, st: State) -> Option<str> {
     let c = plan.headers.invariants[row.row]
-    let term = iteration_term(mut ex, plan.defs.attachments[c.attachment].nodes, c.start, c.end, c.bindings, args, st)?
+    let sequences = iteration_sequences(mut ex, pr, c.bindings, args, st)?
+    let term = iteration_term(mut ex, plan.defs.attachments[c.attachment].nodes, c.start, c.end, c.bindings, args, st, move sequences)?
     if !(term.ty is .Bool) { return .None }
     .Some(both(mut ex, term.valid, term.value))
 }
@@ -150,14 +161,17 @@ priv fn iteration_measure(mut ex: Ex, plan: Induction, row: InductionRow, args: 
 /// The initial state proves every clause independently, even when the
 /// condition will be false. The arbitrary state only assumes the checked
 /// invariant predicates. A ranking expression is always an obligation.
-priv fn iteration_enter(mut ex: Ex, plan: Induction, k: u64, args: Vec<Val>, mut st: State, mut fr: Frame,
+priv fn iteration_enter(mut ex: Ex, pr: Proc, plan: Induction, k: u64, args: Vec<Val>, mut st: State, mut fr: Frame,
                         mut walk: InductiveState) -> Option<bool> {
     if !fr.safety || st.masks.len() != 0 || ex.frames { return .None }
     ex.bindings.mathematical = true
     for row in plan.rows {
         if row.cut != k { continue }
-        let ok = if row.measure { iteration_measure(mut ex, plan, row, args, st)?.valid }
-                 else { iteration_predicate(mut ex, plan, row, args, st)? }
+        let ok = match row.kind {
+            .Measure => iteration_measure(mut ex, plan, row, args, st)?.valid
+            .Invariant => iteration_predicate(mut ex, pr, plan, row, args, st)?
+            .Frame => iteration_permission(mut ex, pr, plan, row, args, st, mut walk)?
+        }
         iteration_goal(mut ex, row.index, "entry", st, ok)
     }
     let frame = plan.frames[k]
@@ -169,6 +183,7 @@ priv fn iteration_enter(mut ex: Ex, plan: Induction, k: u64, args: Vec<Val>, mut
             .Unit => .Unit
             .Bool => .Bool { t: fresh(mut ex, "Bool", ITERATION_REASON) }
             .Int { bits, signed, .. } => .Int { t: fresh(mut ex, "(_ BitVec $bits)", ITERATION_REASON), bits, signed }
+            .Window => iteration_array(mut ex, pr, mut st, i)?
             .Uninit => continue
             _ => return .None
         }
@@ -183,12 +198,12 @@ priv fn iteration_enter(mut ex: Ex, plan: Induction, k: u64, args: Vec<Val>, mut
         let _ = st.consumed.remove(i.to_u32())
     }
     for row in plan.rows {
-        if row.cut != k || row.measure { continue }
-        let ok = iteration_predicate(mut ex, plan, row, args, st)?
+        if row.cut != k || !(row.kind is .Invariant) { continue }
+        let ok = iteration_predicate(mut ex, pr, plan, row, args, st)?
         st.pc = both(mut ex, st.pc, ok)
     }
     for row in plan.rows {
-        if row.cut != k || !row.measure { continue }
+        if row.cut != k || !(row.kind is .Measure) { continue }
         let value = iteration_measure(mut ex, plan, row, args, st)?
         iteration_goal(mut ex, row.index, "head", st, value.valid)
         walk.previous.insert(row.index, move value)
@@ -198,7 +213,7 @@ priv fn iteration_enter(mut ex: Ex, plan: Induction, k: u64, args: Vec<Val>, mut
 
 /// The source of a back edge has already executed all stores and cleanup.
 /// Include the edge predicate itself, including branches to the same target.
-priv fn iteration_back(mut ex: Ex, plan: Induction, k: u64, b: u64, edge: u64, args: Vec<Val>, st: State,
+priv fn iteration_back(mut ex: Ex, pr: Proc, plan: Induction, k: u64, b: u64, edge: u64, args: Vec<Val>, st: State,
                        walk: InductiveState) -> Option<bool> {
     let back = plan.cuts[k].back
     let j = for i in 0..back.len() {
@@ -207,16 +222,17 @@ priv fn iteration_back(mut ex: Ex, plan: Induction, k: u64, b: u64, edge: u64, a
     if st.masks.len() != 0 { return .None }
     let live = walk.live.lookup(k)?
     for i in live {
-        if st.slots[i].escaped is .Some || !(st.slots[i].value is .Unit | .Bool | .Int) { return .None }
+        if st.slots[i].escaped is .Some { return .None }
+        if !(st.slots[i].value is .Unit | .Bool | .Int) && iteration_storage(ex, pr, st, i) is .None { return .None }
     }
     for row in plan.rows {
-        if row.cut != k { continue }
-        let ok = if row.measure {
+        if row.cut != k || row.kind is .Frame { continue }
+        let ok = if row.kind is .Measure {
             let before = walk.previous.lookup(row.index)?
             let after = iteration_measure(mut ex, plan, row, args, st)?
             let less = measure_descends(mut ex, before, after)?
             both(mut ex, after.valid, less)
-        } else { iteration_predicate(mut ex, plan, row, args, st)? }
+        } else { iteration_predicate(mut ex, pr, plan, row, args, st)? }
         iteration_goal(mut ex, row.index, "back/$j", st, ok)
     }
     .Some(true)

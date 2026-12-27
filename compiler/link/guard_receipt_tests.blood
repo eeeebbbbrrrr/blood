@@ -1,5 +1,13 @@
 namespace blood.link;
 
+test "receipts retain each storage guard even when the op carries no Bounds field" {
+    let p = compiler.BirPlace { root: 0, projections: [] }
+    assert guard_memory_bounds(.BufNew { dst: 0, elem_ty: 1 }) is .None
+    assert guard_memory_bounds(.BufFilled { dst: 0, count: 1, elem_ty: 1, elem: 2 }) is .Some(.Checked)
+    assert guard_memory_bounds(.BufPush { place: p.clone(), elem: 2 }) is .Some(.Checked)
+    assert guard_memory_bounds(.BufTruncate { place: p, len: 1 }) is .Some(.Checked)
+}
+
 test "a guard receipt is checked against the exact solved unit even with no arithmetic" {
     let unit = frames_lent_unit()?
     let .Some(r) = guard_receipt(unit) else { assert false; return }

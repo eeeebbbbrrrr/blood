@@ -1,0 +1,53 @@
+/// Immutable reference images for copies of primitive values. The caller
+/// supplies the actual capacity and ownership evidence. No operation here
+/// establishes that an allocation succeeded or that a view is still live.
+namespace blood.check;
+
+/// Logical effect of std.buf.copy_from_slice and std.buf.copy_within.
+/// The initialized prefix may grow contiguously into spare capacity.
+/// Read exclusively from the pre-copy image, including on self-overlap.
+pub fn LogicModel.copy_from_slice(dst: LogicModel, capacity: u64, at: u64,
+                                src: LogicModel, from: u64, count: u64) -> Option<LogicModel> {
+    let .Sequence { element } = dst.ty.sort else { return .None }
+    let item = logic_numeric_types().lookup(element)?
+    if !(item.sort is .Machine | .Bool) || src.ty != dst.ty { return .None }
+    let .Ordered { fields: before, .. } = dst.data else { return .None }
+    let .Ordered { fields: input, .. } = src.data else { return .None }
+    if capacity >= compiler.CAP_LIMIT || before.len() > capacity ||
+        at > before.len() || count > capacity - at ||
+        from > input.len() || count > input.len() - from { return .None }
+    let end = at + count
+    let tail = if end < before.len() { end } else { before.len() }
+    let copied = src.slice(from, from + count)?
+    dst.slice(0, at)?.concat(copied)?.concat(dst.slice(tail, before.len())?)
+}
+
+/// Both bounds belong to the windows. The frame extends over their backing
+/// storage, including initialized elements outside the destination view.
+priv fn copy_image(dst: LogicView, at: u64, src: LogicView, from: u64, count: u64) -> Option<LogicView> {
+    if at > dst.length || count > dst.length - at ||
+        from > src.length || count > src.length - from { return .None }
+    let .Ordered { fields, .. } = dst.initialized.data else { return .None }
+    let image = dst.initialized.copy_from_slice(fields.len(), dst.start + at,
+                                                src.initialized, src.start + from, count)?
+    .Some(LogicView { storage: dst.storage, initialized: move image, start: dst.start, length: dst.length })
+}
+
+/// std.Vec.copy_within and std.slice.copy_within preserve the live length.
+/// Logical identity here denotes a single writable view after unsharing.
+pub fn LogicView.copy_within(x: LogicView, at: u64, from: u64, count: u64) -> Option<LogicView> {
+    copy_image(x, at, x, from, count)
+}
+
+/// std.slice.copy_from copies the shorter length. The entire mutable
+/// window must be separate from the source, including the unwritten tail.
+/// Two views of the same storage require a common initial image.
+pub fn LogicView.copy_from(dst: LogicView, src: LogicView) -> Option<(LogicView, u64)> {
+    if dst.storage == src.storage {
+        if dst.initialized != src.initialized { return .None }
+        if dst.length > 0 && src.length > 0 &&
+            dst.start < src.start + src.length && src.start < dst.start + dst.length { return .None }
+    }
+    let n = if dst.length < src.length { dst.length } else { src.length }
+    .Some((copy_image(dst, 0, src, 0, n)?, n))
+}

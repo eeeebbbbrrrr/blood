@@ -75,23 +75,40 @@ pub fn QuerySession.proof_loops(mut cs: QuerySession, id: blood_core.DefId, call
     move loops
 }
 
-/// Replay only closed scalar bodies. The exact solved identity and original
+/// Replay closed scalars and sequences of primitive elements. The exact solved identity and original
 /// BIR function from validate_proof_units must both match. Unknown dispatch,
 /// nominal layouts and specializations need their own checked environments.
 pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved: blood.Hash, linked: Vec<Option<blood.Hash>> = [])
-    -> Option<Vec<blood.cfg.LoopCut>> {
+    -> Result<Vec<blood.cfg.LoopCut>, str> {
     let g = loops.cfg
     if g.header.fails.len() != 0 || g.header.needs.len() != 0 || g.header.group is .Some ||
-        g.closures.rows.len() != 0 || g.spliced_calls.len() != 0 || g.block_calls.len() != 0 ||
-        g.types.nodes.any(|t| !(t is .Int | .Bool | .Unit | .Never)) ||
-        g.ops.rows.any(|op| op is .Closure | .Pure { scalar: .Const, .. }) { return .None }
-    let env = loop_call_env(loops)?
-    let own = body_solve_own_input(move g.clone(), move env.clone(), move loops.loans.clone(), .None).ok()?
-    let (planned, emitted) = (try blood.link.plan_unit_traced(own, [], env)).ok()?
-    if planned.unit.hash != solved || blood_core.packed(planned.function) != blood_core.packed(expected) { return .None }
-    if loops.peers.len() == 0 { return blood.cfg.loop_cuts(g, loops.trace, expected, emitted) }
-    if !loop_calls_match(loops, expected, planned.unit.refs, linked) { return .None }
+        g.closures.rows.len() != 0 || g.spliced_calls.len() != 0 || g.block_calls.len() != 0 {
+        return .Err("loop replay requires a closed function without effects, failure or closures")
+    }
+    for t in g.types.nodes {
+        if t is .Int | .Bool | .Unit | .Never || g.loop_array_type(t) { continue }
+        if t is .Slice { elem } && elem.index() < g.types.nodes.len() && g.types.nodes[elem.index()] is .Int | .Bool { continue }
+        if t is .View | .Mut { return .Err("loop replay encountered an unsupported borrowed type") }
+        return .Err("loop replay requires scalar types or sequences of primitive elements")
+    }
+    if g.ops.rows.any(|op| op is .Closure | .Pure { scalar: .Const, .. }) {
+        return .Err("loop replay cannot substitute a closure or external constant")
+    }
+    let env = loop_call_env(loops) ?? return .Err("loop peer signature or call evidence mismatch")
+    let own = body_solve_own_input(move g.clone(), move env.clone(), move loops.loans.clone(), .None).ok()
+        ?? return .Err("cannot replay loop ownership")
+    let (planned, emitted) = (try blood.link.plan_unit_traced(own, [], env)).ok()
+        ?? return .Err("cannot re-emit checked loop body")
+    if planned.unit.hash != solved { return .Err("replayed loop unit hash differs from the selected unit") }
+    if blood_core.packed(planned.function) != blood_core.packed(expected) {
+        return .Err("replayed loop body differs from the selected instructions")
+    }
+    let arrays = g.types.nodes.any(|t| t is .Array)
+    if loops.peers.len() == 0 && !arrays { return blood.cfg.loop_cuts(g, loops.trace, expected, emitted) }
+    if loops.peers.len() != 0 && !loop_calls_match(loops, expected, planned.unit.refs, linked) {
+        return .Err("loop helper calls differ from the linked dependencies")
+    }
     let trace = loops.trace.clone()
-    for site in mut trace.sites { site.collect_writes(g, true) }
+    for site in mut trace.sites { site.collect_writes(g, loops.peers.len() != 0, arrays) }
     blood.cfg.loop_cuts(g, trace, expected, emitted)
 }

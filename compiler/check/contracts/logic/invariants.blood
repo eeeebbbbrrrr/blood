@@ -93,6 +93,12 @@ priv fn loop_header_rows(d: blood.codec.ProofDefinition, inventory: blood.ProofI
                 out.measures.push(LoopMeasure { head: link.head, origin: link.origin, attachment: j, ordinal, components })
                 continue
             }
+            if a.nodes[clause].code is .Frame {
+                let bindings = invariant_bindings(a.nodes, clause + 1, next, inventory.hosts[link.section.to_u64()])?
+                out.permissions.push(LoopPermission { origin: link.origin, attachment: j, ordinal,
+                    start: clause, end: next, bindings })
+                continue
+            }
             if !(a.nodes[clause].code is .Invariant) { continue }
             let start = clause + 1
             if a.nodes[clause].arity != 1 || a.nodes[start].resolved.ty != blood.proof_builtin_type("bool") { return .None }

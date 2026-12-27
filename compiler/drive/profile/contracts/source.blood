@@ -150,9 +150,18 @@ priv fn contract_sources(
                     source.logical.len() == 1 && source.logical[0].role == "decreases" {
                     let _ = blood.smt.load_recurrence(mut bodies.program.procs[at], declaration.origins.logical.view_of())
                 }
-                if declaration.expansion is .None && (declaration.origins.calls.len() == 0 || f.blocks.any(|b| b.loop_origin is .Some)) &&
-                    f.fails is .None && f.needs.len() == 0 && f.params.all(|p| p.convention is .Read) {
-                    if source.logical.any(|step| step.role == "invariant" || step.role == "decreases") {
+                let framed = source.logical.any(|step| step.role == "modifies" || step.role == "fails")
+                let loop_body = f.blocks.any(|b| b.loop_origin is .Some)
+                let direct = declaration.origins.calls.len() == 0
+                // The linked payload map is built only after matching the
+                // executable result ABI with the checked signature.
+                let frame_failure = framed && direct && source.logical.all(|step| step.role == "modifies" || step.role == "fails") &&
+                    f.fails is .Some(decl) && decl.variants.len() == 2 &&
+                    m.failure_rows.len() == 1 && m.failure_rows[0].variant == 1
+                if declaration.expansion is .None && (direct || loop_body || framed) &&
+                    (f.fails is .None || frame_failure) && f.needs.len() == 0 &&
+                    f.params.all(|p| p.convention is .Read || (framed && p.convention is .Inout)) {
+                    if (framed && loop_body) || source.logical.any(|step| step.role == "invariant" || step.role == "decreases") {
                         let context = sites.context(u.def)
                         let loops = try cs.proof_loops(declaration.id, true)
                         match move loops {
@@ -165,8 +174,10 @@ priv fn contract_sources(
                             }
                             .Err(fault) => fail fault
                         }
-                    } else if declaration.origins.calls.len() == 0 {
-                        blood.smt.load_scalar_claims(mut bodies.program.procs[at], declaration.origins.logical.view_of())
+                    } else if direct || framed {
+                        let failure_key: Option<blood.Hash> = if frame_failure { frame_error_key(prog, prog.units[u.ui].content, bodies.program.procs[at]) }
+                                          else { .None }
+                        blood.smt.load_scalar_claims(mut bodies.program.procs[at], declaration.origins.logical.view_of(), failure_key)
                     }
                 }
                 if source.logical.any(|step| step.role == "requires") && bodies.program.procs[at].logical.len() == 0 &&

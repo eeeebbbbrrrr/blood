@@ -53,6 +53,7 @@ pub struct LogicName {
     pub available: bool
     pub at_entry: bool = false
     pub writable: bool = false
+    priv versioned_input: bool = false
 }
 
 /// Record the exact operand that guards a partial term. Proof lowering

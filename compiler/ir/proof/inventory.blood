@@ -153,9 +153,12 @@ priv fn proof_owner_scopes(s: Surface, loc: ProofLocations, row: ProofHostOwner,
         let ty = row.params[i]
         if ty == zero_hash() { fail proof_scope_gap("unresolved executable parameter type") }
         let binding = ProofUse { ty, referent: .Binding { role: .Parameter, scope: 0, index: i.to_u32() } }
-        env.values.push(ProofVisible { source: .Some(row.body), name: p.name.clone(), binding, mode: p.binder, entry: true,
-            available: p.binder is .View || loc.scalar.contains(ty) || row.fixed_arrays.contains(Ordinal.of(i)),
-            local: .Some(Ordinal.of(i)) })
+        let fixed = row.fixed_arrays.contains(Ordinal.of(i))
+        let visible = ProofVisible.parameter(p.name, binding, p.binder, p.binder is .View || loc.scalar.contains(ty) || fixed)
+        visible.source = .Some(row.body)
+        visible.local = .Some(Ordinal.of(i))
+        visible.fixed_input = fixed
+        env.values.push(move visible)
     }
     for item in row.locals {
         let key = proof_local_key(item.host, item.index)

@@ -167,6 +167,11 @@ priv fn identity_tag_switch_plan(m: compiler.BirModule, f: compiler.BirFunction,
 /// Keeps derived `Eq` on fieldless enums a single trap-free Tier-0 leaf block instead of `~4N`
 /// blocks with an unmatched `Trap`, while preserving relative block order for `s2_cold_last_order`.
 priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let trace = GuardTrace {}
+    fold_identity_traced(m, move f, mut trace)
+}
+
+priv fn fold_identity_traced(m: compiler.BirModule, move f: compiler.BirFunction, mut trace: GuardTrace) -> compiler.BirFunction {
     let nb = f.blocks.len()
     if f.budget is Option.Some || nb < 3 || m.enums.len() == 0 { return f }
     if f.counted is Option.Some(own) && own.blocks.len() != nb { return f }
@@ -190,6 +195,10 @@ priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFu
         }
         f.blocks[bi].insts.push(write_inst(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: p.dst_slot, projections: [] }, src: store_src }, Option.None, Option.None))
         f.blocks[bi].term = compiler.BirTerminator.Jump { target: p.join_bb }
+        if trace.enabled {
+            guard_pad(mut trace.blocks[bi], f.blocks[bi].insts.len())
+            guard_replace_term(mut trace, bi, "identity tag switch folded")
+        }
         let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, Option.None)
         if move counted is Option.Some(own) {
             if cast_added {
@@ -235,6 +244,7 @@ priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFu
             let compiler.BirBlock { insts: t_insts, term: t_term, .. } = move tb
             for inst in move t_insts { f.blocks[bi].insts.push(move inst) }
             f.blocks[bi].term = move t_term
+            if trace.enabled { guard_merge(mut trace, bi, ti) }
             let counted = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, Option.None)
             if move counted is Option.Some(own) {
                 let t_own = std.mem.replace<compiler.BlockOwnership>(mut own.blocks[ti], compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
@@ -252,6 +262,7 @@ priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFu
             order.push(bi.to_u32())
         }
     }
+    guard_reorder(mut trace, order, "unreachable after identity tag folding")
     remap_bir_blocks(move f, order, to_new)
 }
 
@@ -261,6 +272,11 @@ priv fn fold_identity_tag_switches(m: compiler.BirModule, move f: compiler.BirFu
 /// (`blocks[i].id == i` is the verifier's own rule) and reads every terminator target through the
 /// same map, so each edge still names the block it named before and dominance is unchanged.
 priv fn cold_trap_tails_last(move f: compiler.BirFunction) -> compiler.BirFunction {
+    let trace = GuardTrace {}
+    cold_last_traced(move f, mut trace)
+}
+
+priv fn cold_last_traced(move f: compiler.BirFunction, mut trace: GuardTrace) -> compiler.BirFunction {
     let n = f.blocks.len()
     if n < 2 { return f }
     let seen_trap = false
@@ -283,6 +299,7 @@ priv fn cold_trap_tails_last(move f: compiler.BirFunction) -> compiler.BirFuncti
             order.push(bi.to_u32())
         }
     }
+    guard_reorder(mut trace, order, "unreachable after cold block ordering")
     remap_bir_blocks(move f, order, to_new)
 }
 

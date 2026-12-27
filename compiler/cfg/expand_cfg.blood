@@ -38,6 +38,7 @@ priv enum XLocal { Local { id: blood.LocalId }, Alias { place: PlaceId }, Block 
 /// The tables every graph of the expanded body shares: a closure body numbers its locals, types,
 /// evidence and closures as the function around it does. `tyix` finds a type node already there.
 priv struct XOut {
+    priv own_def: blood.Hash = blood.zero_hash()
     priv env: blood.Sigs
     priv kind: blood.DefKind
     priv bodies: Vec<ExpandCfgBody>
@@ -70,6 +71,11 @@ pub struct XG {
     dead: Set<OpId> = Set.new<OpId>()
     stubs: Map<BlockId, PlaceId> = Map.new<BlockId, PlaceId>()
     closure_of: Map<TempId, (OpId, blood.ClosureId)> = Map.new<TempId, (OpId, blood.ClosureId)>()
+    /// Guard destinations use working ids until the last compaction.
+    priv guards: Vec<GuardCopy> = []
+    priv inventory: GuardTally = GuardTally {}
+    priv calls: Map<OpId, u64> = Map.new<OpId, u64>()
+    priv term_source: Map<BlockId, BlockId> = Map.new<BlockId, BlockId>()
 }
 
 /// How a copy renames a source graph into the shared tables: identity for a block literal's
@@ -101,6 +107,7 @@ priv struct XAlias {
 
 priv struct XMap {
     priv locals: Vec<XLocal>
+    priv guard_path: Vec<GuardFrame> = []
     priv alias_targets: Vec<Option<XAlias>> = []
     priv types: Vec<blood.TyId> = []
     priv evidence: Vec<blood.EvidenceId> = []
@@ -170,7 +177,7 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
         if !has_inline { return Option.None }
     }
     let x = XOut {
-        env: env.clone(), kind: kind.clone(), bodies, types: caller.types.clone(), locals: caller.locals.clone(),
+        own_def, env: env.clone(), kind: kind.clone(), bodies, types: caller.types.clone(), locals: caller.locals.clone(),
         evidence: caller.evidence.clone(), closures: caller.closures.clone(),
         linear_params: caller.header.linear_params.clone(),
         storable_params: x_storable_params(caller.types, env, caller.evidence, kind),
@@ -297,7 +304,7 @@ priv fn x_expand_closure(mut x: XOut, i: u64, own_def: blood.Hash) fails { Expan
 
 priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
     let bytes: buf<u8> = std.buf.new<u8>()
-    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v8")
+    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v9")
     bind.Pack.pack(own, mut bytes)
     for h in spliced { bind.Pack.pack(h, mut bytes) }
     blood.hash_from_bytes(std.hash.blake3(bytes.view_of()))
@@ -305,7 +312,7 @@ priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
 
 priv fn x_arg_fold(h: blood.Hash, targs: Vec<blood.TyId>, evs: Vec<blood.EvidenceId>) -> blood.Hash {
     let bytes: buf<u8> = std.buf.new<u8>()
-    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v8")
+    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v9")
     bind.Pack.pack(h, mut bytes)
     for a in targs { bind.Pack.pack(blood.Ordinal.index(a).to_u32(), mut bytes) }
     for e in evs { bind.Pack.pack(blood.Ordinal.index(e).to_u32(), mut bytes) }
@@ -349,6 +356,8 @@ pub fn XG.of(g: Cfg) -> XG {
         suppressed_calls: g.suppressed_calls.clone(),
     }
     let d = XG { g: base, blocks: g.blocks.rows.clone(), uses: g.uses.rows.clone(), ix: PlaceIndex.of(g) }
+    if !guard_intact(g) { d.inventory.invalid = true }
+    for row in move guard_copies(g) { x_guard_add(mut d, move row) }
     for i: u64 in 0..d.g.ops.rows.len() {
         if d.g.ops.rows[i] is Op.Closure { dst, closure } { d.closure_of.insert(dst, (blood.Ordinal.of(i), closure)) }
     }
@@ -363,6 +372,13 @@ pub fn XG.op_at(mut d: XG, bb: BlockId, span: Option<u32>, move op: Op) -> OpId 
     let clo: Option<(TempId, blood.ClosureId)> = if op is Op.Closure { dst, closure } { Option.Some { value: (dst, closure) } } else { Option.None }
     let id = blood.push_id(mut d.g.ops, move op)
     blood.Column.append(mut d.g.spans, span)
+    // A newly built call has no incoming copy row. A copied one already
+    // has its original call coordinates, recorded before span rewriting.
+    if d.g.ops.rows[blood.Ordinal.index(id)] is .Call && !d.calls.contains(id) {
+        let block = blood.Ordinal.index(bb).to_u32()
+        let source = GuardCandidate { block, op: .Some(blood.Ordinal.index(id).to_u32()), expr: span, kind: .Call }
+        x_guard_add(mut d, GuardCopy { source, block: .Some(block), op: source.op })
+    }
     if clo is Option.Some { value: (dst, closure) } { d.closure_of.insert(dst, (id, closure)) }
     d.blocks[blood.Ordinal.index(bb)].ops.push(id)
     id
@@ -441,7 +457,9 @@ priv fn x_keep_closures(mut g: Cfg, source: blood.Column<blood.ClosureId, CfgClo
 /// Compact a working graph. Its capture indices still name the expansion's
 /// table: a containing splice can copy these frames without copying any bodies.
 priv fn x_finish(mut x: XOut, move d: XG) -> Cfg fails { ExpandCfgStop } {
-    try { let _ = compact(mut d.g, mut d.blocks, mut d.uses, d.dead, [], mut x.closures)? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
+    let (ops, blocks) = try { compact_ids(mut d.g, mut d.blocks, mut d.uses, d.dead, [], mut x.closures)? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
+    x_finish_guards(mut d, ops, blocks)
+    x_seal_guards(mut d.g, move d.inventory, move d.guards)
     seal_owned(mut d.g, move d.blocks, d.uses)
     d.g
 }
@@ -488,6 +506,8 @@ priv fn x_capture_facts_exits(mut body: Cfg) {
     // sg_closure_sig reads operations. The executable copy, not this summary,
     // checks the nested call frames and retains their original capture indices.
     body.spliced_calls = []
+    body.guard_copies = .None
+    body.guard_inventory = .None
     let blocks = blood.Column.new<BlockId, Block>()
     for b in body.blocks.rows {
         let blk = b.clone()
@@ -581,7 +601,10 @@ priv fn x_splice_ready(mut x: XOut, mut d: XG, args: Vec<Arg>, move rc: XReadyCa
         let layout = evidence_layout(x.env, x.evidence, evidence[0], 0) ?? fail x_bad()
         layout.caps
     } else { 0u32 }
-    let sc = SpliceCall { at, targs: move targs, evs: move evs, forwarded_caps: caps, site_evidence: move evidence }
+    let sc = SpliceCall {
+        at, targs: move targs, evs: move evs, forwarded_caps: caps, site_evidence: move evidence,
+        method: if method is .Some(target) { .Some(target.flat) } else { .None },
+    }
     .Some(x_splice(mut x, mut d, bi, k, remaining, body, cfg, move sc)?)
 }
 

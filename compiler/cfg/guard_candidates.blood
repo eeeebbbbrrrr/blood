@@ -1,0 +1,163 @@
+/// Source guard sites in a checked graph, before expansion or register planning.
+namespace blood.cfg;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum GuardKind {
+    /// Wrapping operations can acquire a NoWrap annotation during inference.
+    /// They have no source obligation to avoid wrapping.
+    Binary { op: std.meta.BinOp, wrapping: bool }
+    Neg { wrapping: bool }
+    Index
+    Bounds { row: blood.intrinsics.IntrinsicId }
+    Utf8
+    Repeat
+    /// Includes the distinct RequiresViolation and EnsuresViolation edges.
+    Trap { kind: compiler.BirTrapKind }
+    Unreachable
+    /// A non-total intrinsic without a more specific guard above.
+    Intrinsic { row: blood.intrinsics.IntrinsicId }
+    /// Anchor for the callee's copied sites, never a safety claim by itself.
+    Call
+}
+
+/// Block and operation identify this occurrence in this graph only. A missing
+/// op denotes a terminator. The expression is diagnostic and may be shared.
+/// Operand counts all typed roles, hop counts every step in that place.
+@derive(Copy, Eq, bind.Pack)
+pub struct GuardCandidate {
+    pub block: u32
+    pub op: Option<u32>
+    pub expr: Option<u32>
+    pub kind: GuardKind
+    pub operand: u32 = 0
+    pub hop: u32 = 0
+}
+
+priv struct GuardRows {
+    at: GuardCandidate
+    rows: Vec<GuardCandidate> = []
+}
+
+impl RoleSink for GuardRows {
+    fn role(mut s: Self, g: Cfg, r: Role) {
+        let operand = s.at.operand
+        s.at.operand += 1
+        let pid = match r.touch(g).operand {
+            .Site { site } => g.use_site(site).place
+            .Place { place } => place
+            .Local | .Temp => return
+        }
+        let p = g.place_view(pid)
+        for i in 0..p.steps.len() {
+            if p.steps[i] is .Element {
+                s.rows.push(GuardCandidate { kind: .Index, operand, hop: i.to_u32(), ..s.at })
+            }
+        }
+    }
+}
+
+priv fn guard_intrinsic(g: Cfg, at: GuardCandidate, dst: TempId, row: blood.intrinsics.IntrinsicId,
+                        args: Vec<Arg>, mut rows: Vec<GuardCandidate>) {
+    let bounds = GuardCandidate { kind: .Bounds { row }, ..at }
+    match row {
+        .SliceSwap | .BufSwap => {
+            // Each index occurs in SwapPlaces. With a possible copy-on-write,
+            // each also has an independent eager check before either write.
+            let .Site { site } = args[0] else {
+                rows.push(GuardCandidate { kind: .Intrinsic { row }, ..at })
+                return
+            }
+            let hop = g.place_view(g.use_site(site).place).steps.len().to_u32()
+            if !is_unprojected_slice_swap(row, g, args[0]) {
+                rows.push(GuardCandidate { operand: 1, ..bounds })
+                rows.push(GuardCandidate { operand: 2, ..bounds })
+            }
+            rows.push(GuardCandidate { kind: .Index, operand: 1, hop, ..at })
+            rows.push(GuardCandidate { kind: .Index, operand: 2, hop, ..at })
+        }
+        .SliceSplitAtMut => {
+            // Two subranges, left and right, share one split position.
+            rows.push(bounds)
+            rows.push(GuardCandidate { operand: 1, ..bounds })
+        }
+        .StrSlice | .StrSliceCopy => {
+            rows.push(bounds)
+            rows.push(GuardCandidate { kind: .Utf8, ..at })
+        }
+        .Lend => {
+            // A full-range text lend carries a pre-existing bounds claim.
+            let ty = g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))]
+            if ty is .Str | .Slice { rows.push(bounds) }
+            if ty is .Str { rows.push(GuardCandidate { kind: .Utf8, ..at }) }
+        }
+        .StrByte | .SliceSub | .BufGet | .BufSet | .BufTake | .BufPop | .BufIntoStrUnchecked
+        | .BufSlice | .BufSliceMut | .BufStrView | .BufCopyBytes | .BufGrowU8
+        | .LoadU32Le | .LoadU64Le | .StoreU16Le | .StoreU32Le | .StoreU64Le
+        | .SimdLane | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdAlignr
+        | .CryptoSha256Blocks | .TryCryptoSha1Blocks | .TryCryptoSha512Blocks
+        | .TryCryptoAesCtrXor | .TryCryptoGhashBlocks => rows.push(bounds)
+        .WrappingAdd => rows.push(GuardCandidate { kind: .Binary { op: .Add, wrapping: true }, ..at })
+        .WrappingSub => rows.push(GuardCandidate { kind: .Binary { op: .Sub, wrapping: true }, ..at })
+        .WrappingMul => rows.push(GuardCandidate { kind: .Binary { op: .Mul, wrapping: true }, ..at })
+        // Scalar conversions truncate, extend or saturate in write_cast_kind.
+        .Cast => ()
+        _ => if !blood.intrinsics.row_at(row).total {
+            rows.push(GuardCandidate { kind: .Intrinsic { row }, ..at })
+        }
+    }
+}
+
+/// Enumerate every block, including those with no source span or no normal
+/// return. This inventory describes what needs reconciliation, never a proof.
+pub fn guard_candidates(g: Cfg) -> Vec<GuardCandidate> {
+    let out = GuardRows { at: GuardCandidate { block: 0, op: .None, expr: .None, kind: .Index } }
+    let indexed = g.places.rows.any(|p| p.indexes())
+    let consumers: Vec<OpId> = if indexed { g.use_consumers() } else { [] }
+    for bi in 0..g.blocks.rows.len() {
+        let block = bi.to_u32()
+        let b = g.blocks.rows[bi]
+        for oi in b.ops {
+            let op = g.op_view(oi)
+            let at = GuardCandidate { block, op: .Some(blood.Ordinal.index(oi).to_u32()), expr: g.op_span(oi), kind: .Index }
+            if indexed && !(op is .SpliceMut) {
+                // Reserve and activate a call argument at the same UseId. Count
+                // its place once at activation even if the unused read is elided.
+                if op is .Read { site } && consumers[blood.Ordinal.index(site)] != oi { continue }
+                out.at = at
+                g.each_role(op, mut out)
+            }
+            match op {
+                .Pure { dst, scalar, args, traps } => {
+                    let sensitive = x_pure_overflow_sensitive(scalar)
+                    if !sensitive && !(scalar is .Binary { op: bin } && bin is .Div | .Rem) { continue }
+                    let result = g.temp_ty(dst)
+                    let operand = if args.len() == 0 { result } else { match args[0] {
+                        .Temp { temp } => g.temp_ty(temp)
+                        .Site { site } => g.place_view(g.use_site(site).place).ty
+                    } }
+                    // Inline arithmetic on T can become checked only after T
+                    // is substituted. Keep that candidate through expansion.
+                    if !traps && !pure_traps(g.types, .Trap, scalar, operand, result) &&
+                        !x_ty_unresolved_scalar(g.types, operand) && !x_ty_unresolved_scalar(g.types, result) { continue }
+                    let wrapping = sensitive && !traps && g.header.overflow is .Wrap
+                    match scalar {
+                        .Binary { op: binary } => out.rows.push(GuardCandidate { kind: .Binary { op: binary, wrapping }, ..at })
+                        .Unary { op: .Neg } => out.rows.push(GuardCandidate { kind: .Neg { wrapping }, ..at })
+                        _ => ()
+                    }
+                }
+                .Intrinsic { dst, row, args } => guard_intrinsic(g, at, dst, row, args, mut out.rows)
+                .Call => out.rows.push(GuardCandidate { kind: .Call, ..at })
+                .Make { shape: .Repeat, parts } if parts.len() == 2 => out.rows.push(GuardCandidate { kind: .Repeat, ..at })
+                _ => ()
+            }
+        }
+        let kind: GuardKind = match b.term {
+            .Trap { kind } => .Trap { kind }
+            .Unreachable => .Unreachable
+            _ => continue
+        }
+        out.rows.push(GuardCandidate { block, op: .None, expr: b.term_span, kind })
+    }
+    out.rows
+}

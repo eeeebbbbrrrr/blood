@@ -42,20 +42,6 @@ priv fn contract_bounds(bounds: compiler.Bounds) -> str {
     }
 }
 
-priv fn contract_memory_bounds(op: compiler.BirOp) -> Option<compiler.Bounds> {
-    match op {
-        .StrSlice { bounds, .. } | .StrByte { bounds, .. } | .LoadLe { bounds, .. } | .StoreLe { bounds, .. }
-        | .BufGet { bounds, .. } | .BufSet { bounds, .. } | .BufPop { bounds, .. }
-        | .BufIntoStr { bounds, .. } | .BufStrView { bounds, .. } | .BufSlice { bounds, .. }
-        | .BufCopyBytes { bounds, .. } | .BufGrowU8 { bounds, .. } | .SliceSub { bounds, .. }
-        | .LaneGet { bounds, .. } | .CryptoSha1Blocks { bounds, .. } | .CryptoSha256Blocks { bounds, .. }
-        | .CryptoSha512Blocks { bounds, .. } | .CryptoAesCtrXor { bounds, .. } | .CryptoGhashBlocks { bounds, .. } => .Some(bounds)
-        .LaneOp { kind, bounds, .. } if kind is .Load | .LoadSlice | .Store | .StoreSlice | .Alignr => .Some(bounds)
-        .CheckBounds => .Some(.Checked)
-        _ => .None
-    }
-}
-
 /// Check every indexed projection, including call arguments and nested locations.
 priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: blood.smt.Proc, inst: compiler.BirInst) {
     let op = inst.op
@@ -93,7 +79,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
             ty = compiler.proj_ty(hop)
         }
     }
-    if contract_memory_bounds(op) is .Some(bounds) {
+    if blood.link.guard_memory_bounds(op) is .Some(bounds) {
         contract_expect(mut d, p, "$key/bounds", .Safety, compiler.bir_op_name(op), contract_bounds(bounds))
     }
     match op {
@@ -352,6 +338,8 @@ priv fn contract_discover(
     if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }
+    let guards = contract_guard_map(mut d, member, body, prog.units[u.ui].unit.unit, f)
+    rep.scope[u.member].guards = move guards
     rep.scope[u.member].limitation = move limitation
     for s in assumptions { rep.scope[u.member].premises.push(s.clone()) }
     let n = d.goals.len()
@@ -399,7 +387,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v2", raw).hex()
+    blood.digest("blood.proof.manifest.v3", raw).hex()
 }
 
 priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) {
@@ -410,7 +398,7 @@ priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUni
 
 priv fn contract_freeze(mut rep: ContractReport) {
     rep.premises = [
-        "Inventory starts at linked BIR. Source lowering, typing, ownership and layout are trusted.",
+        "Inventory relates typed guards to linked BIR. Source lowering, typing, ownership and layout are trusted.",
         "Advisory contract verdicts cover successful paths only. BIR proof annotations are not independent safety verdicts.",
         "Calls use available bodies. Indirect calls, external effects, resources, cleanup and termination lack full models.",
         "Inputs have valid representations. Sequence lengths fit 48 bits. Unverified callers must check preconditions.",

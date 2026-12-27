@@ -48,6 +48,8 @@ pub struct ContractSource {
     pub failures: Vec<ContractFailureSite>
     pub cleanups: Vec<ContractCleanupSite>
     pub trapping: Vec<ContractTrapSite>
+    /// Snapshot-local candidates checked independently against the linked unit.
+    pub guards: Vec<str> = []
 }
 
 priv fn contract_binding(x: blood.cfg.ContractBindingOrigin) -> ContractBinding {
@@ -118,6 +120,7 @@ priv fn contract_source(
         cleanups: [ContractCleanupSite { expr: c.expr, block: blood.Ordinal.index(c.block),
             begin: blood.Ordinal.index(c.begin), end: blood.Ordinal.index(c.end) } for c in x.cleanups],
         trapping: [ContractTrapSite { expr: t.expr, op: blood.Ordinal.index(t.op) } for t in x.trapping],
+        guards: [typed_guard_id(g) for g in x.guards if !(g.kind is .Call)],
     }
 }
 

@@ -341,6 +341,10 @@ pub struct Cfg {
     /// `Op.Call` ops emitted along a `DeferExit.Unwinding` path, which suppress callback failure
     /// publication (`publish = false`) so the primary leaving failure wins.
     suppressed_calls: Vec<OpId> = []
+    /// Source guards and calls retained across inline expansion, including dropped sites.
+    pub guard_copies: Option<Vec<GuardCopy>> = .None
+    /// Independently collected at insertion, before any remapping or emission.
+    pub guard_inventory: Option<blood.Hash> = .None
 }
 
 /// A site's acquisition op supplies its source span; held-site releases belong to activation.
@@ -589,7 +593,7 @@ pub fn Cfg.compute_hash(g: Cfg) -> blood.Hash {
     // the zero encoding at the end of that prefix so the body never moves.
     if g.header.hash == blood.zero_hash() {
         bind.Pack.pack(g, mut bytes)
-        return blood.digest("b2.cfg.v8", bytes.view_of())
+        return blood.digest("b2.cfg.v9", bytes.view_of())
     }
     bind.Pack.pack(g.header.hash, mut bytes)
     let width = bytes.len()
@@ -599,5 +603,5 @@ pub fn Cfg.compute_hash(g: Cfg) -> blood.Hash {
     bind.Pack.pack(blood.zero_hash(), mut zero)
     let skip = width - zero.len()
     for i in 0..zero.len() { bytes[skip + i] = zero[i] }
-    blood.digest("b2.cfg.v8", bytes.slice(skip, bytes.len()))
+    blood.digest("b2.cfg.v9", bytes.slice(skip, bytes.len()))
 }

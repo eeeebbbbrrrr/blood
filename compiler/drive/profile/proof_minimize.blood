@@ -2,6 +2,7 @@
 /// under a stronger constraint enters either verification cache.
 namespace blood.drive;
 
+@derive(Copy)
 priv struct WitnessType { priv bits: u64, priv signed: bool }
 
 /// Do not infer constructibility from an erased layout. A named type

@@ -1,0 +1,157 @@
+/// Exercise the preflight independently of solver acceptance.
+namespace blood.smt;
+
+priv fn validation_example(text: str = "", bad: str = "false") -> Encoding {
+    Encoding { text: text.clone(), inputs: [], goals: [
+        Goal { kind: .Ensures, site: .None, known: 0, reach: "true", bad: bad.clone() }
+    ] }
+}
+
+test "model inputs cover indirect dependencies but feasibility queries request no model" {
+    let enc = validation_example("(declare-const i0 Bool)\n(define-fun t0 () Bool i0)\n(define-fun t1 () Bool (not t0))\n")
+    enc.inputs = [Input { key: "flag", sym: "i0", bits: 0, signed: false, vague: false }]
+    enc.goals[0].bad = "t1"
+    assert validate(enc) is .Err(_)
+    enc.goals[0].known = 1
+    assert validate(enc) is .Ok(_)
+    enc.goals[0].reach = "t1"
+    enc.goals[0].bad = "false"
+    enc.goals[0].known = 0
+    assert validate(enc) is .Err(_)
+    enc.goals[0].kind = .Domain
+    assert validate(enc) is .Ok(_)
+    enc.goals[0].bad = "true"
+    assert validate(enc) is .Err(_)
+    enc.goals[0].bad = "false"
+    enc.goals[0].known = 1
+    assert validate(enc) is .Err(_)
+}
+
+test "preflight accepts every generated integer binary rule and overflow width" {
+    let rules = byte_rules()
+    for id in 2u32..10 {
+        for (op, _, _) in rules {
+            let test_result = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+            let ops: Vec<compiler.BirOp> = [et_load(0, 0), et_load(1, 1), et_bin(2, 2, op, 0, 1)]
+            if !test_result { ops.push(et_bin(3, 2, .Eq, 2, 1)) }
+            let f = et_fn(2, 0, 2, [2, 2, if test_result { 1 } else { 2 }, 1], [
+                et_block(0, ops, et_branch(if test_result { 2 } else { 3 }, 1, 2))
+                et_block(1, [], .Return { value: 0, origin: .None })
+                et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .None })
+            ])
+            let pr = et_proc("binary", f, [])
+            pr.types[2] = .Scalar { scalar: scalar_type(id) }
+            let enc = encode(Program { procs: [pr] }, 0, et_params())
+            assert enc.goals.len() == 1 && enc.goals[0].blocked is .None
+            assert validate(enc) is .Ok(_)
+        }
+    }
+    for op in [compiler.BirBinOp.Eq, .Ne, .BitXor, .BitAnd, .BitOr] {
+        assert validate(encode(et_op_fn(1, op), 0, et_params())) is .Ok(_)
+    }
+}
+
+test "input constraints, lazy declarations and fresh terms pass before slicing" {
+    assert validate(validation_example()) is .Ok(_)
+    let ex = Ex {}
+    let len = leaf_len(mut ex, "data", false)
+    let unknown = fresh(mut ex, "Bool", "opaque condition")
+    let tag = leaf_tag(mut ex, "choice", false, ["A", "B"])
+    let picked = define_bv(mut ex, 64, "(ite $unknown $len ((_ zero_extend 32) $tag))")
+    let bad = define_bool(mut ex, "(= $picked (_ bv18446744073709551615 64))")
+    let enc = validation_example(ex.text, bad)
+    enc.inputs = ex.inputs.clone()
+    enc.goals[0].known = 2
+    assert validate(enc) is .Ok(_)
+    let text = script(enc, [])
+    assert text.contains("(get-value ( i0 i1))") && text.contains("((_ extract 63 48) i0)")
+    assert text.contains("(assert (bvult i1 (_ bv2 32)))")
+    for exact in [true, false] {
+        let signed = refined_identity(.Span { lo: 253, hi: 2, exact }, false)
+        assert validate(signed) is .Ok(_)
+        for (from, to) in [("bv253 8", "bv256 8"), ("bvsle", "bvadd"), ("BitVec 8", "BitVec 16")] {
+            let broken = signed.clone()
+            broken.text = signed.text.replace(from, to)
+            assert broken.text != signed.text && validate(broken) is .Err(_)
+        }
+    }
+}
+
+test "reject shadowing, unbound references, unexpected commands and nonempty binders" {
+    let decl = "(declare-const u0 Bool)\n"
+    let def = "(define-fun t1 () Bool (not u0))\n"
+    assert validate(validation_example("$decl$def", "t1")) is .Ok(_)
+    for text in [
+        "$decl$decl", "$decl$def$def", "$def$decl"
+        "(define-fun t0 () Bool t0)\n", "(define-fun t0 () Bool t1)\n(define-fun t1 () Bool true)\n"
+        "(declare-const u01 Bool)\n", "(declare-const u18446744073709551616 Bool)\n"
+        "(declare-const t0 Bool)\n", "(declare-const |u0| Bool)\n"
+        "(declare-const  u0 Bool)\n", "(declare-const u0\tBool)\n", "(declare-const u0 Bool)"
+        "(define-fun t0 ((x Bool)) Bool x)\n", "(define-fun t0 () Bool true false)\n"
+        "(declare-const u0 Real)\n", "(declare-const u0 (Array Bool Bool))\n"
+        "(set-logic ALL)\n", "(check-sat)\n", "(assert true) (assert false)\n"
+        "(assert (forall ((x Bool)) x))\n", "(assert true); comment\n", "(assert true)\r\n"
+        "(assert (_ bv0 1))\n", "(assert (= u0 true))\n", "\n"
+    ] { assert validate(validation_example(text)) is .Err(_) }
+    // The malformed definition is irrelevant to both questions. Slicing erases it.
+    let hidden = validation_example("(define-fun t0 () Bool (_ bv1 8))\n")
+    assert !script(hidden, []).contains("define-fun") && validate(hidden) is .Err(_)
+}
+
+test "sort, width, literal and arity errors are rejected even in blocked goals" {
+    let text = "(declare-const u0 (_ BitVec 8))\n(declare-const u1 Bool)\n"
+    let valid = "(= ((_ extract 7 4) (bvnot u0)) (_ bv15 4))"
+    assert validate(validation_example(text, valid)) is .Ok(_)
+    for term in [
+        "", "u0", "u2", "false true", "(not true))", "(not false", "false)\n(check-sat)\n(assert true"
+        "(not u0)", "(bvnot u1)", "(bvult u0 true)", "(bvslt u0 (_ bv0 16))"
+        "(and u1)", "(or u1 u1 u1)", "(xor u1 u0)", "(= u0 u1)", "(= true true true)"
+        "(ite u0 true false)", "(ite u1 false u0)", "(ite u1 u0 u0)", "(+ u0 u0)"
+        "(= u0 (bvshl u0 (_ bv1 16)))", "(= u0 (_ bv256 8))", "(= u0 (_ bv01 8))"
+        "(= u0 (_ bv+1 8))", "(= u0 (_ bv-1 8))", "(= u0 (_ bv1 08))"
+        "(= (_ bv1 0) (_ bv1 0))", "(= (_ bv1 129) (_ bv1 129))"
+        "(= (_ bv18446744073709551616 64) (_ bv0 64))"
+        "(= u0 ((_ extract 8 1) u0))", "(= u0 ((_ extract 4 5) u0))"
+        "(= u0 ((_ sign_extend 1) u0))", "(= u0 ((_ zero_extend 18446744073709551615) u0))"
+        "(= u0 ((_ rotate_left 1) u0))", "(= u0 ((_ extract 7 0) u1))"
+    ] {
+        let enc = validation_example(text, term)
+        assert validate(enc) is .Err(_)
+        enc.goals[0].bad = "false"
+        enc.goals[0].reach = term.clone()
+        enc.goals[0].blocked = .Some("unsupported")
+        assert validate(enc) is .Err(_)
+    }
+}
+
+test "declarations must agree with model requests and their ordered input table" {
+    let enc = encode(et_op_fn(2, .IntAddChecked), 0, et_params())
+    assert validate(enc) is .Ok(_)
+    let broken = enc.clone()
+    broken.inputs[0].sym = "i1"
+    assert validate(broken) is .Err(_)
+    broken = enc.clone()
+    broken.inputs[1].bits = 64
+    assert validate(broken) is .Err(_)
+    broken = enc.clone()
+    broken.inputs[0].names = ["A"]
+    assert validate(broken) is .Err(_)
+    broken = enc.clone()
+    broken.inputs.push(enc.inputs[0].clone())
+    assert validate(broken) is .Err(_)
+    broken = enc.clone()
+    broken.inputs.clear()
+    assert validate(broken) is .Err(_)
+    broken = enc.clone()
+    broken.goals[0].known = std.u64.MAX
+    assert validate(broken) is .Err(_)
+}
+
+test "oversized lines, tokens and deep terms fail before unbounded parsing" {
+    let big = std.text.repeat("9", 10000)
+    let deep = std.text.repeat("(not ", 500)
+    let end = std.text.repeat(")", 500)
+    assert validate(validation_example("(declare-const u$big Bool)\n")) is .Err(_)
+    assert validate(validation_example("", "i$big")) is .Err(_)
+    assert validate(validation_example("", "${deep}true$end")) is .Err(_)
+}

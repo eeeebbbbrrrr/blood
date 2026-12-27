@@ -1,0 +1,196 @@
+/// Check the encoder's QF_BV fragment before slicing or looking up a solver answer.
+/// Terms share names for subexpressions, so each command is short and shallow
+/// even when the complete dependency graph is large.
+namespace blood.smt;
+
+priv const SMT_LINE_LIMIT: u64 = 4096
+priv const SMT_TERM_DEPTH: u64 = 16
+
+@derive(Copy, Eq)
+priv enum Sort { Bool, Bits { width: u64 } }
+
+/// Minimum input prefix needed by this symbol, including transitive uses.
+@derive(Copy)
+priv struct SmtBinding { sort: Sort, needed: u64 }
+
+priv struct Bindings {
+    names: Map<str, SmtBinding> = Map.new()
+    inputs: u64 = 0
+    /// Fresh symbols and definitions share the encoder's counter.
+    next: u64 = 0
+}
+
+priv fn decimal(token: str) -> Option<u64> {
+    if token.len() > 20 { return .None }
+    let n = std.num.parse_u64(token) ?? return .None
+    if token == "$n" { .Some(n) } else { .None }
+}
+
+priv fn bit_width_token(text: str, mut at: u64) -> Option<u64> {
+    let width = decimal(model_token(text, mut at)) ?? return .None
+    // A 64-bit product uses two words to determine overflow.
+    if width == 0 || width > 128 { .None } else { .Some(width) }
+}
+
+priv fn read_sort(text: str, mut at: u64) -> Option<Sort> {
+    let first = model_token(text, mut at)
+    if first == "Bool" { return .Some(.Bool) }
+    if first != "(" || model_token(text, mut at) != "_" || model_token(text, mut at) != "BitVec" { return .None }
+    let width = bit_width_token(text, mut at) ?? return .None
+    if model_token(text, mut at) != ")" { return .None }
+    .Some(.Bits { width })
+}
+
+/// The two operands must have identical sorts even for shifts. Signedness is
+/// determined by the operation. SMT bit-vector sorts themselves have no sign.
+priv fn binary_sort(op: str, a: Sort, b: Sort) -> Option<Sort> {
+    if a != b { return .None }
+    if op == "=" { return .Some(.Bool) }
+    if a is .Bool {
+        return if op == "and" || op == "or" || op == "xor" { .Some(.Bool) } else { .None }
+    }
+    match op {
+        "bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" => .Some(.Bool)
+        "bvadd" | "bvsub" | "bvmul" | "bvudiv" | "bvsdiv" | "bvurem" | "bvsrem"
+        | "bvshl" | "bvlshr" | "bvashr" | "bvand" | "bvor" | "bvxor" => .Some(a)
+        _ => .None
+    }
+}
+
+priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut needed: u64, depth: u64 = 0) -> Option<Sort> {
+    if depth >= SMT_TERM_DEPTH { return .None }
+    let atom = model_token(text, mut at)
+    if atom == "true" || atom == "false" { return .Some(.Bool) }
+    if atom != "(" {
+        let name = names.lookup(atom) ?? return .None
+        if name.needed > needed { needed = name.needed }
+        return .Some(name.sort)
+    }
+    let op = model_token(text, mut at)
+    let result: Option<Sort> = if op == "_" {
+        let digits = model_token(text, mut at).strip_prefix("bv") ?? return .None
+        let value = decimal(digits) ?? return .None
+        let width = bit_width_token(text, mut at) ?? return .None
+        if width < 64 && value >= (1u64 << width) { return .None }
+        .Some(.Bits { width })
+    } else if op == "(" {
+        if model_token(text, mut at) != "_" { return .None }
+        let kind = model_token(text, mut at)
+        let n = decimal(model_token(text, mut at)) ?? return .None
+        let low = if kind == "extract" { decimal(model_token(text, mut at)) ?? return .None } else { 0u64 }
+        if model_token(text, mut at) != ")" { return .None }
+        let .Some(.Bits { width }) = term_sort(text, mut at, names, mut needed, depth + 1) else { return .None }
+        if kind == "extract" {
+            if low > n || n >= width { return .None }
+            .Some(.Bits { width: n - low + 1 })
+        } else {
+            if (kind != "sign_extend" && kind != "zero_extend") || n > 128 - width { return .None }
+            .Some(.Bits { width: width + n })
+        }
+    } else {
+        let a = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
+        if op == "not" && a is .Bool { .Some(a) }
+        else if op == "bvnot" && a is .Bits { .Some(a) }
+        else {
+            let b = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
+            if op == "ite" {
+                let c = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
+                if !(a is .Bool) || b != c { return .None }
+                .Some(b)
+            } else { binary_sort(op, a, b) }
+        }
+    }
+    if model_token(text, mut at) != ")" { return .None }
+    result
+}
+
+priv fn input_sort(input: Input, sort: Sort) -> bool {
+    match sort {
+        .Bool => input.bits == 0 && !input.signed && input.names.len() == 0
+        .Bits { width } => {
+            if width != input.bits || !(width == 8 || width == 16 || width == 32 || width == 64) { return false }
+            input.names.len() == 0 || (width == 32 && !input.signed && input.key.ends_with(TAG_SUFFIX))
+        }
+    }
+}
+
+/// Slicing recognizes fixed command prefixes and the space after the name.
+/// A definition enters scope only after its complete right-hand side checks.
+priv fn check_command(line: str, inputs: Vec<Input>, mut scope: Bindings) -> Option<str> {
+    let needed = 0u64
+    let declare = line.starts_with("(declare-const ")
+    let define = line.starts_with("(define-fun ")
+    if !declare && !define {
+        if !line.starts_with("(assert ") { return .Some("unsupported command") }
+        let at = 8u64
+        if !(term_sort(line, mut at, scope.names, mut needed) is .Some(.Bool)) { return .Some("invalid assertion") }
+        if model_token(line, mut at) != ")" || at != line.len() { return .Some("trailing assertion tokens") }
+        return .None
+    }
+    let at = if declare { 15u64 } else { 12u64 }
+    if at >= line.len() || line.byte(at) == ' ' { return .Some("expected symbol") }
+    let name = model_token(line, mut at)
+    if at >= line.len() || line.byte(at) != ' ' { return .Some("missing symbol delimiter") }
+    let input = declare && name == "i${scope.inputs}"
+    if !input && name != (if declare { "u${scope.next}" } else { "t${scope.next}" }) {
+        return .Some("duplicate or unexpected symbol")
+    }
+    if define && (model_token(line, mut at) != "(" || model_token(line, mut at) != ")") {
+        return .Some("expected empty parameter list")
+    }
+    let sort = read_sort(line, mut at) ?? return .Some("invalid sort")
+    if input {
+        if scope.inputs >= inputs.len() || inputs[scope.inputs].sym != name || !input_sort(inputs[scope.inputs], sort) {
+            return .Some("input does not match its declaration")
+        }
+    }
+    if define && term_sort(line, mut at, scope.names, mut needed) != .Some(sort) { return .Some("invalid definition or result sort") }
+    if model_token(line, mut at) != ")" || at != line.len() { return .Some("trailing declaration tokens") }
+    if input { needed = scope.inputs + 1 }
+    scope.names.insert(name, SmtBinding { sort, needed })
+    if input { scope.inputs += 1 } else { scope.next += 1 }
+    .None
+}
+
+priv fn bool_goal(text: str, names: Map<str, SmtBinding>, limit: u64) -> bool {
+    if text.len() > SMT_LINE_LIMIT { return false }
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
+    let at = 0u64
+    let needed = 0u64
+    term_sort(text, mut at, names, mut needed) is .Some(.Bool) && at == text.len() && needed <= limit
+}
+
+/// Validate every command and goal, including unused declarations and blocked
+/// goals. Scan to a bounded line before tokenization. Only an accepted binding
+/// grows the symbol table, regardless of the numeric suffix in the input.
+pub fn validate(enc: Encoding) -> Result<(), str> {
+    let scope = Bindings {}
+    let start = 0u64
+    let line = 1u64
+    for i in 0..enc.text.len() {
+        let c = enc.text.byte(i)
+        if c == '\n' {
+            if check_command(enc.text[start..i], enc.inputs, mut scope) is .Some(why) {
+                return .Err("invalid SMT at line $line ($why)")
+            }
+            start = i + 1
+            line += 1
+        } else if c < ' ' || c > '~' || i - start >= SMT_LINE_LIMIT {
+            return .Err("invalid or oversized SMT line $line")
+        }
+    }
+    if start != enc.text.len() { return .Err("unterminated SMT line $line") }
+    if scope.inputs != enc.inputs.len() { return .Err("missing SMT input declaration") }
+    for i in 0..enc.goals.len() {
+        let g = enc.goals[i]
+        if g.known > scope.inputs { return .Err("invalid SMT input count for goal $i") }
+        // Feasibility probes never request a model. Every other question
+        // must be expressible using only its advertised prefix of inputs.
+        let probe = g.kind is .Domain | .NormalExit | .CallEntry
+        if probe && (g.known != 0 || g.bad != "false") { return .Err("invalid SMT feasibility probe $i") }
+        let limit = if probe { scope.inputs } else { g.known }
+        if !bool_goal(g.reach, scope.names, limit) { return .Err("invalid SMT reachability for goal $i") }
+        if !bool_goal(g.bad, scope.names, limit) { return .Err("invalid SMT violation for goal $i") }
+    }
+    .Ok(())
+}

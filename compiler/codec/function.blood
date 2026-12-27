@@ -19,6 +19,21 @@ pub const TAIL_TARGET: u8 = 128;
 pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 /// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+
+/// Checked proof attachment. Absent on previously encoded functions.
+pub const LOGIC_TRAILER: u8 = 80u8
+
+pub fn function_proofs(bs: [u8]) -> ProofDefinition fails { Malformed } {
+    let d = proof_read(bs)?
+    let host = blood.zero_hash()
+    for a in d.attachments {
+        if a.seat.body == blood.zero_hash() { continue }
+        if host == blood.zero_hash() { host = a.seat.owner }
+        if host != a.seat.owner { fail Malformed { at: 0 } }
+    }
+    if host == blood.zero_hash() { fail Malformed { at: 0 } }
+    d
+}
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
 /// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
@@ -128,6 +143,17 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
         r.at = r.at + 1
     }
+    let logical: Vec<u8> = []
+    if site is FnSite.Item && r.at < bs.len && bs[r.at] == LOGIC_TRAILER {
+        if intrinsic is .Some { fail Malformed { at: r.at } }
+        r.at += 1
+        let n = read_le(bs, mut r, 4)?
+        if n > PROOF_BYTES || n > bs.len - r.at { fail Malformed { at: r.at } }
+        let end_at = r.at + n
+        let _ = function_proofs(bs[r.at..end_at])?
+        logical = bs[r.at..end_at].to_vec()
+        r.at = end_at
+    }
     let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
     if end > iface_start { iface.reserve((end - iface_start) + 6) }
     project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
@@ -137,7 +163,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, logical: move logical }
 }
 
 @inline
@@ -200,6 +226,13 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     if f.interpolator {
         if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
         out.push(INTERPOLATOR_TRAILER)
+    }
+    if f.logical.len() > 0 {
+        if !(d.kind is blood.DefKind.Fn) || f.intrinsic is .Some { fail Malformed { at: out.len() } }
+        let _ = function_proofs(f.logical.view_of())?
+        out.push(LOGIC_TRAILER)
+        put_le(mut out, f.logical.len(), 4)
+        out.push_bytes(f.logical.view_of())
     }
 }
 

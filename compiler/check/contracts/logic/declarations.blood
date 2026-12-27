@@ -1,0 +1,74 @@
+/// Resolve proof-only declarations before checking any of their bodies.
+/// Executable resolution never sees this namespace.
+namespace blood.check;
+
+priv fn logic_path_name(ns: str, word: str) -> str {
+    if ns == "" { word.clone() } else { "$ns.$word" }
+}
+
+priv fn logic_named(c: LogicCall, frame: LogicFrame, name: str) -> bool {
+    if !c.exported && (frame.public_claim || frame.ns != c.ns) { return false }
+    if frame.ns == c.ns && name == c.name { return true }
+    c.ns != "" && name == logic_path_name(c.ns, c.name)
+}
+
+/// Use the same package scope and type catalog as the ordinary declarations.
+/// A specialized declaration must have passed through ordinary bound checking
+/// first. Never silently invent a default specialization.
+priv fn local_logic_call(tree: blood.Surface, module: blood.Hash, env: LogicCatalog, item: blood.ProofDecl)
+    -> (blood.ProofSeat, LogicCall) fails { LogicFault } {
+    if item.generics.len() != 0 { fail logic_fault(item.span, "a checked proof specialization is required") }
+    let scratch = blood.ProofBindings {}
+    let params: Vec<LogicType> = []
+    let raw: Vec<u8> = []
+    bind.Pack.pack(module, mut raw.items)
+    bind.Pack.pack(item.ns, mut raw.items)
+    bind.Pack.pack(item.name.name, mut raw.items)
+    let owner = blood.digest("blood.proof.declaration.v1", raw.view_of())
+    let lemma = item.kind is .Lemma
+    bind.Pack.pack(lemma, mut raw.items)
+    bind.Pack.pack(item.vis is .Public, mut raw.items)
+    bind.Pack.pack(item.params.len(), mut raw.items)
+    for p in item.params {
+        let t = logic_annotation(tree, env, mut scratch, p.ty, p.word.span)?
+        bind.Pack.pack(t.key, mut raw.items)
+        params.push(t)
+    }
+    let result = if item.kind is .Spec { ret, .. } {
+        logic_annotation(tree, env, mut scratch, ret, item.name.span)?
+    } else { LogicType { key: blood.proof_builtin_type("()"), sort: .Unit } }
+    bind.Pack.pack(result.key, mut raw.items)
+    let signature = blood.digest("blood.proof.signature.v1", raw.view_of())
+    let seat = blood.ProofSeat { module, owner, signature }
+    let call = LogicCall { name: item.name.name.clone(), ns: item.ns.clone(), id: owner, evidence: blood.proof_no_evidence(),
+        exported: item.vis is .Public, lemma, params: move params, result, accessible: true, pure: true }
+    (seat, move call)
+}
+
+/// Check all local logical declarations as a group. External declarations
+/// are visible only when their caller supplied the selected specialization.
+/// A typed reference to a spec or lemma still needs a proof dependency.
+pub fn check_logical_module(tree: blood.Surface, module: blood.Hash, owners: Vec<blood.ProofHostOwner>,
+                            move env: LogicCatalog, stored: Option<Vec<u8>> = .None) -> LogicalUnit fails { LogicFault } {
+    let site = tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }
+    if module == blood.zero_hash() { fail logic_fault(site, "missing proof module identity") }
+    let names = Set.new<str>()
+    for item in tree.items { let _ = names.insert(logic_path_name(item.ns, item.name)) }
+    for call in env.calls { let _ = names.insert(logic_path_name(call.ns, call.name)) }
+    for host in owners {
+        if host.seat.module != module { fail logic_fault(site, "proof host belongs to another module") }
+        let i = for i in 0..tree.items.len() {
+            if tree.items[i].kind is .Fn { body, .. } && body == host.body { break i }
+        } else { fail logic_fault(site, "missing checked function for proof module") }
+        let f = tree.items[i]
+        env.owners.insert(host.seat.owner, (f.ns.clone(), f.vis is .Public))
+    }
+    let declarations: Vec<blood.ProofSeat> = []
+    for item in tree.proofs.items {
+        if !names.insert(logic_path_name(item.ns, item.name.name)) { fail logic_fault(item.name.span, "duplicate proof declaration") }
+        let (seat, call) = local_logic_call(tree, module, env, item)?
+        declarations.push(seat)
+        env.calls.push(move call)
+    }
+    check_logical_unit(tree, owners, declarations, env, stored)?
+}

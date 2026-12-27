@@ -1,0 +1,28 @@
+namespace blood.check;
+
+priv fn proof_module_test(src: str) -> bool fails { blood.Rejected } {
+    let t = blood.parse_proof_source(src)?
+    (try check_logical_module(t, blood.digest("test", [2u8]), [], LogicCatalog {})) is .Ok
+}
+
+test "specs and lemmas resolve by namespace before their bodies are checked" {
+    let src = "namespace lib;\nlemma fn fact(x: u8) @proof { ensures id(x) == x; } { apply other(x); }\nspec fn id(x: u8) -> u8 { x }\nlemma fn other(x: u8) @proof { ensures x == x; } {}"
+    let t = blood.parse_proof_source(src)?
+    let module = blood.digest("test", [1u8])
+    let got = check_logical_module(t, module, [], LogicCatalog {})?
+    assert got.obligations.len() == 2
+    assert got.obligations[0].check is .Spec && got.obligations[1].check is .Lemma
+    let bytes = blood.codec.encode_proofs(got.proof.definition)?
+    let again = check_logical_module(t, module, [], LogicCatalog {}, .Some(bytes))?
+    assert got.obligations == again.obligations
+}
+
+test "declaration index rejects collisions and keeps private claims out of public interfaces" {
+    assert !proof_module_test("fn f() {}\nspec fn f() -> bool { true }")?
+    assert !proof_module_test("spec fn f() -> bool { true }\nspec fn f(x: bool) -> bool { x }")?
+    assert !proof_module_test("namespace a;\npriv spec fn p() -> bool { true }\nnamespace b;\nspec fn q() -> bool { a.p() }")?
+    assert proof_module_test("namespace a;\npub spec fn p() -> bool { true }\nnamespace b;\nspec fn q() -> bool { a.p() }")?
+    assert !proof_module_test("namespace a;\npriv spec fn p() -> bool { true }\npub lemma fn q() @proof { ensures p(); } {}")?
+    assert proof_module_test("namespace a;\npriv spec fn p() -> bool { true }\npub lemma fn q() @proof { ensures true; } { assert p(); }")?
+    assert !proof_module_test("fn f() -> bool { true }\nspec fn p() -> bool { f() }")?
+}

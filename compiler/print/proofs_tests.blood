@@ -1,0 +1,46 @@
+namespace blood.print;
+
+test "proof layout keeps executable bytes, docs and checked identities across a full round trip" {
+    let src = "namespace app;\r\n/// A positive byte.\r\nspec fn valid(x: u8) -> bool { x > 0 }\r\nlemma fn bound(n: math.nat) @proof{ensures n >= 0;} {assert n >= 0;}\r\nfn keep(n: u8) -> u8 @proof{requires valid(n);ensures { r => r == old(n) };} { let a = n; @proof { ghost y = a; // keep me\r\napply bound(math.nat(y)); }; a }\r\n"
+    let module = blood.digest("proof layout", [1u8])
+    let before = blood.check.check_closed_logic(src, module)?
+    let text = format_proof_source(src)?
+    assert text.contains("@proof {\r\n    requires valid(n);\r\n    ensures { r => r == old(n) };\r\n}")
+    assert text.contains("let a = n; @proof") && text.contains("// keep me\r\n") && text.ends_with("; a }\r\n")
+    assert format_proof_source(text)? == text
+    let after = blood.check.check_closed_logic(text, module)?
+    assert before.proof.definition == after.proof.definition && before.obligations == after.obligations
+    let t = blood.parse_proof_source(text)?
+    assert proof_snippet(t, text, t.proofs.items[0]) == "namespace app;\n/// A positive byte.\r\nspec fn valid(x: u8) -> bool { x > 0 }"
+    let host = item_snippet(t, text, t.items[0])
+    assert host.contains("requires valid(n)") && host.contains("apply bound")
+    assert proof_signature_end(host) == .Some(std.text.find_from(host, " { let", 0)?)
+}
+
+test "proof layout preserves loop and call ownership, ordinary names and marker comments" {
+    let src = "fn f(n: u8) { while ready(n) @proof (n ,1) @proof // loop\n{ invariant true; decreases(math.nat(n)); } { break } }"
+    let text = format_proof_source(src)?
+    assert text.contains("ready(n) @proof(n, 1) @proof // loop\n{ invariant")
+    assert format_proof_source(text)? == text && proof_signature_end(text) is .None
+    let tree = blood.parse_proof_source(text)?
+    assert tree.proofs.sections[0] is .Arguments && tree.proofs.sections[1] is .Loop
+    let plain = "fn old(ghost: bool) -> bool { ghost } // @proof { bad }\n"
+    assert format_proof_source(plain)? == plain
+    assert (try format_proof_source("fn f() @proof { assert true; } {}")).ok() is .None
+}
+
+test "a source-free print cannot silently erase a checked proof" {
+    let tree = blood.resolve.parse_for_path("src/f.blood", "namespace app; fn f(x: u8) -> u8 @proof { requires x > 0; } { x }")?
+    let p = blood.resolve.resolve_presented(tree, 0, blood.resolve.spec_names([]))?
+    assert p.draft.def.kind is .Fn { func } && func.logical.len() != 0
+    assert (try print(p.draft.def, p.presentation)).ok() is .None
+}
+
+test "a formatter cannot retarget, erase or weaken a checked observation" {
+    let src = "fn same(x: u8) -> u8 @proof { requires x > 0; } { @proof { assert x > 0; }; x }"
+    assert proof_layout_preserved(src, "\n$src")
+    assert !proof_layout_preserved(src, src.replace("fn same", "fn other"))
+    assert !proof_layout_preserved(src, src.replace("assert x > 0", "assert true"))
+    assert !proof_layout_preserved(src, src.replace("@proof { assert x > 0; };", ""))
+    assert !proof_layout_preserved(src, src.replace("requires x", "requires missing"))
+}

@@ -15,6 +15,7 @@
         { "include": "#shebang" },
         { "include": "#doc-comment" },
         { "include": "#line-comment" },
+        { "include": "#proof" },
         { "include": "#attribute" },
         { "include": "#raw-string" },
         { "include": "#block-string" },
@@ -52,6 +53,41 @@
       "comment": "Blood supports // and /// comments only (/* */ is refused).",
       "match": "//.*",
       "name": "comment.line.double-slash.blood"
+    },
+    "proof": {
+      "patterns": [
+        {
+          "match": "(?<![.#\\w])(?:spec|lemma)(?=\\s+fn\\b)",
+          "name": "storage.modifier.proof.blood"
+        },
+        {
+          "begin": "@proof\\b",
+          "beginCaptures": { "0": { "name": "entity.name.attribute.blood" } },
+          "end": "(?<=[)}])|(?=[^\\s({/])",
+          "name": "meta.proof.blood",
+          "patterns": [
+            { "include": "#line-comment" },
+            { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#proof-content" }] },
+            { "begin": "\\(", "end": "\\)", "patterns": [{ "include": "#proof-content" }] }
+          ]
+        }
+      ]
+    },
+    "proof-content": {
+      "patterns": [
+        { "include": "#line-comment" },
+        { "include": "#raw-identifier" },
+        { "include": "#string" },
+        { "include": "#char" },
+        { "include": "#proof-keywords" },
+        { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#proof-content" }] },
+        { "begin": "\\(", "end": "\\)", "patterns": [{ "include": "#proof-content" }] },
+        { "include": "#common-trailing" }
+      ]
+    },
+    "proof-keywords": {
+      "match": "(?<![.#\\w])(?:requires|ensures|succeeds|only_errors|fails|as|when|modifies|invariant|decreases|ghost|set|snapshot|assert|apply|forall|exists|old|math|if|else)\\b",
+      "name": "keyword.other.proof.blood"
     },
     "attribute": {
       "begin": "(@)(#?)([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)",

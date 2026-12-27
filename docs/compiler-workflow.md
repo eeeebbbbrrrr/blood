@@ -49,9 +49,8 @@ blood load --stage-only .
 
 - **New files need a batch.** `compiler/package.blood` lists every file in batches, in the order they
   load. Add a new file to its area's batch in the same commit.
-- **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
-  in `.github/release/seed.json`, so a feature you add today can't be used there until the next
-  release is pinned.
+- **New syntax waits for a seed.** Keep [proof syntax](../editors/README.md#proof-clauses) in test
+  strings until the release in `.github/release/seed.json` can compile it in `compiler/` and `std/`.
 - **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS arm64 and Windows
   x86-64, `BLOOD_COMPTIME_NATIVE=1` runs supported code natively (reusing or building a cached
   library), `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) interprets, and

@@ -73,6 +73,7 @@ module.exports = grammar({
     [$.primary, $.construct_expr],
     [$.path],
     [$._postfix, $.call_block_expr],
+    [$._postfix, $.proof_call],
     [$._view_atom_type, $.view_type, $._binder, $._ident],
     [$._postfix, $.construct_expr],
     // The `<` fork: after a postfix expression, `<` can start a binary
@@ -125,6 +126,7 @@ module.exports = grammar({
     _item: $ => choice(
       $.namespace_item,
       $.fn_item,
+      alias($.proof_item, $.fn_item),
       $.struct_item,
       $.enum_item,
       $.const_item,
@@ -162,6 +164,38 @@ module.exports = grammar({
       'fn',
       $._fn_header,
       repeat($._clause),
+      optional($.proof_block),
+    ),
+
+    // Proof words are contextual. Reuse the editor's public function,
+    // block and annotation nodes for outlines, indentation and highlighting.
+    proof_item: $ => seq(
+      optional($.visibility),
+      alias(choice('spec', 'lemma'), $.attribute),
+      'fn', $._fn_header,
+      optional($.proof_block),
+      field('body', alias($.proof_body, $.block)),
+    ),
+
+    proof_call: $ => seq(choice($.call_expr, $.generic_call_expr), alias('@proof', $.attribute), $.proof_arguments),
+    proof_block: $ => seq(alias('@proof', $.attribute), alias($.proof_body, $.block)),
+    proof_body: $ => seq('{', repeat($._proof_part), '}'),
+    proof_arguments: $ => seq('(', repeat($._proof_part), ')'),
+
+    // Keep delimiters balanced even in unfinished annotations. The Blood
+    // parser decides which clauses and binders are valid for a given host.
+    _proof_part: $ => choice(
+      $.proof_arguments, alias($.proof_body, $.block), seq('[', repeat($._proof_part), ']'),
+      alias($.proof_keyword, $.attribute), $.identifier, $.raw_identifier, $.number, $.boolean,
+      $.scalar_type, $.char, $.string, $.raw_string,
+      '.', ',', ';', ':', '=', '=>', '::', '!', '&&', '||', '==', '!=',
+      '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '&', '|', '^', '~', '>>', '<<',
+    ),
+
+    proof_keyword: _ => choice(
+      'requires', 'ensures', 'succeeds', 'only_errors', 'fails', 'as', 'when',
+      'modifies', 'invariant', 'decreases', 'ghost', 'set', 'snapshot', 'assert',
+      'apply', 'forall', 'exists', 'old', 'math', 'if', 'else',
     ),
 
     _fn_header: $ => seq(
@@ -680,6 +714,7 @@ module.exports = grammar({
 
     _postfix: $ => choice(
       $.primary,
+      $.proof_call,
       $.construct_expr,
       $.call_block_expr,
       $.provide_expr,
@@ -892,6 +927,7 @@ module.exports = grammar({
     )),
 
     statement: $ => choice(
+      seq($.proof_block, optional(';')),
       $.let_statement,
       $.defer_statement,
       seq($.spread, optional(';')),
@@ -940,6 +976,7 @@ module.exports = grammar({
     loop_expr: $ => seq(
       'loop',
       optional($._loop_states),
+      optional($.proof_block),
       field('body', $.block),
     ),
 
@@ -955,6 +992,7 @@ module.exports = grammar({
     while_expr: $ => seq(
       'while',
       field('condition', $._expr),
+      optional($.proof_block),
       field('body', $.block),
     ),
 
@@ -962,6 +1000,7 @@ module.exports = grammar({
       $._comp_for,
       $._in_kw,
       field('iterable', $._expr),
+      optional($.proof_block),
       field('body', $.block),
       optional(seq('else', field('else', $.block))),
     )),

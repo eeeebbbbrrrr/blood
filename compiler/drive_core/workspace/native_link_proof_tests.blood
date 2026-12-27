@@ -1,0 +1,12 @@
+namespace blood.drive_core;
+
+test "proof headers cannot hide exported symbols from the package check" {
+    let plain = "namespace app; @export(\"lookup\") pub fn at(x: u8) -> u8 { x }"
+    let before = pkg_source_symbol_split(plain, "src/api.blood")?
+    assert before.0 == ["lookup"] && before.1 == ["lookup"]
+    let decorated = plain.replace("{ x }", "@proof { ensures { r => x == r }; } { @proof { assert true; }; x }")
+    let after = pkg_source_symbol_split(decorated, "src/api.blood")?
+    assert before == after
+    let invalid: Option<Vec<str>> = try pkg_source_symbols(decorated.replace("assert true", "assert"), "src/api.blood")
+    assert invalid is .None
+}

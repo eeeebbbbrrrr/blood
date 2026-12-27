@@ -1,0 +1,191 @@
+namespace blood.codec;
+
+priv fn proof_frame_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, frame: blood.ProofFrame) fails { Malformed } {
+    proof_emit_node(mut b, frame.span, .Frame, frame.places.len())?
+    for id in frame.places { proof_term_nodes(tree, bindings, mut b, id)? }
+}
+
+priv fn proof_row_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, row: blood.ProofErrorRow) fails { Malformed } {
+    let resolved = proof_word_use(bindings, row.binder)?
+    if resolved.ty != proof_surface_type(tree, bindings, row.ty)? { fail Malformed { at: b.count } }
+    let count: u64 = 1
+    if row.guard is .Some { count += 1 }
+    if row.frame is .Some { count += 1 }
+    proof_emit_node(mut b, row.span, .Row, count)?
+    if row.guard is .Some(guard) {
+        proof_emit_node(mut b, row.span, .When, 1)?
+        proof_term_nodes(tree, bindings, mut b, guard)?
+    }
+    proof_emit_node(mut b, row.span, .ErrorPost, 1, resolved, .Some(row.binder.clone()))?
+    proof_term_nodes(tree, bindings, mut b, row.predicate)?
+    if row.frame is .Some(frame) { proof_frame_nodes(tree, bindings, mut b, frame)? }
+}
+
+priv fn proof_header_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, head: blood.ProofHeader, code: ProofCode) fails { Malformed } {
+    proof_emit_node(mut b, head.marker, code, head.clauses.len())?
+    for c in head.clauses {
+        match c.kind {
+            .Requires { predicate } | .Succeeds { predicate } | .Invariant { predicate } => {
+                let tag: ProofCode = if c.kind is .Requires { .Requires } else if c.kind is .Succeeds { .Succeeds } else { .Invariant }
+                proof_emit_node(mut b, c.span, tag, 1)?
+                proof_term_nodes(tree, bindings, mut b, predicate)?
+            }
+            .Ensures { result, predicate } => {
+                if result is .Some(word) {
+                    proof_emit_node(mut b, c.span, .Ensures, 1, proof_word_use(bindings, word)?, result.clone())?
+                } else { proof_emit_node(mut b, c.span, .Ensures, 1)? }
+                proof_term_nodes(tree, bindings, mut b, predicate)?
+            }
+            .Ghost { params } => {
+                proof_emit_node(mut b, c.span, .GhostParams, params.len())?
+                proof_binder_nodes(tree, bindings, mut b, params)?
+            }
+            .Modifies { frame } => proof_frame_nodes(tree, bindings, mut b, frame)?
+            .Decreases { terms } => {
+                proof_emit_node(mut b, c.span, .Decreases, terms.len())?
+                for term in terms { proof_term_nodes(tree, bindings, mut b, term)? }
+            }
+            .Fails { rows } => {
+                proof_emit_node(mut b, c.span, .Fails, rows.len())?
+                for row in rows { proof_row_nodes(tree, bindings, mut b, row)? }
+            }
+            .OnlyErrors => proof_emit_node(mut b, c.span, .OnlyErrors)?
+        }
+    }
+}
+
+priv fn proof_step_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, steps: Vec<blood.ProofStep>) fails { Malformed } {
+    for step in steps {
+        match step.kind {
+            .Ghost { word, ty, value } => {
+                let resolved = proof_word_use(bindings, word)?
+                if ty is .Some(t) && proof_logic_type(tree, bindings, t)? != resolved.ty { fail Malformed { at: b.count } }
+                proof_emit_node(mut b, step.span, .Ghost, 1, resolved, .Some(word.clone()))?
+                proof_term_nodes(tree, bindings, mut b, value)?
+            }
+            .Set { word, value } => {
+                proof_emit_node(mut b, step.span, .Set, 1, proof_word_use(bindings, word)?, .Some(word.clone()))?
+                proof_term_nodes(tree, bindings, mut b, value)?
+            }
+            .Snapshot { word } => proof_emit_node(mut b, step.span, .Snapshot, 0, proof_word_use(bindings, word)?, .Some(word.clone()))?
+            .Assert { predicate } => {
+                proof_emit_node(mut b, step.span, .Assert, 1)?
+                proof_term_nodes(tree, bindings, mut b, predicate)?
+            }
+            .Apply { call } => {
+                proof_emit_node(mut b, step.span, .Apply, 1)?
+                proof_term_nodes(tree, bindings, mut b, call)?
+            }
+        }
+    }
+}
+
+priv fn proof_decl_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, item: blood.ProofDecl) fails { Malformed } {
+    if item.kind is .Spec { header, .. } {
+        proof_emit_node(mut b, item.marker, .Spec, if header is .Some { 4 } else { 3 }, blood.ProofUse { ty: blood.zero_hash() }, .Some(item.name.clone()))?
+    } else { proof_emit_node(mut b, item.marker, .Lemma, 3, blood.ProofUse { ty: blood.zero_hash() }, .Some(item.name.clone()))? }
+    proof_emit_node(mut b, item.span, .Formals, item.params.len())?
+    proof_binder_nodes(tree, bindings, mut b, item.params)?
+    match item.kind {
+        .Spec { ret, header, body } => {
+            let ty = proof_logic_type(tree, bindings, ret)?
+            proof_emit_node(mut b, proof_type_span(tree, ret)?, .ReturnType, 0, blood.ProofUse { ty })?
+            if header is .Some(h) { proof_header_nodes(tree, bindings, mut b, h, .Header)? }
+            proof_emit_node(mut b, item.span, .Body, 1)?
+            proof_term_nodes(tree, bindings, mut b, body)?
+        }
+        .Lemma { header, body } => {
+            proof_header_nodes(tree, bindings, mut b, header, .Header)?
+            proof_emit_node(mut b, item.span, .Steps, body.len())?
+            proof_step_nodes(tree, bindings, mut b, body)?
+        }
+    }
+}
+
+priv fn proof_source_key(s: blood.ProofSection) -> (blood.SurfaceExprId, u32) {
+    match s {
+        .Header { body, header } => (body, header.marker.lo)
+        .Loop { owner, header } => (owner, header.marker.lo)
+        .Local { block, marker, .. } => (block, marker.lo)
+        .Arguments { call, marker, .. } => (call, marker.lo)
+    }
+}
+
+priv fn proof_section_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, s: blood.ProofSection, seat: blood.ProofSeat) fails { Malformed } {
+    let (id, _) = proof_source_key(s)
+    let i = blood.Ordinal.index(id)
+    if i >= tree.exprs.len() || seat.surface != .Some(id) { fail Malformed { at: i } }
+    match s {
+        .Header { header, .. } if tree.exprs[i].kind is .Block => proof_header_nodes(tree, bindings, mut b, header, .Header)?
+        .Loop { header, .. } if tree.exprs[i].kind is .While | .For | .TailLoop => proof_header_nodes(tree, bindings, mut b, header, .Loop)?
+        .Local { steps, marker, .. } if tree.exprs[i].kind is .Block => {
+            proof_emit_node(mut b, marker, .Local, steps.len())?
+            proof_step_nodes(tree, bindings, mut b, steps)?
+        }
+        .Arguments { args, marker, .. } if tree.exprs[i].kind is .Call | .DotCall => {
+            proof_emit_node(mut b, marker, .Arguments, args.len())?
+            for term in args { proof_term_nodes(tree, bindings, mut b, term)? }
+        }
+        _ => fail Malformed { at: i }
+    }
+}
+
+/// Sections complete in parser order, which can place a header after nested
+/// body steps. Traverse markers in source order for lexical dominance, retaining
+/// only the order and structural occurrence in the serialized definition.
+priv fn proof_lower(tree: blood.Surface, bindings: blood.ProofBindings) -> LocatedProof fails { Malformed } {
+    let n = tree.proofs.sections.len()
+    let m = tree.proofs.items.len()
+    if n != bindings.sections.len() || m != bindings.declarations.len() || n + m > PROOF_NODES ||
+        tree.proofs.terms.len() > PROOF_NODES || bindings.scopes.len() > n + m { fail Malformed { at: 0 } }
+    let order: Vec<(u32, u64)> = []
+    for i in 0..n { order.push((proof_source_key(tree.proofs.sections[i]).1, i)) }
+    for i in 0..m { order.push((tree.proofs.items[i].marker.lo, n + i)) }
+    order.sort_by_key(|p: (u32, u64)| -> u32 { p.0 })
+    let b = ProofBuild { seen: Vec.filled(tree.proofs.terms.len(), false) }
+    let out = LocatedProof { definition: ProofDefinition { scopes: bindings.scopes.clone() } }
+    out.definition.scopes.sort_by(|a: blood.ProofOwnerScopes, b: blood.ProofOwnerScopes| -> std.Ordering { proof_scope_order(a, b) })
+    let repeats: Map<(u64, u64), u32> = Map.new()
+    let blocks: Map<u64, blood.ProofSeat> = Map.new()
+    let sites: Map<(blood.Hash, blood.Hash, u32), u64> = Map.new()
+    for j in 0..order.len() {
+        let (lo, i) = order[j]
+        if j > 0 && lo == order[j - 1].0 { fail Malformed { at: j } }
+        let seat = if i < n { bindings.sections[i] } else { bindings.declarations[i - n] }
+        let a = ProofAttachment { seat }
+        if i < n {
+            let s = tree.proofs.sections[i]
+            proof_section_nodes(tree, bindings, mut b, s, seat)?
+            if s is .Local { block, before, .. } {
+                let k = blood.Ordinal.index(block)
+                let site = (seat.module, seat.owner, seat.site)
+                if blocks.get_cloned(k) is .Some(old) &&
+                    (old.module != seat.module || old.owner != seat.owner || old.site != seat.site) { fail Malformed { at: i } }
+                if sites.get_cloned(site) is .Some(other) && other != k { fail Malformed { at: i } }
+                blocks.insert(k, seat)
+                sites.insert(site, k)
+                let key = (k, before)
+                a.before = before
+                a.occurrence = repeats.get_cloned(key) ?? 0
+                repeats.insert(key, a.occurrence + 1)
+            }
+            a.seat.surface = .None
+        } else {
+            let item = tree.proofs.items[i - n]
+            a.visibility = match item.vis { .Bare => 0, .Public => 1, .Private => 2 }
+            proof_decl_nodes(tree, bindings, mut b, item)?
+        }
+        a.nodes = std.mem.take(mut b.nodes)
+        out.definition.attachments.push(move a)
+        out.origins.push(std.mem.take(mut b.origins))
+    }
+    if b.calls != bindings.calls.len() || b.seen.any(|seen| !seen) { fail Malformed { at: b.count } }
+    proof_validate(out.definition)?
+    out
+}
+
+/// This bridge accepts a checked inventory for this exact surface. A failed
+/// lowering invalidates the whole sidecar, including all executable attachments.
+pub fn lower_proofs(tree: blood.Surface, bindings: blood.ProofBindings) -> Option<LocatedProof> {
+    (try proof_lower(tree, bindings)).ok()
+}

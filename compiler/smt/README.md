@@ -433,12 +433,12 @@ A deferred loan, changed layout or invalid body is an input failure. This check
 also runs for a report cache hit. The report key includes the final evidence and
 the newly computed inventory.
 
-The [replay](../link/proof_replay.blood) invokes the existing deterministic
+The [replay](../link/proof/replay.blood) invokes the existing deterministic
 checks on those bodies, before release-specific specialization. Only the checked
 BIR goes to the proof driver. The return value cannot authorize native emission.
-The [operation rules](../link/proof_rules.blood) distinguish modeled behavior,
+The [operation rules](../link/proof/rules.blood) distinguish modeled behavior,
 operations needing a particular inventory entry or binding, and unsupported
-behavior. The [intrinsic rules](../link/proof_intrinsics.blood) check the
+behavior. The [intrinsic rules](../link/proof/intrinsics.blood) check the
 registered calling conventions of the supported operations. These checks still
 trust the compiler and its query store.
 
@@ -447,11 +447,11 @@ trust the compiler and its query store.
 - **Runtime checks stay enabled.** Builds ignore solver verdicts. `requires` and `ensures`
   stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never depends on this package.
 - **Strict runs bypass the answer and report caches.** For advisory runs
-  [the cache](../drive/profile/proof_cache.blood) binds each answer to the ordered question
+  [the cache](../drive/profile/proof/cache.blood) binds each answer to the ordered question
   and its position, compiler, target, model, theory, resource limits, solver executable bytes
   and flags. An unreadable tool disables reuse. An adapter must keep its behavior stable for
   the same executable and arguments, including any libraries or programs it invokes.
-  Timeouts and unknown replies remain uncached. The [obligation keys](../drive/profile/proof_keys.blood)
+  Timeouts and unknown replies remain uncached. The [obligation keys](../drive/profile/proof/keys.blood)
   cover the checked body, specialization, contracts, typed exit policy, ownership, linked
   guards and relevant dependencies. Reports additionally bind source positions, the library,
   settings, selected exports and instance. A line move can reuse an answer while refreshing its

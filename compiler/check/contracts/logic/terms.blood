@@ -1,0 +1,182 @@
+namespace blood.check;
+
+priv fn logic_node(tree: blood.Surface, id: blood.ProofTermId) -> view blood.ProofTerm from { tree } fails { LogicFault } {
+    let i = blood.Ordinal.index(id)
+    if i >= tree.proofs.terms.len() { fail logic_fault(tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }, "invalid proof term") }
+    tree.proofs.terms[i]
+}
+
+priv fn logic_demand(mut frame: LogicFrame, term: blood.ProofTermId, check: LogicCheck) {
+    frame.demands.push(LogicDemand { term, check, guards: frame.guards.clone() })
+}
+
+/// A hint authorizes no read or call. The actual walk checks every use,
+/// including both arms of a guarded expression.
+priv fn logic_hint(tree: blood.Surface, env: LogicCatalog, mut frame: LogicFrame, id: blood.ProofTermId,
+                   depth: u64) -> Option<LogicType> fails { LogicFault } {
+    if depth > 64 { return .None }
+    let e = logic_node(tree, id)?
+    if frame.remaining == 0 { fail logic_fault(e.span, "proof hint budget exceeded") }
+    frame.remaining -= 1
+    match e.kind {
+        .Literal { spelling } => logic_literal_sort(spelling)
+        .Name { word } => {
+            // An entry observation can refer to a parameter that has since moved.
+            for n in 0..frame.names.len() {
+                let v = frame.names[frame.names.len() - n - 1]
+                if v.word == word.name { return .Some(logic_get(env, v.binding.ty, word.span)?) }
+            }
+            .None
+        }
+        .Group { term } => logic_hint(tree, env, mut frame, term, depth + 1)?
+        .Math { op, .. } => .Some(logic_math(!(op is .Int)))
+        .Quantified => .Some(logic_boolean())
+        .Unary { op, arg } => if op is .Not { .Some(logic_boolean()) } else { logic_hint(tree, env, mut frame, arg, depth + 1)? }
+        .Binary { op, lhs, rhs, .. } => {
+            if op is .And | .Or | .Eq | .Ne | .Lt | .Le | .Gt | .Ge { return .Some(logic_boolean()) }
+            let left = logic_hint(tree, env, mut frame, lhs, depth + 1)?
+            if left is .Some { left } else { logic_hint(tree, env, mut frame, rhs, depth + 1)? }
+        }
+        .If { yes, no, .. } => {
+            let first = logic_hint(tree, env, mut frame, yes, depth + 1)?
+            if first is .Some { first } else { logic_hint(tree, env, mut frame, no, depth + 1)? }
+        }
+        .Old { place, .. } => logic_hint(tree, env, mut frame, place, depth + 1)?
+        .Index { base, .. } => {
+            let t = logic_hint(tree, env, mut frame, base, depth + 1)?
+            if t is .Some(b) && b.sort is .Sequence { element } { return .Some(logic_get(env, element, e.span)?) }
+            .None
+        }
+        .Field { base, field } => {
+            let t = logic_hint(tree, env, mut frame, base, depth + 1)?
+            if t is .Some(b) {
+                for f in env.fields {
+                    if f.owner == b.key && f.word == field.name && f.accessible { return .Some(f.ty) }
+                }
+            }
+            .None
+        }
+        .Narrow { ty, .. } => {
+            let scratch = blood.ProofBindings {}
+            .Some(logic_annotation(tree, env, mut scratch, .Blood { id: ty }, e.span)?)
+        }
+        .Call { path, .. } => {
+            let name = logic_path(tree, path, depth + 1)?
+            let hint: Option<LogicType> = .None
+            for c in env.calls {
+                if !logic_named(c, frame, name) || c.lemma || !c.accessible { continue }
+                if hint is .Some(t) && t != c.result { return .None }
+                hint = .Some(c.result)
+            }
+            hint
+        }
+    }
+}
+
+priv fn logic_branch(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                     term: blood.ProofTermId, guard: LogicGuard, expected: Option<LogicType>, depth: u64)
+    -> LogicType fails { LogicFault }
+{
+    let count = frame.guards.len()
+    frame.guards.push(guard)
+    defer { frame.guards.truncate(count) }
+    logic_term(tree, env, mut out, mut frame, term, expected, depth + 1)?
+}
+
+priv fn logic_binary(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                     id: blood.ProofTermId, expected: Option<LogicType>, depth: u64) -> LogicType fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    let .Binary { op, lhs, rhs, operator } = e.kind else { fail logic_fault(e.span, "expected binary expression") }
+    let lazy = op is .And | .Or
+    let compare = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+    let hint: Option<LogicType> = if lazy { .Some(logic_boolean()) } else if compare { .None } else { expected }
+    if hint is .None { hint = logic_hint(tree, env, mut frame, rhs, depth + 1)? }
+    let left = logic_term(tree, env, mut out, mut frame, lhs, hint, depth + 1)?
+    if lazy {
+        let guard = LogicGuard { term: lhs, positive: op is .And }
+        let _ = logic_branch(tree, env, mut out, mut frame, rhs, guard, .Some(left), depth)?
+    } else {
+        let _ = logic_term(tree, env, mut out, mut frame, rhs, .Some(left), depth + 1)?
+    }
+    let result = logic_operator(op, left, operator)?
+    if logic_partial(op, left) { logic_demand(mut frame, id, .Arithmetic) }
+    result
+}
+
+priv fn logic_quantified(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                         id: blood.ProofTermId, depth: u64) -> LogicType fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    let .Quantified { binders, body, .. } = e.kind else { fail logic_fault(e.span, "expected quantifier") }
+    if binders.len() == 0 { fail logic_fault(e.span, "empty quantifier") }
+    let count = frame.names.len()
+    defer { frame.names.truncate(count) }
+    let seen = Set.new<str>()
+    for b in binders {
+        if !seen.insert(b.word.name.clone()) { fail logic_fault(b.word.span, "duplicate quantifier binder") }
+        let ty = logic_annotation(tree, env, mut out, b.ty, b.word.span)?
+        logic_bind(mut frame, mut out, b.word, .Quantified, ty)?
+    }
+    logic_term(tree, env, mut out, mut frame, body, .Some(logic_boolean()), depth + 1)?
+}
+
+priv fn logic_term(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                   id: blood.ProofTermId, expected: Option<LogicType>, depth: u64) -> LogicType fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    if depth > 96 || frame.remaining == 0 { fail logic_fault(e.span, "proof term budget exceeded") }
+    frame.remaining -= 1
+    let key = blood.Ordinal.index(id).to_u32()
+    if out.terms.contains(key) { fail logic_fault(e.span, "repeated proof term outside its lexical context") }
+    let reference = blood.ProofRef.Plain
+    let value: LogicType = match e.kind {
+        .Name { word } => {
+            let binding = logic_name(frame, word.name) ?? fail logic_fault(word.span, "unavailable logical observation")
+            reference = binding.referent
+            logic_get(env, binding.ty, word.span)?
+        }
+        .Literal { spelling } => logic_literal(spelling, expected, e.span)?
+        .Group { term } => return logic_term(tree, env, mut out, mut frame, term, expected, depth + 1)?
+        .Unary { op, arg } => {
+            let t = logic_term(tree, env, mut out, mut frame, arg, expected, depth + 1)?
+            if op is .Neg && t.sort is .Machine { signed: true, .. } { logic_demand(mut frame, id, .Arithmetic) }
+            else if !((op is .Not && t.sort is .Bool) || (op is .Neg && t.sort is .Integer)) {
+                fail logic_fault(e.span, "logical negation requires a boolean or a signed numerical operand")
+            }
+            t
+        }
+        .Binary => logic_binary(tree, env, mut out, mut frame, id, expected, depth)?
+        .Quantified => logic_quantified(tree, env, mut out, mut frame, id, depth)?
+        .If { cond, yes, no } => {
+            let _ = logic_term(tree, env, mut out, mut frame, cond, .Some(logic_boolean()), depth + 1)?
+            let hint = if expected is .Some { expected } else { logic_hint(tree, env, mut frame, no, depth + 1)? }
+            let y = logic_branch(tree, env, mut out, mut frame, yes, LogicGuard { term: cond, positive: true }, hint, depth)?
+            logic_branch(tree, env, mut out, mut frame, no, LogicGuard { term: cond, positive: false }, .Some(y), depth)?
+        }
+        .Math { op, arg } => {
+            let t = logic_term(tree, env, mut out, mut frame, arg, .None, depth + 1)?
+            match op {
+                .Int if logic_number(t) => logic_math(false)
+                .Nat if logic_number(t) => {
+                    if t.sort is .Machine { signed: true, .. } | .Integer { logic_demand(mut frame, id, .Natural) }
+                    logic_math(true)
+                }
+                .Len if t.sort is .Sequence => logic_math(true)
+                .Size if t.sort is .Inductive => logic_math(true)
+                _ => fail logic_fault(e.span, "invalid type for mathematical observation")
+            }
+        }
+        .Narrow { ty, arg } => {
+            let dest = logic_annotation(tree, env, mut out, .Blood { id: ty }, e.span)?
+            let t = logic_term(tree, env, mut out, mut frame, arg, .None, depth + 1)?
+            if !(dest.sort is .Machine) || !(t.sort is .Integer | .Natural) {
+                fail logic_fault(e.span, "narrow requires a mathematical operand and machine destination")
+            }
+            logic_demand(mut frame, id, .Narrow)
+            dest
+        }
+        .Old | .Index | .Field => logic_observe(tree, env, mut out, mut frame, id, mut reference, depth)?
+        .Call => logic_invoke(tree, env, mut out, mut frame, id, mut reference, false, depth)?
+    }
+    if expected is .Some(t) && t != value { fail logic_fault(e.span, "incompatible proof types without explicit conversion") }
+    out.terms.insert(key, blood.ProofUse { ty: value.key, referent: reference })
+    value
+}

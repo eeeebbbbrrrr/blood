@@ -1,0 +1,53 @@
+namespace blood.check;
+
+/// Keep the minus sign while admitting the extra magnitude at a signed
+/// minimum. Reuse the language suffix and radix tables.
+priv fn logic_literal_sort(word: str) -> Option<LogicType> {
+    if word == "false" || word == "true" { return .Some(logic_boolean()) }
+    if word == "()" { return logic_builtin("()") }
+    let text = word.strip_prefix("-") ?? word
+    let (_, suffix) = blood.codec.numeric_suffix(text, text.starts_with("0x") || text.starts_with("0X"))
+    if suffix is .Some(k) { return logic_builtin(blood.codec.scalar_row(k).spell) }
+    .None
+}
+
+priv fn logic_literal(word: str, expected: Option<LogicType>, span: blood.TextSpan) -> LogicType fails { LogicFault } {
+    let ty = logic_literal_sort(word) ?? (expected ?? fail logic_fault(span, "logical literal needs a unique expected type"))
+    if word == "true" || word == "false" || word == "()" { return ty }
+    let negative = word.starts_with("-")
+    let text = word.strip_prefix("-") ?? word
+    let (size, _) = blood.codec.numeric_suffix(text, text.starts_with("0x") || text.starts_with("0X"))
+    let digits = text[0..text.len() - size]
+    let .Ok((magnitude, suffix)) = (try blood.lex_integer(digits, span.lo)) else {
+        fail logic_fault(span, "expected a representable integer literal")
+    }
+    if suffix != "" || !logic_number(ty) { fail logic_fault(span, "expected a numerical proof type") }
+    if negative && !(ty.sort is .Integer | .Machine { signed: true, .. }) {
+        fail logic_fault(span, "negative logical literal requires a signed type")
+    }
+    if ty.sort is .Machine { bits, signed } {
+        let width = bits.to_u64()
+        if width == 0 || width > 64 { fail logic_fault(span, "invalid logical integer width") }
+        let limit = if signed { (1u64 << (width - 1)) - (if negative { 0u64 } else { 1u64 }) }
+            else { std.u64.MAX >> (64 - width) }
+        if magnitude > limit { fail logic_fault(span, "logical literal exceeds its machine range") }
+    }
+    ty
+}
+
+priv fn logic_operator(op: std.meta.BinOp, ty: LogicType, span: blood.TextSpan) -> LogicType fails { LogicFault } {
+    match op {
+        .And | .Or if ty.sort is .Bool => logic_boolean()
+        .Eq | .Ne if ty.sort is .Bool | .Unit || logic_number(ty) => logic_boolean()
+        .Lt | .Le | .Gt | .Ge if logic_number(ty) => logic_boolean()
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr if ty.sort is .Machine => ty
+        .Add | .Sub | .Mul | .Div | .Rem if logic_number(ty) => ty
+        _ => fail logic_fault(span, "operator has no built-in interpretation for this proof type")
+    }
+}
+
+priv fn logic_partial(op: std.meta.BinOp, ty: LogicType) -> bool {
+    if op is .Div | .Rem { return true }
+    if op is .Sub && ty.sort is .Natural { return true }
+    ty.sort is .Machine && op is .Add | .Sub | .Mul | .Shl | .Shr
+}

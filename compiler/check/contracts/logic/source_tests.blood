@@ -1,0 +1,44 @@
+namespace blood.check;
+
+test "a proof module checks actual hosts, typed terms and path requirements across warm restoration" {
+    let module = blood.digest("logical module", [1u8])
+    let text = "spec fn valid(x: u8) -> bool { x > 0 }\nlemma fn bound(n: math.nat) @proof { ensures n >= 0; } { assert n >= 0; }\nfn id(x: u8) -> u8 @proof { ghost(y: u8); requires y == x; ensures { r => old(x) == r }; } { let a = x; @proof { ghost v = a; snapshot here; }; @proof { set v = x; assert old[here](v) == y; apply bound(math.nat(x)); }; a }\nfn test_value(n: u8) -> bool @proof { requires n == 0 || 8u8 / n > 0; ensures { r => forall (x: u8) { exists (y: u8) { x == y && r == valid(n) } } }; } { n > 0u8 }"
+    let unit = check_closed_logic(text, module)?
+    assert unit.proof.definition.attachments.len() >= 4
+    assert unit.obligations.any(|d| d.check is .Arithmetic && d.guards.len() == 1)
+    assert unit.obligations.any(|d| d.check is .Lemma)
+    assert unit.obligations.any(|d| d.check is .Spec)
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let warm = check_closed_logic("\n$text", module, "", .Some(bytes.clone()))?
+    assert warm.proof.definition == unit.proof.definition && warm.obligations == unit.obligations
+    let other = blood.digest("logical module", [2u8])
+    let stale: Option<LogicalUnit> = try check_closed_logic(text, other, "", .Some(bytes))
+    assert stale is .None
+}
+
+test "loop variants, invariant and frame retain a checked executable site" {
+    let module = blood.digest("logical module", [2u8])
+    let src = "fn f(mut n: u8) @proof { modifies(n); } { while n > 0u8 @proof { invariant true; decreases(math.nat(n)); modifies(n); } { n = n - 1u8 } }"
+    let unit = check_closed_logic(src, module)?
+    assert unit.proof.definition.attachments.len() == 2
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let warm = check_closed_logic(src, module, "", .Some(bytes))?
+    assert unit.proof.definition == warm.proof.definition
+}
+
+test "closed units reject missing, effectful or untyped inputs without dropping sections" {
+    let module = blood.digest("logical module", [3u8])
+    for src in [
+        "fn f() {}",
+        "fn f() @proof { requires true; } {}\nfn g() @proof { requires 42; } {}",
+        "fn f() @proof { requires unavailable(); } {}",
+        "fn f() @proof { requires ghost_x; } { @proof { ghost ghost_x = true; } }",
+        "fn f() -> u8 @proof { ensures { r => r == 0 }; } { true }",
+        "fn f(x: u8) @proof { modifies(x); } {}",
+        "fn f(x: u8) @proof { requires true; } { @proof { ghost y = x; }; let z = y }",
+        "spec fn p(x: u8) -> bool { x > 0 }\nfn f() -> bool @proof { requires true; } { p(1u8) }",
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(src, module)
+        assert refused is .None
+    }
+}

@@ -1,0 +1,84 @@
+/// The bridge from proof syntax to canonical definitions. The resolver supplies
+/// checked identities. None of the temporary source keys are wire identities.
+namespace blood;
+
+/// One resolved host in the module's identity space. The signature includes
+/// generic bounds and the selected kinds and sorts. Executable attachments
+/// additionally bind the checked body, structural host and lexical block.
+@derive(Eq, Copy)
+pub struct ProofSeat {
+    pub module: Hash
+    pub owner: Hash
+    pub signature: Hash
+    pub body: Hash = zero_hash()
+    pub site: u32 = 0
+    pub scope: u32 = 0
+    /// Only for matching the surface occurrence. Absent on a spec or lemma.
+    pub surface: Option<SurfaceExprId> = .None
+}
+
+/// Parameter and Local refer to executable bindings. Formal belongs to a
+/// specification or lemma. Only a Ghost local may be the target of set.
+@derive(Eq, Copy)
+pub enum ProofRole { Parameter, Local, Formal, GhostParam, Ghost, Result, Error, Quantified, Snapshot }
+
+@derive(Eq, Copy)
+pub enum ProofRef {
+    Plain
+    Binding { role: ProofRole, scope: u32, index: u32 }
+    Constant { id: Hash }
+    Field { owner: Hash, index: u32 }
+    Spec { id: Hash }
+    Lemma { id: Hash }
+}
+
+/// A lexical ordinal is meaningful only within its module, owner, scope
+/// and role. The type is a semantic key, including any type arguments.
+/// A snapshot label alone has no value type and uses the zero key.
+@derive(Eq, Copy)
+pub struct ProofUse {
+    pub ty: Hash
+    pub referent: ProofRef = .Plain
+}
+
+@derive(Eq)
+pub struct ProofOwnerScopes {
+    pub module: Hash
+    pub owner: Hash
+    /// Scope zero is the root. Every other parent precedes its child.
+    pub parents: Vec<Option<u32>>
+}
+
+/// A selected specialization, including inferred arguments. The evidence key
+/// covers the checked choices that discharged the declaration's bounds.
+@derive(Eq)
+pub struct ProofInvocation {
+    pub target: Hash
+    pub types: Vec<Hash> = []
+    pub evidence: Hash
+}
+
+/// A checked call with no evidence obligations still has a nonzero key.
+pub fn proof_no_evidence() -> Hash { digest("blood.proof.no-evidence.v1", []) }
+
+pub struct ProofBindings {
+    pub scopes: Vec<ProofOwnerScopes> = []
+
+    /// In the same order as Surface.proofs.sections and .items respectively.
+    pub sections: Vec<ProofSeat> = []
+    pub declarations: Vec<ProofSeat> = []
+    /// ProofTermId to checked use. Groups and the path nodes consumed by
+    /// a call are transparent. The call itself carries the resolved target.
+    pub terms: Map<u32, ProofUse> = Map.new<u32, ProofUse>()
+    /// One for every call, including monomorphic spec and lemma calls.
+    pub calls: Map<u32, ProofInvocation> = Map.new<u32, ProofInvocation>()
+    /// SurfaceTyId to the canonical key of a referenced Blood type.
+    pub types: Map<u32, Hash> = Map.new<u32, Hash>()
+    /// ProofWord.span.lo for declarations, set targets and named old labels.
+    pub binders: Map<u32, ProofUse> = Map.new<u32, ProofUse>()
+}
+
+/// Fixed logical types have no SurfaceTyId.
+pub fn proof_math_type(natural: bool) -> Hash {
+    digest("blood.proof.math.v1", [if natural { 1u8 } else { 0u8 }])
+}

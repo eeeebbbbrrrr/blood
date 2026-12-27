@@ -12,6 +12,42 @@ Syntax grammars and editor extensions for Blood.
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
 | `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), `nvim-treesitter`, and `blood lsp` setup instructions (`README.md`). |
 
+## Proof clauses
+
+With a compiler that supports [proof clauses](../docs/proof-grammar.md), `blood lsp` offers
+completion in `@proof` sections, including while a clause is incomplete. Format Document
+lays out proof clauses, steps and ghost arguments. It preserves expressions, comments and
+executable code. A syntax error leaves the buffer unchanged.
+
+In a checked file, use Document Symbols to find a `spec fn` or `lemma fn`. Hover over a
+call to see its signature and doc summary. Go to Definition follows the checked declaration,
+including a local snapshot, quantified variable or executable binder. A name can resolve to
+a different declaration in an inner scope. The editor uses the same missing-name locations
+as `blood check`. Neither navigation nor highlighting establishes a proof.
+
+The Tree-sitter grammar balances proof delimiters and marks annotation words. TextMate
+and Sublime recognize declaration heads and marked blocks. The compiler decides which
+forms are valid for each host. Zed needs a grammar mirror update and the pin described below.
+
+### Bootstrap check
+
+Keep new forms in fixture strings until the [pinned seed](../.github/release/seed.json)
+understands them. With a fresh store for each stage and no solver on `PATH`, build the
+driver using that seed, then use the resulting driver to build it again. Run the second
+driver on the syntax, source round-trip and editor tests from the repository root.
+
+```sh
+"$SEED" --db "$TMP/stage1" load --stage-only .
+"$SEED" --db "$TMP/stage1" build --dev blood.drive.main -o "$TMP/blood1"
+"$TMP/blood1" --db "$TMP/stage2" load --stage-only .
+"$TMP/blood1" --db "$TMP/stage2" build --dev blood.drive.main -o "$TMP/blood2"
+"$TMP/blood2" --db "$TMP/tools" load --stage-only .
+"$TMP/blood2" --db "$TMP/tools" test compiler/syntax/parse_proof*_tests.blood compiler/syntax/editor_drift_tests.blood compiler/print/proofs_tests.blood compiler/lsp/proofs_tests.blood compiler/drive/lsp/proofs_tests.blood
+```
+
+Set `SEED` to the verified executable and `TMP` to a new temporary directory. Set
+`BLOOD_STD_STORE=0` so every stage uses the checkout's standard library.
+
 ## Tree-sitter
 
 `editors/tree-sitter/` stores the authoring grammar (`grammar.js`), hand-written external scanner (`src/scanner.c`), and queries (`queries/*.scm`). The generated parser artifacts (`src/parser.c`, `src/grammar.json`, `src/node-types.json`, and `src/tree_sitter/*.h`, ABI 15) are gitignored here and published to [`https://github.com/anomalyco/tree-sitter-blood`](https://github.com/anomalyco/tree-sitter-blood) so editors such as Zed and Neovim can compile the parser directly with a C compiler.

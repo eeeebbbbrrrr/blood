@@ -213,3 +213,59 @@ test "a generated function requires its exact primary and one unambiguous declar
         }
     }
 }
+
+test "two concrete specializations keep the same proof-only source after a cold link and reopen" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn main() -> u64 { choose(choose(3, true), 9u8) }
+                pub fn choose<T>(x: u64, tag: T) -> u64 @proof { ensures { r => r == x }; } { x }
+                """
+            let prepared = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer prepared.close()
+            let main = lr_find_id(mut prepared, IMAGE_WRITER, "main", 8)?
+            let choose = lr_find_id(mut prepared, IMAGE_WRITER, "choose", 8)?
+            let root = member_product(main, .Link)
+            let request = image_request(main, .Link)
+            let first = real_check(src, request)?
+            defer first.close()
+            assert first.is_clean()
+            let _ = first.selected_link(root)?
+            let _ = first.closed(root)?
+            let .Some(name) = first.binding(choose) else { assert false; return }
+            let .Ok(source) = first.contract_origins(name)? else { assert false; return }
+            assert source.id == choose && source.origins.pre.len() == 0 && source.origins.post.len() == 0
+            let .Ok(definition) = (try blood.codec.function_proofs(source.origins.logical.view_of())) else { assert false; return }
+            assert definition.attachments.len() == 1 && definition.attachments[0].nodes[1].code is .Ensures
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer warm.close()
+            assert warm.is_clean()
+            let _ = warm.selected_link(root)?
+            let _ = warm.closed(root)?
+            let .Ok(again) = warm.contract_origins(name)? else { assert false; return }
+            assert again.id == choose && again.origins.logical == source.origins.logical
+        }
+    }
+}
+
+test "the generated function writer retains proof bytes across seal, indexing and hydration" {
+    let path = "generated.blood"
+    let src = "namespace app; pub fn make(x: u8) -> u8 @proof { ensures { r => r == x }; } { x }"
+    let tree = blood.resolve.parse_for_unit(path, "app", src)?
+    let env = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let draft = blood.resolve.resolve_at(tree, 0, env, path)?
+    let wire = tree.items[0].logical
+    assert wire.len() != 0
+    let (names, def) = blood.eval.names_encode_keep(move draft.def, .None, [["x"]])?
+    let bytes = blood.codec.encode(def)?
+    let hash = blood.digest("fixture", bytes.view_of())
+    let derived = blood.eval.Derived { kind: .Fn, hash, def, bytes, names }
+    let raw = generated_def_content(.Public, .User, .Ordinary, .Ordinary, move derived, [])?
+    let member = decode_form(blood.store_v2.named("app", "app", "make"), raw)?
+    let .Some(recovered) = expand_hydrate(member) else { assert false; return }
+    let .Fn { func } = recovered.kind else { assert false; return }
+    assert func.logical == wire && func.pre.len() == 0 && func.post.len() == 0
+    let d = blood.codec.function_proofs(func.logical.view_of())?
+    assert d.attachments.len() == 1 && d.attachments[0].nodes[1].code is .Ensures
+}

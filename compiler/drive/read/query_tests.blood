@@ -1,6 +1,18 @@
 /// Unit tests for `cli_query`'s shared rendering: caller and dead reports, signatures and docs.
 namespace blood.drive;
 
+test "compact proof signatures keep clauses and exclude the executable and lemma bodies" {
+    let src = "namespace app; fn f(x: u8) -> u8 ensures { v => v == x }\n@proof { requires x > 0; // domain\nensures { r => forall (k: u8) { r == x } }; } { @proof { assert true; }; x }"
+    let sig = extract_def_sig(src, "app.f", "fn")
+    assert sig == "fn app.f(x: u8) -> u8 ensures { v => v == x } @proof { requires x > 0; ensures { r => forall (k: u8) { r == x } }; }"
+    let lemma = "/// The bound.\nlemma fn ok() @proof { ensures true; } { assert true; }"
+    assert extract_def_sig(lemma, "app.ok", "lemma") == "lemma fn app.ok() @proof { ensures true; }"
+    assert extract_def_doc_summary(lemma) == "The bound."
+    let escaped = "fn f(x: u8) @proof { requires r#old(x); } {}"
+    assert extract_def_sig(escaped, "f", "fn").contains("r#old(x)")
+    assert extract_def_sig("fn old(proof: bool) { @proof { assert proof; } }", "old", "fn") == "fn old(proof: bool)"
+}
+
 priv fn cqt_bytes(s: str) -> Vec<u8> { [s.byte(i) for i in 0..s.len()] }
 
 priv fn cqt_parse_err(args: Vec<str>) -> Option<CliError> {

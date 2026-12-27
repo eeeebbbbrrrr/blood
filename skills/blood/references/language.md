@@ -204,6 +204,19 @@ and absence of successful returns also exit 1 in strict mode. A configuration er
 unrecovered solver failure exits 2. Listing and strict mode are mutually exclusive.
 Runtime checks remain in place. `blood profile --prove` inspects the compiler's own BIR checks.
 
+To inspect one obligation, combine the inventory's `manifest`, a slash and the full
+`defs[].goals[].id`. Pass this selector to `blood proof --explain MANIFEST/ID [ROOT...]`
+with the same roots, target, instance and policy options. Add `--list` for a solver-free view.
+The exit status still covers the whole scope. The `--json` view includes `goal`, its premises,
+the dependency chain and `navigation`. Editor ranges use one-based lines and Unicode scalar
+columns with an exclusive end. Item-relative positions stay out of navigation. List again if
+the inventory changes.
+
+For encodable checks, `blood --json proof --replay MANIFEST/ID [ROOT...]` reruns one solver
+question and exports private SMT scripts in `queries[].script`. Confirm `manifest` and `goal`
+match the selected inventory before comparing verdicts. Keep these scripts local because they can
+disclose program details. Explaining a goal never exports a solver query.
+
 Tuples are `(a, b)`; read fields with `.0`/`.1` or `match p { (a, b) => .. }`.
 
 ## Control flow

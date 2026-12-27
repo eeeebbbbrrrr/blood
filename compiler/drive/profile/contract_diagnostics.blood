@@ -220,9 +220,10 @@ priv fn contract_related(mut text: str, d: ContractDef) {
     if d.dependency_chain.len() > 1 { text.push("  dependency chain  ${std.text.join(d.dependency_chain, " -> ")}\n") }
 }
 
-priv fn contract_explain(mut text: str, g: ContractGoal) {
+priv fn contract_explain(mut text: str, g: ContractGoal, listed: bool = false) {
     let x = g.diagnostic
-    text.push("    goal ${x.key}  ${x.property}\n")
+    if listed { text.push("    goal ${g.id}  ${x.property}\n") }
+    else { text.push("    goal ${x.key}  ${x.property}\n") }
     if x.original is .Some(s) { text.push("    original expression at ${contract_location(s)}\n") }
     if g.gap != "" { text.push("    evidence ${g.gap}\n") }
     if g.verdict != "refuted" { return }

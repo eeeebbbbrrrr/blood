@@ -346,6 +346,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     // default installation matters only when there are questions to ask.
     let solvers: Result<Vec<Solver>, str> = .Ok([])
     if req.mode is .Contracts { options, .. } {
+        if options.explain != "" && (!proof_selector_valid(options.explain) || options.replay != "" ||
+            options.minimize || options.reproduce != "") {
+            return contract_error("bad_operand", "use --explain MANIFEST/ID without replay, minimization or reproduction", fmt)
+        }
         if options.replay != "" && (options.list || options.strict || !(fmt is .Json)) {
             return contract_error("bad_operand", "use --json proof with --replay or --minimize MANIFEST/ID without --list or --strict", fmt)
         }
@@ -675,6 +679,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 return contract_error("invalid_scope", "--no-wrap needs a unique wrapping arithmetic origin in this scope", fmt)
             }
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
+            if opts.explain != "" && proof_goal_position(contract_rep, opts.explain) is .Err(why) {
+                return contract_error("invalid_scope", why, fmt)
+            }
             bind.Pack.pack(evidence, mut report_facts.items)
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
             if opts.reproduce != "" {
@@ -703,7 +710,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
                 let reused = rep.clone()
                 reused.metrics = report_reused(rep.metrics, observed_at)
-                return render_contract_report(reused, fmt)
+                return render_contract_report(reused, fmt, opts.explain)
             }
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
             let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep) {
@@ -713,7 +720,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
             contract_rep.metrics.elapsed_ns = std.rt.monotonic_ns() - observed_at
             if settled && report_key is .Some(key) { proof_report_keep(kept, key, contract_rep) }
-            return render_contract_report(contract_rep, fmt)
+            return render_contract_report(contract_rep, fmt, opts.explain)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -751,7 +758,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             defs.push(ProveDef { name: r.name.clone(), file, proved: def_proved, checked: def_checked, sites: move sites_out })
         }
     }
-    if contracts is .Some(_) {
+    if contracts is .Some(opts) {
+        if opts.explain != "" { return contract_error("invalid_scope", "no goal to explain in the selected scope", fmt) }
         if replaying { return contract_error("invalid_scope", "no replayable goal in the selected scope", fmt) }
         if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
         if exit_source is .Some { return contract_error("invalid_exits", "no linked body for the exit policy", fmt) }

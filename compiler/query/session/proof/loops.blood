@@ -78,7 +78,8 @@ pub fn QuerySession.proof_loops(mut cs: QuerySession, id: blood_core.DefId, call
 /// Replay closed scalars and sequences of primitive elements. The exact solved identity and original
 /// BIR function from validate_proof_units must both match. Unknown dispatch,
 /// nominal layouts and specializations need their own checked environments.
-pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved: blood.Hash, linked: Vec<Option<blood.Hash>> = [])
+pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved: blood.Hash,
+                       linked: Vec<Option<blood.Hash>> = [], permissions: Vec<blood.check.LoopPermission> = [])
     -> Result<Vec<blood.cfg.LoopCut>, str> {
     let g = loops.cfg
     if g.header.fails.len() != 0 || g.header.needs.len() != 0 || g.header.group is .Some ||
@@ -94,7 +95,11 @@ pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved
     if g.ops.rows.any(|op| op is .Closure | .Pure { scalar: .Const, .. }) {
         return .Err("loop replay cannot substitute a closure or external constant")
     }
-    let env = loop_call_env(loops) ?? return .Err("loop peer signature or call evidence mismatch")
+    let framed = Set.new<u32>()
+    for p in permissions {
+        if !framed.insert(p.origin) { return .Err("duplicate loop permission origin") }
+    }
+    let env = loop_call_env(loops, framed.len() != 0) ?? return .Err("loop peer signature or call evidence mismatch")
     let own = body_solve_own_input(move g.clone(), move env.clone(), move loops.loans.clone(), .None).ok()
         ?? return .Err("cannot replay loop ownership")
     let (planned, emitted) = (try blood.link.plan_unit_traced(own, [], env)).ok()
@@ -105,10 +110,15 @@ pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved
     }
     let arrays = g.types.nodes.any(|t| t is .Array)
     if loops.peers.len() == 0 && !arrays { return blood.cfg.loop_cuts(g, loops.trace, expected, emitted) }
-    if loops.peers.len() != 0 && !loop_calls_match(loops, expected, planned.unit.refs, linked) {
+    let trace = loops.trace.clone()
+    for site in mut trace.sites {
+        let writers = framed.contains(site.origin)
+        site.collect_writes(g, loops.peers.len() != 0, arrays, writers)
+    }
+    let result = blood.cfg.loop_cuts(g, trace, expected, emitted)
+    if result is .Ok(cuts) && loops.peers.len() != 0 &&
+        !loop_calls_match(loops, expected, planned.unit.refs, linked, cuts, framed) {
         return .Err("loop helper calls differ from the linked dependencies")
     }
-    let trace = loops.trace.clone()
-    for site in mut trace.sites { site.collect_writes(g, loops.peers.len() != 0, arrays) }
-    blood.cfg.loop_cuts(g, trace, expected, emitted)
+    move result
 }

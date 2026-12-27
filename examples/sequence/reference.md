@@ -151,3 +151,27 @@ retains coherence at every observed address. A positive exit witness
 may use an actual zero-filled input. If that probe cannot establish an
 exit, the question remains open. Symbolic slice elements alone never
 supply a concrete counterexample.
+
+## Mutable sort
+
+Run `blood proof --strict app.sort_middle` to check the
+[three-cell sort](src/sort.blood). It sorts cells 1 through 3 of a
+five-byte array and returns the middle value. The two outside bytes may
+hold arbitrary data. The frame forbids writing either byte, including a
+write followed by restoration. A separate clause checks their final
+values.
+
+The order clause admits a constant result. The last clause also requires
+a permutation of the three original positions. It chooses the original
+position of the first output, then allows either order of the other two.
+These six cases preserve the exact multiplicity of every byte. For
+example, changing `[1, 1, 2]` to `[1, 2, 2]` preserves order and membership
+but violates the permutation clause.
+
+The [sort tests](src/sort_tests.blood) compare full byte histograms over
+all 64 triples from four keys and sample the wider input domain with
+`std.Tape`. The [sequence properties](src/sequence_properties_tests.blood)
+compute expected positions from a scan and expected intersections from
+the generator's inclusion choices. They check the wrappers, fixed arrays
+and slice projections. Run them with `blood test` independently of Z3.
+Finite checks and generated cases leave universal proof status unchanged.

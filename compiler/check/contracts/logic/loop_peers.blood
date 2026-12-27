@@ -9,11 +9,7 @@ pub struct LoopPeer {
     pub sig: blood.Sig
 }
 
-pub fn loop_peer_signature(sig: blood.Sig) -> bool {
-    scalar_peer_signature(sig, false)
-}
-
-priv fn scalar_peer_signature(sig: blood.Sig, frames: bool) -> bool {
+pub fn loop_peer_signature(sig: blood.Sig, frames: bool = false) -> bool {
     let .Fn { params, needs, fails: errors, forwards_fails: false, intrinsic: .None,
               export_name: .None, budget: .None, from: escapes, .. } = sig.node else { return false }
     sig.generics.len() == 0 && sig.values.len() == 0 && needs.len() == 0 && errors.len() == 0 && escapes.len() == 0 &&
@@ -25,22 +21,22 @@ priv fn loop_peer_bind(mut names: blood.Names, mut peers: LogicPeers, ns: str, n
                        sig: blood.Sig, frames: bool = false) -> bool {
     let home = logic_path_name(ns, name)
     if target == blood.zero_hash() || peers.declarations.contains(target) || names.bindings.contains(home) ||
-        !scalar_peer_signature(sig, frames) { return false }
+        !loop_peer_signature(sig, frames) { return false }
     names.bind(home, target)
     peers.declarations.insert(target, LogicPeer { ns: ns.clone(), sig: sig.clone(), slots: 0 })
     true
 }
 
 priv fn peer_section(s: blood.ProofSection, frames: bool) -> bool {
-    if !frames { return s is .Loop }
+    if s is .Loop { header, .. } { return header.clauses.any(|c| c.kind is .Modifies) == frames }
+    if !frames { return false }
     s is .Header { header, .. } && header.clauses.any(|c| c.kind is .Modifies) &&
         header.clauses.all(|c| c.kind is .Requires | .Modifies | .Ensures)
 }
 
 /// The isolated front end has no import resolver. Admit only unannotated
-/// sibling functions whose signatures need no slots. Their bodies can
-/// call other siblings only under the loop rules, which forbid mutable
-/// inputs. Mutable helper calls in a frame need a closed body.
+/// sibling functions whose signatures need no slots. Only a frame can
+/// admit mutable inputs, and those helpers must have a closed body.
 priv fn logic_local_peers(tree: blood.Surface, module: blood.Hash, mut names: blood.Names, frames: bool) -> LogicPeers {
     let peers = LogicPeers {}
     if !tree.proofs.sections.any(|s| peer_section(s, frames)) { return peers }
@@ -85,9 +81,10 @@ priv fn loop_replay_peers(tree: blood.Surface, module: blood.Hash, slots: Vec<Lo
     let peers = LogicPeers {}
     let env = blood.Sigs.empty()
     let item = tree.items[0]
+    let framed = tree.proofs.sections.any(|s| s is .Loop && peer_section(s, true))
     for peer in slots {
         if item.ns != peer.ns || item.name == peer.name ||
-            !loop_peer_bind(mut names, mut peers, peer.ns, peer.name, peer.target, peer.sig) { return .None }
+            !loop_peer_bind(mut names, mut peers, peer.ns, peer.name, peer.target, peer.sig, framed) { return .None }
         let row = env.push_instance(peer.target, peer.sig, [])
         env.slot.push(row)
     }

@@ -18,7 +18,7 @@ pub fn array_merge(xs: [u8; 2], n: u64, ys: [u8; 2], m: u64, probe: u8) -> [u8; 
         };
     }
 {
-    let out: [u8; 3] = [0u8; 3]
+    let out: [u8; 3] = [0u8, 0u8, 0u8]
     let used = 0u8
     let i = 0u64
     let j = 0u64

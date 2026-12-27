@@ -41,7 +41,7 @@ pub fn slice_search(xs: [u8], n: u64, key: u8, witness: u64) -> [u64; 3]
         }
         if pivot < key { lo = p + 1u64 } else { hi = p }
     }
-    let result: [u64; 3] = [n; 3]
+    let result: [u64; 3] = [n, n, n]
     result[0] = lo
     result[2] = bad
     if bad == n && lo < n && xs[lo] == key { result[1] = lo }

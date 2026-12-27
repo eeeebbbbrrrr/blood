@@ -126,6 +126,32 @@ test "frame hosts bind closed mutable helpers without admitting them as read-onl
     }
 }
 
+test "a closed mutable helper needs a loop frame to become a direct scalar peer" {
+    let module = blood.digest("writable loop", [4u8])
+    let src = """
+        namespace cases;
+        fn put(mut cell: u8) { cell = 9u8 }
+        fn caller(mut x: u8, count: u8) -> u8 {
+            let i = count
+            while i > 0u8 @proof { invariant true; decreases(math.nat(i)); modifies(x); } {
+                put(mut x)
+                i = i - 1u8
+            }
+            x
+        }
+        """
+    let unit = check_closed_logic(src, module)?
+    assert unit.proof.definition.attachments.len() == 1
+    for bad in [
+        src.replace("modifies(x);", ""),
+        src.replace("put(mut x)", "put(x)"),
+        src.replace("cell = 9u8", "cell = outside()")
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(bad, module)
+        assert refused is .None
+    }
+}
+
 test "only checked fixed storage makes a local sequence readable at the loop head" {
     let module = blood.digest("loop storage", [1u8])
     let text = """

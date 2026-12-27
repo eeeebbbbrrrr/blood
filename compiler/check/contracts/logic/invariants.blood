@@ -111,7 +111,8 @@ priv fn loop_header_rows(d: blood.codec.ProofDefinition, inventory: blood.ProofI
 }
 
 /// A single annotated function, using the same namespace as ingestion
-/// and the ordered signatures of its direct, read-only scalar calls.
+/// and the ordered signatures of its direct scalar calls. A mutable
+/// argument additionally requires a checked loop frame during replay.
 /// Unsupported binders or a mismatch with the selected graph,
 /// loop trace or checked logical bytes leave the whole inventory unavailable.
 pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,

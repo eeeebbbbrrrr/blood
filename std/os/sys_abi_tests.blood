@@ -461,6 +461,7 @@ priv fn win_abi_probe_source() -> str {
     std.os.sys_abi_tests.row_size(mut s, "JOBOBJECT_EXTENDED_LIMIT_INFORMATION", WINP_JOB_EXT_SIZE)
     std.os.sys_abi_tests.row_align(mut s, "JOBOBJECT_EXTENDED_LIMIT_INFORMATION", a64)
     std.os.sys_abi_tests.row_off(mut s, "JOBOBJECT_EXTENDED_LIMIT_INFORMATION", "BasicLimitInformation.LimitFlags", WINP_JOB_EXT_OFF_LIMIT_FLAGS)
+    std.os.sys_abi_tests.row_off(mut s, "JOBOBJECT_EXTENDED_LIMIT_INFORMATION", "JobMemoryLimit", WINP_JOB_EXT_OFF_JOB_MEMORY_LIMIT)
 
     std.os.sys_abi_tests.row_size(mut s, "JOBOBJECT_ASSOCIATE_COMPLETION_PORT", WINP_JOB_ASSOC_SIZE)
     std.os.sys_abi_tests.row_align(mut s, "JOBOBJECT_ASSOCIATE_COMPLETION_PORT", a64)
@@ -502,6 +503,7 @@ priv fn win_abi_probe_source() -> str {
     std.os.sys_abi_tests.row_u32(mut s, "JobObjectAssociateCompletionPortInformation", WINP_JOB_ASSOC_COMPLETION_PORT)
     std.os.sys_abi_tests.row_u32(mut s, "JobObjectExtendedLimitInformation", WINP_JOB_EXTENDED_LIMIT_INFO)
     std.os.sys_abi_tests.row_u32(mut s, "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", WINP_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+    std.os.sys_abi_tests.row_u32(mut s, "JOB_OBJECT_LIMIT_JOB_MEMORY", WINP_JOB_LIMIT_JOB_MEMORY)
     std.os.sys_abi_tests.row_u32(mut s, "JOB_OBJECT_MSG_EXIT_PROCESS", WINP_JOB_MSG_EXIT_PROCESS)
     std.os.sys_abi_tests.row_u32(mut s, "JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS", WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS)
 

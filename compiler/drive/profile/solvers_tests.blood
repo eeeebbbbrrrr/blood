@@ -29,7 +29,7 @@ test "a solver process must finish cleanly and answer the script it received" {
 
 test "a failing solver cannot win the retry race with an apparently complete reply" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-incomplete")?)?
         defer { std.os.remove_all(dir) ?? () }
         let failed = sv_solver(dir, "failed", "$SV_PROVED; exit 2")
@@ -40,7 +40,7 @@ test "a failing solver cannot win the retry race with an apparently complete rep
 
 test "the first definite answer wins and every other solver is killed" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-race")?)?
         defer { std.os.remove_all(dir) ?? () }
         let slow = sv_solver(dir, "slow", "exec sleep 60")
@@ -64,7 +64,7 @@ test "the first definite answer wins and every other solver is killed" {
 
 test "what the second solver settles is never raced" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-second")?)?
         defer { std.os.remove_all(dir) ?? () }
         let mute = sv_solver(dir, "mute", "exit 0")
@@ -77,21 +77,21 @@ test "what the second solver settles is never raced" {
 
 test "silence is a tool fault and a well-formed unknown stays open" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-open")?)?
         defer { std.os.remove_all(dir) ?? () }
         let mute = sv_solver(dir, "mute", "exit 0")
         assert solver_answers([mute], dir, [sv_enc()], 4) is .Err(why) && why.contains("incomplete")
         let unsure = sv_solver(dir, "unsure", SV_UNKNOWN)
         assert solver_answers([unsure], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Open
-        assert solver_find("$dir/mute, $dir/none") is .Err(why) && why.contains("$dir/none")
-        assert solver_find("$dir/mute") is .Ok(one) && one.len() == 1
+        assert solver_find("$dir/mute, $dir/none", dir) is .Err(why) && why.contains("$dir/none")
+        assert solver_find("$dir/mute", dir) is .Ok(one) && one.len() == 1
     }
 }
 
 test "a faulty reachability follow-up needs a usable retry for just the pending question" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-reach")?)?
         defer { std.os.remove_all(dir) ?? () }
         let first = sv_solver(dir, "broken", "if grep -q '@all' \"$$1\"; then echo '@all'; echo unknown; else echo '@reach 0'; echo bogus; fi; echo '@end'")
@@ -112,7 +112,7 @@ test "a faulty reachability follow-up needs a usable retry for just the pending 
 
 test "a missing process needs a fallback and an unwritable solver script is an error" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-spawn")?)?
         defer { std.os.remove_all(dir) ?? () }
         let absent = Solver { path: "$dir/missing", args: [] }
@@ -125,7 +125,7 @@ test "a missing process needs a fallback and an unwritable solver script is an e
 
 test "timeouts are retryable while blocked and inexact answers are deterministic" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-status")?)?
         defer { std.os.remove_all(dir) ?? () }
         let slow = sv_solver(dir, "slow", "exec sleep 30")

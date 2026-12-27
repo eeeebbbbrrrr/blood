@@ -18,7 +18,7 @@ priv fn contract_inventory_run(dir: str, id: blood.emit.BinaryIdentity, args: Ve
     let disk = blood.drive_core.system_disk()
     let lib = staged_open_std("contract inventory std", mut disk, dir, id)
     let prof = qv2_test_profile()
-    profile_prove_k2(inv, "$dir/ws", mut lib, id, req, mut prof)?
+    provide { NoProofSignals } { profile_prove_k2(inv, "$dir/ws", mut lib, id, req, mut prof)? }
 }
 
 test "proof inventory keeps transitive functions and selects one concrete generic or closure by reported ID" {

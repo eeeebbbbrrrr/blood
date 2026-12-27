@@ -332,7 +332,7 @@ priv fn prof_k2_report_facts(owner: blood.store_v2.Session, request: blood.query
 /// targets' check/access/link products, and optionally weights surviving `CHECKED` sites by
 /// `--profdata PATH`. These counts come before LLVM, so `checked` can go up when more code is
 /// inlined while fewer traps are emitted; `--static` counts the emitted ones.
-priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { ProofInterrupt, std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
     if req.mode is .Contracts { .. } && qv2_unknown_target_refusal(qv2_target_triple(inv.cmd)) is .Some(why) {
         return contract_error("invalid_target", why, fmt)
@@ -342,10 +342,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if req.mode is .Contracts { .. } { return contract_error("invalid_scope", "no target specified", fmt) }
         return prof_k2_error("not_found", "prove: no target specified", fmt)
     }
+    // Share one resolution between the cache key and execution. A missing
+    // default installation matters only when there are questions to ask.
+    let solvers: Result<Vec<Solver>, str> = .Ok([])
     if req.mode is .Contracts { options, .. } {
         if options.list && options.strict { return contract_error("bad_operand", "--strict and --list cannot be combined", fmt) }
-        if !options.list && options.solver != "" && solver_find(options.solver) is .Err(why) {
-            return contract_error("solver_unavailable", why, fmt)
+        if !options.list {
+            solvers = solver_find(options.solver, root)
+            if options.solver != "" && solvers is .Err(why) { return contract_error("solver_unavailable", why, fmt) }
         }
     }
     let profdata_path: Option<str> = match req.mode {
@@ -500,6 +504,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         candidates.push(ProfK2ProveCand { name: n.clone(), id, has_services, wires_entry })
     }
     if candidates.len() != 0u64 {
+        if contracts is .Some(_) && solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
         let cls_products: Vec<blood_core.Product> = []
         for c in candidates.view_of() {
             cls_products.push(blood.query.member_product(c.id, blood_core.Phase.Check))
@@ -567,14 +572,16 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             .Err(error) => return error
         }
         let all: Option<blood_core.Product> = if contracts is .Some(_) { contract_link_all(mut request, selected) } else { .None }
+        if contracts is .Some(_) && solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
         // Include the actual export list and native callback permissions in the report key.
         let report_key: Option<blood_core.ContentDigest> = if contracts is .Some(opts) {
-            proof_report_key(kept, opts, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
+            proof_report_key(kept, opts, solvers, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
         } else { .None }
         if contracts is .Some(opts) && report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
             && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
             && rep.instance == opts.instance && rep.targets == targets
             && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
+            if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
             return render_contract_report(rep, fmt)
         }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
@@ -603,6 +610,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             }
         }
         if contracts is .Some(opts) {
+            if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
             let .Some(link) = all else { return qv2_b2b_host_fault("proof: cannot link the functions to prove", fmt) }
             let inputs = try { cs.selected_link(link)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             let prog = try { cs.closed(link)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
@@ -621,10 +629,11 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             contract_manifest(prog, units, bodies, sites, mut contract_rep)
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
-            let settled = match contract_finish(jobs, opts, kept, mut contract_rep) {
+            let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep) {
                 .Ok(all) => all
                 .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
             }
+            if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
             if settled && report_key is .Some(key) { proof_report_keep(kept, key, contract_rep) }
             return render_contract_report(contract_rep, fmt)
         }
@@ -668,6 +677,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
+        if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
         return render_contract_report(contract_rep, fmt)
     }
     let pd_source: Option<str> = Option<str>.None

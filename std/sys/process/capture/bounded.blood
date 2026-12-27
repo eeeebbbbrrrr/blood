@@ -1,0 +1,82 @@
+/// One-shot capture with a caller-selected byte limit and an owned process group.
+namespace std.sys;
+
+/// A child with separate bounded stdout and stderr. Consume with `close` or `abort`
+/// even when `wait_within` has already disposed of the operating system resources.
+pub struct std.sys.CapturedChild {
+    priv live: Option<std.sys.IoChild>,
+    priv limit: u64,
+    priv memory_bytes: u64,
+    priv finished: Option<Result<std.sys.Output, std.sys.IoError>> = .None,
+}
+
+/// Run with null stdin, a private process group and at most `limit` raw bytes per
+/// captured stream. Exceeding either limit fails with EFBIG (27), never a successful
+/// prefix. The command deadline applies to the entire capture. A zero limit is invalid.
+///
+/// A nonzero `memory_bytes` enables memory checks. On Linux and macOS, wait and
+/// close sample the live leader's resident set, aborting with ENOMEM on excess.
+/// Peaks between polls and descendants are outside that sample. Windows limits
+/// committed memory across the job before resuming the suspended child.
+pub fn std.sys.spawn_captured(cmd: std.sys.Command, limit: u64, memory_bytes: u64 = 0) -> std.sys.CapturedChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if limit == 0 { fail std.sys.io(.Invalid, cmd.program) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.sys.io_of(std.os.EINTR, cmd.program) }
+    let child = spawn_io_with_memory(cmd, options, memory_bytes)?
+    std.sys.CapturedChild { live: .Some(move child), limit, memory_bytes }
+}
+
+/// The running process ID, or zero once the child has finished or failed.
+pub fn std.sys.CapturedChild.pid(c: std.sys.CapturedChild) -> u32 {
+    if c.live is .Some(child) { child.pid() } else { 0u32 }
+}
+
+/// Return `None` while the child is still running after this poll. A command deadline,
+/// cancellation or capture fault kills and reaps the group leader before reporting failure.
+/// Finish draining even on a fast exit so queued excess bytes always cause a fault.
+pub fn std.sys.CapturedChild.wait_within(mut c: std.sys.CapturedChild, timeout_ns: u64) -> Option<std.sys.Exit> needs { std.sys.Process } fails { std.sys.IoError } {
+    let live = c.live.take()
+    if move live is .Some(child) {
+        let outcome: Result<bool, std.sys.IoError> = try capture_poll(mut child, timeout_ns, c.limit, c.memory_bytes)
+        match outcome {
+            .Ok(false) => {
+                let old = std.mem.replace(mut c.live, Option.Some(move child))
+                if move old is .Some(other) { io_abort_with_reap(move other, true) }
+                return .None
+            }
+            .Ok(true) => c.finished = .Some(try io_close_bounded(move child, c.limit, true))
+            .Err(error) => {
+                io_abort_with_reap(move child, true)
+                c.finished = .Some(.Err(error.clone()))
+            }
+        }
+    }
+    match c.finished {
+        .Some(.Ok(out)) => .Some(out.status)
+        .Some(.Err(error)) => fail error.clone()
+        .None => fail std.sys.io(.Invalid, "")
+    }
+}
+
+/// Finish capture or return the cached terminal outcome. A failed wait cannot
+/// be retried as a successful close, even if its retained bytes looked complete.
+pub fn std.sys.CapturedChild.close(move c: std.sys.CapturedChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let h = move c
+    let waited = try h.wait_within(std.u64.MAX)
+    let std.sys.CapturedChild { live, limit: _, memory_bytes: _, finished } = move h
+    if move live is .Some(child) { io_abort_with_reap(move child, true) }
+    if move waited is .Err(error) { fail move error }
+    match move finished {
+        .Some(.Ok(out)) => move out
+        .Some(.Err(error)) => fail move error
+        .None => fail std.sys.io(.TimedOut, "")
+    }
+}
+
+/// Discard any captured output and terminate the owned group if still running.
+pub fn std.sys.CapturedChild.abort(move c: std.sys.CapturedChild) needs { std.sys.Process } {
+    let std.sys.CapturedChild { live, limit: _, memory_bytes: _, finished: _ } = move c
+    if move live is .Some(child) { io_abort_with_reap(move child, true) }
+}

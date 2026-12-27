@@ -388,18 +388,19 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
 
 /// Puts every job to the solvers and adds the answers to `rep`. Returns whether all of them were
 /// settled, or why it failed.
-priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: ProofCache, mut rep: ContractReport) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: ProofCache, selected: Result<Vec<Solver>, str>, mut rep: ContractReport) -> Result<bool, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     if !opts.list && jobs.len() != 0 {
-        let dir = try { blood.drive_core.scratch_work_dir("blood-proof")? } catch {
+        let solvers = match selected { .Ok(found) => found.clone(), .Err(why) => return .Err(why.clone()) }
+        let scratch = try { blood.drive_core.scratch_work_dir("blood-proof")? } catch {
             blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
-        defer { std.os.remove_all(dir) ?? () }
-        match solver_find(opts.solver) {
-            .Ok(solvers) => match proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs()) {
-                .Ok(all) => answers = all.clone()
-                .Err(why) => return .Err(why.clone())
-            }
+        let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
+            proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs())
+        } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve solver working directory") }
+        if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove solver working directory") }
+        match result {
+            .Ok(all) => answers = all.clone()
             .Err(why) => return .Err(why.clone())
         }
     }

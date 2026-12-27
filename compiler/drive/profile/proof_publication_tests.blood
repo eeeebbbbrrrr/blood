@@ -43,7 +43,7 @@ test "nonblocking writers preserve other generations and reject torn duplicate o
         assert proof_cache_rows(cache)[0].key == b
         proof_cache_save(fresh, [a], [[.Proved]])
         assert proof_cache_rows(cache).len() == 1 && proof_cache_rows(cache)[0].key == a
-        let duplicate = [both[0].clone(), both[0].clone()]
+        let duplicate: Vec<ProofCacheRow> = [both[0].clone(), both[0].clone()]
         let invalid = blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(duplicate).view_of())
         let _ = file.save(invalid)
         assert proof_cache_rows(cache).len() == 0

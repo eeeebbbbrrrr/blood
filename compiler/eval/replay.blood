@@ -1,0 +1,24 @@
+/// For a diagnostic replay we need the precise callee guard, before
+/// normal precondition blame redirects the diagnostic to the caller.
+/// Use the ordinary evaluator and its redacted trap snapshot. No trace
+/// ring, simulated services or host calls are enabled here.
+namespace blood.eval;
+
+pub fn eval_replay(m: compiler.BirModule, entry: u32, args: Vec<Val>, mut h: Heap, move how: EvalRun)
+    -> EvalAnswer fails { Trap, Gap }
+{
+    let index = eval_callees(m)
+    let cap = TraceCapture { keep_frames: true }
+    try {
+        eval_run_traced(m, index, entry, args, mut h, move how, mut cap)?
+    } catch {
+        Trap { kind, func, steps, site, detail } => {
+            if !(kind is .RequiresViolation) { fail Trap { kind, func, steps, site, detail } }
+            if cap.frames.len() == 0 { fail Gap { what: "no precondition trap frame" } }
+            let frame = cap.frames[0]
+            let origin: Option<u32> = if frame.origin == TRACE_NO_ORIGIN { .None } else { .Some(frame.origin) }
+            fail Trap { kind, func: frame.func, steps, site: origin, detail }
+        }
+        Gap { what } => fail Gap { what }
+    }
+}

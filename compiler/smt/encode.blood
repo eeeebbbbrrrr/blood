@@ -1451,6 +1451,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     entry.slots = move slots
     if rpo.len() != 0 { ways[0].push(Way { state: move entry, from: pc.clone() }) }
     let exits: Vec<(State, Val)> = []
+    let interrupted = "false"
     for b in rpo {
         if ways[b].len() == 0 { continue }
         ex.blocks += 1
@@ -1551,7 +1552,10 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                 }
                 if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
             }
-            .Interrupt => uncertain_path(mut ex, mut st, "an interruption")
+            .Interrupt => {
+                uncertain_path(mut ex, mut st, "an interruption")
+                if !top && st.pc != "false" { interrupted = define_bool(mut ex, "(or $interrupted ${st.pc})") }
+            }
         }
         if in_clause && entry_gap is .None { entry_gap = st.uncertain.clone() }
         for (t, cond) in go {
@@ -1564,6 +1568,14 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         }
     }
     if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
+    // An interrupt transfers control back to the caller's InterruptTake.
+    // Preserve those paths for cleanup checks without treating them as
+    // normal exits or trusting any value across the unmodelled transfer.
+    if interrupted != "false" {
+        for (s, _) in exits { interrupted = define_bool(mut ex, "(or $interrupted ${s.pc})") }
+        let why = "a call that may interrupt"
+        return Outcome { pc: interrupted, value: lost(why), finals: [lost(why) for _ in f.params], uncertain: .Some(why), entry_gap }
+    }
     if exits.len() == 0 { return Outcome { pc: "false", value: lost("a call that never returns"), finals: [lost("a call that never returns") for _ in 0..f.params.len()], entry_gap } }
     let last = exits.len() - 1
     let (end, value) = exits[last].clone()

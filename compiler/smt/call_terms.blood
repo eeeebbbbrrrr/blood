@@ -85,11 +85,7 @@ priv fn call_domain(mut ex: Ex, pr: Proc, spec: CallSpec, env: Invocation, pc: s
     for i in 0..pre.len() {
         let trap = pre[i].to_u64()
         let .Trap { origin, .. } = pr.f.blocks[trap].term else { return .None }
-        let first = ex.goals.len()
         let v = formula(mut ex, fr, mut st, spec, env, spec.entry[i])?
-        // The header identifies the clause, not a lowered arithmetic
-        // instruction in it. Never report the caller's Call as its guard.
-        for g in first..ex.goals.len() { ex.goals[g].route.clear() }
         let cond = term_value(mut ex, v, .Bool)?
         let bad = both(mut ex, st.pc, negate(cond))
         ex.route.push(GoalSite { proc: blame.at, block: trap, inst: .None })

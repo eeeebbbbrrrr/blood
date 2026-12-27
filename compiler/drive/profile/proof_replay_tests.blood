@@ -1,0 +1,33 @@
+namespace blood.drive;
+
+test "replay isolates exactly one goal, drops source labels and restamps changed predicates" {
+    let rep = answer_fixture()
+    let key = blood.smt.ensures_key(4)
+    let id = "caller/$key"
+    let jobs: Vec<ContractJob> = [answer_job([key.clone(), blood.smt.ensures_key(5)])]
+    let .Some(a) = replay_one(id, rep, jobs) else { assert false; return }
+    let script = blood.smt.script(a, [0])
+    assert a.goals.len() == 1 && a.goals[0].key == key && a.goals[0].bad == "(not true)"
+    assert script.contains("@bad 0") && script.contains("@reach 0") && !script.contains("@bad 1")
+    assert !script.contains("example.blood") && !script.contains("app.wrap")
+    let edited = jobs.clone()
+    edited[0].enc.goals[0].bad = "true"
+    let .Some(b) = replay_one(id, rep, edited) else { assert false; return }
+    assert blood.smt.end_marker(script) != blood.smt.end_marker(blood.smt.script(b, [0]))
+    assert replay_one("missing/$key", rep, jobs) is .None
+    assert replay_one(id, rep, [answer_job([key.clone(), key.clone()])]) is .None
+    edited[0].enc.goals[0].blocked = .Some("unsupported")
+    assert replay_one(id, rep, edited) is .None
+}
+
+test "a replay selector cannot be combined with listing or strict acceptance" {
+    let hash = blood.zero_hash().hex()
+    for options in [["--list", "$hash/g"], ["--strict", "$hash/g"]] {
+        let args: Vec<str> = ["proof", options[0].clone(), "--replay", options[1].clone(), "app"]
+        assert (try parse_args(args, "/db", .Json)).ok() is .None
+    }
+    assert (try parse_args(["proof", "--replay", "not-a-manifest/g", "app"], "/db", .Json)).ok() is .None
+    let args: Vec<str> = ["proof", "--replay", "$hash/caller/post/1", "app"]
+    let cmd = parse_args(args, "/db", .Json)?.cmd
+    assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.replay == "$hash/caller/post/1"
+}

@@ -1,0 +1,54 @@
+/// An audit uses the original and replacement terms in the same environment.
+/// Its own equality comparisons and disjunctions never pass through fold.
+namespace blood.smt;
+
+priv fn audit_binding(mut ex: Ex, condition: str) -> Option<str> {
+    let name = "t${ex.bindings.next}"
+    if !emit_binding(mut ex, "(define-fun $name () Bool $condition)") { return .None }
+    .Some(name)
+}
+
+priv fn note_replacement(mut ex: Ex, raw: str, folded: str) {
+    if audit_binding(mut ex, "(not (= $raw $folded))") is .Some(d) { ex.differences.push(d.clone()) }
+}
+
+/// A balanced tree avoids a linear chain of dependent definitions.
+priv fn any_difference(mut ex: Ex) -> Option<str> {
+    let n = ex.differences.len()
+    if n == 0 { return .None }
+    while n > 1 {
+        let i = 0u64
+        while i + 1 < n {
+            let expr = "(or ${ex.differences[i]} ${ex.differences[i + 1]})"
+            let d = audit_binding(mut ex, expr) ?? return .None
+            ex.differences[i / 2] = d
+            i += 2
+        }
+        if i < n { ex.differences[i / 2] = ex.differences[i].clone() }
+        n = (n + 1) / 2
+    }
+    .Some(ex.differences[0].clone())
+}
+
+/// Strip all entry assumptions. Even an empty input domain must not hide
+/// an invalid rewrite. Only declarations and immutable definitions survive.
+pub fn replacement_query(enc: Encoding) -> Encoding {
+    let text = ""
+    for line in enc.text.split("\n") {
+        if line != "" && !line.starts_with("(assert ") { text.push("$line\n") }
+    }
+    let check = Goal { key: "audit/replacements", kind: .Ensures, site: .None, known: enc.inputs.len(),
+                       reach: "true", bad: enc.difference.clone() ?? "invalid" }
+    Encoding { text, inputs: enc.inputs.clone(), goals: [check], term_error: enc.term_error.clone() }
+}
+
+/// A safety or truth goal reduced to false still gets a violation query.
+/// A feasibility probe is only a reachability question by construction.
+pub fn require_evidence(move enc: Encoding) -> Encoding {
+    for g in mut enc.goals {
+        if g.blocked is .None && g.bad == "false" && !(g.kind is .Domain | .CallEntry | .NormalExit) {
+            g.bad = "(not true)"
+        }
+    }
+    enc
+}

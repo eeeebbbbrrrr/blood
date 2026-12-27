@@ -19,6 +19,7 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    differences: Vec<str> = []
     probes: Feasibility = Feasibility {}
     /// A missing execution can bypass every return site. Check this after
     /// the whole walk, independent of the order in which arms were visited.
@@ -124,7 +125,8 @@ priv fn is_plain(t: str) -> bool { !t.starts_with("(") || t.starts_with("(_ ") |
 /// Names the simplified `expr`, carrying its inexactness along. One that is plain needs no name.
 priv fn define(mut ex: Ex, sort: LogicalSort, whole: str) -> str {
     let term = checked_term(mut ex, sort, whole) ?? return "invalid"
-    let expr = fold(term.text)
+    let expr = if ex.probes.rewrites is .Raw { term.text.clone() } else { fold(term.text) }
+    if ex.probes.rewrites is .Audit && term.text != expr { note_replacement(mut ex, term.text, expr) }
     if is_plain(expr) {
         let checked = checked_term(mut ex, term.sort, expr) ?? return "invalid"
         return checked.text
@@ -783,7 +785,7 @@ priv fn fits(mut ex: Ex, op: str, a: str, b: str, bits: u64, signed: bool) -> st
         "bvmul" => la is .Some((0 | 1, _)) || lb is .Some((0 | 1, _))
         _ => false
     }
-    if idle { return "true" }
+    if idle && ex.probes.rewrites is .Fold { return "true" }
     let more = if op == "bvmul" { bits } else { 1 }
     let ext = if signed { "sign_extend" } else { "zero_extend" }
     let wide = "($op ((_ $ext $more) $a) ((_ $ext $more) $b))"
@@ -1508,5 +1510,12 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
             if g.kind is .Ensures && g.blocked is .None { g.blocked = .Some(why.clone()) }
         }
     }
-    bounded_goals(export_terms(ex), ex.exhausted)
+    let replacements = ex.differences.len()
+    let difference = any_difference(mut ex)
+    let out = bounded_goals(export_terms(ex), ex.exhausted)
+    if replacements != 0 && out.text != "" {
+        out.difference = difference
+        out.replacements = replacements
+    }
+    out
 }

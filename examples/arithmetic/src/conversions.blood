@@ -1,28 +1,23 @@
 namespace app;
 
-/// Zero extension preserves unsigned values. The narrower type is known
-/// from the input, so a round trip needs no additional caller premise.
+/// The inverse and the result range pin every upper bit of the widened value.
 pub fn widen(x: u32) -> u64
-    ensures { r => r.to_u32() == x }
-    @proof { ensures { r => math.int(r) == math.int(x) }; }
+    ensures { r => r <= 4294967295u64 && r.to_u32() == x }
 { x.to_u64() }
 
-/// Sign extension must also preserve negative values.
 pub fn signed_widen(x: i32) -> i64
-    ensures { r => r.to_i32() == x }
-    @proof { ensures { r => math.int(r) == math.int(x) }; }
+    ensures { r => -2147483648i64 <= r && r <= 2147483647i64 && r.to_i32() == x }
 { x.to_i64() }
 
-/// A machine cast would truncate. The checked logical conversion instead
-/// requires the complete original value to fit in the result type.
+/// Keep the actual casts in the ordinary method-resolution environment.
 pub fn narrow(x: u64) -> u32
     requires x <= 4294967295u64
-    @proof { ensures { r => math.narrow<u32>(math.int(x)) == r }; }
+    ensures { r => r.to_u64() == x }
 { x.to_u32() }
 
 pub fn signed_narrow(x: i64) -> i32
     requires -2147483648i64 <= x && x <= 2147483647i64
-    @proof { ensures { r => math.narrow<i32>(math.int(x)) == r }; }
+    ensures { r => r.to_i64() == x }
 { x.to_i32() }
 
 test "the widening and narrowing round trips include both signed extrema" {

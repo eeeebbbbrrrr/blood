@@ -25,9 +25,10 @@ A valid shift count alone permits high bits to be lost. The shift functions
 also require that the input fit in the remaining bits. The power functions
 prove both the selected position and the single-bit property.
 
-[Conversions](src/conversions.blood) cover zero extension, sign extension
-and range-checked inverses. To see why the upper bound matters, change
-`4294967295u64` to `4294967296u64` in `narrow` and run
-`blood proof --strict app.narrow`. The machine cast yields zero at the new
-endpoint and the mathematical narrowing is undefined. Removing the count
-bound in `power64` exposes a separate shift safety failure.
+[Machine conversions](src/conversions.blood) cover zero extension, sign
+extension and range-checked inverses. The [logical round trips](src/lifts.blood)
+use the same input ranges. To see why the upper bound matters, change
+`4294967295u64` to `4294967296u64` in `narrow` and `exact_unsigned`, then run
+`blood proof --strict app.narrow app.exact_unsigned`. The machine cast yields
+zero at the new endpoint and the mathematical narrowing is undefined.
+Removing the count bound in `power64` exposes a separate shift safety failure.

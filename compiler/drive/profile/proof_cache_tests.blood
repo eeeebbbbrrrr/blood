@@ -167,8 +167,12 @@ test "invalid SMT rejects the whole batch before starting a solver or accepting 
             let invalid = blood.smt.Encoding { text: text.clone(), ..sv_enc() }
             // Even a correctly keyed, settled cache entry cannot confer validity.
             let raw = proof_cache_tools(c, [s.clone()]) ?? { assert false; return }
-            proof_cache_save(c, [proof_answer_key(raw, invalid)], [[.Proved]])
-            assert proof_cache_rows(c).len() == 1
+            let key = proof_answer_key(raw, invalid)
+            proof_cache_save(c, [key], [[.Proved]])
+            // The writer retains other generations. Check this exact row.
+            let rows = proof_cache_rows(c)
+            assert rows.len() != 0 && rows[0].key == key
+            assert proof_cached_answers(rows[0], 1) is .Some(v) && v[0] is .Proved
             assert proof_answers(c, [s.clone()], dir, [invalid.clone()], 2) is .Err(why) && why.contains("invalid SMT")
             let fresh = ProofCache { file: .None, write: false, ..c.clone() }
             assert proof_answers(fresh, [s.clone()], dir, [sv_enc(), invalid], 2) is .Err(why) && why.contains("invalid SMT")

@@ -34,13 +34,15 @@ test "a contradiction, a non-returning body and a successful exit have different
         }
         assert !script(enc, []).contains("@bad")
         if empty || traps {
-            let first = "@all\nunsat\n@end\n"
-            assert unreached(enc, first) == [0, 1]
+            let first = st_answer(script(enc, []), "@all\nunsat\n@end\n")
             let status = if empty { "unsat" } else { "sat" }
-            let answers = verdicts(enc, "${first}@reach 0\n$status\n@reach 1\nunsat\n@end\n")
-            assert answers[0] == (if empty { Verdict.Unreachable } else { Verdict.Proved })
-            assert answers[1] is .Unreachable
-        } else { assert verdicts(enc, "@all\nsat\n@end\n") == [.Proved, .Proved] }
+            let .Some(initial) = checked_response(enc, [], first, 0) else { assert false; return }
+            assert initial.pending() == [0, 1]
+            let reply = st_answer(reaches(enc, initial.pending()), "@reach 0\n$status\n@reach 1\nunsat\n@end\n")
+            let .Some(answers) = checked_reaches(enc, initial, reply, 0) else { assert false; return }
+            assert answers.evidence(0).verdict == (if empty { Verdict.Unreachable } else { Verdict.Proved })
+            assert answers.evidence(1).verdict is .Unreachable
+        } else { assert st_verdicts(enc, "@all\nsat\n@end\n") == [.Proved, .Proved] }
     }
 }
 
@@ -122,5 +124,5 @@ test "opaque operations, skipped calls and typed failures cannot supply successf
     p.procs[0].f.fails = .Some(compiler.BirEnumDef { def: 1, variants: [], group: [] })
     let enc = encode(p, 0, et_params(), Feasibility { normal_exit: true })
     assert enc.goals.len() == 1 && enc.goals[0].blocked is .Some(_)
-    assert verdicts(enc, "@end\n")[0] is .Unknown
+    assert st_verdicts(enc, "@end\n")[0] is .Unknown
 }

@@ -1,0 +1,220 @@
+/// One request, one completely validated transcript. Keep raw satisfiability
+/// separate from the verdict so a retry can detect conflicting evidence.
+namespace blood.smt;
+
+pub const REQUEST_LIMIT: u64 = 16 * 1024 * 1024
+pub const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024
+pub const QUESTION_LIMIT: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum SatStatus { Sat, Unsat, Unknown }
+
+@derive(Copy, Eq)
+pub enum ModelStatus { NotRequested, Missing, Present }
+
+@derive(Eq)
+pub struct QueryEvidence {
+    pub bad: Option<SatStatus> = .None
+    pub reach: Option<SatStatus> = .None
+    pub model: ModelStatus = .NotRequested
+    pub verdict: Verdict
+}
+
+pub struct ValidatedResponse {
+    priv rows: Vec<QueryEvidence>
+    priv all: Option<SatStatus>
+    priv marker: str
+}
+
+pub fn ValidatedResponse.aggregate(r: ValidatedResponse) -> Option<SatStatus> { r.all }
+pub fn ValidatedResponse.evidence(r: ValidatedResponse, i: u64) -> QueryEvidence { r.rows[i].clone() }
+pub fn ValidatedResponse.pending(r: ValidatedResponse) -> Vec<u64> {
+    [i for i in 0..r.rows.len() if r.rows[i].bad is .Some(.Unsat) && r.rows[i].reach is .None]
+}
+
+priv fn initial_verdict(g: Goal) -> Verdict {
+    if g.blocked is .Some(why) { .Unknown { why: why.clone() } } else { .Open }
+}
+
+/// Bound not just the sliced SMT but also metadata and repeated model
+/// projections before packing, allocating or iterating over any input prefix.
+pub fn request_fits(enc: Encoding, only: Vec<u64> = []) -> bool {
+    if enc.goals.len() > QUESTION_LIMIT || enc.inputs.len() > QUESTION_LIMIT ||
+        enc.text.len() > REQUEST_LIMIT || only.len() > enc.goals.len() { return false }
+    let selected = Set.new<u64>()
+    for i in only {
+        if i >= enc.goals.len() || enc.goals[i].blocked is .Some(_) || !selected.insert(i) { return false }
+    }
+    // Upper bounds for header, trailer and per-goal command framing.
+    let bytes = enc.text.len() + 256
+    let sizes: Vec<u64> = [0]
+    for v in enc.inputs {
+        let n = v.key.len() + v.sym.len() + 32
+        for name in v.names {
+            n += name.len() + v.key.len() + 16
+            if n > REQUEST_LIMIT { return false }
+        }
+        bytes += n
+        if bytes > REQUEST_LIMIT { return false }
+        sizes.push(sizes[sizes.len() - 1] + n)
+    }
+    let projections = 0u64
+    for i in 0..enc.goals.len() {
+        let g = enc.goals[i]
+        if g.known > enc.inputs.len() { return false }
+        bytes += g.bad.len() + g.reach.len() + g.key.len() + 192
+        if g.blocked is .Some(why) { bytes += why.len() }
+        if g.inexact is .Some(why) { bytes += why.len() }
+        match g.kind {
+            .Requires { callee } | .RequiresTrap { callee } | .CallEntry { callee } => bytes += callee.len()
+            _ => ()
+        }
+        if g.bad != "false" && g.blocked is .None && (only.len() == 0 || selected.contains(i)) {
+            projections += sizes[g.known]
+        }
+        if bytes + projections > REQUEST_LIMIT { return false }
+    }
+    validate(enc) is .Ok(_)
+}
+
+/// Read one nonblank line at a time. The guard on the full reply precedes
+/// slicing, tokenization and any per-line allocation.
+priv fn answer_fits(text: str) -> bool {
+    if text.len() == 0 || text.len() > RESPONSE_LIMIT { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' { continue }
+        if c < ' ' || c > '~' { return false }
+    }
+    true
+}
+
+priv fn next_line(text: str, mut pos: u64) -> Option<str> {
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && text.byte(pos) != '\n' { pos += 1 }
+        let line = text[start..pos].trim()
+        if pos < text.len() { pos += 1 }
+        if line != "" { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn status_at(text: str, mut pos: u64, expected: str) -> Option<SatStatus> {
+    if bare(next_line(text, mut pos) ?? return .None) != expected { return .None }
+    match next_line(text, mut pos) ?? return .None {
+        "sat" => .Some(.Sat)
+        "unsat" => .Some(.Unsat)
+        "unknown" => .Some(.Unknown)
+        _ => .None
+    }
+}
+
+priv fn complete(text: str, mut pos: u64, expected: str) -> bool {
+    bare(next_line(text, mut pos) ?? return false) == expected && next_line(text, mut pos) is .None
+}
+
+@derive(Copy)
+priv struct ReplyScan {
+    priv code: u8
+    priv errors: u64 = 0
+    priv filter_work: u64 = 0
+}
+
+/// Consume at most one model or one recognized missing-model diagnostic for
+/// this get-value. The model grammar is flat pairs of fixed-depth scalars.
+priv fn values_at(text: str, mut pos: u64, inputs: Vec<Input>, status: SatStatus,
+                   mut scan: ReplyScan, mut row: QueryEvidence) -> Option<Vec<(str, str)>> {
+    if inputs.len() == 0 { return .Some([]) }
+    row.model = .Missing
+    let start = pos
+    let line = next_line(text, mut pos) ?? return .None
+    if status != .Sat && missing_model(line, scan.code) {
+        scan.errors += 1
+        return .Some([])
+    }
+    if !line.starts_with("(") {
+        if status == .Sat { return .None }
+        pos = start
+        return .Some([])
+    }
+    if status == .Unsat { return .None }
+    loop {
+        let before = pos
+        let part = next_line(text, mut pos) ?? return .None
+        if bare(part).starts_with("@") { pos = before; break }
+    }
+    let pairs = model(inputs, text[start..pos], mut scan.filter_work) ?? return .None
+    row.model = .Present
+    .Some(pairs)
+}
+
+priv fn settle_reach(mut row: QueryEvidence, status: SatStatus) {
+    row.reach = .Some(status)
+    // Preserve both answers for disagreement quarantine without deciding either way.
+    if row.bad is .Some(.Sat) && status == .Unsat { row.verdict = .Open; return }
+    if row.bad is .Some(.Unsat) {
+        row.verdict = match status { .Sat => .Proved, .Unsat => .Unreachable, .Unknown => .Open }
+    }
+}
+
+/// Exact requested order, complete status count and a final content-bound
+/// marker are mandatory. The driver separately checks stderr and signal exits.
+pub fn checked_response(enc: Encoding, only: Vec<u64>, answer: str, code: u8) -> Option<ValidatedResponse> {
+    if code > 1 || !answer_fits(answer) { return .None }
+    let marker = end_marker(script(enc, only)) ?? return .None
+    let rows = [QueryEvidence { verdict: initial_verdict(g) } for g in enc.goals]
+    let pos = 0u64
+    let scan = ReplyScan { code }
+    let asked = 0u64
+    for i in if only.len() == 0 { [i for i in 0..enc.goals.len()] } else { only.clone() } {
+        let g = enc.goals[i]
+        if g.blocked is .Some(_) { continue }
+        asked += 1
+        if g.bad == "false" { rows[i].bad = .Some(.Unsat) }
+        else {
+            let bad = status_at(answer, mut pos, "@bad $i") ?? return .None
+            rows[i].bad = .Some(bad)
+            let inputs = values_at(answer, mut pos, shown(enc, g), bad, mut scan, mut rows[i]) ?? return .None
+            if bad == .Sat {
+                rows[i].verdict = if g.inexact is .Some(why) {
+                    .Unknown { why: "it depends on ${why}" }
+                } else { .Refuted { inputs } }
+            }
+        }
+        if only.len() != 0 {
+            let reach = status_at(answer, mut pos, "@reach $i") ?? return .None
+            settle_reach(mut rows[i], reach)
+        }
+    }
+    let all: Option<SatStatus> = .None
+    if only.len() == 0 && asked != 0 {
+        let status = status_at(answer, mut pos, "@all") ?? return .None
+        all = .Some(status)
+        // Failure of a conjunction cannot establish any particular conjunct.
+        if status == .Sat || (asked == 1 && status == .Unsat) {
+            for row in mut rows {
+                if row.bad is .Some(_) { settle_reach(mut row, status) }
+            }
+        }
+    }
+    if !complete(answer, mut pos, marker) || (code == 1 && scan.errors == 0) { return .None }
+    .Some(ValidatedResponse { rows, all, marker })
+}
+
+/// A follow-up can fill only the outstanding reaches of this same full
+/// request. It has no model requests, so exit 1 is never legitimate here.
+pub fn checked_reaches(enc: Encoding, first: ValidatedResponse, answer: str, code: u8) -> Option<ValidatedResponse> {
+    if code != 0 || first.all is .None || !answer_fits(answer) { return .None }
+    if end_marker(script(enc, [])) != .Some(first.marker.clone()) { return .None }
+    let selected = first.pending()
+    let marker = end_marker(reaches(enc, selected)) ?? return .None
+    let rows = first.rows.clone()
+    let pos = 0u64
+    for i in selected {
+        let reach = status_at(answer, mut pos, "@reach $i") ?? return .None
+        settle_reach(mut rows[i], reach)
+    }
+    if !complete(answer, mut pos, marker) { return .None }
+    .Some(ValidatedResponse { rows, all: first.all, marker })
+}

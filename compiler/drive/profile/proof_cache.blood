@@ -1,13 +1,13 @@
 /// The answers `blood proof` keeps, so a clause is put to the solvers again only when its question
 /// changes. The key holds everything the solvers are told about one function, which solvers they are,
-/// and the compiler that reads their answers. The function's name and place are left out, so moving
-/// it keeps its answers. Only settled questions are kept: one that ran out of time is asked again.
+/// the obligation identities and the compiler that reads their answers. A changed goal key,
+/// kind or source site invalidates the row. Timeouts and unknown replies are tried again.
 /// Finished reports are kept too, so an unchanged run can skip encoding and solver calls.
 /// `--frozen` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v3"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v4"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v7"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v8"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -65,7 +65,7 @@ priv fn proof_answers(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: V
     if solver_cancelled() { return .Err("proof cancelled") }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
     for enc in encs {
-        if blood.smt.validate(enc) is .Err(why) { return .Err(why.clone()) }
+        if !blood.smt.request_fits(enc) { return .Err("invalid SMT encoding or solver request limit exceeded") }
     }
     let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
     let .Some(base) = who else { return solver_answers(solvers, dir, encs, width) }
@@ -112,9 +112,9 @@ priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>,
     if !solver_cancelled() { let _ = file.save(bytes) }
 }
 
-/// Whether none of `answers` ran out of time.
+/// A fresh attempt may resolve a timeout or a backend's explicit unknown.
 priv fn proof_settled(answers: Vec<blood.smt.Verdict>) -> bool {
-    for v in answers { if v is .Open { break false } } else { true }
+    for v in answers { if v is .Open | .Unknown { break false } } else { true }
 }
 
 /// The key of the report on `facts`, which must hold everything else the report is made from.

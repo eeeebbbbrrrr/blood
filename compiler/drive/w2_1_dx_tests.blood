@@ -127,4 +127,6 @@ test "w2-1: split QueryFault variants render distinct plain-English messages wit
     let product = blood.query.proof_product(blood_core.DefId { hi: 8, lo: 17 })
     let message = qv2_query_fault_text(.Producer { product, fault: .Inconsistent })
     assert message.contains("proof interface") && message.contains("8:17")
+    let proof = blood_core.Product { phase: .ProofResult, ..product }
+    assert qv2_query_fault_text(.Producer { product: proof, fault: .Inconsistent }).contains("proof result")
 }

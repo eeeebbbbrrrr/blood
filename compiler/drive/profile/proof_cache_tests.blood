@@ -3,7 +3,10 @@ namespace blood.drive;
 
 priv fn proof_answers(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     let run = ProofMetrics {}
-    proof_run(cache, solvers, dir, encs.clone(), width, mut run)
+    let pending = ProofWrites {}
+    let result = proof_run(cache, solvers, dir, encs.clone(), width, mut run, mut pending)
+    if pending.keys.len() != 0 { proof_cache_save(cache, pending.keys, pending.answers) }
+    move result
 }
 
 /// How often the solvers in `dir` have started once `e` is proved.
@@ -131,20 +134,21 @@ test "a report is kept under its facts, solvers, compiler and list switch" {
         assert pc_report_key(cache, ContractOptions { instance: "inst-a", ..opts.clone() }, [1, 2]) is .Some(k) && k != key
         assert pc_report_key(ProofCache { compiler: blood.Hash { a: 9, b: 0, c: 0, d: 0 }, ..cache.clone() }, opts, [1, 2]) is .Some(k) && k != key
         let other = sv_solver(dir, "other", SV_PROVED)
-        assert pc_report_key(cache, ContractOptions { solver: other.path.clone() }, [1, 2]) is .Some(k) && k != key
+        assert pc_report_key(cache, ContractOptions { solver: other.path.clone() }, [1, 2]) == .Some(key)
         assert pc_report_key(cache, ContractOptions { solver: "$dir/none" }, [1, 2]) is .None
         let rep = ContractReport { ok: false, targets: ["app"], refuted: 1 }
+        let status = ""
         proof_report_keep(ProofCache { write: false, ..cache.clone() }, key, rep)
-        assert proof_report_find(cache, key) is .None
+        assert proof_cache_status(cache, false, key, mut status) is .None
         proof_report_keep(cache, key, rep)
-        assert proof_report_find(cache, key) is .Some(got) && got == rep
+        assert proof_cache_status(cache, false, key, mut status) is .Some(got) && got.report == rep
         // Newer reports push the oldest out.
         for i in 0..PROOF_REPORT_MAX {
-            assert proof_report_find(cache, key) is .Some(_)
+            assert proof_cache_status(cache, false, key, mut status) is .Some(_)
             let .Some(next) = pc_report_key(cache, opts, [7, i.to_u8()]) else { assert false; return }
             proof_report_keep(cache, next, rep)
         }
-        assert proof_report_find(cache, key) is .None && proof_report_rows(cache).len() == PROOF_REPORT_MAX
+        assert proof_cache_status(cache, false, key, mut status) is .None && proof_report_rows(cache).len() == PROOF_REPORT_MAX
     }
 }
 
@@ -163,8 +167,7 @@ test "invalid SMT rejects the whole batch before starting a solver or accepting 
             let invalid = blood.smt.Encoding { text: text.clone(), ..sv_enc() }
             // Even a correctly keyed, settled cache entry cannot confer validity.
             let raw = proof_cache_tools(c, [s.clone()]) ?? { assert false; return }
-            blood.smt.question(invalid, mut raw)
-            proof_cache_save(c, [blood_core.digest(PROOF_CACHE_TAG, raw)], [[.Proved]], [])
+            proof_cache_save(c, [proof_answer_key(raw, invalid)], [[.Proved]])
             assert proof_cache_rows(c).len() == 1
             assert proof_answers(c, [s.clone()], dir, [invalid.clone()], 2) is .Err(why) && why.contains("invalid SMT")
             let fresh = ProofCache { file: .None, write: false, ..c.clone() }

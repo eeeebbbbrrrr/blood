@@ -254,6 +254,7 @@ priv fn facet_tag(facet: Facet) -> u8 {
         .Fields => 24u8,
         .TestManifest => 25u8,
         .ProofInterface => 26u8,
+        .ProofAnswer => 27u8, .ProofEvidence => 28u8, .ProofReport => 29u8,
     }
 }
 

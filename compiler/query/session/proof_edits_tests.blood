@@ -1,0 +1,104 @@
+namespace blood.query;
+
+test "a pinned conditional proof survives only edits that preserve every consumed public claim" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub const LIMIT: u64 = 7
+                pub fn leaf(x: u64) -> u64 ensures { r => r <= LIMIT } { x }
+                pub fn caller(x: u64) -> u64 ensures { r => r == x } { leaf(x) }
+                pub fn extra() -> u64 { 27 }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            let leaf = lr_find_id(mut index, IMAGE_WRITER, "leaf", 9)?
+            let caller = lr_find_id(mut index, IMAGE_WRITER, "caller", 9)?
+            let first = references_request([leaf, caller])
+            first.scope = .Workspace([proof_product(leaf), proof_product(caller),
+                member_product(leaf, .Instance), member_product(caller, .Instance)])
+            let staged = real_check(src, first)?
+            defer staged.close()
+            assert staged.is_clean()
+            let target = ProofPremise { key: DevKey { id: leaf }, promise: .Some(staged.proof_interface(leaf)?.digest()) }
+            let user = ProofPremise { key: DevKey { id: caller }, promise: .Some(staged.proof_interface(caller)?.digest()) }
+            let request = references_request([])
+            let one = request.pin_proof(.Answer { question: blood_core.input_digest(b"leaf result"), observed: .Proved })?
+            let two = request.pin_proof(.Answer { question: blood_core.input_digest(b"caller result"), observed: .Unreachable })?
+            let provider = request.pin_proof(result_evidence(mut staged, target, [], one)?)?
+            let consumer = request.pin_proof(result_evidence(mut staged, user, [target], two)?)?
+            let top = request.pin_proof(.Report { selection: blood_core.input_digest(b"selected"), members: [provider, consumer] })?
+            request.scope = .Workspace([top.product()])
+            let persisted = QuerySession.check(blood.store_v2.recover_tip("/store")?, request)?
+            defer persisted.close()
+            assert persisted.is_clean() && persisted.proof_result(top)? is .Report
+            // Only the aggregate was selected. Its dependency is observable
+            // by digest, but inspection of the full row requires a root.
+            assert (try persisted.proof_result(consumer)) is .Err(.MissingMemo)
+            assert persisted.output_digest(consumer.product(), .ProofEvidence)? == .Some(consumer.digest)
+            let unrelated = QuerySession.inspect(real_owner(src.replace("{ 27 }", "{ 36 }"))?, request)?
+            defer unrelated.close()
+            assert unrelated.is_clean() && unrelated.proof_result(top)? is .Report
+            let body = src.replace("{ x }", "{ 2u64 }")
+            let local = request.clone()
+            local.scope = .Roots([consumer.product()])
+            let kept = QuerySession.inspect(real_owner(body)?, local)?
+            defer kept.close()
+            assert kept.is_clean() && kept.proof_result(consumer)? is .Evidence
+            assert kept.output_digest(consumer.product(), .ProofEvidence)? == .Some(consumer.digest)
+            let obsolete = real_owner(body)?
+            assert (try QuerySession.inspect(move obsolete, request)) is .Err
+            for changed in [src.replace("r <= LIMIT", "r < LIMIT"), src.replace("= 7", "= 9")] {
+                let stale = real_owner(changed)?
+                assert (try QuerySession.inspect(move stale, local)) is .Err
+            }
+        }
+    }
+}
+
+test "a changed concrete dictionary or service binding refreshes only its public proof consumer" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub trait Flag { fn ok(x: Self) -> bool }
+                pub struct Key { pub n: u64 }
+                pub struct Token { pub n: u64 }
+                impl Flag for Key { fn ok(x: Key) -> bool { x.n > 0 } }
+                impl Flag for Token { fn ok(x: Token) -> bool { x.n > 1 } }
+                pub fn generic<T: Flag>(x: T) -> u64 requires Flag.ok(x) { 1 }
+                priv fn selected(x: Key) -> u64 requires Flag.ok(x) { x.n }
+                pub service Clock { fn now() -> u64 }
+                pub service Timer { fn now() -> u64 }
+                pub fn fetch(x: u64) -> u64 needs { Clock } ensures { r => r == x } { x }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            assert index.is_clean()
+            let generic = lr_find_id(mut index, IMAGE_WRITER, "generic", 18)?
+            let selected = lr_find_id(mut index, IMAGE_WRITER, "selected", 18)?
+            let fetch = lr_find_id(mut index, IMAGE_WRITER, "fetch", 18)?
+            let request = references_request([generic, selected, fetch])
+            let base = real_check(src, request)?
+            defer base.close()
+            assert base.is_clean()
+            let formal = base.proof_interface(generic)?.digest()
+            let fixed = base.proof_interface(selected)?.digest()
+            let service = base.proof_interface(fetch)?.digest()
+            let other = src.replace("selected(x: Key)", "selected(x: Token)")
+            let chosen = real_check(other, request)?
+            defer chosen.close()
+            let next = chosen.proof_interface(selected)?.digest()
+            assert chosen.is_clean() && next != fixed && chosen.proof_interface(generic)?.digest() == formal
+            assert chosen.proof_interface(fetch)?.digest() == service
+            let rebound = real_check(other.replace("needs { Clock }", "needs { Timer }"), request)?
+            defer rebound.close()
+            assert rebound.is_clean() && rebound.proof_interface(fetch)?.digest() != service
+            assert rebound.proof_interface(selected)?.digest() == next && rebound.proof_interface(generic)?.digest() == formal
+            let missing = other.replace("impl Flag for Token { fn ok(x: Token) -> bool { x.n > 1 } }", "")
+            let refused = real_check(missing, request)?
+            defer refused.close()
+            assert !refused.is_clean()
+        }
+    }
+}

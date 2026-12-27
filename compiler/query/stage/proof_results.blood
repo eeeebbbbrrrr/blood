@@ -1,0 +1,250 @@
+/// Versioned proof observations. These records describe dependencies. They
+/// carry no permission to skip the driver's solver checks or closure policy.
+namespace blood.query;
+
+/// One concrete member and the semantic declaration imported for that instance.
+/// A caller observes its callee's promise without reading the callee's body.
+@derive(Eq, bind.Pack, Copy)
+pub struct ProofPremise {
+    pub key: DevKey
+    /// A root with no incoming edge need not publish a callable promise.
+    /// Such a row cannot discharge an import.
+    pub promise: Option<blood.Hash>
+}
+
+/// Final source and concrete instance observations. Each is re-read by the
+/// producer, even for a receipt obtained from a warm report.
+@derive(Eq, bind.Pack, Copy)
+pub struct ProofReads {
+    pub checked: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    pub loans: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    pub concrete: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    pub calls: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+}
+
+/// The digest includes the expected output facet. A replacement observation
+/// under an unchanged question must invalidate every receipt that used it.
+@derive(Eq, bind.Pack, Copy)
+pub struct ProofRef {
+    pub subject: blood_core.Subject
+    pub digest: blood_core.ContentDigest
+}
+
+/// An observation can be a refutation. Neither evidence nor report encodes a
+/// success bit. The proof driver owns the obligation inventory and discharge.
+@derive(Eq, bind.Pack)
+pub enum ProofRecord {
+    Answer { question: blood_core.ContentDigest, observed: blood.smt.Verdict }
+    Evidence {
+        body: ProofPremise
+        name: blood_core.DefName
+        reads: ProofReads
+        imports: Vec<ProofPremise>
+        goals: Vec<ProofRef>
+    }
+    /// Dependency order, callees first, for the concrete selection.
+    Report { selection: blood_core.ContentDigest, members: Vec<ProofRef> }
+}
+
+/// Immutable observation, analogous to a content-addressed cohort roster.
+/// Its specialization identifies the pinned bytes, never a mutable solver slot.
+pub fn ProofRef.product(link: ProofRef) -> blood_core.Product {
+    blood_core.Product { phase: .ProofResult, subject: link.subject, specialization: .Some(link.digest) }
+}
+
+priv fn ProofRecord.subject(r: ProofRecord) -> blood_core.Subject {
+    match r {
+        .Answer { question, .. } => .Asset(question)
+        .Evidence { body, .. } => .Member(body.key.id)
+        .Report { selection, .. } => .Root(selection)
+    }
+}
+
+priv fn proof_result_facet(subject: blood_core.Subject) -> blood_core.Facet fails { blood_core.ReadFault } {
+    match subject {
+        .Asset(q) if !q.is_zero() => .ProofAnswer
+        .Member(_) => .ProofEvidence
+        .Root(s) if !s.is_zero() => .ProofReport
+        _ => fail .Inconsistent
+    }
+}
+
+priv fn proof_references(rows: Vec<ProofRef>, facet: blood_core.Facet) -> bool {
+    let seen: Set<blood_core.Product> = []
+    if rows.len() == 0 { return false }
+    for row in rows {
+        if row.digest.is_zero() || !seen.insert(row.product()) ||
+            (proof_result_facet(row.subject) ?? return false) != facet { return false }
+    }
+    true
+}
+
+priv fn proof_record_shape(r: ProofRecord) -> bool {
+    match r {
+        .Answer { observed, .. } => match observed {
+            .Unknown | .Open => false
+            .Proved | .Unreachable => true
+            .Refuted { inputs } => inputs.all(|x| x.0 != "" && x.1 != "")
+        }
+        .Evidence { body, reads, imports, goals, .. } => {
+            let zero = blood_core.ContentDigest.zero()
+            if body.key.specialization is .Some || body.promise == .Some(blood.zero_hash()) ||
+                reads.checked == zero || reads.loans == zero || reads.concrete == zero || reads.calls == zero { return false }
+            let seen: Set<DevKey> = []
+            seen.insert(body.key)
+            for dep in imports {
+                if dep.key.specialization is .Some || dep.promise is .None || dep.promise == .Some(blood.zero_hash()) ||
+                    !seen.insert(dep.key) { return false }
+            }
+            proof_references(goals, .ProofAnswer)
+        }
+        .Report { members, .. } => proof_references(members, .ProofEvidence)
+    }
+}
+
+/// Pinned by the proof driver, never fetched by a producer from disk or a solver.
+priv fn proof_result_input(p: blood_core.Product) -> blood_core.InputKey {
+    blood_core.InputKey { subject: p.subject, kind: .Environment, argument: p.specialization }
+}
+
+/// Strip only authenticated, content-addressed proof observations from shared
+/// facts. The exact question still binds every byte and every selected root.
+priv fn is_verified_proof_param(key: blood_core.InputKey, bytes: [u8]) -> bool {
+    if !(key.kind is .Environment) || key.argument is .None { return false }
+    let product = blood_core.Product { subject: key.subject, phase: .ProofResult, specialization: key.argument }
+    (try proof_record_from(product, bytes)) is .Ok
+}
+
+/// A warm memo may not run its producer. Require the complete pinned graph
+/// even then. The three record variants restrict edges to report → evidence
+/// → answer. Distinct observations of one question cannot share a request.
+priv fn proof_roots_pinned(request: QueryRequest) -> bool {
+    let todo: Vec<blood_core.Product> = []
+    match request.scope {
+        .Workspace(products) | .Roots(products) => {
+            for p in products { if p.phase is .ProofResult { todo.push(p) } }
+        }
+        .Default(_) => return true
+    }
+    let seen: Set<blood_core.Product> = []
+    let answers: Set<blood_core.ContentDigest> = []
+    let i = 0u64
+    while i < todo.len() {
+        let product = todo[i]
+        i += 1
+        if !seen.insert(product) { continue }
+        let bytes = request.parameters.get_view(proof_result_input(product)) ?? return false
+        let row = proof_record_from(product, bytes.view_of()) ?? return false
+        match row {
+            .Report { members, .. } => for link in members { todo.push(link.product()) }
+            .Evidence { goals, .. } => for link in goals { todo.push(link.product()) }
+            .Answer { question, .. } => {
+                if !answers.insert(question) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// A stale row, a different specialization or a solver answer supplied in an
+/// evidence slot must fail before the record can supply another producer.
+priv fn proof_record_from(p: blood_core.Product, bytes: [u8]) -> ProofRecord from {} fails { blood_core.ReadFault } {
+    let facet = proof_result_facet(p.subject)?
+    if !(p.phase is .ProofResult) || p.specialization != .Some(blood_core.ready_digest(facet, bytes)) { fail .Inconsistent }
+    let (version, row) = decode_answer<(u32, ProofRecord)>(bytes)?
+    if version != PROOF_RESULT_WIRE || row.subject() != p.subject || !proof_record_shape(row) ||
+        !std.bytes.eq(blood_core.packed((version, row.clone())).view_of(), bytes) {
+        fail blood_core.ReadFault.Inconsistent
+    }
+    row
+}
+
+/// Pin one observation before evaluation. The returned reference can be used
+/// in another descriptor or selected as an explicit query root.
+pub fn QueryRequest.pin_proof(mut request: QueryRequest, move row: ProofRecord) -> ProofRef fails { blood_core.ReadFault } {
+    let subject = row.subject()
+    let facet = proof_result_facet(subject)?
+    if !proof_record_shape(row) { fail .Inconsistent }
+    let bytes = blood_core.packed((PROOF_RESULT_WIRE, move row))
+    if bytes.len() > bind.MAX_PACK_BYTES { fail .Inconsistent }
+    let digest = blood_core.ready_digest(facet, bytes.view_of())
+    let link = ProofRef { subject, digest }
+    let input = proof_result_input(link.product())
+    if request.parameters.get_view(input) is .Some(old) {
+        if old != bytes { fail .Inconsistent }
+    } else { request.parameters.insert(input, move bytes) }
+    link
+}
+
+priv fn proof_read_result<R: blood_core.Reads>(mut ctx: R, link: ProofRef) -> ProofRecord from {} fails { blood_core.ReadFault } {
+    let facet = proof_result_facet(link.subject)?
+    let bytes = required(mut ctx, .Output(output_key(link.product(), facet)))?
+    proof_record_from(link.product(), bytes.view_of())?
+}
+
+priv fn proof_check_promise<R: blood_core.Reads + FrontReads>(mut ctx: R, dep: ProofPremise, local: bool) fails { blood_core.ReadFault } {
+    let publication = if local {
+        let key = output_key(proof_product(dep.key.id), .ProofInterface)
+        let bytes = required(mut ctx, .Output(key))?
+        checked_publication(dep.key.id, bytes.view_of())?
+    } else { read_proof_interface(mut ctx, dep.key.id)? }
+    if publication.result is .Unavailable || (!local && dep.promise is .None) { fail .Inconsistent }
+    if dep.promise is .Some(digest) && publication.digest() != digest { fail .Inconsistent }
+}
+
+/// The named instance and its direct imports must agree with the actual
+/// checked facets, regardless of the descriptor supplied by the client.
+priv fn proof_check_reads<R: blood_core.Reads>(
+    mut ctx: R, key: DevKey, reads: ProofReads, imports: Vec<ProofPremise>,
+) fails { blood_core.ReadFault } {
+    let access = member_product(key.id, .Access)
+    let instance = key.instance()
+    for pair in [(blood_core.Facet.CheckedUnit, reads.checked), (blood_core.Facet.ControlFlowLoan, reads.loans)] {
+        let raw = required(mut ctx, .Output(output_key(access, pair.0)))?
+        if blood_core.ready_digest(pair.0, raw.view_of()) != pair.1 { fail .Inconsistent }
+    }
+    let bytes = required(mut ctx, .Output(output_key(instance, .CheckedUnit)))?
+    if blood_core.ready_digest(.CheckedUnit, bytes.view_of()) != reads.concrete { fail .Inconsistent }
+    let concrete = decode_instance_body(bytes.view_of())?
+    if !(concrete.origin is .Plain) || concrete.id != close_identity(key.id) { fail .Inconsistent }
+    let edges = required(mut ctx, .Output(output_key(instance, .Calls)))?
+    if blood_core.ready_digest(.Calls, edges.view_of()) != reads.calls { fail .Inconsistent }
+    let calls = decode_answer<Vec<UnitCall>>(edges.view_of())?
+    if calls.len() != imports.len() { fail .Inconsistent }
+    let wanted: Set<DevKey> = []
+    for dep in imports { let _ = wanted.insert(dep.key) }
+    for call in calls {
+        if call.id != close_identity(call.key.id) || !wanted.remove(call.key) { fail .Inconsistent }
+    }
+}
+
+priv fn stage_proof_result<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, product: blood_core.Product,
+) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
+    let facet = proof_result_facet(product.subject)?
+    if !(product.phase is .ProofResult) || product.specialization is .None { fail .Inconsistent }
+    let bytes = required(mut ctx, .Input(proof_result_input(product)))?
+    let row = proof_record_from(product, bytes.view_of())?
+    match row {
+        .Answer => {}
+        .Evidence { body, name, reads, imports, goals } => {
+            if close_name(mut ctx, body.key.id)? != name { fail .Inconsistent }
+            proof_check_promise(mut ctx, body, true)?
+            proof_check_reads(mut ctx, body.key, reads, imports)?
+            for dep in imports { proof_check_promise(mut ctx, dep, false)? }
+            for goal in goals { let _ = proof_read_result(mut ctx, goal)? }
+        }
+        .Report { members, .. } => {
+            let settled = Map.new<DevKey, Option<blood.Hash>>()
+            for member in members {
+                let .Evidence { body, imports, .. } = proof_read_result(mut ctx, member)? else { fail .Inconsistent }
+                for dep in imports {
+                    if settled.lookup(dep.key) != .Some(dep.promise) { fail .Inconsistent }
+                }
+                if settled.contains(body.key) { fail .Inconsistent }
+                settled.insert(body.key, body.promise)
+            }
+        }
+    }
+    [blood_core.Output { facet, answer: .Ready(move bytes) }]
+}

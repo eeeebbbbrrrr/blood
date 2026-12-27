@@ -4,7 +4,8 @@ test "report hits retain backend identity and never replay the old charges" {
     let s = SolverUsage { name: "z3", flags: ["-memory:512"], version: .Some("Z3 version 4.16.0"),
         attempts: 4, retries: 2, timeouts: 1, request_bytes: 200 }
     let original = ProofMetrics { solvers: [s], answer_hits: 2, batches: 4, elapsed_ns: 100, solve_ns: 20 }
-    let hit = report_reused(original, std.rt.monotonic_ns())
+    let hit = report_reused(original, std.rt.monotonic_ns(), [Solver { path: "renamed", args: ["-memory:512"] }])
+    assert hit.solvers[0].name == "renamed"
     assert hit.report_hit && hit.answer_hits == 0 && hit.solve_ns == 0 && hit.batches == 0
     assert hit.solvers[0].version == original.solvers[0].version
     assert hit.solvers[0].request_bytes == 0 && hit.solvers[0].attempts == 0 && hit.solvers[0].timeouts == 0
@@ -20,17 +21,22 @@ test "a cache hit consumes no solver budget and a retry records separate attempt
         defer { std.os.remove_all(dir) ?? () }
         let c = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
         let good = sv_solver(dir, "good", SV_PROVED)
+        let pending = ProofWrites {}
         let fresh = ProofMetrics {}
-        assert proof_run(c, [good.clone()], dir, [sv_enc()], 1, mut fresh) is .Ok(all) && all[0][0] is .Proved
+        assert proof_run(c, [good.clone()], dir, [sv_enc()], 1, mut fresh, mut pending) is .Ok(all) && all[0][0] is .Proved
         assert fresh.batches == 1 && fresh.answer_hits == 0 && fresh.workers == 1
         assert fresh.solvers[0].attempts == 1 && fresh.solvers[0].version is .None
         assert fresh.solvers[0].request_bytes > 0 && fresh.solvers[0].response_bytes > 0
+        assert pending.keys.len() == 1 && proof_cache_rows(c).len() == 0
+        proof_cache_save(c, pending.keys, pending.answers)
+        pending = ProofWrites {}
         let cached = ProofMetrics {}
-        assert proof_run(c, [good], dir, [sv_enc()], 1, mut cached) is .Ok(all) && all[0][0] is .Proved
+        assert proof_run(c, [good], dir, [sv_enc()], 1, mut cached, mut pending) is .Ok(all) && all[0][0] is .Proved
+        assert pending.keys.len() == 0
         assert cached.answer_hits == 1 && !cached.report_hit && cached.solvers[0].attempts == 0
         let again = ProofMetrics {}
         let open = sv_solver(dir, "indefinite", SV_UNKNOWN)
-        assert proof_run(c, [open], dir, [sv_enc()], 1, mut again) is .Ok(all) && all[0][0] is .Unknown
+        assert proof_run(c, [open], dir, [sv_enc()], 1, mut again, mut pending) is .Ok(all) && all[0][0] is .Unknown
         // Aggregate reach, individual follow-up and a single-goal retry.
         assert again.solvers[0].attempts == 3 && again.solvers[0].retries == 1 && again.solvers[0].followups == 1
         assert again.solvers[0].timeouts == 0 && again.solvers[0].faults == 0

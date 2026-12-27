@@ -33,8 +33,11 @@ priv fn request_end(prefix: str) -> str {
     "@end ${hash.hex()}"
 }
 
+/// The exact model options and logic shared by the script and its answer key.
+pub const SCRIPT_HEADER: str = "(set-option :produce-models true)\n(set-logic QF_BV)\n"
+
 priv fn asking(enc: Encoding, questions: str) -> str {
-    let prefix = "(set-option :produce-models true)\n(set-logic QF_BV)\n; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
+    let prefix = "$SCRIPT_HEADER; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
     if prefix.len() > REQUEST_LIMIT - 80 { return "" }
     "$prefix(echo \"${request_end(prefix)}\")\n"
 }

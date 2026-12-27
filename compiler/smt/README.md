@@ -261,6 +261,8 @@ This support does not lift the general restriction on mutable inputs.
 
 ## Reading the work report
 
+See [reusing proof results](proof_cache.md) for cache modes, miss reasons and recovery.
+
 JSON `metrics` applies to the current command. The driver records elapsed and solver
 nanoseconds, the batch count, answer hits, worker limit, time and memory limits, and
 per-tool attempts, follow-ups, retries, timeouts, faults and request and response bytes.
@@ -445,11 +447,15 @@ trust the compiler and its query store.
 - **Runtime checks stay enabled.** Builds ignore solver verdicts. `requires` and `ensures`
   stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never depends on this package.
 - **Strict runs bypass the answer and report caches.** For advisory runs
-  [the cache](../drive/profile/proof_cache.blood) keys answers by the question, compiler
-  identity, solver paths, flags, file sizes and change times. Timeouts and unknown replies remain
-  uncached. A finished report also depends on the sources, library, settings, target, selected
-  exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
-  everything again.
+  [the cache](../drive/profile/proof_cache.blood) binds each answer to the ordered question
+  and its position, compiler, target, model, theory, resource limits, solver executable bytes
+  and flags. An unreadable tool disables reuse. An adapter must keep its behavior stable for
+  the same executable and arguments, including any libraries or programs it invokes.
+  Timeouts and unknown replies remain uncached. The [obligation keys](../drive/profile/proof_keys.blood)
+  cover the checked body, specialization, contracts, typed exit policy, ownership, linked
+  guards and relevant dependencies. Reports additionally bind source positions, the library,
+  settings, selected exports and instance. A line move can reuse an answer while refreshing its
+  diagnostic. `BLOOD_NO_VERDICT_CACHE=1` asks everything again.
 - **Unknown values and effects have different consequences.** A lost scalar (`Val.Lost`) can
   take any value. A counterexample that depends on it is `unknown`. An opaque operation can
   invalidate every local. Unknown effects, traps or control flow leave affected checks and

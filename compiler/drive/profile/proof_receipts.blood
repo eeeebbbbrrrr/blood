@@ -1,0 +1,124 @@
+/// A receipt replays the selected advisory observations through the query
+/// graph. Only the proof driver resolves goals and computes discharge.
+namespace blood.drive;
+
+@derive(bind.Pack)
+priv struct ProofReceipt {
+    top: blood.query.ProofRef
+    rows: Vec<Vec<blood.query.ProofRecord>>
+}
+
+/// One settled plain function per job. Neither an omitted root nor an
+/// unrepresentable edge can be turned into an empty successful receipt.
+priv fn proof_receipt_eligible(units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts,
+                               calls: compiler.CsrScc, rep: ContractReport) -> bool {
+    let n = units.len()
+    if n == 0 || rep.listed || rep.strict || rep.unchecked != 0 || rep.unknown != 0 || rep.skipped != 0 ||
+        rep.interface_set == "" || rep.scope.len() != n || rep.defs.len() != n ||
+        evidence.bindings.len() != n || evidence.members.len() != n ||
+        calls.comp.len() != n || calls.members.len() != n || calls.at.len() != n + 1 { return false }
+    let by_id = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        let u = units[i]
+        let b = evidence.bindings[i]
+        if u.member >= n || !b.plain || b.key.specialization is .Some || b.slot != u.ui || b.name != u.def || evidence.members[i].is_zero() ||
+            calls.at[i] != i || calls.members[i] >= n || calls.comp[calls.members[i]] != i { return false }
+        let m = rep.scope[u.member]
+        if m.id != contract_node_id(blood.query.close_node(b.key)) || m.kind != "function" || m.source is .None ||
+            m.expected == 0 || m.reason != "" || m.limitation != "" ||
+            (m.coverage != "contract" && m.coverage != "safety") || by_id.contains(m.id) { return false }
+        by_id.insert(m.id.clone(), i)
+    }
+    if calls.at[n] != n { return false }
+    for i in 0..n {
+        let m = rep.scope[units[i].member]
+        let matched: Set<blood.query.DevKey> = []
+        for dep in m.calls {
+            let target = by_id.lookup(dep.target) ?? return false
+            let binding = evidence.bindings[target]
+            let other = rep.scope[units[target].member]
+            if binding.hidden || calls.comp[target] >= calls.comp[i] || !usable_promise(other) ||
+                other.interface_status == "refinement" || dep.promise != other.interface_digest ||
+                dep.witness_body != other.body { return false }
+            let _ = matched.insert(binding.key)
+        }
+        for target in evidence.bindings[i].targets {
+            if !matched.remove(target) { return false }
+        }
+        if matched.len() != 0 { return false }
+    }
+    true
+}
+
+/// Bind the exact post-audit report, including final verdicts, diagnostic
+/// locations and closure decisions. Elapsed times and cache counters vary.
+priv fn proof_receipt_selection(key: blood_core.ContentDigest, evidence: blood.query.ProofUnitFacts,
+                                rep: ContractReport) -> blood_core.ContentDigest {
+    let normalized = ContractReport { metrics: ProofMetrics {}, ..rep.clone() }
+    let raw = blood_core.packed(key)
+    bind.Pack.pack(evidence, mut raw.items)
+    bind.Pack.pack(normalized, mut raw.items)
+    blood_core.digest("blood.proof.receipt.v1", raw)
+}
+
+/// Only the compiler's validated DevKey supplies the instance here. Each
+/// distinct direct callee is already present by the time its caller is pinned.
+priv fn proof_receipt_root(cs: blood.query.QuerySession, owner: blood.store_v2.Session, request: blood.query.QueryRequest,
+    units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts, calls: compiler.CsrScc,
+    rep: ContractReport, key: blood_core.ContentDigest, rows: Vec<Vec<blood.query.ProofRecord>>,
+    wanted: Option<blood.query.ProofRef>,
+) -> Option<blood.query.ProofRef> needs { std.sys.Fs, std.sys.Process } {
+    if !proof_receipt_eligible(units, evidence, calls, rep) || !contract_reconciled(rep) ||
+        rows.len() != units.len() || key.is_zero() || !cs.is_clean() || !cs.complete_selection() ||
+        blood.query.CacheStamp.of(owner) != cs.result.evaluated || owner.owner() != cs.result.owner { return .None }
+    let replay = request.clone()
+    let members: Vec<blood.query.ProofRef> = []
+    let ready = Map.new<blood.query.DevKey, blood.query.ProofPremise>()
+    for i in calls.members {
+        let b = evidence.bindings[i]
+        let m = rep.scope[units[i].member]
+        if rows[i].len() < m.expected || rows[i].len() > SOLVER_GOALS { return .None }
+        let promise: Option<blood.Hash> = .None
+        if m.interface_digest != "" {
+            let digest = blood.Hash.from_hex(m.interface_digest) ?? return .None
+            promise = .Some(digest)
+        }
+        let body = blood.query.ProofPremise { key: b.key, promise }
+        let imports: Vec<blood.query.ProofPremise> = []
+        for target in b.targets { imports.push(ready.lookup(target) ?? return .None) }
+        let goals: Vec<blood.query.ProofRef> = []
+        for row in rows[i] {
+            if !(row is .Answer) { return .None }
+            goals.push(replay.pin_proof(row.clone()) ?? return .None)
+        }
+        members.push(replay.pin_proof(.Evidence { body, name: b.name.clone(), reads: b.reads, imports, goals }) ?? return .None)
+        ready.insert(b.key, body)
+    }
+    let selection = proof_receipt_selection(key, evidence, rep)
+    let report = blood.query.ProofRecord.Report { selection, members }
+    let top = replay.pin_proof(report.clone()) ?? return .None
+    if wanted is .Some(saved) && top != saved { return .None }
+    replay.scope = .Roots([top.product()])
+    let checked = blood.query.QuerySession.inspect(owner.clone(), replay) ?? return .None
+    defer checked.close()
+    if checked.result.evaluated != cs.result.evaluated || checked.result.owner != cs.result.owner || !checked.is_clean() { return .None }
+    let result = checked.proof_result(top) ?? return .None
+    if result != report { return .None }
+    if !checked.complete_selection() || !cs.complete_selection() { return .None }
+    .Some(top)
+}
+
+priv fn proof_receipt(cs: blood.query.QuerySession, owner: blood.store_v2.Session, request: blood.query.QueryRequest,
+    units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts, calls: compiler.CsrScc,
+    rep: ContractReport, key: blood_core.ContentDigest, rows: Vec<Vec<blood.query.ProofRecord>>,
+) -> Option<ProofReceipt> needs { std.sys.Fs, std.sys.Process } {
+    let top = proof_receipt_root(cs, owner, request, units, evidence, calls, rep, key, rows, .None) ?? return .None
+    .Some(ProofReceipt { top, rows: rows.clone() })
+}
+
+priv fn proof_receipt_valid(cs: blood.query.QuerySession, owner: blood.store_v2.Session, request: blood.query.QueryRequest,
+    units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts, calls: compiler.CsrScc,
+    rep: ContractReport, key: blood_core.ContentDigest, receipt: ProofReceipt,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    proof_receipt_root(cs, owner, request, units, evidence, calls, rep, key, receipt.rows, .Some(receipt.top)) == .Some(receipt.top)
+}

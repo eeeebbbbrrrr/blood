@@ -910,14 +910,16 @@ priv fn group_roots_pinned(request: QueryRequest) -> bool {
     true
 }
 
-/// Cohort roster parameters are content-addressed and read only by their own `Subject.Group`
-/// link task, never by a workspace `Contract` / `Check` / `Access` proof.
-priv fn strip_group_parameters(params: Map<blood_core.InputKey, Vec<u8>>) -> Map<blood_core.InputKey, Vec<u8>> {
+/// Only a cohort link or proof observation reads its own immutable parameter.
+/// Neither is an input to ordinary workspace signatures, checks or access.
+priv fn strip_pinned_parameters(params: Map<blood_core.InputKey, Vec<u8>>) -> Map<blood_core.InputKey, Vec<u8>> {
     let out = Map.with_capacity<blood_core.InputKey, Vec<u8>>(params.len())
     for key in params.keys_view() {
         if key.subject is .Group(_) && key.kind is .Parameter {
             if params.get_view(key) is .Some(raw) && is_verified_cohort_param(key, raw.view_of()) { continue }
         }
+        if key.kind is .Environment && key.argument is .Some &&
+            params.get_view(key) is .Some(raw) && is_verified_proof_param(key, raw.view_of()) { continue }
         if params.get_cloned(key) is .Some(raw) { out.insert(key, move raw) }
     }
     out
@@ -933,7 +935,7 @@ priv fn strip_group_parameters(params: Map<blood_core.InputKey, Vec<u8>>) -> Map
 priv fn borrow_workspace_seal_at(parent: CacheStamp, request: QueryRequest, ws_dir: str, seal: QueryIndex, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
     if !group_roots_pinned(request) { return .None }
     if !allow_cross_root && seal.mixed { return .None }
-    let base_params = strip_group_parameters(request.parameters)
+    let base_params = strip_pinned_parameters(request.parameters)
     let q = QueryRequest { cache_dir: ws_dir.clone(), scope: .Default(request.durable.clone()), parameters: base_params.clone(), ..request.clone() }
     if !reusable(seal, parent, q) { q.scope = .Workspace([]) }
     if reusable(seal, parent, q) {

@@ -2,6 +2,7 @@
 /// representation only. A procedure with no declared laws has no crossings.
 namespace blood.smt;
 
+@derive(bind.Pack)
 pub struct Refinements {
     pub params: Vec<ParamRule> = []
     pub result: ParamRule = .Any

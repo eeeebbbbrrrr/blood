@@ -1,0 +1,171 @@
+namespace blood.query;
+
+test "proof results fit the last task code and retain independent typed facets" {
+    let domains = cutoff_request().domains
+    assert domains.at(.ProofResult) != domains.at(.Verify) && domains.at(.ProofResult) != domains.at(.Access)
+    assert demand_only(.ProofResult) && !recursive_phase(.ProofResult)
+    assert phase_code(.ProofResult) == 15 && code_phase(15) == .Some(.ProofResult)
+    assert code_phase(0) is .None && code_phase(16) is .None
+    assert obs_phase_tag(.ProofResult) < 16 && member_rank(.ProofResult) == member_rank(.Verify)
+    assert answer_lane(.ProofAnswer) is .Summary && answer_lane(.ProofEvidence) is .Link && answer_lane(.ProofReport) is .Link
+    let facets: Vec<blood_core.Facet> = [.ProofAnswer, .ProofEvidence, .ProofReport]
+    for i in 0..facets.len() {
+        let facet = facets[i]
+        // Facet tags occupy a single varint byte on the projection fast path.
+        assert obs_facet_tag(facet).to_u64() == 27 + i && blood_core.packed(facet).len() == 1
+        let out = blood_core.Output { facet, answer: .Ready([7u8]) }
+        assert blood_core.projection(out).digest == blood_core.ready_digest(facet, b"\x07")
+    }
+}
+
+test "proof descriptors reject changed owners, mixed result kinds and unversioned verdict bytes" {
+    let q = blood_core.input_digest(b"solver question")
+    let row = ProofRecord.Answer { question: q, observed: .Proved }
+    let request = cutoff_request()
+    let result = request.pin_proof(row.clone())?
+    assert request.pin_proof(row.clone())? == result
+    let .Some(bytes) = request.parameters.get_cloned(proof_result_input(result.product())) else { assert false; return }
+    assert proof_record_from(result.product(), bytes.view_of())? == row
+    let other = blood_core.Product { subject: .Asset(blood_core.input_digest(b"other")), ..result.product() }
+    let owner = blood_core.DefId { hi: 7, lo: 1 }
+    let wrong = blood_core.Product { subject: .Member(owner),
+        specialization: .Some(blood_core.ready_digest(.ProofEvidence, bytes.view_of())), ..result.product() }
+    assert (try proof_record_from(other, bytes.view_of())) is .Err(.Inconsistent)
+    assert (try proof_record_from(wrong, bytes.view_of())) is .Err(.Inconsistent)
+    assert (try proof_record_from(proof_product(owner), bytes.view_of())) is .Err(.Inconsistent)
+    assert (try proof_record_from(member_product(owner, .ProofResult), bytes.view_of())) is .Err(.Inconsistent)
+    let old = blood_core.packed((PROOF_RESULT_WIRE - 1, row.clone()))
+    let previous = ProofRef { digest: blood_core.ready_digest(.ProofAnswer, old.view_of()), ..result }
+    assert (try proof_record_from(previous.product(), old.view_of())) is .Err(.Inconsistent)
+    let verdict = blood_core.packed(blood.smt.Verdict.Proved)
+    assert (try proof_record_from(wrong, verdict.view_of())) is .Err(.Inconsistent)
+    bytes.push(0)
+    assert (try proof_record_from(result.product(), bytes.view_of())) is .Err(.Inconsistent)
+    let conflict = request.pin_proof(.Answer { question: q, observed: .Unreachable })?
+    request.scope = .Roots([result.product(), conflict.product()])
+    assert !proof_roots_pinned(request)
+    assert facts_coverage(request) == facts_coverage(cutoff_request())
+    assert seal_coverage(request) != seal_coverage(cutoff_request())
+    assert (try request.pin_proof(.Answer { question: blood_core.ContentDigest.zero(), observed: .Proved })) is .Err(.Inconsistent)
+    let empty = cutoff_request()
+    assert (try empty.pin_proof(.Answer { question: q, observed: .Open })) is .Err(.Inconsistent)
+    assert (try empty.pin_proof(.Answer { question: q, observed: .Unknown { why: "timeout" } })) is .Err(.Inconsistent)
+    assert (try empty.pin_proof(.Report { selection: q, members: [] })) is .Err(.Inconsistent)
+    assert (try empty.pin_proof(.Report { selection: q, members: [result] })) is .Err(.Inconsistent)
+}
+
+priv fn result_evidence(mut cs: QuerySession, body: ProofPremise, move imports: Vec<ProofPremise>, goal: ProofRef)
+    -> ProofRecord needs { std.sys.Fs } fails { QueryFault } {
+    let access = member_product(body.key.id, .Access)
+    let checked = cs.output_digest(access, .CheckedUnit)? ?? fail QueryFault.MissingFacet
+    let loans = cs.output_digest(access, .ControlFlowLoan)? ?? fail QueryFault.MissingFacet
+    let concrete = cs.output_digest(body.key.instance(), .CheckedUnit)? ?? fail QueryFault.MissingFacet
+    let calls = cs.output_digest(body.key.instance(), .Calls)? ?? fail QueryFault.MissingFacet
+    let name = cs.binding(body.key.id) ?? fail QueryFault.MissingInput
+    .Evidence { body, name, reads: ProofReads { checked, loans, concrete, calls }, imports, goals: [goal] }
+}
+
+test "a persisted report records its concrete implementations, promises and individual answer observations" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let source = """
+                pub fn leaf(x: u64) -> u64 ensures { r => r == x } { x }
+                pub fn caller(x: u64) -> u64 ensures { r => r == x } { leaf(x) }
+                """
+            let base = real_check(source, cutoff_request())?
+            defer base.close()
+            let leaf = lr_find_id(mut base, IMAGE_WRITER, "leaf", 6)?
+            let caller = lr_find_id(mut base, IMAGE_WRITER, "caller", 6)?
+            assert base.result.stats.passes[phase_code(.ProofResult)] == 0
+            let preflight = references_request([])
+            preflight.scope = .Workspace([proof_product(leaf), proof_product(caller),
+                member_product(leaf, .Instance), member_product(caller, .Instance)])
+            let staged = QuerySession.check(blood.store_v2.recover_tip("/store")?, preflight)?
+            defer staged.close()
+            assert staged.is_clean()
+            let target = ProofPremise { key: DevKey { id: leaf }, promise: .Some(staged.proof_interface(leaf)?.digest()) }
+            let user = ProofPremise { key: DevKey { id: caller }, promise: .Some(staged.proof_interface(caller)?.digest()) }
+            let request = references_request([])
+            let one = request.pin_proof(.Answer { question: blood_core.input_digest(b"leaf post"), observed: .Refuted { inputs: [] } })?
+            let two = request.pin_proof(.Answer { question: blood_core.input_digest(b"caller post"), observed: .Proved })?
+            let provider = request.pin_proof(result_evidence(mut staged, target, [], one)?)?
+            let receipt = result_evidence(mut staged, user, [target], two)?
+            let consumer = request.pin_proof(receipt.clone())?
+            let report = ProofRecord.Report { selection: blood_core.input_digest(b"selected graph"), members: [provider, consumer] }
+            let top = request.pin_proof(report.clone())?
+            request.scope = .Workspace([top.product()])
+            assert proof_roots_pinned(request)
+            assert facts_coverage(request) == facts_coverage(preflight)
+            assert seal_coverage(request) != seal_coverage(preflight)
+            let first = QuerySession.check(blood.store_v2.recover_tip("/store")?, request)?
+            defer first.close()
+            assert first.is_clean() && first.proof_result(top)? == report
+            let .Some(trace) = first.accepted_dependencies(consumer.product())? else { assert false; return }
+            let reads = trace.entry.key.reads
+            assert reads.len() == 9
+            assert reads.any(|r| r.selector == .Input(blood.store_v2.member(caller, .Binding)))
+            assert reads.any(|r| r.selector == .Input(proof_result_input(consumer.product())))
+            assert reads.any(|r| r.selector == .Output(output_key(proof_product(leaf), .ProofInterface)))
+            assert reads.any(|r| r.selector == .Output(output_key(proof_product(caller), .ProofInterface)))
+            assert reads.any(|r| r.selector == .Output(output_key(member_product(caller, .Access), .CheckedUnit)))
+            assert reads.any(|r| r.selector == .Output(output_key(member_product(caller, .Access), .ControlFlowLoan)))
+            assert reads.any(|r| r.selector == .Output(output_key(user.key.instance(), .CheckedUnit)))
+            assert reads.any(|r| r.selector == .Output(output_key(user.key.instance(), .Calls)))
+            assert reads.any(|r| r.selector == .Output(output_key(two.product(), .ProofAnswer)))
+            let .Some(deps) = first.accepted_dependencies(top.product())? else { assert false; return }
+            assert deps.entry.key.reads.len() == 3
+            for link in [provider, consumer] {
+                assert deps.entry.key.reads.any(|r| r.selector == .Output(output_key(link.product(), .ProofEvidence)))
+            }
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer warm.close()
+            assert warm.is_clean() && warm.result.stats.producers == 0
+            let cold_request = request.clone()
+            cold_request.mode = .Cold
+            let cold = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, cold_request)?
+            defer cold.close()
+            for link in [one, two, provider, consumer, top] {
+                let facet = proof_result_facet(link.subject)?
+                assert warm.output_digest(link.product(), facet)? == .Some(link.digest)
+                assert cold.output_digest(link.product(), facet)? == .Some(link.digest)
+            }
+            assert warm.proof_result(top)? == cold.proof_result(top)?
+            let stale = ProofRef { digest: one.digest, ..top }
+            assert (try warm.proof_result(stale)) is .Err(.MissingMemo)
+            let .Evidence { name, reads: observed, .. } = receipt else { assert false; return }
+            let wrong = blood_core.input_digest(b"replacement")
+            let specialized = ProofPremise { key: DevKey { id: caller, specialization: .Some(wrong) }, ..user }
+            let other = request.clone()
+            assert (try other.pin_proof(.Evidence { body: specialized, name: name.clone(), reads: observed, imports: [target], goals: [two] })) is .Err
+            for variant in [ProofReads { calls: wrong, ..observed }, ProofReads { concrete: wrong, ..observed }, observed] {
+                let altered = request.clone()
+                let imports: Vec<ProofPremise> = if variant == observed { [] } else { [target] }
+                let link = altered.pin_proof(.Evidence { body: user, name: name.clone(), reads: variant, imports, goals: [two] })?
+                altered.scope = .Roots([link.product()])
+                let at = blood.store_v2.recover_tip("/store")?
+                assert (try QuerySession.inspect(move at, altered)) is .Err
+            }
+            // Omitting the provider is different from a missing input. All
+            // pinned bytes exist, but the selected report cannot discharge its edge.
+            let unclosed = request.clone()
+            let orphan = unclosed.pin_proof(.Report { selection: blood_core.input_digest(b"missing provider"), members: [consumer] })?
+            unclosed.scope = .Roots([orphan.product()])
+            assert proof_roots_pinned(unclosed)
+            let snapshot = blood.store_v2.recover_tip("/store")?
+            assert (try QuerySession.inspect(move snapshot, unclosed)) is .Err
+            // A pinned report still needs the exact answer and body observations on a warm read.
+            let invalid = request.clone()
+            invalid.parameters.insert(proof_result_input(one.product()), blood_core.packed((PROOF_RESULT_WIRE,
+                ProofRecord.Answer { question: blood_core.input_digest(b"leaf post"), observed: .Proved })))
+            assert !proof_roots_pinned(invalid) && facts_coverage(invalid) != facts_coverage(request)
+            let changed = blood.store_v2.recover_tip("/store")?
+            assert (try QuerySession.inspect(move changed, invalid)) is .Err
+            let missing = request.clone()
+            let _ = missing.parameters.remove(proof_result_input(provider.product()))
+            assert !proof_roots_pinned(missing)
+            let partial = blood.store_v2.recover_tip("/store")?
+            assert (try QuerySession.inspect(move partial, missing)) is .Err
+        }
+    }
+}

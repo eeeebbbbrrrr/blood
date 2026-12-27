@@ -1,0 +1,61 @@
+namespace blood.check;
+
+test "all concrete split points preserve typed contents and distinct local ranges" {
+    let xs = model_octets([1, 4, 4, 9])?
+    for cut in 0..5 {
+        let left = xs.slice(0, cut).get()?
+        let right = xs.slice(cut, 4).get()?
+        assert xs.split_agrees(cut, left, right) == .Some(true)
+        assert xs.split_agrees(cut + 1, left, right) == .Some(false)
+        for i in 0..4 {
+            let actual = if i < cut { left.at(i) } else { right.at(i - cut) }
+            assert actual == xs.at(i)
+        }
+        let four = model_byte(4)?
+        assert xs.contains(four).get()? == (left.contains(four).get()? || right.contains(four).get()?)
+    }
+    assert xs.split_agrees(2, model_octets([1, 4])?, model_octets([9, 4])?) == .Some(false)
+    let empty = model_octets([])?
+    assert empty.split_agrees(0, empty, empty) == .Some(true)
+    let flags = LogicModel.sequence(logic_boolean().key, []).get()?
+    assert empty.split_agrees(0, flags, empty) is .None && flags.ordered(false) is .None
+}
+
+test "a sorted lower bound retains the first equal key and both empty endpoints" {
+    let xs = model_octets([1, 3, 3, 5])?
+    let three = model_byte(3)?
+    assert xs.ordered(false) == .Some(true) && xs.ordered(true) == .Some(false)
+    assert xs.lower_partition(three, 1) == .Some(true)
+    assert xs.lower_partition(three, 2) == .Some(false)
+    assert xs.lower_partition(three, 3) == .Some(false)
+    assert xs.lower_partition(model_byte(0)?, 0) == .Some(true)
+    assert xs.lower_partition(model_byte(6)?, 4) == .Some(true)
+    assert xs.lower_partition(model_byte(6)?, 5) == .Some(false)
+    assert xs.lower_partition(LogicModel.truth(true), 0) is .None
+    assert model_octets([])?.lower_partition(three, 0) == .Some(true)
+    assert model_octets([2, 1, 3])?.lower_partition(three, 2) == .Some(false)
+    let signed = logic_builtin("i8").get()?
+    let negative = LogicModel.number(signed, std.bigint.BigInt.from_u64(1).neg()).get()?
+    let zero = LogicModel.number(signed, std.bigint.BigInt.zero()).get()?
+    let values = LogicModel.sequence(signed.key, [negative, zero.clone()]).get()?
+    assert values.ordered(true) == .Some(true) && values.lower_partition(zero, 1) == .Some(true)
+}
+
+test "strict intersection rejects duplicate, missing, reordered and extraneous results" {
+    let a = model_octets([1, 2, 3, 5])?
+    let b = model_octets([2, 4, 5, 7])?
+    let common = model_octets([2, 5])?
+    assert a.strict_intersection(b, common) == .Some(true)
+    for bad in [model_octets([2, 2, 5])?, model_octets([5])?, model_octets([5, 2])?, model_octets([2, 4, 5])?] {
+        assert a.strict_intersection(b, bad) == .Some(false)
+    }
+    let empty = model_octets([])?
+    assert a.strict_intersection(empty, empty) == .Some(true)
+    assert a.strict_intersection(model_octets([4, 6])?, empty) == .Some(true)
+    let repeated = model_octets([2, 2, 5])?
+    assert repeated.strict_intersection(b, common) == .Some(false)
+    assert repeated.permutation(common) == .Some(false)
+    assert repeated.permutation(model_octets([2, 5, 5])?) == .Some(false)
+    assert repeated.permutation(model_octets([5, 2, 2])?) == .Some(true)
+    assert repeated.permutation(LogicModel.truth(false)) is .None
+}

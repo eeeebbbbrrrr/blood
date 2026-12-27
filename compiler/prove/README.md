@@ -14,6 +14,9 @@ leaves in `Mode.Check`; non-emitting callers (`compiler/link/link.blood`) scan `
 via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `OwnMemo`).
 `compiler/prove/witness.blood` adds an opt-in, pure-Blood, zero-search replay checker.
 
+[Private division replay](division-replay.md) describes the opt-in direct-emission experiment,
+its witness format, preservation argument, fallback and limitations.
+
 ## Invariants and trust boundaries
 
 - **Fail-closed gate.** Module tables validate before bodies, and structural checks precede domain and

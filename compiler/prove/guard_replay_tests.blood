@@ -1,0 +1,21 @@
+namespace blood.prove
+
+/// A direct internal unit. Step 2 divides the first register by the
+/// literal in the second register. The test harness can also pass zero.
+pub fn guard_replay_unit(divisor: u32 = 3) -> compiler.UnitInput fails { compiler.BodyGap } {
+    let sym = compiler.symbol_fn_syms_labeled(
+        compiler.symbol_hash(compiler.public_symbol("fixture.guard_replay")), .Infallible, .None)?
+    let entry = vt_blk(0, [
+        vt_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 84 } })
+        vt_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: divisor.to_u64() } })
+        vt_inst(.Binary { dst: 2, operand_ty: 1, op: .IntDivChecked, lhs: 0, rhs: 1 })
+    ], .Return { value: 2, origin: .None })
+    let body = vt_fn([], [1, 1, 1], [move entry])
+    body.return_type = 1
+    compiler.UnitInput {
+        target: "aarch64-apple-darwin", self_sym: sym, function: vt_const_counted(move body),
+        internal_call_sites: 1, steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: [.Unit, .Scalar { scalar: .U32 }], structs: [], enums: [],
+        callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: []
+    }
+}

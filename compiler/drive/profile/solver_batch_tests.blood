@@ -1,0 +1,58 @@
+namespace blood.drive;
+
+priv fn batch_bool(a: str, b: str) -> blood.smt.Encoding {
+    let enc = sv_enc()
+    enc.text = "(declare-const i0 Bool)\n"
+    enc.inputs = [blood.smt.Input { key: "x", sym: "i0", bits: 0, signed: false, vague: false }]
+    enc.goals[0].reach = a.clone()
+    enc.goals[0].known = 1
+    enc.goals.push(blood.smt.Goal { reach: b.clone(), ..enc.goals[0].clone() })
+    enc
+}
+
+test "split small mixed batches in ordinal order and omit only blocked obligations" {
+    let req = SolverRequest { batch: 0, backend: 0, goal: .None }
+    let enc = batch_bool("i0", "(not i0)")
+    assert solver_questions(enc, req) == [0, 1]
+    let script = solver_script(enc, req)
+    assert script.contains("@reach 0") && script.contains("@reach 1") && !script.contains("@all")
+    let .Some(marker) = blood.smt.end_marker(script) else { assert false; return }
+    assert blood.smt.checked_response(enc, [0, 1], "@reach 1\nsat\n@reach 0\nsat\n$marker\n", 0) is .None
+    enc.goals.push(enc.goals[1].clone())
+    enc.goals[1].blocked = .Some("unsupported")
+    assert solver_questions(enc, req) == [0, 2]
+    for _ in 0..6 { enc.goals.push(sv_enc().goals[0].clone()) }
+    assert solver_questions(enc, req).len() == 0 && solver_script(enc, req).contains("@all")
+    assert solver_questions(enc, SolverRequest { goal: .Some(2), ..req }) == [2]
+}
+
+test "shared reachability keeps the query even if all guards are true" {
+    let request = blood.smt.script(batch_bool("i0", "i0"), [])
+    assert request.contains("(assert i0)") && !request.contains("(assert i0)\n(assert i0)")
+    let simple = blood.smt.script(batch_bool("true", "true"), [])
+    assert simple.contains("@all") && simple.contains("(check-sat)") && !simple.contains("(assert true)")
+}
+
+test "every pair of unary boolean guards is independent across push and pop scopes and worker counts" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-boolean")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let tool = blood.drive_core.env_text("BLOOD_TEST_SOLVER")
+        let .Ok(solvers) = solver_find(if tool == "" { "z3" } else { tool }, dir) else { assert tool == ""; return }
+        let encs: Vec<blood.smt.Encoding> = []
+        let wanted: Vec<Vec<blood.smt.Verdict>> = []
+        let forms = ["false", "true", "i0", "(not i0)"]
+        for a in forms {
+            for b in forms {
+                encs.push(batch_bool(a, b))
+                wanted.push([if x == "false" { blood.smt.Verdict.Unreachable } else { .Proved } for x in [a.clone(), b.clone()]])
+            }
+        }
+        for width in [1u64, 2u64, 99u64] {
+            let run = ProofMetrics {}
+            let .Ok(ans) = solver_run(solvers, dir, encs, width, mut run) else { assert false; return }
+            assert ans == wanted && run.workers <= SOLVER_WORKERS
+        }
+    }
+}

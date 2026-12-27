@@ -1,0 +1,91 @@
+namespace blood.smt;
+
+priv fn scalar_fixture(claim: str) -> Proc fails { blood.Rejected, blood.Unsupported, blood.check.LogicFault, std.Malformed } {
+    let src = "fn id(x: u8) -> u8 @proof { $claim } { x }"
+    let checked = blood.check.check_closed_logic(src, blood.digest("header", [1u8]))?
+    let bytes = blood.codec.encode_proofs(checked.proof.definition)?
+    let pr = narrow_identity()
+    load_scalar_claims(mut pr, bytes.view_of())
+    move pr
+}
+
+test "finite symbolic headers keep the empty prefix neutral and retain the next clause" {
+    for p in ["forall (i: math.nat) { i >= 0 || false }", "exists (i: math.int) { i == 3 }",
+        "forall (a: bool) { exists (b: bool) { a == b } }", "forall (a: i8) { math.int(a) >= -128 }",
+        "forall (i: u16) { !(i < 4u16) || math.int(i) < 4 }"] {
+        let pr = scalar_fixture("ensures { value => $p }; ensures { r => r == x };")?
+        assert pr.logical_gap is .None && pr.logical.len() > 0
+        let f = encode(Program { procs: [move pr] }, 0, et_params(),
+            Feasibility { safety: true, domain: true, normal_exit: true })
+        assert f.goals.len() == 4 && f.mathematical && validate(f) is .Ok
+        assert f.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        assert f.goals[1].key == "logical/0" && f.goals[2].key == "logical/1"
+    }
+}
+
+test "unbounded or over budget enumeration cannot establish either feasibility probe" {
+    for p in ["forall (i: math.nat) { i == i }", "forall (x1: u8, x2: u8) { x1 == x2 }",
+        "exists (i: math.nat) { i < 65536 && i == 4 }"] {
+        let pr = scalar_fixture("requires false; requires $p; ensures { value => true };")?
+        assert pr.logical.len() == 0 && pr.logical_gap is .Some
+        let f = encode(Program { procs: [move pr] }, 0, et_params(),
+            Feasibility { safety: true, domain: true, normal_exit: true })
+        assert f.goals.len() == 2 && f.goals.all(|g| g.blocked is .Some)
+    }
+}
+
+test "signed singleton restrictions admit negative witnesses but never approximate a signed prefix" {
+    for claim in [
+        "exists (i: i16) { i == -32768i16 }",
+        "forall (i: i32) { i != -19i32 || math.int(i) < 0 }",
+        "exists (i: i64) { i == 9223372036854775807i64 && i > 0i64 }"
+    ] {
+        let pr = scalar_fixture("ensures { r => $claim };")?
+        let enc = spec_encoding(pr)
+        assert pr.logical_gap is .None && validate(enc) is .Ok
+        assert enc.goals.len() == 3 && enc.goals.all(|g| g.blocked is .None)
+    }
+    for claim in ["exists (i: i32) { i < 3i32 && i > 0i32 }", "forall (i: i16) { i >= 4i16 || i >= 0i16 }"] {
+        let pr = scalar_fixture("requires $claim;")?
+        assert pr.logical.len() == 0 && pr.logical_gap is .Some(why) && why.contains("finite domain")
+    }
+}
+
+test "bounded quantifier work charges every occurrence of a shared specification" {
+    let id = blood.digest("cost", [1u8])
+    let calls = Map.new<blood.Hash, u64>()
+    let nodes: Vec<blood.codec.ProofNode> = [blood.codec.ProofNode {
+        code: .Call, resolved: blood.ProofUse { ty: blood.proof_builtin_type("bool"), referent: .Spec { id } }
+    }]
+    assert scalar_quant_work(nodes, calls) is .Err(why) && why.contains("missing")
+    calls.insert(id, QUANT_WORK - 1)
+    assert scalar_quant_work(nodes, calls) is .Ok(amount) && amount == QUANT_WORK
+    calls.insert(id, QUANT_WORK)
+    assert scalar_quant_work(nodes, calls) is .Err(why) && why.contains("fuel")
+    let text = """
+        pub spec fn all(v: u8) -> bool { forall (a: u8) { a == v || a != v } }
+        pub fn id(x: u8) -> u8 @proof { requires forall (b: u8) { all(b) }; } { x }
+        """
+    let pr = spec_proc(text)?
+    assert pr.logical.len() == 0 && pr.logical_gap is .Some(why) && why.contains("fuel")
+    assert !modeled_spec(pr.specs, 0)
+    assert spec_encoding(pr).goals.all(|g| g.blocked is .Some)
+    let unbounded = spec_proc(text.replace("forall (a: u8) { a == v || a != v }", "forall (a: math.int) { a == a }"))?
+    assert unbounded.logical_gap is .Some(why) && why.contains("finite domain")
+}
+
+test "a direct call owes every logical precondition on the evaluated argument" {
+    let fn0 = et_fn(1, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 0), .Call { dst: 1, callee: 0, args: [
+            .ByValue { reg: 0, convention: .Read }
+        ] }], blood.eval.interp_ret(1))
+    ])
+    let callee = scalar_fixture("requires x != 0; requires math.int(x) / math.int(x) == 1; ensures { r => r == x };")?
+    let p = Program { procs: [et_proc("root", fn0, [.Some(1)]), move callee] }
+    let f = encode(p, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+    assert f.mathematical && validate(f) is .Ok
+    assert f.goals.len() == 3 && f.goals.all(|g| g.blocked is .None)
+    assert f.goals[0].kind is .Requires && f.goals[0].key == logical_call_key(0, 1, 0)
+    assert f.goals[1].kind is .Requires && f.goals[1].key == logical_call_key(0, 1, 1)
+    assert f.goals[2].kind is .NormalExit
+}

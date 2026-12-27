@@ -1,0 +1,104 @@
+/// Facts refer to the same canonical tree as the operation they guard.
+/// A spelling, an unrelated binder, or a later clause cannot justify a read.
+namespace blood.check;
+
+priv fn spec_same(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, x: u64, y: u64) -> bool {
+    if ends[x] - x != ends[y] - y { return false }
+    for j in 0..(ends[x] - x) { if nodes[x + j] != nodes[y + j] { return false } }
+    true
+}
+
+priv fn spec_op(n: blood.codec.ProofNode) -> Option<std.meta.BinOp> {
+    if !(n.code is .Binary) { return .None }
+    (try blood.codec.binop_from_wire(n.op.to_u64(), 0)).ok()
+}
+
+priv fn spec_fact(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, mut facts: Vec<LogicCondition>,
+                  node: u64, positive: bool) {
+    facts.push(LogicCondition { node, positive })
+    let n = nodes[node]
+    if n.code is .Unary && n.op.to_u64() == blood.codec.WireOrdinal_for_unop_tag(.Not) {
+        spec_fact(nodes, ends, mut facts, node + 1, !positive)
+    } else if spec_op(n) is .Some(op) && ((positive && op is .And) || (!positive && op is .Or)) {
+        spec_fact(nodes, ends, mut facts, node + 1, positive)
+        spec_fact(nodes, ends, mut facts, ends[node + 1], positive)
+    }
+}
+
+priv fn spec_facts(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, predicates: Vec<u64>,
+                   row: LogicObligation) -> Vec<LogicCondition> {
+    let facts: Vec<LogicCondition> = []
+    for pred in predicates {
+        if ends[pred] <= row.node { spec_fact(nodes, ends, mut facts, pred, true) }
+    }
+    for g in row.guards { spec_fact(nodes, ends, mut facts, g.node, g.positive) }
+    facts
+}
+
+/// Normalize comparisons to x < y or x <= y. On a false branch the
+/// complement reverses the operands and changes strictness.
+@derive(Copy)
+priv struct SpecBound {
+    priv left: u64
+    priv right: u64
+    priv strict: bool
+}
+
+priv fn spec_bound(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, fact: LogicCondition) -> Option<SpecBound> {
+    let op = spec_op(nodes[fact.node])?
+    if !(op is .Lt | .Le | .Gt | .Ge) { return .None }
+    let x = fact.node + 1
+    let y = ends[x]
+    let forward = fact.positive == (op is .Lt | .Le)
+    .Some(SpecBound { left: if forward { x } else { y }, right: if forward { y } else { x },
+        strict: fact.positive == (op is .Lt | .Gt) })
+}
+
+priv fn spec_le(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>, x: u64, y: u64) -> bool {
+    if spec_same(nodes, ends, x, y) { return true }
+    for f in facts {
+        if spec_bound(nodes, ends, f) is .Some(b) && spec_same(nodes, ends, x, b.left) && spec_same(nodes, ends, y, b.right) {
+            return true
+        }
+    }
+    false
+}
+
+/// Match a callee predicate against an already established fact by exact
+/// substitution. Refuse quantified or otherwise locally bound predicates
+/// here. Their identities are relative to another declaration.
+priv fn spec_substitution(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, actuals: Vec<u64>, at: u64,
+                          callee: Vec<blood.codec.ProofNode>, start: u64, end: u64) -> bool {
+    let cursor = at
+    for i in start..end {
+        if cursor >= ends[at] { return false }
+        let n = callee[i]
+        if n.code is .Name && n.resolved.referent is .Binding { role: .Formal, index, .. } {
+            let j = index.to_u64()
+            if j >= actuals.len() || callee[2 + j].resolved != n.resolved ||
+                !spec_same(nodes, ends, cursor, actuals[j]) { return false }
+            cursor = ends[cursor]
+        } else {
+            if n.resolved.referent is .Binding || n != nodes[cursor] { return false }
+            cursor += 1
+        }
+    }
+    cursor == ends[at]
+}
+
+priv fn spec_preconditions(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>,
+                           actuals: Vec<u64>, callee: Vec<blood.codec.ProofNode>, limits: Vec<u64>,
+                           predicates: Vec<u64>, mut budget: u64, span: blood.TextSpan) fails { LogicFault } {
+    if callee[1].arity != actuals.len() { fail logic_fault(span, "wrong specification arity") }
+    for i in 0..actuals.len() {
+        if nodes[actuals[i]].resolved.ty != callee[2 + i].resolved.ty { fail logic_fault(span, "wrong specification argument") }
+    }
+    for pred in predicates {
+        if callee[pred].code is .Literal && callee[pred].literal == "true" { continue }
+        let found = for f in facts {
+            spec_charge(mut budget, limits[pred] - pred + ends[f.node] - f.node, span)?
+            if f.positive && spec_substitution(nodes, ends, actuals, f.node, callee, pred, limits[pred]) { break true }
+        } else { false }
+        if !found { fail logic_fault(span, "specification precondition is not established for these arguments") }
+    }
+}

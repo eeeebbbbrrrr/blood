@@ -116,3 +116,46 @@ test "implementation changes propagate through concrete paths without affecting 
     rep.scope[2].body = "stale"
     assert !proof_witnesses(rep, [0, 1, 2, 3], graph, facts, mut keys)
 }
+
+test "loop and recursion witness partitions preserve the checked mixed integer grammar" {
+    let enc = pb_modular("true")
+    enc.text = "(define-fun t0 () Int 1)\n(define-fun t1 () Bool (> t0 0))\n"
+    enc.witness_start = .Some(enc.text.len())
+    enc.text.push("(define-fun t2 () Bool (= t0 1))\n")
+    enc.goals[0].reach = "t1"
+    enc.goals[2].reach = "t1"
+    enc.goals[3].reach = "t2"
+    assert !blood.smt.request_fits(enc)
+    enc.mathematical = true
+    assert blood.smt.request_fits(enc)
+    let rows: Vec<blood.smt.Encoding> = [move enc]
+    assert proof_partition(mut rows) is .Ok
+    assert rows.len() == 2 && rows.all(|e| e.mathematical && blood.smt.request_fits(e))
+}
+
+test "a concrete base violation refutes but never proves an inductive postcondition" {
+    let enc = pb_modular("true")
+    enc.goals[0].kind = .Ensures
+    enc.goals[0].key = "post/3"
+    enc.goals[0].inexact = .Some("abstract")
+    enc.goals[0].base_bad = .Some("t1")
+    let copy = enc.clone()
+    copy.goals[0].base_bad = .Some("false")
+    assert proof_answer_key([], enc) != proof_answer_key([], copy)
+    let only = enc.clone()
+    only.goals = [enc.goals[0].clone()]
+    let .Some(probe) = replay_base(only) else { assert false; return }
+    assert blood.smt.request_fits(probe) && probe.goals[0].bad == "t1" && probe.goals[0].inexact is .None
+    let rows: Vec<blood.smt.Encoding> = [enc]
+    let .Ok(parts) = proof_partition(mut rows) else { assert false; return }
+    let .Some(plan) = parts.get_view(0) else { assert false; return }
+    assert plan.bases == [0u64] && rows[0].goals[0].base_bad is .None
+    assert rows[1].goals[2].bad == "t1" && rows[1].goals[2].inexact is .None
+    let claims: Vec<blood.smt.Verdict> = [.Unknown { why: "abstract" }, .Proved]
+    let probes: Vec<blood.smt.Verdict> = [.Proved, .Unreachable, .Proved]
+    assert proof_rejoin(claims, probes, plan) is .Some(a) && a[0] is .Unknown
+    probes[2] = .Refuted { inputs: [("n", "0")] }
+    assert proof_rejoin(claims, probes, plan) is .Some(a) && a[0] == probes[2]
+    claims[0] = .Proved
+    assert proof_rejoin(claims, probes, plan) is .None
+}

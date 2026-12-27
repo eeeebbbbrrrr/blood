@@ -1,0 +1,84 @@
+namespace blood.smt;
+
+priv fn lemma_host(text: str) -> (Proc, blood.check.LemmaBook) fails { blood.Rejected, blood.check.LogicFault } {
+    let tree = blood.resolve.parse_for_path("input.blood", text)?
+    let raw = tree.items[0].logical
+    let pr = narrow_identity()
+    load_scalar_claims(mut pr, raw.view_of())
+    let book = blood.check.check_function_lemmas(raw.view_of())?
+    (move pr, move book)
+}
+
+priv fn with_lemmas(pr: Proc, book: blood.check.LemmaBook) -> Encoding {
+    encode(Program { procs: [pr.clone()] }, 0, et_params(),
+        Feasibility { safety: true, domain: true, normal_exit: true }, [], .Some(book.clone()))
+}
+
+test "a private lemma binds actuals before replacing the caller's ghost scope" {
+    let text = """
+        namespace app;
+        priv lemma fn holds(b: bool) @proof { requires b; ensures b; } {}
+        pub fn id(x: u8) -> u8 {
+            @proof { ghost b = true; snapshot prior; set b = false; apply holds(old[prior](b)); assert !b; };
+            x
+        }
+        """
+    let (pr, book) = lemma_host(text)?
+    assert pr.ghosts.len() == 1 && book.report_rows()[0].status is .Established
+    let enc = with_lemmas(pr, book)
+    assert validate(enc) is .Ok && enc.goals.len() == 7 && enc.goals.all(|g| g.blocked is .None)
+    assert !ev_holds(enc, [0], safety_row(enc, "logical/4").bad)
+    assert !ev_holds(enc, [0], safety_row(enc, "logical/5").bad)
+    let changed = text.replace("old[prior](b)", "b").replace("assert !b", "assert b")
+    let (other, current) = lemma_host(changed)?
+    let bad = with_lemmas(other, current)
+    assert validate(bad) is .Ok && bad.goals.all(|g| g.blocked is .None)
+    // A failed premise cannot turn the false following assertion into an
+    // unreachable success or narrow either executable feasibility probe.
+    for key in ["logical/4", "logical/5"] {
+        let g = safety_row(bad, key)
+        assert ev_holds(bad, [0], g.reach) && ev_holds(bad, [0], g.bad)
+    }
+    assert safety_row(bad, "domain").reach == "true" && safety_row(bad, "exit").reach == "true"
+    assert !bad.text.contains("(assert ")
+    let stale = with_lemmas(other, book)
+    assert safety_row(stale, "logical/4").blocked is .Some
+    assert safety_row(spec_encoding(pr), "logical/4").blocked is .Some
+    let external = text.replace("pub fn id", "namespace other;\npub fn id").replace("apply holds", "apply app.holds")
+    let private: Option<Proc> = try spec_proc(external)
+    assert private is .None
+}
+
+test "an unproved prerequisite cannot supply facts to a local proof block" {
+    let src = """
+        lemma fn base() @proof { ensures false; } {}
+        lemma fn client() @proof { ensures true; } { apply base(); }
+        fn id(x: u8) -> u8 { @proof { apply client(); assert false; }; x }
+        """
+    let (pr, book) = lemma_host(src)?
+    let rows = book.report_rows()
+    assert rows.len() == 2 && rows[0].status is .Refuted && rows[1].status is .Open
+    let enc = with_lemmas(pr, book)
+    assert validate(enc) is .Ok && safety_row(enc, "logical/2").blocked is .Some
+    let next = safety_row(enc, "logical/3")
+    assert next.blocked is .None && ev_holds(enc, [0], next.bad)
+    let (other, current) = lemma_host(src.replace("ensures false", "ensures true"))?
+    assert safety_row(with_lemmas(other, current), "logical/2").blocked is .None
+    assert safety_row(with_lemmas(pr, current), "logical/2").blocked is .Some
+}
+
+test "unused machine arguments and quantifiers still contribute obligations at apply" {
+    let text = """
+        lemma fn ignored(n: u8, b: bool) @proof { requires b; ensures b; } {}
+        fn id(x: u8) -> u8 { @proof { apply ignored(1u8 / x, (forall (v: bool) { v || !v })); }; x }
+        """
+    let (pr, book) = lemma_host(text)?
+    let enc = with_lemmas(pr, book)
+    assert validate(enc) is .Ok && enc.goals.len() == 3
+    let applied = safety_row(enc, "logical/1")
+    assert applied.blocked is .None && applied.reach == "true" && applied.bad != "false"
+    let (safe, current) = lemma_host(text.replace("1u8 / x", "x"))?
+    let plain = with_lemmas(safe, current)
+    assert safety_row(plain, "logical/1").bad == "false"
+    assert safety_row(plain, "exit").reach == safety_row(enc, "exit").reach
+}

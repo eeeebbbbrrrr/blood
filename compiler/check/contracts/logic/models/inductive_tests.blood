@@ -1,0 +1,59 @@
+namespace blood.check;
+
+priv fn rank_layout(owner: blood.Hash) -> ModelLayout fails { std.NotFound } {
+    logic_inductive(owner, [
+        InductiveCase { tag: 2, fields: [.Some(blood.proof_builtin_type("bool"))] }
+        InductiveCase { tag: 5, fields: [.None, .None] }
+    ]).get()?
+}
+
+test "constructor size counts every recursive occurrence and excludes ordinary payloads" {
+    let owner = blood.digest("rank", [8u8])
+    let layout = rank_layout(owner)?
+    let leaf = LogicModel.product(layout, .Some(2), [LogicModel.truth(true)]).get()?
+    let twin = LogicModel.product(layout, .Some(5), [leaf.clone(), leaf.clone()]).get()?
+    let tree = LogicModel.product(layout, .Some(5), [twin.clone(), leaf.clone()]).get()?
+    assert leaf.size().get()?.to_str() == "1" && twin.size().get()?.to_str() == "3"
+    assert tree.size().get()?.to_str() == "5"
+    assert tree.field(.Some(5), 0).get()? == twin && tree.field(.Some(5), 1).get()? == leaf
+    assert tree.field(.Some(2), 0) is .None && tree.field(.None, 1) is .None
+    assert LogicModel.product(layout, .Some(5), [leaf.clone(), LogicModel.truth(false)]) is .None
+    let other = rank_layout(blood.digest("rank", [9u8]))?
+    assert LogicModel.product(other, .Some(5), [leaf.clone(), leaf.clone()]) is .None
+    let ordinary = logic_layout(owner, [ModelCase { tag: .Some(5), fields: [layout.ty().key, layout.ty().key] }]).get()?
+    assert LogicModel.product(ordinary, .Some(5), [leaf.clone(), leaf.clone()]).get()?.size() is .None
+    assert logic_inductive(owner, [InductiveCase { tag: 1, fields: [.None] }]) is .None
+    assert logic_inductive(owner, [InductiveCase { tag: 1 }, InductiveCase { tag: 1 }]) is .None
+    assert logic_inductive(owner, [InductiveCase { tag: 1, fields: [.Some(blood.zero_hash())] }]) is .None
+}
+
+test "a typed structural measure requires a finite model of its declaration and enough evaluation fuel" {
+    let owner = blood.digest("rank", [8u8])
+    let layout = rank_layout(owner)?
+    let src = "lemma fn rank(t: Tree) @proof { ensures true; decreases(math.size(t)); } {}"
+    let tree = blood.parse_proof_source(src)?
+    let .Blood { id } = tree.proofs.items[0].params[0].ty else { assert false; return }
+    let env = LogicCatalog {}
+    env.named.insert(blood.Ordinal.index(id).to_u32(), layout.ty().key)
+    env.types.insert(layout.ty().key, .Nominal)
+    assert (try check_logical_module(tree, owner, [], env.clone())) is .Err
+    env.types.insert(layout.ty().key, .Inductive)
+    let unit = check_logical_module(tree, owner, [], env.clone())?
+    let nodes = unit.proof.definition.attachments[0].nodes
+    let i = for j in 0..nodes.len() { if nodes[j].code is .Size { break j } } else { assert false; return }
+    assert i > 0 && nodes[i - 1].code is .Decreases && nodes[i].resolved.ty == blood.proof_math_type(true)
+    let leaf = LogicModel.product(layout, .Some(2), [LogicModel.truth(false)]).get()?
+    let fork = LogicModel.product(layout, .Some(5), [leaf.clone(), leaf.clone()]).get()?
+    let state = ground_state(unit, 0)?
+    state.bindings.push(QuantBinding { binding: nodes[i + 1].resolved, value: fork })
+    let value = quant_term(nodes, env, mut state, i)?
+    assert value.ty() == logic_math(true) && value.integer().get()?.to_str() == "3"
+    state.trials = QuantTrials {}
+    state.options.fuel = 3
+    assert (try quant_term(nodes, env, mut state, i)) is .Err(stop) && stop.reason is .Fuel
+    state.trials = QuantTrials {}
+    state.options.fuel = 64
+    let other = rank_layout(blood.digest("rank", [9u8]))?
+    state.bindings[0].value = LogicModel.product(other, .Some(2), [LogicModel.truth(true)]).get()?
+    assert (try quant_term(nodes, env, mut state, i)) is .Err(stop) && stop.reason is .UnsupportedType
+}

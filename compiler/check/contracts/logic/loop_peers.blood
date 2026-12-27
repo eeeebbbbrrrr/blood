@@ -1,0 +1,83 @@
+/// A named scalar call can be rebound from its checked, closed signature.
+/// The executable body and any progress evidence remain separate.
+namespace blood.check;
+
+pub struct LoopPeer {
+    pub ns: str
+    pub name: str
+    pub target: blood.Hash
+    pub sig: blood.Sig
+}
+
+pub fn loop_peer_signature(sig: blood.Sig) -> bool {
+    let .Fn { params, needs, fails: errors, forwards_fails: false, intrinsic: .None,
+              export_name: .None, budget: .None, from: escapes, .. } = sig.node else { return false }
+    sig.generics.len() == 0 && sig.values.len() == 0 && needs.len() == 0 && errors.len() == 0 && escapes.len() == 0 &&
+        params.all(|p| p.binder is .View) && sig.types.nodes.all(|t| t is .Int | .Bool | .Unit | .Never)
+}
+
+priv fn loop_peer_bind(mut names: blood.Names, mut peers: LogicPeers, ns: str, name: str, target: blood.Hash,
+                       sig: blood.Sig) -> bool {
+    let home = logic_path_name(ns, name)
+    if target == blood.zero_hash() || peers.declarations.contains(target) || names.bindings.contains(home) ||
+        !loop_peer_signature(sig) { return false }
+    names.bind(home, target)
+    peers.declarations.insert(target, LogicPeer { ns: ns.clone(), sig: sig.clone(), slots: 0 })
+    true
+}
+
+/// The isolated front end has no import resolver. Admit only unannotated
+/// sibling functions whose signatures need no slots. Their bodies can
+/// call other siblings. Only the regular checker judges those calls.
+priv fn logic_loop_peers(tree: blood.Surface, module: blood.Hash, mut names: blood.Names) -> LogicPeers {
+    let peers = LogicPeers {}
+    if !tree.proofs.sections.any(|s| s is .Loop) { return peers }
+    let called = Set.new<str>()
+    for e in tree.exprs {
+        if e.kind is .Call { callee, .. } && callee.index() < tree.exprs.len() &&
+            tree.exprs[callee.index()].kind is .Path { name } { let _ = called.insert(name.clone()) }
+    }
+    if called.len() == 0 { return peers }
+    let siblings = names.clone()
+    for item in tree.items {
+        if !(item.kind is .Fn) { continue }
+        let home = logic_path_name(item.ns, item.name)
+        siblings.bind(home, logic_host_id(module, home))
+    }
+    for i in 0..tree.items.len() {
+        let item = tree.items[i]
+        if !(item.kind is .Fn) { continue }
+        let id = logic_host_id(module, logic_path_name(item.ns, item.name))
+        if logic_annotated(tree, item.span) {
+            if tree.proofs.sections.any(|s| s is .Loop && item.span.lo <= logic_site(s).lo && logic_site(s).hi <= item.span.hi) {
+                peers.ids.insert(i, id)
+            }
+            continue
+        }
+        if !called.contains(item.name) && !called.contains(logic_path_name(item.ns, item.name)) { continue }
+        let resolved: Option<blood.resolve.Presented> = try blood.resolve.resolve_presented_at(tree, i.to_u32(), siblings, "")
+        let .Some(p) = resolved else { continue }
+        if p.draft.def.slots.any(|slot| slot.iface || !slot.calls) { continue }
+        let signature: Option<blood.Sig> = try sig_of(p.draft.def, blood.Sigs.empty())
+        let .Some(sig) = signature else { continue }
+        let _ = loop_peer_bind(mut names, mut peers, item.ns, item.name, id, sig)
+    }
+    move peers
+}
+
+/// Preserve the published slot order in the stage hash, independently
+/// of how name resolution happens to visit the calls in the syntax.
+priv fn loop_replay_peers(tree: blood.Surface, module: blood.Hash, slots: Vec<LoopPeer>, mut names: blood.Names)
+    -> Option<(LogicPeers, blood.Sigs)> {
+    let peers = LogicPeers {}
+    let env = blood.Sigs.empty()
+    let item = tree.items[0]
+    for peer in slots {
+        if item.ns != peer.ns || item.name == peer.name ||
+            !loop_peer_bind(mut names, mut peers, peer.ns, peer.name, peer.target, peer.sig) { return .None }
+        let row = env.push_instance(peer.target, peer.sig, [])
+        env.slot.push(row)
+    }
+    peers.ids.insert(0, logic_host_id(module, logic_path_name(item.ns, item.name)))
+    .Some((move peers, move env))
+}

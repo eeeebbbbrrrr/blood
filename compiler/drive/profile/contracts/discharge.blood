@@ -18,6 +18,9 @@ pub struct ContractDischarge {
     pub feasible: bool
     pub closed: bool = false
     pub outstanding: Vec<str> = []
+    /// A closed partial derivation can still require progress premises.
+    pub progress: str = "incomplete"
+    pub progress_blockers: Vec<ProgressSite> = []
 }
 
 priv fn usable_promise(m: ContractMember) -> bool {
@@ -95,6 +98,7 @@ priv fn discharge_calls(rep: ContractReport) -> Vec<ContractDischarge> {
     for i in 0..n {
         let m = rep.scope[i]
         let row = conditional_derivation(m, rep, defs.lookup(m.id))
+        progress_local(rep, m, defs.lookup(m.id), mut row)
         for edge in m.calls {
             pending[i] += 1
             let .Some(t) = by_id.lookup(edge.target) else { continue }
@@ -116,6 +120,8 @@ priv fn discharge_calls(rep: ContractReport) -> Vec<ContractDischarge> {
             if pending[i] == 0 && result[i].conditional && result[i].feasible { ready.push(i) }
         }
     }
+    discharge_recursive(rep, mut result, by_id, defs)
+    discharge_progress(rep, mut result, parents, by_id)
     for i in 0..n {
         if pending[i] == 0 { continue }
         for edge in rep.scope[i].calls {

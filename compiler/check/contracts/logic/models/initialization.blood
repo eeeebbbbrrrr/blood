@@ -1,0 +1,50 @@
+/// A partially initialized product has no logical value. Only its active,
+/// initialized fields may be bound. Completing it constructs the ordinary
+/// immutable product, so padding never appears in the observation.
+namespace blood.check;
+
+pub struct ProductInit {
+    priv layout: ModelLayout
+    priv row: u64
+    priv fields: Vec<Option<LogicModel>>
+}
+
+pub fn ModelLayout.begin(layout: ModelLayout, tag: Option<u64>) -> Option<ProductInit> {
+    for i in 0..layout.cases.len() {
+        if layout.cases[i].tag == tag {
+            return .Some(ProductInit { layout: layout.clone(), row: i,
+                fields: Vec.filled<Option<LogicModel>>(layout.cases[i].fields.len(), .None) })
+        }
+    }
+    .None
+}
+
+pub fn ProductInit.put(mut state: ProductInit, tag: Option<u64>, field: u64, value: LogicModel) -> bool {
+    let row = state.layout.cases[state.row]
+    if row.tag != tag || field >= row.fields.len() || row.fields[field] != value.ty.key { return false }
+    state.fields[field] = .Some(value.clone())
+    true
+}
+
+pub fn ProductInit.take(mut state: ProductInit, tag: Option<u64>, field: u64) -> Option<LogicModel> {
+    if state.layout.cases[state.row].tag != tag || field >= state.fields.len() { return .None }
+    let value = state.fields[field].clone()
+    state.fields[field] = .None
+    value
+}
+
+pub fn ProductInit.bind_fields(state: ProductInit, tag: Option<u64>, indices: Vec<u64>) -> Option<Vec<LogicModel>> {
+    if state.layout.cases[state.row].tag != tag { return .None }
+    let values: Vec<LogicModel> = []
+    for index in indices {
+        if index >= state.fields.len() { return .None }
+        values.push(state.fields[index].clone()?)
+    }
+    .Some(move values)
+}
+
+pub fn ProductInit.finish(state: ProductInit) -> Option<LogicModel> {
+    let fields: Vec<LogicModel> = []
+    for field in state.fields { fields.push(field.clone()?) }
+    LogicModel.product(state.layout, state.layout.cases[state.row].tag, fields)
+}

@@ -1,0 +1,115 @@
+/// Follow a checked tag register into an equality predicate or a switch. Branch
+/// facts use the original u32 discriminant term, never slot names or labels.
+/// The match may narrow the register only if the narrowing is injective.
+namespace blood.smt;
+
+priv struct TagSource {
+    priv tag: str
+    priv width: u64
+    priv labels: Vec<u32>
+    priv compared: Option<u64> = .None
+    priv equal: bool = true
+}
+
+priv fn tag_source(pr: Proc, ty: u32, v: Val, tag: str, reg: Val) -> Option<TagSource> {
+    let .Int { bits, signed: false, .. } = reg else { return .None }
+    if !(bits == 8 || bits == 16 || bits == 32 || bits == 64) { return .None }
+    let labels: Vec<u32> = []
+    match v {
+        .Var { alts, .. } => {
+            if alts.len() > 4096 { return .None }
+            for a in alts { labels.push(a.variant) }
+        }
+        .Obj => {
+            let layout = nominal_of(pr, ty)?
+            if layout.variants.len() > 4096 || layout.payloads.len() != layout.variants.len() { return .None }
+            for j in 0..layout.variants.len() { labels.push(j.to_u32()) }
+        }
+        _ => return .None
+    }
+    if labels.len() == 0 || labels.any(|n| switch_bits(n.to_u64(), bits) != n.to_u64()) { return .None }
+    .Some(TagSource { tag: tag.clone(), width: bits, labels: move labels })
+}
+
+priv fn read_tag(mut ex: Ex, pr: Proc, mut fr: Frame, ty: u32, dst: u32, v: Val) {
+    let t = tag_of(mut ex, pr, ty, v)
+    let reg = tag_register(mut ex, pr, dst, t)
+    if tag_source(pr, ty, v, t, reg) is .Some(source) { fr.tags.insert(dst, move source) }
+    fr.regs[dst.to_u64()] = move reg
+}
+
+priv fn compared_tag(fr: Frame, src: u32, other: u32, equal: bool) -> Option<TagSource> {
+    let source = fr.tags.lookup(src)?
+    if source.compared is .Some { return .None }
+    let .Int { t, bits, signed: false } = fr.regs[other.to_u64()] else { return .None }
+    let (value, width) = fold_literal(t)?
+    if width != source.width || bits != width { return .None }
+    source.compared = .Some(value)
+    source.equal = equal
+    .Some(move source)
+}
+
+priv fn follow_tag(mut fr: Frame, op: compiler.BirOp) {
+    if fr.tags.len() == 0 { return }
+    match op {
+        .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+            if fr.tags.lookup(src) is .Some(source) { fr.tags.insert(dst, move source) }
+        }
+        .Unary { dst, src, op: .BoolNot, .. } => {
+            if fr.tags.lookup(src) is .Some(source) && source.compared is .Some {
+                source.equal = !source.equal
+                fr.tags.insert(dst, move source)
+            }
+        }
+        .Binary { dst, lhs, rhs, op: cmp, .. } if cmp is .Eq | .Ne => {
+            if compared_tag(fr, lhs, rhs, cmp is .Eq) is .Some(predicate) { fr.tags.insert(dst, move predicate) }
+            else if compared_tag(fr, rhs, lhs, cmp is .Eq) is .Some(predicate) { fr.tags.insert(dst, move predicate) }
+        }
+        _ => ()
+    }
+}
+
+/// Identify one discriminant for this exact incoming edge, including a
+/// default arm only when exactly one possible label is left.
+priv fn edge_tag(mut st: State, fr: Frame, term: compiler.BirTerminator, edge: u64) {
+    if fr.tags.len() == 0 || st.pc == "false" { return }
+    let reg = match term {
+        .Switch { discr, .. } => discr
+        .Branch { cond, .. } => cond
+        _ => return
+    }
+    let .Some(source) = fr.tags.get_view(reg) else { return }
+    let matched: Option<u64> = .None
+    let omitted = Set.new<u64>()
+    match term {
+        .Switch { discr_ty, cases, .. } => {
+            if source.compared is .Some || compiler.bit_width(discr_ty) != source.width || compiler.is_signed_int(discr_ty) { return }
+            if edge < cases.len() { matched = .Some(switch_bits(cases[edge].case, source.width)) }
+            else { for c in cases { let _ = omitted.insert(switch_bits(c.case, source.width)) } }
+        }
+        .Branch => {
+            let .Some(cmp) = source.compared else { return }
+            if (edge == 0) == source.equal { matched = .Some(cmp) } else { let _ = omitted.insert(cmp) }
+        }
+        _ => return
+    }
+    let active: Option<u32> = .None
+    for label in source.labels {
+        if matched is .Some(value) && label.to_u64() != value { continue }
+        if omitted.contains(label.to_u64()) { continue }
+        if active is .Some { return }
+        active = .Some(label)
+    }
+    if active is .Some(index) { st.active.insert(source.tag.clone(), index) }
+}
+
+priv fn merge_tags(mut dst: State, src: State) {
+    if dst.active.len() == 0 { return }
+    let shared = Map.new<str, u32>()
+    for key in dst.active.keys_view() {
+        if dst.active.lookup(key) is .Some(index) && src.active.lookup(key) == .Some(index) {
+            shared.insert(key.clone(), index)
+        }
+    }
+    dst.active = move shared
+}

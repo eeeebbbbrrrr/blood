@@ -1,0 +1,217 @@
+/// Closed finite formulas can receive a verdict. A partial search or an
+/// externally supplied observation only produces a diagnostic trial.
+namespace blood.check;
+
+priv struct QuantBinding {
+    priv binding: blood.ProofUse
+    priv value: LogicModel
+}
+
+priv struct QuantState {
+    priv root: u64
+    priv options: QuantOptions
+    priv ends: Vec<u64>
+    priv types: Map<blood.Hash, LogicType> = logic_numeric_types()
+    priv groups: Map<u64, QuantGroup> = Map.new()
+    priv bindings: Vec<QuantBinding> = []
+    priv trials: QuantTrials = QuantTrials {}
+    /// Keyed by read occurrence because x and old(x) share a declaration.
+    priv observed: bool = false
+    priv observations: Map<u64, LogicModel> = Map.new()
+}
+
+priv fn ground_state(unit: LogicalUnit, attachment: u64) -> QuantState fails { LogicFault } {
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    let ends = logic_subtree_ends(nodes)
+    let groups = logic_quant_groups(unit, attachment, 0, ends, false)?
+    let state = QuantState { root: 0, options: QuantOptions { fuel: 65536 }, ends: move ends, observed: true }
+    for group in groups { state.groups.insert(group.node, group) }
+    state
+}
+
+priv fn quant_charge(mut state: QuantState, i: u64) fails { QuantStop } {
+    if state.trials.visits >= state.options.fuel || state.trials.visits >= 65536 || state.bindings.len() > 128 {
+        fail quant_stop(i, .Fuel)
+    }
+    state.trials.visits += 1
+}
+
+priv fn quant_truth(value: LogicModel, i: u64) -> bool fails { QuantStop } {
+    let .Truth { value: result } = value.data else { fail quant_stop(i, .UnsupportedType) }
+    result
+}
+
+priv fn quant_numeric(x: LogicModel) -> LogicNumeric {
+    match x.data {
+        .Truth { value } => .Truth { value }
+        .Number { value } => .Exact { value: value.clone() }
+        _ => .Unknown
+    }
+}
+
+priv fn quant_scalar(ty: LogicType, n: LogicNumeric, i: u64) -> LogicModel fails { QuantStop } {
+    match n {
+        .Exact { value } => LogicModel { ty, data: .Number { value: value.clone() } }
+        .Truth { value } if ty.sort is .Bool => LogicModel.truth(value)
+        .Undefined => fail quant_stop(i, .Undefined)
+        _ => fail quant_stop(i, .UnsupportedTerm)
+    }
+}
+
+priv fn quant_op(n: blood.codec.ProofNode, i: u64) -> std.meta.BinOp fails { QuantStop } {
+    let .Ok(op) = (try blood.codec.binop_from_wire(n.op.to_u64(), 0)) else { fail quant_stop(i, .UnsupportedTerm) }
+    op
+}
+
+/// Resolve calls through the checked model operation and its specialization.
+/// Never execute a user-supplied specification function or assume its result.
+priv fn quant_call(nodes: Vec<blood.codec.ProofNode>, env: LogicCatalog, mut state: QuantState, i: u64)
+    -> LogicModel fails { QuantStop }
+{
+    let n = nodes[i]
+    let .Spec { id } = n.resolved.referent else { fail quant_stop(i, .UnsupportedTerm) }
+    if n.arity < 2 || !(nodes[i + 1].code is .TypeArg) { fail quant_stop(i, .UnsupportedTerm) }
+    let target = for c in env.calls {
+        if c.id == id && c.evidence == n.evidence && logic_model_signature(env, c) { break c.clone() }
+    } else { fail quant_stop(i, .UnsupportedTerm) }
+    if n.arity != target.params.len() + 1 || target.result.key != n.resolved.ty ||
+        nodes[i + 1].resolved.ty != target.params[0].key { fail quant_stop(i, .UnsupportedTerm) }
+    let args: Vec<LogicModel> = []
+    let child = i + 2
+    for p in target.params {
+        let value = quant_term(nodes, env, mut state, child)?
+        if p != value.ty { fail quant_stop(i, .UnsupportedType) }
+        args.push(move value)
+        child = state.ends[child]
+    }
+    logic_model_apply(env, id, n.evidence, args) ?? fail quant_stop(i, .Undefined)
+}
+
+priv fn quant_term(nodes: Vec<blood.codec.ProofNode>, env: LogicCatalog, mut state: QuantState, i: u64)
+    -> LogicModel fails { QuantStop }
+{
+    quant_charge(mut state, i)?
+    let n = nodes[i]
+    let arg = i + 1
+    match n.code {
+        .Name => {
+            if state.observed && !(n.resolved.referent is .Binding { role: .Formal | .Quantified, .. }) {
+                return state.observations.lookup(i) ?? fail quant_stop(i, .Unbound)
+            }
+            for j in 0..state.bindings.len() {
+                let row = state.bindings[state.bindings.len() - j - 1]
+                if row.binding == n.resolved { return row.value.clone() }
+            }
+            fail quant_stop(i, .Unbound)
+        }
+        .Old if state.observed => return quant_term(nodes, env, mut state, i + n.arity)?
+        .Field if state.observed => {
+            let x = quant_term(nodes, env, mut state, arg)?
+            let .Field { owner, index } = n.resolved.referent else { fail quant_stop(i, .UnsupportedTerm) }
+            if x.ty.key != owner { fail quant_stop(i, .InvalidBinding) }
+            let v = x.field(.None, index.to_u64()) ?? fail quant_stop(i, .Undefined)
+            if v.ty.key != n.resolved.ty { fail quant_stop(i, .UnsupportedType) }
+            return v
+        }
+        .Forall | .Exists => {
+            let group = state.groups.lookup(i) ?? fail quant_stop(i, .UnsupportedTerm)
+            if group.body - arg > 8 { fail quant_stop(i, .Fuel) }
+            return LogicModel.truth(quant_group(nodes, env, mut state, group, arg)?)
+        }
+        .Call => return quant_call(nodes, env, mut state, i)?
+        .If => {
+            let cond = quant_truth(quant_term(nodes, env, mut state, arg)?, arg)?
+            let yes = state.ends[arg]
+            let next = if cond { yes } else { state.ends[yes] }
+            return quant_term(nodes, env, mut state, next)?
+        }
+        .Index => {
+            let xs = quant_term(nodes, env, mut state, arg)?
+            let next = state.ends[arg]
+            let sub = quant_term(nodes, env, mut state, next)?
+            if !(sub.ty.sort is .Natural | .Machine { signed: false, .. }) { fail quant_stop(i, .UnsupportedType) }
+            let index = model_offset(sub) ?? fail quant_stop(i, .Undefined)
+            let element = xs.at(index) ?? fail quant_stop(i, .Undefined)
+            if element.ty.key != n.resolved.ty { fail quant_stop(i, .UnsupportedType) }
+            return element
+        }
+        _ => {}
+    }
+    let ty = state.types.lookup(n.resolved.ty) ?? fail quant_stop(i, .UnsupportedType)
+    if n.code is .Literal {
+        if ty.sort is .Unit { return LogicModel { ty, data: .Ordered { tag: .None, fields: [] } } }
+        return quant_scalar(ty, numeric_literal(n.literal, ty.sort), i)?
+    }
+    if !(n.code is .Len | .Size | .Unary | .Binary | .Int | .Nat | .Narrow) { fail quant_stop(i, .UnsupportedTerm) }
+    let x = quant_term(nodes, env, mut state, arg)?
+    if n.code is .Size {
+        if !(x.ty.sort is .Inductive) || x.ty.key != nodes[arg].resolved.ty || ty != logic_math(true) {
+            fail quant_stop(i, .UnsupportedType)
+        }
+        let limit = if state.options.fuel < 65536 { state.options.fuel } else { 65536u64 }
+        if state.trials.visits >= limit { fail quant_stop(i, .Fuel) }
+        let budget = limit - state.trials.visits
+        let size = constructor_size(x, 0, mut budget) ?? fail quant_stop(i, .Fuel)
+        state.trials.visits = limit - budget
+        return LogicModel { ty, data: .Number { value: move size } }
+    }
+    if n.code is .Len {
+        if !(x.ty.sort is .Sequence) { fail quant_stop(i, .UnsupportedType) }
+        let size = x.size() ?? fail quant_stop(i, .UnsupportedType)
+        return LogicModel { ty, data: .Number { value: move size } }
+    }
+    if n.code is .Binary {
+        let op = quant_op(n, i)?
+        if op is .And | .Or && quant_truth(x, arg)? != (op is .And) { return x }
+        let next = state.ends[arg]
+        let y = quant_term(nodes, env, mut state, next)?
+        if op is .Eq | .Ne { return LogicModel.truth((x == y) == (op is .Eq)) }
+        return quant_scalar(ty, numeric_binary(quant_numeric(x), quant_numeric(y), op, ty.sort), i)?
+    }
+    if n.code is .Unary && ty.sort is .Bool { return LogicModel.truth(!quant_truth(x, arg)?) }
+    let number = x.integer() ?? fail quant_stop(i, .UnsupportedType)
+    let output = if n.code is .Unary { number.neg() } else { move number }
+    quant_scalar(ty, numeric_result(ty.sort, move output), i)?
+}
+
+priv fn quant_observe(unit: LogicalUnit, env: LogicCatalog, attachment: u64, inputs: Vec<QuantInput>,
+                       mut state: QuantState) -> bool fails { QuantStop } {
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    let root = state.root
+    for input in inputs {
+        let i = input.node
+        if input.unit != unit.numeric_key || input.attachment != attachment || i < root || i >= state.ends[root] {
+            fail quant_stop(root, .InvalidBinding)
+        }
+        let n = nodes[i]
+        if !(n.code is .Name && n.resolved.referent is .Binding { role: .Parameter | .Formal, .. }) ||
+            model_type(env, n.resolved.ty) != .Some(input.value.ty) ||
+            state.bindings.any(|b| b.binding == n.resolved) { fail quant_stop(i, .InvalidBinding) }
+        quant_charge(mut state, i)?
+        state.bindings.push(QuantBinding { binding: n.resolved, value: input.value.clone() })
+    }
+    quant_truth(quant_term(nodes, env, mut state, root)?, root)?
+}
+
+priv fn logic_quantify(unit: LogicalUnit, env: LogicCatalog, attachment: u64, node: u64,
+                       options: QuantOptions = QuantOptions {}, inputs: Vec<QuantInput> = [],
+                       cached: Option<QuantPlan> = .None) -> QuantReport fails { LogicFault } {
+    let plan = logic_quant_plan(unit, attachment, node, options)?
+    if cached is .Some(old) && old != plan { fail logic_fault(unit.proof.origins[attachment][node].span, "stale quantifier plan") }
+    let state = QuantState { root: node, options, ends: move plan.ends }
+    for group in plan.groups { state.groups.insert(group.node, group) }
+    let verdict: QuantVerdict = if !(options.theory is .Local) {
+        .Open { stop: quant_stop(node, .UnsupportedTheory) }
+    } else {
+        match (try quant_observe(unit, env, attachment, inputs, mut state)) {
+            .Err(stop) => .Open { stop }
+            .Ok(answer) => {
+                state.trials.answer = .Some(answer)
+                if state.trials.sampled { .Open { stop: quant_stop(node, .Sampled) } }
+                else if inputs.len() != 0 { .Open { stop: quant_stop(node, .Instance) } }
+                else if answer { .Valid } else { .Refuted }
+            }
+        }
+    }
+    QuantReport { verdict, trials: move state.trials }
+}

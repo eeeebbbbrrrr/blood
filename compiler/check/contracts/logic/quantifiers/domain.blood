@@ -1,0 +1,113 @@
+namespace blood.check;
+
+priv struct QuantRange {
+    priv count: u64
+    priv single: Option<LogicModel> = .None
+}
+
+/// A universal disjunction skips the predicate when its first term is
+/// true. An existential conjunction skips it when its first term is false.
+/// Reduce a natural prefix or singleton only when all omitted valuations
+/// therefore have the neutral answer and cannot evaluate a partial term.
+priv fn quant_restriction(nodes: Vec<blood.codec.ProofNode>, env: LogicCatalog, mut state: QuantState,
+                          group: QuantGroup, ty: LogicType) -> Option<QuantRange> fails { QuantStop } {
+    if group.body != group.node + 2 { return .None }
+    let binder = nodes[group.node + 1].resolved
+    let body = nodes[group.body]
+    if !(body.code is .Binary) { return .None }
+    let op = quant_op(body, group.body)?
+    let at = group.body
+    let negate = group.universal
+    if (op is .Or && group.universal) || (op is .And && !group.universal) {
+        at += 1
+        if nodes[at].code is .Unary && nodes[at].op.to_u64() == blood.codec.WireOrdinal_for_unop_tag(.Not) {
+            at += 1
+            negate = !negate
+        }
+    } else if group.universal || !(op is .Eq) { return .None }
+    if !(nodes[at].code is .Binary) { return .None }
+    let relation = quant_op(nodes[at], at)?
+    let single = (negate && relation is .Ne) || (!negate && relation is .Eq)
+    let prefix = (negate && relation is .Ge) || (!negate && relation is .Lt)
+    if !single && !(prefix && ty.sort is .Natural | .Machine { signed: false, .. }) { return .None }
+    let left = at + 1
+    if !(nodes[left].code is .Name) || nodes[left].resolved != binder { return .None }
+    let limit = state.ends[left]
+    // Check identity, including lexical scope, before instantiating anything.
+    for i in limit..state.ends[limit] {
+        quant_charge(mut state, i)?
+        if nodes[i].resolved == binder { return .None }
+    }
+    let bound = quant_term(nodes, env, mut state, limit)?
+    if bound.ty != ty { fail quant_stop(limit, .UnsupportedType) }
+    if single { return .Some(QuantRange { count: 1, single: .Some(move bound) }) }
+    let count = model_offset(bound) ?? fail quant_stop(limit, .Fuel)
+    .Some(QuantRange { count })
+}
+
+priv fn quant_range(nodes: Vec<blood.codec.ProofNode>, env: LogicCatalog, mut state: QuantState,
+                    group: QuantGroup, ty: LogicType) -> QuantRange fails { QuantStop } {
+    let exact = quant_restriction(nodes, env, mut state, group, ty)?
+    if exact is .Some(range) { return range.clone() }
+    match ty.sort {
+        .Bool => return QuantRange { count: 2 }
+        .Unit => return QuantRange { count: 1 }
+        .Machine { bits, .. } => {
+            if bits <= 8 { return QuantRange { count: 1u64 << bits.to_u64() } }
+            if state.options.samples == 0 { fail quant_stop(group.node, .Fuel) }
+        }
+        .Integer | .Natural => {
+            if state.options.samples == 0 { fail quant_stop(group.node, .Unbounded) }
+        }
+        _ => fail quant_stop(group.node, .UnsupportedType)
+    }
+    state.trials.sampled = true
+    let samples = state.options.samples
+    QuantRange { count: if samples > 65536 { 65536 } else { samples } }
+}
+
+priv fn quant_member(range: QuantRange, ty: LogicType, k: u64, node: u64) -> LogicModel fails { QuantStop } {
+    if range.single is .Some(v) { return v.clone() }
+    let value = match ty.sort {
+        .Bool => return LogicModel.truth(k != 0)
+        .Unit => return LogicModel { ty, data: .Ordered { tag: .None, fields: [] } }
+        .Machine { bits, signed } => logic_lift_bits(k, bits, signed) ?? fail quant_stop(node, .UnsupportedType)
+        .Integer | .Natural => std.bigint.BigInt.from_u64(k)
+        _ => fail quant_stop(node, .UnsupportedType)
+    }
+    LogicModel { ty, data: .Number { value: move value } }
+}
+
+/// Search the upper boundary first for a triggered read. Patterns affect
+/// only order. Even after finding a witness or a counterexample every
+/// relevant assignment must still be checked for definedness.
+priv fn quant_group(nodes: Vec<blood.codec.ProofNode>, env: LogicCatalog, mut state: QuantState,
+                    group: QuantGroup, next: u64) -> bool fails { QuantStop } {
+    quant_charge(mut state, group.node)?
+    if next == group.body {
+        state.trials.tuples += 1
+        let answer = quant_truth(quant_term(nodes, env, mut state, group.body)?, group.body)?
+        if group.node == state.root && answer != group.universal && state.trials.witness.len() == 0 {
+            let first = state.bindings.len() - (group.body - group.node - 1)
+            for i in first..state.bindings.len() { state.trials.witness.push(state.bindings[i].value.clone()) }
+        }
+        return answer
+    }
+    let binding = nodes[next].resolved
+    let ty = state.types.lookup(binding.ty) ?? fail quant_stop(next, .UnsupportedType)
+    let range = quant_range(nodes, env, mut state, group, ty)?
+    let depth = state.bindings.len()
+    let answer = group.universal
+    for offset in 0..range.count {
+        let k = if group.trigger is .Some {
+            state.trials.triggered += 1
+            range.count - 1 - offset
+        } else { offset }
+        let value = quant_member(range, ty, k, next)?
+        state.bindings.push(QuantBinding { binding, value: move value })
+        let current = quant_group(nodes, env, mut state, group, next + 1)?
+        state.bindings.truncate(depth)
+        if current != group.universal { answer = current }
+    }
+    answer
+}

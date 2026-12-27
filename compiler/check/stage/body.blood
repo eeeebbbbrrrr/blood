@@ -144,15 +144,22 @@ priv fn state_settle(env: Env, mut s: State) -> Option<ZonkPlan> fails { blood.R
 }
 
 pub fn state_finish(env: Env, move s: State) -> (blood.cfg.Cfg, Vec<blood.cfg.OpId>) fails { blood.Rejected, blood.Unsupported } {
+    let ignored: Option<blood.cfg.LoopTrace> = .None
+    state_observed(env, move s, mut ignored)?
+}
+
+priv fn state_observed(env: Env, move s: State, mut loops: Option<blood.cfg.LoopTrace>) -> (blood.cfg.Cfg, Vec<blood.cfg.OpId>) fails { blood.Rejected, blood.Unsupported } {
     let plan = state_settle(env, mut s)?
     defer_late_check(s.b)?
-    let (g, marked) = s.b.finish_marked(env.sigs)?
+    let log = LoopLog {}
+    let (g, marked) = emit_finish_observed(move s.b, env.sigs, mut log)?
     zonk_and_finish(mut g, plan)?
     if g.header.overflow is std.meta.OverflowMode.Wrap && marked.len() != 0 {
         for id in marked { g.settle_op_trap(id, std.meta.OverflowMode.Trap) }
     }
     lower_int_min_max_cfg(env, mut g)?
     lower_pat_view_binds_cfg(env, mut g)?
+    if log.enabled { loops = loop_inventory(g, env.d, log) }
     (g, marked)
 }
 

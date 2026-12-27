@@ -3,14 +3,19 @@
 namespace blood.drive;
 
 priv const WRAP_CLAIM: str = "no wrap requested"
+priv const DESCENT_WRAP: str = "no wrap for descent"
 
 priv fn contract_wrap_goals(mut d: ContractDef, f: compiler.BirFunction, ctx: Option<blood.diag.StoreSpanContext>,
-                            mut guards: Vec<ContractGuard>, selected: Set<str>) {
+                            mut guards: Vec<ContractGuard>, selected: Set<str>, required: Vec<(u64, u64)> = []) {
+    let pending = Set.new<(u64, u64)>()
+    for pair in required { let _ = pending.insert(pair) }
     for row in mut guards {
-        if !row.can_check_wrap || !selected.contains(row.origin) { continue }
+        if !row.can_check_wrap { continue }
         let b = (row.bir_block ?? continue).to_u64()
         let i = (row.bir_inst ?? continue).to_u64()
         if b >= f.blocks.len() || i >= f.blocks[b].insts.len() { continue }
+        let explicit = selected.contains(row.origin)
+        if !explicit && !pending.contains((b, i)) { continue }
         let inst = f.blocks[b].insts[i]
         let (role, name) = match inst.op {
             .Binary { op: .IntAddWrap } => ("binary", "int_add")
@@ -21,9 +26,15 @@ priv fn contract_wrap_goals(mut d: ContractDef, f: compiler.BirFunction, ctx: Op
         }
         let p = contract_point(d.file, inst.origin, ctx)
         let at = d.goals.len()
-        contract_expect(mut d, p, "op/$b/$i/$role", .Safety, name, WRAP_CLAIM)
+        let _ = pending.remove((b, i))
+        contract_expect(mut d, p, "op/$b/$i/$role", .Safety, name, if explicit { WRAP_CLAIM } else { DESCENT_WRAP })
         d.goals[at].origin = row.origin.clone()
         row.goal = d.goals[at].id.clone()
+    }
+    for (b, i) in required {
+        if !pending.contains((b, i)) { continue }
+        let point = contract_point(d.file, f.blocks[b].insts[i].origin, ctx)
+        contract_expect(mut d, point, "missing-wrap/$b/$i", .Unsupported, "missing arithmetic guard for loop descent")
     }
 }
 
@@ -34,6 +45,14 @@ priv fn contract_wrap_complete(rep: ContractReport) -> bool {
     for id in rep.no_wrap {
         if id.len() != 64 || !prof_is_lower_hex(id) || !wanted.insert(id.clone()) { return false }
     }
+    let automatic = Map.new<str, str>()
+    for d in rep.defs {
+        for g in d.goals {
+            if g.mode != DESCENT_WRAP { continue }
+            if g.clause != "safety" || wanted.contains(g.origin) || automatic.contains(g.id) { return false }
+            automatic.insert(g.id.clone(), g.origin.clone())
+        }
+    }
     let matches = Map.new<str, str>()
     for member in rep.scope {
         for row in member.guards {
@@ -41,10 +60,13 @@ priv fn contract_wrap_complete(rep: ContractReport) -> bool {
                 if !row.can_check_wrap || row.after != "wrapping" || row.goal == "" ||
                     !row.goal.starts_with("${member.id}/op/") || matches.contains(row.origin) { return false }
                 matches.insert(row.origin.clone(), row.goal.clone())
-            } else if row.can_check_wrap && row.goal != "" { return false }
+            } else if row.can_check_wrap && row.goal != "" {
+                if row.after != "wrapping" || !row.goal.starts_with("${member.id}/op/") ||
+                    automatic.remove(row.goal) != .Some(row.origin.clone()) { return false }
+            }
         }
     }
-    if matches.len() != wanted.len() { return false }
+    if automatic.len() != 0 || matches.len() != wanted.len() { return false }
     let count = 0u64
     for d in rep.defs {
         for g in d.goals {

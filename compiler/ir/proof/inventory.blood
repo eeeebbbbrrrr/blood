@@ -52,7 +52,7 @@ priv struct ProofLexical {
     priv prior: Vec<u32> = []
     priv loops: Vec<SurfaceExprId> = []
     priv values: Vec<ProofVisible> = []
-    priv locals: Map<u64, Hash> = Map.new()
+    priv locals: Map<u64, (Hash, Option<LocalId>)> = Map.new()
     priv used: u64 = 0
     priv patterns: u64 = 0
 }
@@ -71,12 +71,12 @@ priv fn proof_scope_enter(mut env: ProofLexical) {
 priv fn proof_local_key(host: SurfaceExprId, index: u32) -> u64 { (host.index() << 32u64) | index.to_u64() }
 
 priv fn proof_lexical_local(loc: ProofLocations, mut env: ProofLexical, host: SurfaceExprId, index: u32, name: str, mode: Binder) {
-    let ty = if env.locals.get_cloned(proof_local_key(host, index)) is .Some(key) {
+    let (ty, local) = if env.locals.get_cloned(proof_local_key(host, index)) is .Some(key) {
         env.used += 1
         key
-    } else { zero_hash() }
+    } else { (zero_hash(), Option<LocalId>.None) }
     let binding = ProofUse { ty, referent: .Binding { role: .Local, scope: env.scope, index } }
-    env.values.push(ProofVisible { source: .Some(host), name: name.clone(), binding, mode, entry: false, available: loc.scalar.contains(ty) })
+    env.values.push(ProofVisible { source: .Some(host), name: name.clone(), binding, mode, entry: false, available: loc.scalar.contains(ty), local })
 }
 
 priv fn proof_visible(values: Vec<ProofVisible>) -> Vec<ProofVisible> fails { ProofScopeGap } {
@@ -152,12 +152,12 @@ priv fn proof_owner_scopes(s: Surface, loc: ProofLocations, row: ProofHostOwner,
         if ty == zero_hash() { fail proof_scope_gap("unresolved executable parameter type") }
         let binding = ProofUse { ty, referent: .Binding { role: .Parameter, scope: 0, index: i.to_u32() } }
         env.values.push(ProofVisible { source: .Some(row.body), name: p.name.clone(), binding, mode: p.binder, entry: true,
-            available: p.binder is .View || loc.scalar.contains(ty) })
+            available: p.binder is .View || loc.scalar.contains(ty), local: .Some(Ordinal.of(i)) })
     }
     for item in row.locals {
         let key = proof_local_key(item.host, item.index)
         if item.ty == zero_hash() || env.locals.contains(key) { fail proof_scope_gap("invalid or duplicate checked local type") }
-        env.locals.insert(key, item.ty)
+        env.locals.insert(key, (item.ty, item.local))
     }
     for at in loc.rows[row.body.index()] {
         if s.proofs.sections[at.to_u64()] is .Header {

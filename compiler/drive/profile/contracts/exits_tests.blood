@@ -110,3 +110,26 @@ test "the exit file is a proof-only normalized checkout path" {
     }
     assert (try parse_args(["check", "--exits", "plan"], "db", .Json)) is .Err
 }
+
+test "logical call refutations end at the precise caller instruction" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let g = rep.defs[0].goals[1].clone()
+    g.verdict = "refuted"
+    g.clause = "requires"
+    g.operation = "logical precondition and definedness"
+    g.id = "f/logical-pre/2/3/0"
+    g.callee_id = "f"
+    g.diagnostic.property = contract_property(g)
+    let members = Map.new<str, u64>()
+    let guards = Map.new<str, str>()
+    members.insert("f", 0)
+    g.failure = [ContractStep { member: "f", function: "app.f", block: 2, inst: .Some(3),
+        operation: "Call", site: .None, blocks: [0, 2] }]
+    assert contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+    g.failure[0].inst = .Some(4)
+    assert !contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+    g.failure[0].inst = .Some(3)
+    g.operation = "precondition"
+    g.diagnostic.property = contract_property(g)
+    assert !contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+}

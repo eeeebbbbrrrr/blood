@@ -64,19 +64,20 @@ priv fn proof_source_binders(s: Surface, span: TextSpan) -> Map<u64, SurfaceExpr
 
 /// Slot numbers include parameters. A repeated or missing presentation
 /// binding cannot be repaired by searching for another local with that name.
-priv fn proof_local_slots(g: blood.cfg.Cfg, presented: Presentation) -> Map<u32, TyId> fails { ProofScopeGap } {
-    let slots = Map.new<u32, TyId>()
-    for local in g.locals.rows {
+priv fn proof_local_slots(g: blood.cfg.Cfg, presented: Presentation) -> Map<u32, (TyId, LocalId)> fails { ProofScopeGap } {
+    let slots = Map.new<u32, (TyId, LocalId)>()
+    for i in 0..g.locals.rows.len() {
+        let local = g.locals.rows[i]
         let .Some(slot) = local.pres_local else { continue }
         if slot.to_u64() >= presented.locals.len() || slots.contains(slot) {
             fail proof_scope_gap("invalid checked local presentation slot")
         }
-        slots.insert(slot, local.ty)
+        slots.insert(slot, (local.ty, Ordinal.of(i)))
     }
     slots
 }
 
-priv fn proof_binding_type(names: Vec<str>, slots: Map<u32, TyId>, slot: Option<u32>, name: str, n: u64) -> TyId fails { ProofScopeGap } {
+priv fn proof_binding_type(names: Vec<str>, slots: Map<u32, (TyId, LocalId)>, slot: Option<u32>, name: str, n: u64) -> (TyId, LocalId) fails { ProofScopeGap } {
     let .Some(k) = slot else { fail proof_scope_gap("missing resolved binder") }
     let i = k.to_u64()
     if i < n || i >= names.len() || names[i] != name { fail proof_scope_gap("wrong checked binder") }
@@ -99,22 +100,22 @@ priv fn proof_checked_locals(s: Surface, checked: Checked, p: blood.resolve.Pres
         match s.exprs[host.index()].kind {
             .Let { name, .. } => {
                 if !(d.exprs[i] is .Let) { fail proof_scope_gap("missing checked let") }
-                let t = proof_binding_type(p.presentation.locals, slots, table.expr_at(i), name, n)?
-                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)? })
+                let (t, k) = proof_binding_type(p.presentation.locals, slots, table.expr_at(i), name, n)?
+                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)?, local: .Some(k) })
             }
             .For { pat, .. } => {
                 let .For { each } = d.exprs[i] else { fail proof_scope_gap("missing checked for") }
                 if pat.index() >= s.pats.len() { fail proof_scope_gap("missing checked for pattern") }
                 let .Name { path } = s.pats[pat.index()].kind else { continue }
-                let t = proof_binding_type(p.presentation.locals, slots, table.pat_at(each.binder.id), path, n)?
-                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)? })
+                let (t, k) = proof_binding_type(p.presentation.locals, slots, table.pat_at(each.binder.id), path, n)?
+                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)?, local: .Some(k) })
             }
             .TailLoop { init, .. } => {
                 let .TailLoop { inits, .. } = d.exprs[i] else { fail proof_scope_gap("missing checked loop") }
                 if init.len() != inits.len() { fail proof_scope_gap("wrong checked loop arity") }
                 for j in 0..init.len() {
-                    let t = proof_binding_type(p.presentation.locals, slots, table.binder_at(i, j), init[j].name, n)?
-                    out.locals.push(ProofLocalType { host, index: j.to_u32(), ty: proof_checked_key(checked.cfg, types, t)? })
+                    let (t, k) = proof_binding_type(p.presentation.locals, slots, table.binder_at(i, j), init[j].name, n)?
+                    out.locals.push(ProofLocalType { host, index: j.to_u32(), ty: proof_checked_key(checked.cfg, types, t)?, local: .Some(k) })
                 }
             }
             _ => fail proof_scope_gap("wrong source binder")

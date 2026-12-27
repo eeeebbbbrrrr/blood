@@ -1,0 +1,188 @@
+/// The proof checker never interprets a mathematical value through a machine
+/// cast. Only explicit lifts and checked projections cross that boundary.
+namespace blood.check;
+
+/// The lexer already checked the token. Recheck the stored spelling without
+/// constructing a magnitude during binding, even for a very long literal.
+priv fn logic_math_literal(word: str, ty: LogicType, span: blood.TextSpan) -> LogicType fails { LogicFault } {
+    let digits = word.strip_prefix("-") ?? word
+    if digits.len() != word.len() && ty.sort is .Natural {
+        fail logic_fault(span, "negative logical literal requires a signed type")
+    }
+    let prefix = if digits.len() > 1 && digits.byte(0) == '0' { blood.codec.integer_radix(digits.byte(1)) } else { 0u8 }
+    let start = if prefix == 0 { 0u64 } else { 2u64 }
+    let base = if prefix == 0 { 10u8 } else { prefix }
+    if digits.len() <= start || digits.byte(start) == '_' || digits.byte(digits.len() - 1) == '_' {
+        fail logic_fault(span, "expected a mathematical integer literal")
+    }
+    for i in start..digits.len() {
+        let b = digits.byte(i)
+        if b != '_' && std.num.digit_value(b) >= base { fail logic_fault(span, "expected a mathematical integer literal") }
+    }
+    ty
+}
+
+/// Interpret a canonical fixed-width bit vector, including the signed
+/// minimum. Reject high bits instead of silently discarding them.
+pub fn logic_lift_bits(raw: u64, bits: u8, signed: bool) -> Option<std.bigint.BigInt> {
+    if bits == 0 || bits > 64 { return .None }
+    let mask = std.u64.MAX >> (64 - bits.to_u64())
+    if raw > mask { return .None }
+    if signed && raw > mask / 2 { return .Some(std.bigint.BigInt.from_u64(mask - raw + 1).neg()) }
+    .Some(std.bigint.BigInt.from_u64(raw))
+}
+
+/// Only an exact round trip admits a projection. This also rejects negative
+/// naturals on the unsigned path and truncation of high limbs.
+pub fn logic_narrow_bits(value: std.bigint.BigInt, bits: u8, signed: bool) -> Option<u64> {
+    if bits == 0 || bits > 64 { return .None }
+    let raw = value.to_u64_wrapping() & (std.u64.MAX >> (64 - bits.to_u64()))
+    if logic_lift_bits(raw, bits, signed)? != value { return .None }
+    .Some(raw)
+}
+
+pub fn logic_numeric_types() -> Map<blood.Hash, LogicType> {
+    let types = Map.new<blood.Hash, LogicType>()
+    for word in ["()", "bool", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
+        if logic_builtin(word) is .Some(ty) { types.insert(ty.key, ty) }
+    }
+    for natural in [false, true] {
+        let ty = logic_math(natural)
+        types.insert(ty.key, ty)
+    }
+    types
+}
+
+priv struct NumericScan {
+    priv types: Map<blood.Hash, LogicType> = logic_numeric_types()
+    priv rows: Map<(u64, u64), u64> = Map.new()
+    priv guards: Vec<LogicCondition> = []
+    priv next: u64 = 0
+    /// A sealed function carries the typed expressions, but transient
+    /// checked demands only exist while parsing. Rebuild them in postorder.
+    priv recover: bool = false
+    priv recovered: Vec<LogicObligation> = []
+}
+
+priv fn logic_binary_tag(n: blood.codec.ProofNode, span: blood.TextSpan) -> std.meta.BinOp fails { LogicFault } {
+    let .Ok(op) = (try blood.codec.binop_from_wire(n.op.to_u64(), 0)) else {
+        fail logic_fault(span, "invalid numeric operator tag")
+    }
+    op
+}
+
+/// Rebuild partiality from the typed operation, independently of the
+/// resolver's demands. Call and index checks also keep their lexical guards.
+priv fn logic_needed(scan: NumericScan, nodes: Vec<blood.codec.ProofNode>, i: u64, second: u64, span: blood.TextSpan)
+    -> Option<LogicCheck> fails { LogicFault }
+{
+    let n = nodes[i]
+    let dest = n.resolved.ty
+    let bad = "inconsistent typed logical operation"
+    match n.code {
+        .Index => return .Some(.Index)
+        .Call => return .Some(if n.resolved.referent is .Lemma { LogicCheck.Lemma } else { LogicCheck.Spec })
+        .Literal => {
+            let t = scan.types.lookup(dest) ?? fail logic_fault(span, bad)
+            if logic_literal(n.literal, .Some(t), span)? != t { fail logic_fault(span, bad) }
+        }
+        .Unary => {
+            let t = scan.types.lookup(dest) ?? fail logic_fault(span, bad)
+            if n.op.to_u64() == blood.codec.WireOrdinal_for_unop_tag(.Neg) {
+                if t.sort is .Machine { signed: true, .. } { return .Some(.Arithmetic) }
+                if !(t.sort is .Integer) { fail logic_fault(span, bad) }
+            } else if !(t.sort is .Bool) { fail logic_fault(span, bad) }
+        }
+        .Binary => {
+            let op = logic_binary_tag(n, span)?
+            let t = scan.types.lookup(nodes[i + 1].resolved.ty) ?? fail logic_fault(span, bad)
+            if nodes[second].resolved.ty != t.key || logic_operator(op, t, span)?.key != dest {
+                fail logic_fault(span, bad)
+            }
+            if logic_partial(op, t) { return .Some(.Arithmetic) }
+        }
+        .If => {
+            if nodes[i + 1].resolved.ty != blood.proof_builtin_type("bool") { fail logic_fault(span, bad) }
+        }
+        .Int | .Nat | .Narrow => {
+            let from = scan.types.lookup(nodes[i + 1].resolved.ty) ?? fail logic_fault(span, bad)
+            if !logic_number(from) { fail logic_fault(span, bad) }
+            if n.code is .Narrow {
+                let target = scan.types.lookup(dest) ?? fail logic_fault(span, bad)
+                if !(target.sort is .Machine) || !(from.sort is .Integer | .Natural) { fail logic_fault(span, bad) }
+                return .Some(.Narrow)
+            }
+            if n.code is .Nat && from.sort is .Integer | .Machine { signed: true, .. } { return .Some(.Natural) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// The canonical codec has checked all arities and nesting before this walk.
+/// Guard indices point at the original first child after grouping is erased.
+priv fn logic_number_walk(unit: LogicalUnit, mut scan: NumericScan, a: u64, i: u64) -> u64 fails { LogicFault } {
+    let nodes = unit.proof.definition.attachments[a].nodes
+    let span = unit.proof.origins[a][i].span
+    let n = nodes[i]
+    let next = i + 1
+    let second = next
+    for k in 0..n.arity {
+        if k == 1 { second = next }
+        let count = scan.guards.len()
+        if k > 0 && n.code is .If {
+            scan.guards.push(LogicCondition { node: i + 1, positive: k == 1 })
+        } else if k == 1 && n.code is .Binary {
+            let op = logic_binary_tag(n, span)?
+            if op is .And | .Or { scan.guards.push(LogicCondition { node: i + 1, positive: op is .And }) }
+        }
+        next = logic_number_walk(unit, mut scan, a, next)?
+        scan.guards.truncate(count)
+    }
+    let need = logic_needed(scan, nodes, i, second, span)?
+    if scan.recover {
+        if need is .Some(check) {
+            scan.recovered.push(LogicObligation { attachment: a, node: i, check, guards: scan.guards.clone() })
+        }
+    } else if scan.rows.lookup((a, i)) is .Some(j) {
+        let row = unit.obligations[j]
+        if j < scan.next || need != .Some(row.check) || row.guards != scan.guards {
+            fail logic_fault(span, "wrong definedness obligation or guard")
+        }
+        scan.next = j + 1
+    } else if need is .Some {
+        fail logic_fault(span, "missing definedness obligation")
+    }
+    next
+}
+
+/// Version the arithmetic interpretation independently of the proof bytes.
+/// Changing an operator, projection or definedness rule changes this domain.
+priv fn check_logic_numbers(unit: LogicalUnit) -> blood.Hash fails { LogicFault } {
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    let d = unit.proof.definition
+    let .Ok(key) = (try blood.codec.proof_definition_key(d)) else {
+        fail logic_fault(root, "invalid logical definition")
+    }
+    let sites = unit.proof.origins
+    if sites.len() != d.attachments.len() { fail logic_fault(root, "missing proof origins") }
+    let scan = NumericScan {}
+    for i in 0..unit.obligations.len() {
+        let row = unit.obligations[i]
+        let site = (row.attachment, row.node)
+        if row.attachment >= sites.len() || row.node >= sites[row.attachment].len() || scan.rows.contains(site) {
+            fail logic_fault(root, "invalid or duplicate definedness obligation")
+        }
+        scan.rows.insert(site, i)
+    }
+    for a in 0..d.attachments.len() {
+        // The binder visits declarations before executable hosts. Within
+        // each attachment, prerequisites must precede their parent.
+        scan.next = 0
+        let count = d.attachments[a].nodes.len()
+        if count == 0 || count != sites[a].len() || logic_number_walk(unit, mut scan, a, 0)? != count {
+            fail logic_fault(root, "missing numeric origin or trailing proof nodes")
+        }
+    }
+    blood.digest("blood.proof.arithmetic.v1", blood.hash_to_bytes(key))
+}

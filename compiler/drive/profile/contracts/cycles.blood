@@ -23,7 +23,7 @@ priv fn contract_call_components(bodies: ContractBodies) -> compiler.CsrScc {
 /// Components come in reverse topological order, so every exit's return reachability
 /// is available before the component that uses it. This checks graph reachability
 /// from entry only. Feasibility under a particular input needs a separate proof.
-priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body: ContractPoint) {
+priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body: ContractPoint, certified: bool = false) {
     let n = f.blocks.len()
     if n == 0 || (n == 1 && f.blocks[0].term is .Return) { return }
     let starts: Vec<u64> = Vec.with_capacity(n + 1)
@@ -58,7 +58,7 @@ priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body:
                 else if returns[next] { returns[c] = true }
             }
         }
-        if cyclic { contract_expect(mut d, body, "loop/$first", .Unsupported, "control-flow loop") }
+        if cyclic && !certified { contract_expect(mut d, body, "loop/$first", .Unsupported, "control-flow loop") }
     }
     if !returns[scc.comp[0]] { contract_expect(mut d, body, "no-return", .Unsupported, "no normal return") }
 }

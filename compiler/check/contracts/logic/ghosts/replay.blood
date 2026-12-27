@@ -1,0 +1,183 @@
+/// Evaluate one supplied path through checked proof blocks. These are
+/// concrete observations for diagnostics. They are never a proof or an
+/// alternate executable path. A fresh invocation gets a fresh store.
+namespace blood.check;
+
+pub struct GhostValue {
+    pub binding: blood.ProofUse
+    pub value: LogicModel
+}
+
+pub struct GhostVisit {
+    pub attachment: u64
+    /// Live observations after ordinary arguments, before a call or block.
+    pub live: Vec<GhostValue> = []
+}
+
+pub struct GhostSample {
+    pub attachment: u64
+    pub node: u64
+    pub value: LogicModel
+}
+
+/// The append-only value arena contains owned models, never program
+/// addresses. The tables contain indices so capturing a sequence or
+/// record does not duplicate it at every label.
+priv struct GhostSlots {
+    priv runtime: Map<(u32, u32), u64> = Map.new()
+    priv logical: Map<(u32, u32), u64> = Map.new()
+}
+
+priv struct GhostReplay {
+    priv values: Vec<LogicModel> = []
+    priv entry: GhostSlots = GhostSlots {}
+    priv live: GhostSlots = GhostSlots {}
+    priv saved: Map<(u64, u64), GhostSlots> = Map.new()
+}
+
+priv fn ghost_slot(slots: GhostSlots, binding: blood.ProofUse) -> Option<u64> {
+    let .Binding { role, scope, index } = binding.referent else { return .None }
+    match role {
+        .Parameter if scope == 0 => slots.runtime.lookup((scope, index))
+        .Local if scope != 0 => slots.runtime.lookup((scope, index))
+        .GhostParam | .Ghost => slots.logical.lookup((scope, index))
+        _ => .None
+    }
+}
+
+priv fn ghost_insert(mut slots: GhostSlots, binding: blood.ProofUse, version: u64, span: blood.TextSpan) fails { LogicFault } {
+    let .Binding { role, scope, index } = binding.referent else { fail logic_fault(span, "expected a checked binding") }
+    match role {
+        .Parameter if scope == 0 => slots.runtime.insert((scope, index), version)
+        .Local if scope != 0 => slots.runtime.insert((scope, index), version)
+        .GhostParam | .Ghost => slots.logical.insert((scope, index), version)
+        _ => fail logic_fault(span, "unsupported storage observation")
+    }
+}
+
+priv fn ghost_inputs(mut run: GhostReplay, inputs: Vec<GhostValue>, entry: bool, span: blood.TextSpan) fails { LogicFault } {
+    run.live.runtime.clear()
+    for input in inputs {
+        let b = input.binding
+        let allowed = if entry { b.referent is .Binding { role: .Parameter | .GhostParam, .. } }
+            else { b.referent is .Binding { role: .Parameter | .Local, .. } }
+        if !allowed || b.ty != input.value.ty().key || ghost_slot(run.live, b) is .Some {
+            fail logic_fault(span, "invalid or repeated observation")
+        }
+        ghost_insert(mut run.live, b, run.values.len(), span)?
+        run.values.push(input.value.clone())
+    }
+    if entry { run.entry = run.live.clone() }
+}
+
+priv fn ghost_capture(mut run: GhostReplay, unit: LogicalUnit, a: u64, i: u64, span: blood.TextSpan) fails { LogicFault } {
+    let key = (a, i)
+    let .Some(reads) = unit.observations.captures.get_view(key) else { return }
+    let image = GhostSlots {}
+    for j in 0..reads.len() {
+        let b = reads[j]
+        if b.referent is .Binding { role: .Formal, .. } { continue }
+        let version = ghost_slot(run.live, b) ?? fail logic_fault(span, "value unavailable at capture")
+        if run.values[version].ty().key != b.ty { fail logic_fault(span, "incorrect snapshot type") }
+        ghost_insert(mut image, b, version, span)?
+    }
+    run.saved.insert(key, move image)
+}
+
+priv fn ghost_read(run: GhostReplay, unit: LogicalUnit, a: u64, i: u64, binding: blood.ProofUse) -> Option<LogicModel> {
+    let version = match unit.ghost_moment(a, i)? {
+        .Entry => ghost_slot(run.entry, binding)?
+        .Label { attachment, node } => ghost_slot(run.saved.get_view((attachment, node))?, binding)?
+        .Current | .Call => ghost_slot(run.live, binding)?
+        .Rigid => return .None
+    }
+    if run.values[version].ty().key != binding.ty { return .None }
+    .Some(run.values[version].clone())
+}
+
+/// Only canonical ghost declarations and set steps can update logical
+/// slots. No ghost operation has access to a mutable executable place.
+priv fn ghost_step(mut run: GhostReplay, unit: LogicalUnit, a: u64, i: u64, mut state: QuantState,
+                   mut out: Vec<GhostSample>) fails { LogicFault } {
+    let nodes = unit.proof.definition.attachments[a].nodes
+    let n = nodes[i]
+    let span = unit.proof.origins[a][i].span
+    let actual = nodes[0].code is .Arguments
+    if !actual {
+        if n.code is .Snapshot { ghost_capture(mut run, unit, a, i, span)?; return }
+        if !(n.code is .Set | .Ghost | .Assert) { fail logic_fault(span, "unsupported ghost step") }
+    }
+    let value = ghost_expr(run, unit, a, if actual { i } else { i + 1 }, mut state)?
+    if actual || n.code is .Assert {
+        out.push(GhostSample { attachment: a, node: i, value: move value })
+        return
+    }
+    if !(n.resolved.referent is .Binding { role: .Ghost, .. }) || n.resolved.ty != value.ty().key ||
+        (ghost_slot(run.live, n.resolved) is .Some) != (n.code is .Set) {
+        fail logic_fault(span, "invalid ghost storage update")
+    }
+    ghost_insert(mut run.live, n.resolved, run.values.len(), span)?
+    run.values.push(move value)
+}
+
+/// Visits name the concrete path. Require a fresh frame for another
+/// activation or loop visit. A missing capture is never a current read.
+priv fn observe_ghosts(unit: LogicalUnit, owner: blood.Hash, entry: Vec<GhostValue>, visits: Vec<GhostVisit>)
+    -> Vec<GhostSample> fails { LogicFault }
+{
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    if unit.observations.checked != unit.numeric_key || unit.numeric_key != check_logic_numbers(unit)? || visits.len() == 0 {
+        fail logic_fault(root, "missing path or stale ghost observations")
+    }
+    let run = GhostReplay {}
+    ghost_inputs(mut run, entry, true, root)?
+    let count = 0u64
+    for section in unit.proof.definition.attachments {
+        if section.seat.owner != owner || !(section.nodes[0].code is .Header) { continue }
+        for n in section.nodes {
+            if n.code is .Binder && n.resolved.referent is .Binding { role: .GhostParam, .. } {
+                let version = ghost_slot(run.entry, n.resolved) ?? fail logic_fault(root, "missing ghost parameter")
+                if run.values[version].ty().key != n.resolved.ty { fail logic_fault(root, "wrong ghost parameter type") }
+                count += 1
+            }
+        }
+    }
+    if run.entry.logical.len() != count { fail logic_fault(root, "unexpected ghost parameter") }
+    let out: Vec<GhostSample> = []
+    let next = 0u64
+    for visit in visits {
+        let a = visit.attachment
+        if a < next || a >= unit.proof.definition.attachments.len() { fail logic_fault(root, "invalid ghost visit order") }
+        next = a + 1
+        let section = unit.proof.definition.attachments[a]
+        let span = unit.proof.origins[a][0].span
+        if section.seat.owner != owner || !(section.nodes[0].code is .Local | .Arguments) {
+            fail logic_fault(span, "ghost visit outside this activation")
+        }
+        ghost_inputs(mut run, visit.live, false, span)?
+        let state = ground_state(unit, a)?
+        let cursor = 1u64
+        for _ in 0..section.nodes[0].arity {
+            ghost_step(mut run, unit, a, cursor, mut state, mut out)?
+            cursor = state.ends[cursor]
+        }
+    }
+    out
+}
+
+/// Resolve each chosen storage version before running the shared, bounded
+/// term evaluator. A missing observation fails only if the path reads it.
+priv fn ghost_expr(run: GhostReplay, unit: LogicalUnit, a: u64, i: u64, mut state: QuantState) -> LogicModel fails { LogicFault } {
+    let nodes = unit.proof.definition.attachments[a].nodes
+    state.observations.clear()
+    for j in i..state.ends[i] {
+        let n = nodes[j]
+        if n.code is .Name && ghost_read(run, unit, a, j, n.resolved) is .Some(x) {
+            state.observations.insert(j, move x)
+        }
+    }
+    let span = unit.proof.origins[a][i].span
+    let x = quant_term(nodes, LogicCatalog {}, mut state, i) ?? fail logic_fault(span, "undefined or unavailable ghost observation")
+    if state.trials.sampled || x.ty.key != nodes[i].resolved.ty { fail logic_fault(span, "inexact ghost observation") }
+    x
+}

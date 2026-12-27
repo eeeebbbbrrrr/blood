@@ -74,6 +74,7 @@ priv fn project_contract_source(input: MemberInput, core: CheckCore) -> Result<b
     } else if qt_law_pure(cfg) { return .Err(.Incompatible) }
     let def = expand_hydrate(input) ?? return .Err(.Incompatible)
     if (body_kind is .Refined) != (def.kind is .Refined) { return .Err(.Incompatible) }
+    if !blood.check.erasure_matches(cfg, def) { return .Err(.Incompatible) }
     match blood.cfg.contract_origins(cfg, def) {
         .Ok(origins) => .Ok(origins)
         .Err(gap) => .Err(.Projection { gap })

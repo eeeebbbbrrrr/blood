@@ -29,6 +29,10 @@ priv fn manifest_inventory(rep: ContractReport) {
         assert member.coverage == coverage && member.expected == clauses.len()
         assert member.root == (kind != "closure")
         if kind == "closure" { assert member.premises.any(|p| p.contains("captures")) }
+        if name == "app.apply" {
+            assert member.progress is .Some(p) && p.premises.any(|site| site.reason == "callback")
+            assert rep.discharge[hits[0]].progress == "unchecked"
+        }
         if name == "app.bounded" { assert member.premises.any(|p| p.contains("requires")) }
         if kind == "test" { assert member.reason == "test harness required" }
         else { assert member.reason == "" }

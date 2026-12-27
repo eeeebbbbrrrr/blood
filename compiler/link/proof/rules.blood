@@ -103,6 +103,16 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         | .ExtractField | .ExtractEnumField | .ExtractEnumTag | .ReadRecTag | .StrConst
         | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot | .UnwindBegin | .UnwindEnd => .Modeled
         .Call => .Evidence { need: .Call }
+        .MakeArrayRepeat { dst, elem_ty, elem, len } => {
+            if dst.to_u64() >= f.reg_types.len() || elem.to_u64() >= f.reg_types.len() ||
+                f.reg_types[elem.to_u64()] != elem_ty || elem_ty.to_u64() >= types.len() ||
+                !(types[elem_ty.to_u64()] is .Bool || proof_integer(types, elem_ty) is .Some) { return .Unsupported }
+            let ty = f.reg_types[dst.to_u64()].to_u64()
+            if ty >= types.len() || !(types[ty] is .Array { elem: item, len: n } && item == elem_ty && n == len) {
+                return .Unsupported
+            }
+            .Evidence { need: .Guard }
+        }
         .CheckBounds => .Evidence { need: .Guard }
         .BufLen { source, .. } => match source {
             .Place => proof_builtin(.BufLen)
@@ -143,7 +153,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
         .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .MonotonicNs
-        | .WallNs | .TargetLinux | .SiteHere | .MakeArrayRepeat | .ConstructRec | .TakeRec
+        | .WallNs | .TargetLinux | .SiteHere | .ConstructRec | .TakeRec
         | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
         | .LoadLe | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
         | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufStrView | .ArenaSave | .ArenaRestore

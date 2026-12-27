@@ -1,0 +1,93 @@
+namespace blood.query;
+
+test "a verified direct scalar helper refines only the call marker on the replayed loop frame" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let caller = """
+                pub fn main() -> u64 {
+                    let i = 4u64
+                    while i > 0u64 @proof { invariant i <= 4u64; decreases(math.nat(i)); } {
+                        i = step(i) - 1u64
+                    }
+                    i
+                }
+                """
+            let src = "$caller\npub fn step(x: u64) -> u64 ensures { r => r == x } { x }"
+            let first = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer first.close()
+            let id = lr_find_id(mut first, IMAGE_WRITER, "main", 8)?
+            let root = member_product(id, .Link)
+            let cs = real_check(src, image_request(id, .Link))?
+            defer cs.close()
+            assert cs.is_clean()
+            let inputs = cs.selected_link(root)?
+            let prog = cs.closed(root)?
+            let selected: Vec<u64> = [i for i in 0..prog.units.len()]
+            let .Ok((_, bodies)) = cs.validate_proof_units(inputs, prog, selected)? else { assert false; return }
+            let at = for i in selected { if prog.units[i].content == close_identity(id) { break i } } else { assert false; return }
+            let loops = cs.proof_loops(id, true)?
+            assert loops.peers.len() == 1 && loops.peers[0].name == "step" && loops.loans.len() == 1
+            assert loops.trace.sites.len() == 1 && loops.trace.sites[0].opaque_writes
+            let unit = prog.units[at].unit
+            let f = bodies[at]
+            let .Some(cuts) = proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) else { assert false; return }
+            assert cuts.len() == 1 && !cuts[0].opaque_writes && cuts[0].writes.len() == 1
+            let .Some(input) = cs.member_at(id)? else { assert false; return }
+            let .Some(d) = expand_hydrate(input) else { assert false; return }
+            let .Fn { func } = d.kind else { assert false; return }
+            let .Some(rows) = blood.check.loop_headers(caller, loops.cfg, loops.trace, func.logical, input.name.ns, loops.peers)
+                else { assert false; return }
+            assert rows.measures.len() == 1 && rows.invariants.len() == 1
+            assert blood.check.loop_headers(caller, loops.cfg, loops.trace, func.logical, input.name.ns) is .None
+            let peers = loops.peers.clone()
+            peers[0].name = "unrelated"
+            assert blood.check.loop_headers(caller, loops.cfg, loops.trace, func.logical, input.name.ns, peers) is .None
+            assert proof_loop_cuts(loops, f, unit.unit.hash) is .None
+            let binding: Vec<Option<blood.Hash>> = [Option.Some(blood.zero_hash()) for _ in unit.refs]
+            assert proof_loop_cuts(loops, f, unit.unit.hash, binding) is .None
+            let stale = loops.clone()
+            stale.peers[0].target = blood.slot_lineage_handle(1, 987654)
+            assert proof_loop_cuts(stale, f, unit.unit.hash, unit.refs) is .None
+            loops.loans[0] = .None
+            assert proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) is .None
+        }
+    }
+}
+
+test "the callback provider has a closed scalar signature but its body dependency stays outside the loop frame" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let caller = """
+                pub fn main() -> u64 {
+                    let i = 4u64
+                    while i > 0u64 @proof { invariant i <= 4u64; decreases(math.nat(i)); } {
+                        i = step(i) - 1u64
+                    }
+                    i
+                }
+                """
+            let helper = """
+                pub fn step(x: u64) -> u64 ensures { r => r == x } { apply(x, |y: u64| -> u64 { y }) }
+                pub fn apply(i: u64, f: |u64| -> u64) -> u64 { f(i) }
+                """
+            let src = "$caller\n$helper"
+            let first = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer first.close()
+            let id = lr_find_id(mut first, IMAGE_WRITER, "main", 8)?
+            let step = lr_find_id(mut first, IMAGE_WRITER, "step", 8)?
+            let cs = real_check(src, image_request(id, .Link))?
+            defer cs.close()
+            assert cs.is_clean()
+            let .Some(raw) = cs.output_nocache(member_product(step, .Contract), .Signature)? else { assert false; return }
+            let header = signature_row_bytes(step, raw.view_of())?
+            assert header.row.edges.len() == 0 && blood.check.loop_peer_signature(header.row.sig)
+            let .Some(input) = cs.member_at(step)? else { assert false; return }
+            assert input.targets.len() == 1
+            let loops = cs.proof_loops(id, true)?
+            assert loops.peers.len() == 1 && loops.peers[0].target == header.row.def_hash
+            assert loops.peers[0].sig.hash == header.row.sig.hash && loop_call_env(loops) is .Some
+        }
+    }
+}

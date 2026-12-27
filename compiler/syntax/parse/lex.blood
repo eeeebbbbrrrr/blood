@@ -137,7 +137,8 @@ priv fn lex_doc_bind(mut docs: Vec<SurfaceDoc>, pending_start: u64, target: u32)
 /// Core lexer loop shared by `parse_lex`, `parse_lex_for_parse`, and `lex_for_parse_docs`.
 /// Keeping a single call site for `lex_one` guarantees LLVM inlines it into the token loop.
 @overflow(wrap)
-priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_text: bool, shebang: ShebangMode, mut docs: Vec<SurfaceDoc>, mut out: Vec<LexToken>) fails { Rejected } {
+priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_text: bool, shebang: ShebangMode,
+                        mut docs: Vec<SurfaceDoc>, mut out: Vec<LexToken>, allow_proofs: bool, mut wide: Vec<TextSpan>) fails { Rejected } {
     out.clear()
     if src.len > std.u32.MAX.to_u64() { fail parse_gap(0u32, "source exceeds byte span limit") }
     let bytes: [u8] = src
@@ -158,7 +159,16 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
             break
         }
         let sign = if after_minus { SignContext.AfterMinus } else { SignContext.Unsigned }
-        let (kind, hi): (Tok, u64) = lex_one(src, bytes, lo, sign)?
+        let (kind, hi): (Tok, u64) = try { lex_one(src, bytes, lo, sign)? } catch {
+            Rejected { diags } => {
+                if !allow_proofs || bytes[lo] < '0' || bytes[lo] > '9' { fail Rejected { diags } }
+                // Retry only a bare integer's magnitude. The parser still
+                // owes a precise proof-literal site for every deferred token.
+                let end = lex_number(src, bytes, lo, sign, true)?
+                wide.push(TextSpan { lo: lo.to_u32(), hi: end.to_u32() })
+                (Tok.Number, end)
+            }
+        }
         let sp = TextSpan { lo: lo.to_u32(), hi: hi.to_u32() }
         let text: str = match kind {
             Tok.Word | Tok.Number | Tok.Quoted | Tok.Bytes | Tok.CStr | Tok.Char | Tok.Pin => src[lo..hi].clone(),
@@ -185,7 +195,8 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
 
 priv fn lex_stream(src: str, keep_punct: bool, route_docs: bool, shebang: ShebangMode, mut docs: Vec<SurfaceDoc>) -> Vec<LexToken> fails { Rejected } {
     let out: Vec<LexToken> = Vec.new()
-    lex_stream_into(src, keep_punct, route_docs, true, shebang, mut docs, mut out)?
+    let wide: Vec<TextSpan> = []
+    lex_stream_into(src, keep_punct, route_docs, true, shebang, mut docs, mut out, false, mut wide)?
     out
 }
 
@@ -217,7 +228,8 @@ pub fn lex_for_parse_docs(src: str, mut docs: Vec<SurfaceDoc>) -> Vec<LexToken> 
 /// When `keep_doc_text` is false, each routed [[SurfaceDoc]] keeps its exact `span` and `target`
 /// (so attachment and placement checks stay identical) with `text = ""`.
 pub fn lex_for_parse_docs_into(src: str, keep_doc_text: bool, mut docs: Vec<SurfaceDoc>, mut out: Vec<LexToken>) fails { Rejected } {
-    lex_stream_into(src, false, true, keep_doc_text, ShebangMode.Allow, mut docs, mut out)?
+    let wide: Vec<TextSpan> = []
+    lex_stream_into(src, false, true, keep_doc_text, ShebangMode.Allow, mut docs, mut out, false, mut wide)?
 }
 
 /// End of one digit group in a decimal mantissa or exponent; underscores separate digits.
@@ -259,16 +271,16 @@ priv fn lex_fraction(bytes: [u8], lo: u64, point_end: u64) -> u64 fails { Reject
 
 /// Keep the exact lexical spelling; values and IEEE rounding belong to resolve.
 @overflow(wrap)
-priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: SignContext) -> u64 fails { Rejected } {
+priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: SignContext, defer_width: bool = false) -> u64 fails { Rejected } {
     if lo + 1u64 < bytes.len && bytes[lo] == '0' {
         let radix = blood.codec.integer_radix(bytes[lo + 1u64])
         if radix != 0u8 {
             let hi = lex_word_end(bytes, lo + 2u64)
-            lex_radix(src, bytes, lo, hi, radix, sign)?
+            lex_radix(src, bytes, lo, hi, radix, sign, defer_width)?
             return hi
         }
     }
-    lex_decimal(src, bytes, lo, sign)?
+    lex_decimal(src, bytes, lo, sign, defer_width)?
 }
 
 /// Integer magnitude bounds shared by token admission and resolved literals: `blood.codec` owns
@@ -308,7 +320,7 @@ priv fn lex_magnitude_step(n: u64, d: u64, radix: u64, at: u32, msg: str) -> u64
 /// `0x`/`0o`/`0b` (or uppercase prefix) then radix digits, an optional integer suffix, and a
 /// value its type holds. `radix` is `2`, `8`, or `16` from `blood.codec.integer_radix`.
 @overflow(wrap)
-priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: SignContext) fails { Rejected } {
+priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: SignContext, defer_width: bool) fails { Rejected } {
     let start = lo + 2u64
     let split: u64 = start
     while split < hi {
@@ -326,6 +338,7 @@ priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: Sign
         let msg: str = if radix == 16u8 { "expected hex digit after `_`" } else if radix == 8u8 { "expected octal digit after `_`" } else { "expected binary digit after `_`" }
         fail parse_gap((split - 1u64).to_u32(), msg)
     }
+    if defer_width && split == hi { return }
     let fast_max: u64 = if radix == 16u8 { 16u64 } else if radix == 8u8 { 21u64 } else { 64u64 }
     let n: u64 = 0u64
     if split - start <= fast_max {
@@ -359,7 +372,7 @@ priv fn after_member_dot(bytes: [u8], lo: u64) -> bool {
 }
 
 @overflow(wrap)
-priv fn lex_decimal(src: str, bytes: [u8], lo: u64, sign: SignContext) -> u64 fails { Rejected } {
+priv fn lex_decimal(src: str, bytes: [u8], lo: u64, sign: SignContext, defer_width: bool) -> u64 fails { Rejected } {
     let n = bytes.len
     if lo >= n || bytes[lo] < '0' || bytes[lo] > '9' { fail parse_gap(lo.to_u32(), "expected decimal integer") }
     let integral = lex_decimal_end(bytes, lo)
@@ -371,7 +384,7 @@ priv fn lex_decimal(src: str, bytes: [u8], lo: u64, sign: SignContext) -> u64 fa
     let hi = if split < n && lex_word_byte(bytes[split]) { lex_word_end(bytes, split + 1u64) } else { split }
     if split == hi {
         if bytes[split - 1u64] == '_' { fail parse_gap((split - 1u64).to_u32(), "expected a digit after `_`") }
-        if split == integral && split - lo > 19u64 {
+        if !defer_width && split == integral && split - lo > 19u64 {
             lex_integer_digits(bytes, lo, split, std.u64.MAX)?
         }
         return hi

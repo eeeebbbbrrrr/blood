@@ -1,0 +1,95 @@
+namespace blood.check;
+
+priv struct LemmaStop {
+    priv node: u64
+    priv reason: str
+    priv status: LemmaStatus = .Open
+}
+
+priv fn lemma_open(node: u64, why: str) -> LemmaStop { LemmaStop { node, reason: why.clone() } }
+
+priv fn lemma_false(node: u64, why: str) -> LemmaStop {
+    LemmaStop { node, status: .Refuted, reason: why.clone() }
+}
+
+/// This digest binds a proved implementation and every prerequisite
+/// in source order. It is a consistency check, never a proof by itself.
+pub fn lemma_evidence(implementation: blood.Hash, dependencies: Vec<blood.Hash>, total: u64, admitted: u64) -> blood.Hash {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(implementation, mut bytes.items)
+    bind.Pack.pack(dependencies, mut bytes.items)
+    bind.Pack.pack(total, mut bytes.items)
+    bind.Pack.pack(admitted, mut bytes.items)
+    blood.digest("blood.proof.checked-lemma.v2", bytes.view_of())
+}
+
+priv fn lemma_visit(mut graph: LemmaGraph, unit: LogicalUnit, imports: Vec<LogicalUnit>, witnesses: Vec<LemmaWitness>,
+                    row: u64, depth: u64) -> bool {
+    if graph.rows[row].done { return graph.rows[row].report.status is .Established }
+    if graph.rows[row].active || depth >= 64 { return false }
+    graph.rows[row].active = true
+    let result: Result<(), LemmaStop> = try lemma_prove(mut graph, unit, imports, witnesses, row, depth)
+    graph.rows[row].active = false
+    graph.rows[row].done = true
+    if result is .Err(e) {
+        graph.rows[row].report.status = e.status
+        graph.rows[row].report.reason = e.reason.clone()
+        graph.rows[row].report.node = e.node
+        graph.rows[row].admitted.clear()
+        return false
+    }
+    let key = lemma_evidence(graph.rows[row].parts.full_key, graph.rows[row].report.dependencies,
+        graph.rows[row].report.total, graph.rows[row].report.admitted)
+    graph.rows[row].report.evidence = .Some(key)
+    graph.rows[row].report.status = .Established
+    true
+}
+
+/// No dependency can justify itself. Check the complete graph even when
+/// an individual call would appear on an infeasible execution path.
+priv fn lemma_prove(mut graph: LemmaGraph, unit: LogicalUnit, imports: Vec<LogicalUnit>, witnesses: Vec<LemmaWitness>,
+                    row: u64, depth: u64) fails { LemmaStop } {
+    let source = graph.rows[row].source
+    let part = graph.rows[row].parts
+    let origin = lemma_unit(unit, imports, source)
+    let nodes = origin.proof.definition.attachments[part.attachment].nodes
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if !(n.code is .Call) { continue }
+        let .Lemma { id } = n.resolved.referent else { fail lemma_open(i, "a specification call needs a proved equation") }
+        let target = graph.by_owner.lookup(id) ?? fail lemma_open(i, "missing lemma producer")
+        if source == graph.rows[target].source {
+            if n.evidence != blood.proof_no_evidence() { fail lemma_open(i, "unexpected local proof premise") }
+        } else if !graph.rows[target].exported || n.evidence != graph.rows[target].parts.header_key {
+            fail lemma_open(i, "private or changed lemma interface")
+        }
+        if !lemma_visit(mut graph, unit, imports, witnesses, target, depth + 1) {
+            fail lemma_open(i, "cyclic, excessive or unproved lemma dependency")
+        }
+        let key = graph.rows[target].report.evidence ?? fail lemma_open(i, "missing lemma evidence")
+        if n.arity != graph.rows[target].formals.len() { fail lemma_open(i, "stale lemma argument count") }
+        graph.rows[row].report.dependencies.push(key)
+    }
+    let state = ground_state(origin, part.attachment) ?? fail lemma_open(0, "invalid lemma terms")
+    let count = lemma_domain(mut graph.rows[row].formals, nodes, state)?
+    graph.rows[row].report.total = count
+    if count > graph.remaining { fail lemma_open(0, "lemma domain budget exhausted") }
+    graph.remaining -= count
+    for rank in 0..count {
+        let attempt: Result<bool, LemmaStop> = try lemma_case(graph, origin, witnesses, row, mut state, rank)
+        let allowed = match move attempt {
+            .Ok(ok) => ok
+            .Err(stop) => {
+                if stop.status is .Refuted {
+                    graph.rows[row].report.admitted += 1
+                    graph.rows[row].report.failed_rank = .Some(rank)
+                }
+                fail stop
+            }
+        }
+        if state.trials.sampled { fail lemma_open(0, "incomplete lemma domain") }
+        if allowed { graph.rows[row].report.admitted += 1 }
+        graph.rows[row].admitted.push(allowed)
+    }
+    if graph.rows[row].report.admitted == 0 { fail lemma_open(0, "no assignment satisfies the lemma premises") }
+}

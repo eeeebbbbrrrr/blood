@@ -1,0 +1,83 @@
+namespace blood.smt;
+
+/// Type check the actual proof header, including the model specialization,
+/// and send the corresponding fixed-array BIR body through encode.
+priv fn sequence_fixture(claim: str) -> Proc fails { blood.Rejected, blood.Unsupported, blood.check.LogicFault, std.Malformed } {
+    let src = "fn edited(xs: [u8; 4], b: u8) -> [u8; 4] @proof { ensures { r => $claim }; } { let a = xs; a[1] = b; a }"
+    let unit = blood.check.check_closed_logic(src, blood.digest("sequences", [1u8]))?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let f = et_fn(2, 1, 4, [4, 2, 2, 4], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_store(2, 0), edge_const(2, 1),
+            edit_at(2, 2, 1), et_load(3, 2)], .Return { value: 3, origin: .None })
+    ])
+    f.slots[0].kind = .ParamBorrow
+    f.slots[1].kind = .ParamBorrow
+    f.slots[1].ty = 2
+    f.params[1].ty = 2
+    let pr = et_proc("edited", f, [])
+    pr.types.push(.Array { elem: 2, len: 4 })
+    load_scalar_claims(mut pr, bytes.view_of())
+    move pr
+}
+
+priv fn sequence_encoding(pr: Proc) -> Encoding {
+    encode(Program { procs: [pr.clone()] }, 0, et_params(), Feasibility { safety: true, domain: true, normal_exit: true })
+}
+
+test "the checked header follows old inputs and exact extensional model operations" {
+    for expr in [
+        "seq_u8.equals(r, seq_u8.store(old(xs), 1, b))",
+        "seq_u8.equals(seq_u8.slice(r, 2, 4), seq_u8.slice(old(xs), 2, 4))",
+        "seq_u8.at(r, 1) == b && math.len(r) == 4",
+        "r[math.nat(0)] == old(xs[math.nat(0)])",
+        "true || seq_u8.at(r, 4) == b",
+        "seq_u8.equals(r, old(xs))",
+        "seq_u8.equals(seq_u8.slice(r, 0, 2), seq_u8.slice(r, 0, 3))",
+        "seq_u8.at(r, 4) == b"
+    ] {
+        let pr = sequence_fixture(expr)?
+        assert pr.logical_gap is .None && pr.logical.len() > 0
+        let enc = sequence_encoding(pr)
+        assert enc.inputs.len() == 5 && enc.mathematical && validate(enc) is .Ok
+        assert enc.goals.len() == 4 && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        let post = safety_row(enc, "logical/0")
+        assert post.reach == "true"
+        if expr == "seq_u8.equals(r, old(xs))" { assert post.bad != "false" }
+    }
+}
+
+test "a changed signature or a different model cannot lend authority to the same call" {
+    let pr = sequence_fixture("seq_u8.equals(r, seq_u8.store(old(xs), 1, b))")?
+    let at = for i in 0..pr.logical.len() { if pr.logical[i].code is .Call { break i } } else { assert false; return }
+    assert sequence_operation_at(pr.logical, at) == .Some("equals")
+    let wrong = blood.digest("unknown model", [9u8])
+    for mode in 0..4 {
+        let nodes = pr.logical.clone()
+        if mode == 0 { nodes[at].evidence = wrong }
+        if mode == 1 { nodes[at].resolved.referent = .Spec { id: wrong } }
+        if mode == 2 { nodes[at + 1].resolved.ty = wrong }
+        if mode == 3 { nodes[at].resolved.ty = wrong }
+        assert sequence_operation_at(nodes, at) is .None
+        let altered = pr.clone()
+        altered.logical = move nodes
+        let enc = sequence_encoding(altered)
+        assert safety_row(enc, "domain").blocked is .Some && safety_row(enc, "exit").blocked is .Some
+    }
+}
+
+test "sequence equality ignores inaccessible suffixes and keeps definedness independent" {
+    let ex = Ex {}
+    ex.bindings.mathematical = true
+    let elem = blood.check.logic_numeric_types().lookup(blood.proof_builtin_type("bool")).get()?
+    let model = blood.check.logic_collection(.Sequence { element: elem.key }).get()?
+    let a = FiniteSequence { ty: model.key, elem, length: "1", items: ["true", "false"] }
+    let b = FiniteSequence { ty: model.key, elem, length: "1", items: ["true"] }
+    let eq = finite_equal(mut ex, a, b).get()?
+    assert eq.value == "true" && eq.valid == "true"
+    b.valid = "false"
+    let invalid = finite_equal(mut ex, a, b).get()?
+    assert invalid.value == "true" && invalid.valid == "false"
+    b.ty = blood.proof_builtin_type("u8")
+    assert finite_equal(mut ex, a, b) is .None
+    assert ex.term_error is .None
+}

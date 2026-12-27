@@ -1,0 +1,53 @@
+namespace blood.drive;
+
+test "the loop manifest distinguishes initialization, both latches and ordered descent with and without a warm trace" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "loop-claims")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 132)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let text = """
+            namespace app;
+            @overflow(wrap)
+            pub fn count(n: u8) -> u8 {
+                let i = n
+                while i > 0u8 @proof { invariant i <= n; decreases(math.nat(i)); } {
+                    i = i - 1u8
+                    if i == 2u8 { continue }
+                    if i == 1u8 { break }
+                }
+                i
+            }
+            """
+        b2b_put("$dir/ws", "src/count.blood", text)
+        let saved = ""
+        for run in 0..2 {
+            let inv = contract_inventory_run(dir, id, ["proof", "--list", "app.count"])?
+            assert inv.code == 0
+            let report = std.json.decode<ContractReport>(inv.text.trim())?
+            assert report.defs.len() == 1 && contract_reconciled(report)
+            let goals = report.defs[0].goals
+            assert !goals.any(|g| g.clause == "unsupported")
+            for key in ["0/entry", "0/back/0", "0/back/1", "1/entry", "1/head", "1/back/0", "1/back/1"] {
+                assert goals.any(|g| g.id.ends_with("/logical/$key") && g.located && g.origin != "" && g.clause == "ensures")
+            }
+            // Range inference can turn the wrapping operation into
+            // IntSubNoWrap. It must still have an independent check.
+            let guards = [g.clone() for g in report.scope[0].guards if g.before == "wrapping"]
+            assert guards.len() == 1
+            let expected = if guards[0].after == "proved" { "BIR proved" } else { DESCENT_WRAP }
+            assert goals.any(|g| g.mode == expected && g.operation == "int_sub" && g.clause == "safety" &&
+                g.id == guards[0].goal && g.origin == guards[0].origin && g.origin != "")
+            assert report.no_wrap.len() == 0 && contract_wrap_complete(report)
+            if run != 0 { assert saved == report.manifest }
+            saved = report.manifest.clone()
+        }
+        b2b_put("$dir/ws", "src/count.blood", text.replace(" @proof { invariant i <= n; decreases(math.nat(i)); }", ""))
+        let raw = contract_inventory_run(dir, id, ["proof", "--list", "app.count"])?
+        assert raw.code == 0
+        let plain = std.json.decode<ContractReport>(raw.text.trim())?
+        assert plain.manifest != saved && plain.defs[0].goals.any(|g| g.clause == "unsupported" && g.operation == "control-flow loop")
+    }
+}

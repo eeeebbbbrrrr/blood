@@ -95,7 +95,7 @@ test "proved array reads validate the index first and keep repeated equal indice
     }
 }
 
-test "variant places select the active payload and partial writes lose the enum" {
+test "variant places update only active fields and flag an absent payload" {
     let q = probe([.Enum { def: 0 }], [2, 2, 4, 2, 2, 2], [4, 2])
     let active = compiler.BirPlace { root: 0, projections: [.Variant { variant_idx: 1, field_idx: 1, field_ty: 2 }] }
     let absent = compiler.BirPlace { root: 0, projections: [.Variant { variant_idx: 0, field_idx: 1, field_ty: 2 }] }
@@ -110,7 +110,8 @@ test "variant places select the active payload and partial writes lose the enum"
         .LoadPlace { dst: 5, place: active }
     ])
     assert q.fr.regs[3] == .Int { t: "(_ bv97 8)", bits: 8, signed: false }
-    assert q.fr.regs[4] is .Lost && q.fr.regs[5] is .Lost && q.st.slots[0].value is .Lost
+    assert q.fr.regs[4] is .Lost && q.st.uncertain is .Some
+    assert q.fr.regs[5] == q.fr.regs[0] && q.st.slots[0].value is .Var
     assert q.st.slots[1].value == q.fr.regs[0] && q.ex.inputs.len() == 0
 }
 

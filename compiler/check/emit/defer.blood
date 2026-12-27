@@ -302,7 +302,16 @@ pub fn CfgBuilder.expand_defers(mut b: CfgBuilder, env: blood.Sigs) fails { bloo
         if i == 0 { break () }
         if b.defers[i - 1].expansions.len() == 0 { continue(i - 1) }
         let tpl = b.defers[i - 1].clone()
-        for e in tpl.expansions { b.splice_defer(env, tpl, e)? }
+        for e in tpl.expansions {
+            let start = b.blocks.len()
+            b.splice_defer(env, tpl, e)?
+            // Expansion runs after lexical scopes close. The copy and its
+            // unwind adapters execute on the exit that requested them.
+            if b.loop_log.enabled {
+                let owner = b.loop_log.owners[blood.Ordinal.index(e.entry_bb)]
+                for k in start..b.blocks.len() { b.loop_log.owners[k] = owner }
+            }
+        }
         continue(i - 1)
     }
     b.at = saved.at

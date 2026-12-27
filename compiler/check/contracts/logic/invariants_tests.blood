@@ -1,0 +1,66 @@
+namespace blood.check;
+
+/// Exercise ingestion's module identity and attached executable stem.
+priv fn checked_invariant_graph(src: str) -> (blood.Checked, Vec<u8>)
+    fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    let tree = blood.parse_proof_source(src)?
+    attach_logical_unit(mut tree, "loops.blood")?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented_at(tree, 0, names, "")?
+    let env = blood.Sigs.empty()
+    let sig = sig_of(p.draft.def, env)?
+    let (checked, _) = check_subject_with_sig(move p.draft, move env, .None, sig, "f", "", .None,
+        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, true)?
+    (move checked, tree.items[0].logical.clone())
+}
+
+test "typed header invariants bind checked parameters, written locals and carried slots by role and scope" {
+    let src = """
+        fn f(n: u64) {
+            let left = n
+            loop (i: u64 = n) @proof { invariant i <= left; invariant i <= n; } {
+                while false @proof { invariant i <= n; } { break }
+                if i == 0u64 { break }
+                continue(i - 1u64)
+            }
+        }
+        """
+    let (checked, raw) = checked_invariant_graph(src)?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let .Some(rows) = loop_invariants(src, checked.cfg, trace, raw) else { assert false; return }
+    assert rows.len() == 3 && rows[0].attachment == 0 && rows[2].attachment == 1
+    assert rows[0].ordinal == 0 && rows[1].ordinal == 1 && rows[2].ordinal == 0
+    assert rows[0].head == trace.sites[0].head && rows[1].head == rows[0].head
+    assert rows[2].head == trace.sites[1].head && rows[0].head != rows[2].head
+    assert rows[0].start == 2 && rows[0].end == 5
+    let i = trace.sites[0].state[0]
+    for row in rows {
+        assert row.bindings.len() == 2 && row.bindings[0].local == i
+        assert row.bindings[0].binding.referent is .Binding { role: .Local, .. }
+    }
+    assert rows[0].bindings[1].local != i && rows[0].bindings[1].binding.referent is .Binding { role: .Local, .. }
+    assert rows[1].bindings[1].local == blood.Ordinal.of<blood.LocalId>(0)
+    assert rows[1].bindings[1].binding.referent is .Binding { role: .Parameter, .. }
+    assert rows[1].bindings == rows[2].bindings
+    assert loop_invariants("\n$src", checked.cfg, trace, raw) == .Some(rows.clone())
+    assert loop_invariants(src.replace("i <= left", "i < left"), checked.cfg, trace, raw) is .None
+    let wrong = trace.clone()
+    wrong.sites[0].back = []
+    assert loop_invariants(src, checked.cfg, wrong, raw) is .None
+    let other = src.replace("i <= left", "i < left")
+    let (_, changed) = checked_invariant_graph(other)?
+    assert loop_invariants(other, checked.cfg, trace, changed) is .None
+}
+
+test "initially false range keeps a partial invariant and its own entry edge" {
+    let src = "fn f(n: u64) { for i in 0u64..0u64 @proof { invariant 1u64 / n > 0u64; } { } }"
+    let (checked, raw) = checked_invariant_graph(src)?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let .Some(rows) = loop_invariants(src, checked.cfg, trace, raw) else { assert false; return }
+    assert rows.len() == 1 && rows[0].head == trace.sites[0].head
+    assert rows[0].bindings.len() == 1 && rows[0].bindings[0].local == blood.Ordinal.of<blood.LocalId>(0)
+    assert trace.sites[0].incoming.len() == 1 && trace.sites[0].exits[0].kind is .Exhausted
+    let invalid = src.replace("1u64 / n > 0u64", "i == 0u64")
+    let no_element: Option<(blood.Checked, Vec<u8>)> = try checked_invariant_graph(invalid)
+    assert no_element is .None
+}

@@ -1,0 +1,120 @@
+/// A small, conservative definedness checker for proof declarations.
+/// A missing proof here leaves no equation available for expansion.
+namespace blood.check;
+
+priv fn spec_zero(n: blood.codec.ProofNode) -> bool {
+    n.code is .Literal && numeric_literal(n.literal, .Integer) is .Exact { value } && value.is_zero()
+}
+
+priv fn spec_nonzero(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>, x: u64) -> bool {
+    if nodes[x].code is .Literal && numeric_literal(nodes[x].literal, .Integer) is .Exact { value } {
+        return !value.is_zero()
+    }
+    for f in facts {
+        if spec_op(nodes[f.node]) is .Some(op) && op is .Eq | .Ne && f.positive == (op is .Ne) {
+            let left = f.node + 1
+            let right = ends[left]
+            if (spec_zero(nodes[left]) && spec_same(nodes, ends, right, x)) ||
+                (spec_zero(nodes[right]) && spec_same(nodes, ends, left, x)) { return true }
+        }
+        if spec_bound(nodes, ends, f) is .Some(b) && b.strict &&
+            ((spec_zero(nodes[b.left]) && spec_same(nodes, ends, b.right, x)) ||
+             (spec_zero(nodes[b.right]) && spec_same(nodes, ends, b.left, x))) { return true }
+    }
+    false
+}
+
+priv fn spec_nonnegative(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>, x: u64) -> bool {
+    if nodes[x].code is .Literal && numeric_literal(nodes[x].literal, .Integer) is .Exact { value } {
+        return !value.is_neg()
+    }
+    for f in facts {
+        if spec_bound(nodes, ends, f) is .Some(b) && spec_zero(nodes[b.left]) && spec_same(nodes, ends, b.right, x) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spec_arithmetic(unit: LogicalUnit, ends: Vec<u64>, facts: Vec<LogicCondition>, row: LogicObligation)
+    -> bool fails { LogicFault }
+{
+    let nodes = unit.proof.definition.attachments[row.attachment].nodes
+    let i = row.node
+    let n = nodes[i]
+    let x = i + 1
+    if row.check is .Natural && spec_nonnegative(nodes, ends, facts, x) { return true }
+    if row.check is .Arithmetic && spec_op(n) is .Some(op) {
+        let y = ends[x]
+        if op is .Sub && n.resolved.ty == blood.proof_math_type(true) && spec_le(nodes, ends, facts, y, x) { return true }
+        if op is .Div | .Rem && spec_nonzero(nodes, ends, facts, y) {
+            // Signed machine division and remainder also trap on MIN / -1.
+            let ty = logic_get(LogicCatalog {}, n.resolved.ty, unit.proof.origins[row.attachment][i].span)?
+            if !(ty.sort is .Machine { signed: true, .. }) || spec_nonnegative(nodes, ends, facts, y) { return true }
+        }
+    }
+    numeric_fold(unit, row.attachment, i, ends[i])? is .Exact
+}
+
+priv fn spec_model(env: LogicCatalog, n: blood.codec.ProofNode) -> Option<str> {
+    let .Spec { id } = n.resolved.referent else { return .None }
+    let word: Option<str> = .None
+    for c in env.calls {
+        if c.id != id { continue }
+        if c.evidence != n.evidence || !logic_model_signature(env, c) { return .None }
+        word = .Some(c.name.clone())
+    }
+    word
+}
+
+/// Index bounds refer to the actual indexed object. A bound on a different
+/// slice is insufficient, even for two sequences of the same type.
+priv fn spec_in_range(env: LogicCatalog, nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>,
+                      xs: u64, index: u64, inclusive: bool) -> bool {
+    for f in facts {
+        let .Some(b) = spec_bound(nodes, ends, f) else { continue }
+        if !(b.strict || inclusive) { continue }
+        let direct = spec_same(nodes, ends, index, b.left)
+        if !direct && !(nodes[b.left].code is .Nat && spec_same(nodes, ends, index, b.left + 1)) { continue }
+        let size = nodes[b.right]
+        if size.code is .Len && spec_same(nodes, ends, xs, b.right + 1) { return true }
+        if size.code is .Call && spec_model(env, size) == .Some("length") &&
+            spec_same(nodes, ends, xs, b.right + 2) { return true }
+    }
+    false
+}
+
+priv fn spec_present(env: LogicCatalog, nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, facts: Vec<LogicCondition>,
+                     xs: u64, key: Option<u64>) -> bool {
+    let op = if key is .Some { "contains" } else { "present" }
+    for f in facts {
+        if !f.positive || !(nodes[f.node].code is .Call) || spec_model(env, nodes[f.node]) != .Some(op.clone()) { continue }
+        let source = f.node + 2
+        if !spec_same(nodes, ends, xs, source) { continue }
+        if key is .Some(k) && !spec_same(nodes, ends, k, ends[source]) { continue }
+        return true
+    }
+    false
+}
+
+priv fn spec_model_defined(env: LogicCatalog, nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>,
+                           facts: Vec<LogicCondition>, i: u64, recursive: bool) -> bool {
+    let op = spec_model(env, nodes[i]) ?? return false
+    // The specialization occupies the first child of a model invocation.
+    if nodes[i].arity < 2 || !(nodes[i + 1].code is .TypeArg) { return false }
+    let xs = i + 2
+    let next = ends[xs]
+    match op {
+        "at" | "store" => spec_in_range(env, nodes, ends, facts, xs, next, false)
+        "slice" => {
+            let end = ends[next]
+            let suffix = recursive && nodes[end].code is .Len && spec_same(nodes, ends, xs, end + 1)
+            spec_le(nodes, ends, facts, next, end) && (suffix || spec_in_range(env, nodes, ends, facts, xs, end, true))
+        }
+        "lookup" => spec_present(env, nodes, ends, facts, xs, .Some(next))
+        "payload" => spec_present(env, nodes, ends, facts, xs, .None)
+        "length" | "equals" | "contains" | "concat" | "as_set" | "as_multiset" | "include" | "count" |
+        "with_count" | "put" | "erase" | "present" => true
+        _ => false
+    }
+}

@@ -1,0 +1,198 @@
+/// Compare nested immutable views with concrete BIR execution. The outer
+/// source has five elements, the parent has three, the child can be empty.
+namespace blood.smt;
+
+priv fn window_read(dst: u32, slot: u32, index: u32, elem: u32 = 2) -> compiler.BirOp {
+    .LoadPlace { dst, place: compiler.BirPlace { root: slot, projections: [.Index { index, elem_ty: elem, bounds: .Checked }] } }
+}
+
+priv fn window_program(repeated: bool) -> Program {
+    let array: compiler.BirOp = if repeated { .MakeArrayRepeat { dst: 7, elem_ty: 2, len: 5, elem: 4 } }
+        else { .MakeTuple { dst: 7, ty: 4, elems: [2, 3, 4, 5, 6] } }
+    let f = et_fn(2, 2, 2, [2, 2, 2, 2, 2, 2, 2, 4, 2, 2, 5, 5, 2, 2, 1], [
+        et_block(0, [
+            et_load(0, 0), et_load(1, 1)
+            edge_const(2, 11), edge_const(3, 27), edge_const(4, 42), edge_const(5, 55), edge_const(6, 89)
+            array, et_store(2, 7)
+            edge_const(8, 1), edge_const(9, 4)
+            .BufSlice { dst: 10, place: et_place(2), elem_ty: 2, start: 8, end: 9, writable: false, bounds: .Checked }
+            .SliceSub { dst: 11, src: 10, elem_ty: 2, start: 0, end: 1, bounds: .Checked }
+            et_store(3, 11), edge_const(12, 0), window_read(13, 3, 12)
+            et_bin(14, 2, .Eq, 13, 4)
+        ], et_branch(14, 1, 2))
+        et_block(1, [], .Return { value: 13, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(21) })
+    ])
+    f.slots[0].kind = .ParamBorrow
+    f.slots[1].kind = .ParamBorrow
+    f.slots[2].ty = 4
+    f.slots[3].ty = 5
+    let p = et_proc("nested", f, [])
+    p.types.push(.Array { elem: 2, len: 5 })
+    p.types.push(.Slice { elem: 2 })
+    Program { procs: [p] }
+}
+
+test "nested bounds distinguish an empty view, its first read and a range outside its parent" {
+    for repeated in [false, true] {
+        let p = window_program(repeated)
+        let m = edge_module(p.procs[0].f)
+        m.types = p.procs[0].types.clone()
+        let enc = encode(p, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+        assert request_fits(enc) && enc.inputs.len() == 2
+        let expected = if repeated { 6u64 } else { 5u64 }
+        assert enc.goals.len() == expected && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        let outer = safety_row(enc, "op/0/11/bounds")
+        let inner = safety_row(enc, "op/0/12/bounds")
+        let read = safety_row(enc, "op/0/15/index/0/0")
+        let post = safety_row(enc, "post/2")
+        let exit = safety_row(enc, "exit")
+        for x in [0u64, 1, 2, 3, 4, 255] { for y in [0u64, 1, 2, 3, 4, 255] {
+            let vals: Vec<u64> = [x, y]
+            let legal = x <= y && y <= 3
+            let live = legal && x < y
+            let matches = repeated || x == 1
+            assert !ev_holds(enc, vals, outer.bad)
+            assert ev_holds(enc, vals, inner.bad) == !legal
+            assert ev_holds(enc, vals, read.reach) == legal
+            assert ev_holds(enc, vals, read.bad) == (legal && x == y)
+            assert ev_holds(enc, vals, post.reach) == live
+            assert ev_holds(enc, vals, post.bad) == (live && !matches)
+            assert ev_holds(enc, vals, exit.reach) == (live && matches)
+            let heap = blood.eval.heap_new()
+            try {
+                let got = blood.eval.run(m, 0, [.Bits(x), .Bits(y)], mut heap, blood.eval.Budget { max_steps: 256 })?
+                assert live && matches && got is .Bits(42)
+            } catch {
+                blood.eval.Trap { kind, .. } => {
+                    if live { assert !matches && kind is .EnsuresViolation }
+                    else { assert kind is .BoundsCheck }
+                }
+                _ => ?
+            }
+        } }
+    }
+}
+
+priv fn window_word(n: u64) -> Val { .Int { t: bv(n, 64), bits: 64, signed: false } }
+
+priv fn window_source() -> Probe {
+    let q = probe([.Array { elem: 2, len: 8 }, .Slice { elem: 2 }, .Scalar { scalar: .U64 }],
+        [6, 6, 6, 6, 6, 5, 5, 2, 2, 2, 2, 2], [4, 5, 4])
+    q.st.slots[0].value = object(mut q.ex, "items", false)
+    q.st.slots[2].value = object(mut q.ex, "items", false)
+    for i in 0u64..5 { q.fr.regs[i] = window_word(i) }
+    feed(mut q, [
+        .BufSlice { dst: 5, elem_ty: 2, place: et_place(0), start: 1, end: 4, writable: false, bounds: .Checked }
+        .SliceSub { dst: 6, src: 5, elem_ty: 2, start: 1, end: 3, bounds: .Checked }
+        et_store(1, 6)
+    ])
+    q
+}
+
+test "translated reads share their source and absolute index until a possible write" {
+    let q = window_source()
+    feed(mut q, [window_read(7, 0, 3), window_read(8, 1, 1), window_read(9, 0, 2), window_read(10, 2, 3)])
+    assert q.ex.term_error is .None && q.st.pc == "true" && q.ex.inputs.len() == 3
+    assert q.fr.regs[7] is .Int && q.fr.regs[7] == q.fr.regs[8]
+    assert q.fr.regs[7] != q.fr.regs[9] && q.fr.regs[7] != q.fr.regs[10]
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 3, elem_ty: 2, bounds: .Checked }] }
+    feed(mut q, [.StorePlace { place, src: 9 }, window_read(11, 1, 1)])
+    assert q.fr.regs[11] is .Lost && q.st.slots[0].value == .Seq { len: bv(8, 64) }
+}
+
+test "a join keeps one backing only when both branches refer to that backing" {
+    let q = window_source()
+    let c = input(mut q.ex, "cond", "Bool", 0, false, false, [])
+    let merged = join(mut q.ex, c, q.fr.regs[5], q.fr.regs[6])
+    let .Window { data } = merged else { assert false; return }
+    let first = define_bool(mut q.ex, "(= ${data.start} (_ bv1 64))")
+    let longer = define_bool(mut q.ex, "(= ${data.len} (_ bv3 64))")
+    let enc = export_terms(q.ex)
+    for bit in [0u64, 1] {
+        assert ev_holds(enc, [bit], first) == (bit == 1)
+        assert ev_holds(enc, [bit], longer) == (bit == 1)
+    }
+    feed(mut q, [.BufSlice { dst: 6, elem_ty: 2, place: et_place(2), start: 1, end: 4, writable: false, bounds: .Checked }])
+    let unrelated = join(mut q.ex, c, q.fr.regs[5], q.fr.regs[6])
+    assert unrelated == .Seq { len: bv(3, 64) }
+    let abstracted = join(mut q.ex, c, unrelated, q.fr.regs[6])
+    assert abstracted == unrelated && q.ex.term_error is .None
+}
+
+test "array and slice bounds enforce the target byte limit even for a small local index" {
+    for ptr in [compiler.PtrWidth.B32, .B64] { for len in [268435455u32, 268435456] {
+        let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 4, len }], [4], [5])
+        q.ex.probes.ptr_width = ptr
+        q.fr.regs[0] = window_word(0)
+        q.st.slots[0].value = object(mut q.ex, "words", false)
+        feed(mut q, [.CheckBounds { place: et_place(0), index: 0 }])
+        let valid = ptr is .B64 || len == 268435455
+        assert (q.st.pc == "true") == valid
+        assert (q.st.pc == "false") == !valid
+        assert q.ex.term_error is .None
+    } }
+    for stride in [0u64, 1, 8] {
+        let limit = sequence_limit(.B32, stride)
+        let expected = if stride == 0 { compiler.CAP_LIMIT - 1 } else { 2147483647u64 / stride }
+        assert limit == expected
+        let elem: compiler.BirTypeNode = if stride == 0 { .Array { elem: 2, len: 0 } }
+            else if stride == 1 { .Scalar { scalar: .U8 } } else { .Scalar { scalar: .U64 } }
+        let q = probe([elem, .Slice { elem: 4 }, .Scalar { scalar: .U64 }], [6, 6, 5, 5], [5, 5])
+        q.ex.probes.ptr_width = .B32
+        q.fr.regs[0] = window_word(0)
+        q.fr.regs[1] = window_word(limit)
+        q.st.slots[0].value = .Seq { len: bv(limit, 64) }
+        feed(mut q, [.CheckBounds { place: et_place(0), index: 0 }])
+        assert q.st.pc == "true"
+        feed(mut q, [
+            et_load(2, 0)
+            .SliceSub { dst: 3, src: 2, elem_ty: 4, start: 1, end: 1, bounds: .Checked }
+            et_store(1, 3)
+        ])
+        assert q.st.pc == "true" && q.fr.regs[3] == .Seq { len: bv(0, 64) }
+        feed(mut q, [.CheckBounds { place: et_place(1), index: 0 }])
+        assert q.st.pc == "false"
+        q.st.pc = "true"
+        q.st.slots[0].value = .Seq { len: bv(limit + 1, 64) }
+        feed(mut q, [.CheckBounds { place: et_place(0), index: 0 }])
+        assert q.st.pc == "false"
+    }
+}
+
+test "malformed and opaque windows cannot create a successful element observation" {
+    for start in [std.u64.MAX, compiler.CAP_LIMIT - 1] {
+        let q = window_source()
+        let .Window { data } = q.fr.regs[6] else { assert false; return }
+        let bad = data.clone()
+        bad.start = bv(start, 64)
+        q.st.slots[1].value = .Window { data: bad }
+        feed(mut q, [window_read(7, 1, 1)])
+        assert q.st.pc == "false" && q.fr.regs[7] is .Lost && q.ex.inputs.len() == 0
+    }
+    let q = probe([.Struct { def: 99 }, .Array { elem: 4, len: 8 }], [2], [5])
+    q.st.slots[0].value = object(mut q.ex, "opaque", false)
+    q.fr.regs[0] = .Int { t: bv(1, 8), bits: 8, signed: false }
+    feed(mut q, [.CheckBounds { place: et_place(0), index: 0 }])
+    assert q.st.uncertain is .Some(why) && why.contains("layout")
+}
+
+test "read-only buffer views agree with direct observations and a writable escape drops that identity" {
+    let q = probe([.Buf { elem: 2 }, .Slice { elem: 2 }, .Scalar { scalar: .U64 }],
+        [6, 6, 6, 5, 2, 2, 5, 2], [4, 5])
+    q.st.slots[0].value = object(mut q.ex, "buf", false)
+    for i in 0u64..3 { q.fr.regs[i] = window_word(i) }
+    feed(mut q, [
+        .BufSlice { dst: 3, place: et_place(0), elem_ty: 2, start: 1, end: 2, writable: false, bounds: .Checked }
+        et_store(1, 3)
+        .BufGet { dst: 4, source: .Place { place: et_place(0) }, index: 1, take: false, bounds: .Checked }
+        window_read(5, 1, 0)
+    ])
+    assert q.fr.regs[4] is .Int && q.fr.regs[4] == q.fr.regs[5] && q.ex.inputs.len() == 2
+    feed(mut q, [
+        .BufSlice { dst: 6, place: et_place(0), elem_ty: 2, start: 0, end: 2, writable: true, bounds: .Checked }
+        window_read(7, 1, 0)
+    ])
+    assert q.fr.regs[6] == .Seq { len: bv(2, 64) } && q.fr.regs[7] is .Lost
+    assert q.ex.inputs.len() == 2 && q.ex.term_error is .None
+}

@@ -9,6 +9,11 @@ pub fn CfgBuilder.finish(move b: CfgBuilder, env: blood.Sigs) -> blood.cfg.Cfg f
 
 /// The finished graph, with the ops `mark_since` marked as they are numbered in it.
 pub fn CfgBuilder.finish_marked(move b: CfgBuilder, env: blood.Sigs) -> (blood.cfg.Cfg, Vec<blood.cfg.OpId>) fails { blood.Unsupported } {
+    let log = LoopLog {}
+    emit_finish_observed(move b, env, mut log)?
+}
+
+priv fn emit_finish_observed(move b: CfgBuilder, env: blood.Sigs, mut log: LoopLog) -> (blood.cfg.Cfg, Vec<blood.cfg.OpId>) fails { blood.Unsupported } {
     b.expand_defers(env)?
     b.lower_joins()?
     b.sync_local_places()?
@@ -16,7 +21,15 @@ pub fn CfgBuilder.finish_marked(move b: CfgBuilder, env: blood.Sigs) -> (blood.c
     for g in b.gaps { folds.push(g.0); folds.push(g.1) }
     let table = b.g.closures
     b.g.closures = blood.Column.new<blood.ClosureId, blood.cfg.CfgClosure>()
-    let moved = blood.cfg.compact(mut b.g, mut b.blocks, mut b.uses, Set.new<blood.cfg.OpId>(), folds, mut table)?
+    let (moved, blocks_map) = blood.cfg.compact_ids(mut b.g, mut b.blocks, mut b.uses, Set.new<blood.cfg.OpId>(), folds, mut table)?
+    if b.loop_log.enabled {
+        log = move b.loop_log
+        b.loop_log = LoopLog {}
+        log.renamed = move blocks_map
+        for h in mut log.heads {
+            if b.joins[h.exits.raw.to_u64()].edge is .Some(edge) { h.join = .Some(edge.0) }
+        }
+    }
     b.op_index_valid = false
     let marked: Vec<blood.cfg.OpId> = if b.marked.len() == 0 { [] } else { Vec.with_capacity(b.marked.len()) }
     for id in b.marked { if moved[blood.Ordinal.index(id)] is Option.Some(value) { marked.push(value) } }
@@ -130,6 +143,7 @@ pub fn CfgBuilder.split_edges(mut b: CfgBuilder, bi: u64, edges: Vec<blood.cfg.E
         if mine.len() == 0 && restore.len() == 0 { continue }
         let at = b.new_block()
         let ti = blood.Ordinal.index(at)
+        if b.loop_log.enabled { b.loop_log.owners[ti] = b.loop_log.owners[bi] }
         b.blocks[ti].term = blood.cfg.Term.Goto { to: targets[ei] }
         b.blocks[ti].term_span = span
         let next_term = blood.cfg.term_retarget(b.blocks[bi].term, ei, at) ?? fail emit_malformed()

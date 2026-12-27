@@ -1,0 +1,19 @@
+namespace app;
+
+/// A mathematical narrowing must be defined before the equality can hold.
+/// Lifting the result back to its input width preserves the entire word.
+pub fn exact_unsigned(x: u64) -> u64
+    requires x <= 4294967295u64
+    @proof {
+        ensures { r => math.int(math.narrow<u32>(math.int(x))) == math.int(r) };
+        ensures { r => math.narrow<u64>(math.int(math.narrow<u32>(math.int(x)))) == r };
+    }
+{ x }
+
+pub fn exact_signed(x: i64) -> i64
+    requires -2147483648i64 <= x && x <= 2147483647i64
+    @proof {
+        ensures { r => math.int(math.narrow<i32>(math.int(x))) == math.int(r) };
+        ensures { r => math.narrow<i64>(math.int(math.narrow<i32>(math.int(x)))) == r };
+    }
+{ x }

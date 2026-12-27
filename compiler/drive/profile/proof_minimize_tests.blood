@@ -17,7 +17,7 @@ test "only a complete matching primitive signature supports reduced scalar input
     let v = blood.smt.WitnessField { param: 0, key: "x", sym: "i0", path: [], kind: .Integer, bits: 8, signed: true,
         raw: 128, value: "-128", old: false }
     let w = blood.smt.Witness { complete_scalars: true, fields: [move v] }
-    let sig = [WitnessType { bits: 8, signed: true }]
+    let sig: Vec<WitnessType> = [WitnessType { bits: 8, signed: true }]
     assert witness_constructible(.Some(sig.clone()), w)
     assert !witness_constructible(.None, w)
     assert !witness_constructible(.Some([]), w)

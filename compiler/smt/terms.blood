@@ -1,0 +1,107 @@
+/// Machine values retain their ordering even when both use one SMT sort.
+/// Bits are intermediate extracts and widened arithmetic, never a source type.
+/// Structured values use Val. No scalar constructor accepts them or unbounded
+/// integers until a corresponding theory and lowering exist.
+namespace blood.smt;
+
+@derive(Copy, Eq)
+priv enum LogicalSort {
+    Unit, Bool, Machine { bits: u64, signed: bool }, Bits { width: u64 },
+    Aggregate, Reference, Collection, MathInt, Unsupported
+}
+
+/// Only checked terms enter folding. The result is checked again before it
+/// becomes a definition or an inline operand.
+priv struct TypedTerm { priv sort: LogicalSort, priv text: str }
+
+priv fn machine_sort(s: compiler.BirScalar) -> LogicalSort {
+    if compiler.is_float(s) { return .Unsupported }
+    .Machine { bits: compiler.bit_width(s), signed: compiler.is_signed_int(s) }
+}
+
+priv fn wire_sort(sort: LogicalSort) -> Option<Sort> {
+    match sort {
+        .Bool => .Some(.Bool)
+        .Machine { bits, .. } => if bits == 8 || bits == 16 || bits == 32 || bits == 64 {
+            .Some(.Bits { width: bits })
+        } else { .None }
+        .Bits { width } => if width >= 1 && width <= 128 { .Some(.Bits { width }) } else { .None }
+        .Unit | .Aggregate | .Reference | .Collection | .MathInt | .Unsupported => .None
+    }
+}
+
+priv fn sort_text(sort: Sort) -> str {
+    match sort { .Bool => "Bool", .Bits { width } => "(_ BitVec $width)" }
+}
+
+/// An invalid term is an encoder error even when no goal reads its result.
+priv fn term_fault(mut ex: Ex, why: str) {
+    if ex.term_error is .None { ex.term_error = .Some(why.clone()) }
+}
+
+/// The folder reads canonical encoder syntax, including single-space
+/// separators inside indexed literals. Reject alternate spellings before
+/// handing them to the folder's literal and operator recognizers.
+priv fn term_spelling(text: str) -> bool {
+    if text.len() == 0 || text.len() > SMT_LINE_LIMIT { return false }
+    let prev: u8 = ' '
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < ' ' || c > '~' { return false }
+        if c == ' ' && (prev == ' ' || prev == '(') { return false }
+        if c == ')' && prev == ' ' { return false }
+        if c == '(' && prev != ' ' && prev != '(' { return false }
+        if prev == ')' && c != ')' && c != ' ' { return false }
+        prev = c
+    }
+    prev != ' '
+}
+
+priv fn checked_term(mut ex: Ex, expected: LogicalSort, raw: str) -> Option<TypedTerm> {
+    if ex.term_error is .Some(_) { return .None }
+    let at = 0u64
+    let needed = 0u64
+    if wire_sort(expected) is .Some(sort) && term_spelling(raw) &&
+        term_sort(raw, mut at, ex.bindings.names, mut needed) == .Some(sort) && at == raw.len() {
+        .Some(TypedTerm { sort: expected, text: raw.clone() })
+    } else {
+        term_fault(mut ex, "malformed or ill-typed symbolic term")
+        .None
+    }
+}
+
+/// A lost value can be conservatively abstracted by the caller. An actual
+/// sort mismatch cannot be repaired by widening or introducing a fresh name.
+priv fn term_value(mut ex: Ex, v: Val, expected: LogicalSort) -> Option<str> {
+    let raw = match v {
+        .Lost => return .None
+        .Bool { t } if expected is .Bool => t.clone()
+        .Int { t, bits, signed } if expected == .Machine { bits, signed } => t.clone()
+        _ => {
+            term_fault(mut ex, "symbolic value has the wrong machine type")
+            return .None
+        }
+    }
+    let term = checked_term(mut ex, expected, raw) ?? return .None
+    .Some(term.text)
+}
+
+/// Reuse the independent wire checker for registration. No name enters scope
+/// before the declaration or the complete folded definition validates.
+priv fn emit_binding(mut ex: Ex, line: str) -> bool {
+    if ex.term_error is .Some(_) { return false }
+    if !term_spelling(line) {
+        term_fault(mut ex, "malformed or oversized symbolic binding")
+        return false
+    }
+    if check_command(line, ex.inputs, mut ex.bindings) is .Some(why) {
+        term_fault(mut ex, why)
+        return false
+    }
+    ex.text.push("$line\n")
+    true
+}
+
+priv fn export_terms(ex: Ex) -> Encoding {
+    Encoding { text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone(), term_error: ex.term_error.clone() }
+}

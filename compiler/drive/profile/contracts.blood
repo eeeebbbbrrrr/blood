@@ -33,6 +33,9 @@ pub struct ContractGoal {
     operation: str = ""
     /// Upstream BIR annotation, never a solver verdict.
     mode: str = ""
+    /// Local guard that narrowed the incoming path. The link records order,
+    /// without attributing the verdict to the earlier check.
+    after_guard: Option<str> = .None
     callee_id: str = ""
     file: str
     line: u64
@@ -59,6 +62,7 @@ pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal>, id: str
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
+    pub metrics: ProofMetrics = ProofMetrics {}
     ok: bool
     strict: bool = false
     listed: bool = false
@@ -271,7 +275,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let program = bodies.program
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true })
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true })
         })
     }
     let out: Vec<ContractJob> = []
@@ -316,8 +320,20 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
             .RequiresTrap | .CallEntry => "requires-safety"
             .Domain => "domain"
             .NormalExit => "exit"
+            .Safety { point } => {
+                if point.key() != g.key { return .Err("inconsistent safety coordinates for $id") }
+                "safety"
+            }
         }
         if d.goals[at].clause != kind { return .Err("wrong goal kind for $id") }
+        if g.prior is .Some(key) {
+            let prior = "${d.id}/$key"
+            let .Some(j) = by_id.lookup(prior) else { return .Err("missing preceding guard for $id") }
+            if !seen.contains(j) || d.goals[j].clause != "safety" {
+                return .Err("invalid preceding guard for $id")
+            }
+            d.goals[at].after_guard = .Some(move prior)
+        }
         let guard = g.kind is .RequiresTrap
         if !guard && !seen.insert(at) { return .Err("duplicate proof goal $id") }
         if g.kind is .CallEntry {
@@ -390,7 +406,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: Pr
             blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
         let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
-            proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs())
+            proof_run(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics)
         } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve solver working directory") }
         if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove solver working directory") }
         match result {

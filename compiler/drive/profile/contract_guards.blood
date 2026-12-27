@@ -69,7 +69,8 @@ priv fn guard_compatible(site: blood.cfg.GuardCandidate, fact: blood.link.GuardF
         .Repeat => fact.role is .Repeat
         .Trap { kind } => fact.role is .Trap { kind: actual } && actual == kind
         .Unreachable => fact.role is .Trap { kind: .AssertionFailed }
-        .Intrinsic { row } => row is .RtTrap && fact.role is .Runtime
+        .Intrinsic { row } => (row is .RtTrap && fact.role is .Runtime) ||
+            (row is .TestCheck && fact.role is .TestCheck)
         .Call => false
     }
 }
@@ -111,6 +112,7 @@ priv fn guard_goal_id(id: str, f: blood.link.GuardFact) -> str {
         .Bounds => "$op/bounds"
         .Utf8 => "$op/utf8"
         .Runtime => "$op/trap"
+        .TestCheck => "$op/test"
         .Index { place, hop } => "$op/index/$place/$hop"
         .Repeat => op
         .Trap => ""

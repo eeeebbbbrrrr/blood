@@ -4,11 +4,11 @@ namespace blood.drive;
 
 priv fn manifest_inventory(rep: ContractReport) {
     let expected: Vec<(str, str, str, Vec<str>)> = [
-        ("app.add", "function", "safety", ["safety"])
+        ("app.add", "function", "safety", ["safety", "exit"])
         ("app.idle", "function", "trivial", [])
         ("app.apply", "function", "unsupported", ["unsupported"])
         ("app.capture", "function", "unsupported", ["unsupported"])
-        ("app.capture", "closure", "safety", ["safety"])
+        ("app.capture", "closure", "safety", ["safety", "exit"])
         ("app.bounded", "function", "contract", ["domain", "ensures", "exit"])
         ("app.caller", "function", "contract", ["requires", "requires-safety", "exit"])
         ("app.harness", "test", "excluded", [])
@@ -17,7 +17,7 @@ priv fn manifest_inventory(rep: ContractReport) {
     assert rep.manifest != ""
     assert rep.premises.any(|p| p.contains("linked BIR"))
     assert rep.premises.any(|p| p.contains("Runtime checks remain enabled"))
-    assert rep.defs.len() == 6 && rep.expected == 10 && rep.unchecked == rep.expected
+    assert rep.defs.len() == 6 && rep.expected == 12 && rep.unchecked == rep.expected
     assert rep.proved == 0 && rep.refuted == 0 && rep.unreachable == 0 && rep.unknown == 0
     let members: Set<str> = []
     let goals: Set<str> = []
@@ -51,7 +51,7 @@ priv fn manifest_inventory(rep: ContractReport) {
             }
         }
     }
-    assert goals.len() == 10
+    assert goals.len() == 12
 }
 
 /// Exercise deletion and duplication separately. Also replace one entry with a
@@ -144,7 +144,7 @@ test "proof list accounts for every body and obligation without a solver and rej
         let shown = render_contract_report(rep, .Compact)
         assert shown.code == 0
         for m in rep.scope { assert shown.text.contains(m.id) && shown.text.contains(m.name) }
-        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "10 obligations, none tried"] {
+        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "12 obligations, none tried"] {
             assert shown.text.contains(word)
         }
         // The missing solver really does prevent a run when list mode is off.

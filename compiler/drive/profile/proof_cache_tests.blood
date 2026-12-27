@@ -1,6 +1,11 @@
 /// The answers `blood proof` keeps between runs, with a shell script standing in for the solver.
 namespace blood.drive;
 
+priv fn proof_answers(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let run = ProofMetrics {}
+    proof_run(cache, solvers, dir, encs, width, mut run)
+}
+
 /// How often the solvers in `dir` have started once `e` is proved.
 priv fn pc_runs(dir: str, c: ProofCache, s: Solver, e: blood.smt.Encoding) -> u64 needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     assert proof_answers(c, [s.clone()], dir, [e.clone()], 2) is .Ok(all) && all.len() == 1 && all[0][0] is .Proved

@@ -55,7 +55,7 @@ test "proof inventory keeps transitive functions and selects one concrete generi
         let leaves = [m.id.clone() for m in cone.scope if m.name == "app.leaf" && !m.root && m.reason == ""]
         assert leaves.len() == 1
         assert cone.scope.any(|m| m.name == "app.step" && m.dependencies == leaves)
-        assert cone.defs.any(|d| d.name == "app.leaf" && d.goals.len() == 1 && d.goals[0].operation == "int_add")
+        assert cone.defs.any(|d| d.name == "app.leaf" && d.goals.len() == 2 && d.goals[0].operation == "int_add" && d.goals[1].clause == "exit")
 
         let specs = [m.id.clone() for m in all.scope if m.kind == "specialization" && m.name == "app.echo"]
         let closures = [m.id.clone() for m in all.scope if m.kind == "closure" && m.name == "app.hidden"]

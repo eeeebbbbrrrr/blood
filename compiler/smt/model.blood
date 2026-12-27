@@ -24,7 +24,7 @@ pub struct Param { name: str, rule: ParamRule }
 /// Additional questions about which executions exist. Normal exits include
 /// separate reachability checks at calls with preconditions.
 @derive(Copy)
-pub struct Feasibility { pub domain: bool = false, pub normal_exit: bool = false }
+pub struct Feasibility { pub domain: bool = false, pub normal_exit: bool = false, pub safety: bool = false }
 
 /// A closed function body and the tables its ids index.
 pub struct Proc {
@@ -40,6 +40,11 @@ pub struct Proc {
 
 /// `scalars` holds the bits of every `bool` and integer constant, by the hash a unit ref names.
 pub struct Program { procs: Vec<Proc>, scalars: Map<blood.Hash, u64> = Map.new() }
+
+/// Identity is local to one encoding. Printed parameter and field labels
+/// are never used to decide whether two symbolic values coincide.
+@derive(Copy, Eq, Hash)
+pub struct ValueId { priv raw: u64 }
 
 /// A symbolic value. Terms are SMT-LIB text, always a literal, a name or a negated name, so
 /// sharing a value never copies an expression.
@@ -57,7 +62,7 @@ pub enum Val {
     /// `base` (one value) with some fields replaced.
     Upd { base: Vec<Val>, sets: Vec<Put> }
     /// An input read lazily: its parts become solver variables named after `key`.
-    Obj { key: str, vague: bool }
+    Obj { id: ValueId, key: str, vague: bool }
     /// A value the encoder does not follow. Reading it as a scalar yields a fresh variable that
     /// marks every goal it reaches as inexact.
     Lost { why: str }
@@ -76,6 +81,8 @@ pub struct Put { i: u64, old: Val, now: Val }
 pub struct Input { key: str, sym: str, bits: u64, signed: bool, vague: bool, names: Vec<str> = [] }
 
 pub enum GoalKind {
+    /// A local guard at the stated position, before it can restrict execution.
+    Safety { point: SafetyPoint }
     /// The function's own `ensures` clause.
     Ensures
     /// A `requires` clause of `callee`, at a call in the function.
@@ -101,7 +108,10 @@ pub fn evaluation_key(block: u64, inst: u64) -> str { "eval/$block/$inst" }
 pub struct Goal {
     kind: GoalKind
     key: str = ""
-    /// The expression to report: the clause for `Ensures`, the call for the others.
+    /// Most recent common guard that narrowed this path, when known.
+    /// Its failure may explain an unreachable goal. It cannot settle this goal.
+    pub prior: Option<str> = .None
+    /// The expression that owns the guard, clause or direct call.
     site: Option<u32>
     /// For a callee's `requires`: its index in `Program.procs`, and the clause's expression there.
     clause: Option<(u64, Option<u32>)> = .None
@@ -116,4 +126,10 @@ pub struct Goal {
 }
 
 /// Everything one function needs from a solver run.
-pub struct Encoding { text: str, inputs: Vec<Input>, goals: Vec<Goal> }
+pub struct Encoding {
+    text: str
+    inputs: Vec<Input>
+    goals: Vec<Goal>
+    /// The first rejected term, including expressions no longer used by any goal.
+    term_error: Option<str> = .None
+}

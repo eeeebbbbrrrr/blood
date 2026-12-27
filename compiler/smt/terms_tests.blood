@@ -1,0 +1,91 @@
+namespace blood.smt;
+
+test "later simplification cannot hide ill-typed terms or unbound names" {
+    for raw in [
+        "(= (_ bv1 8) (_ bv1 16))", "(= (_ bv256 8) (_ bv0 8))",
+        "(= (_ bv18446744073709551616 64) (_ bv0 64))",
+        "(= absent absent)", "(and false absent)", "(ite true true (_ bv1 8))",
+        "(ite false (= (bvadd (_ bv0 16) (_ bv2 8)) (_ bv2 8)) true)",
+        "(= ((_ extract 8 1) (_ bv0 8)) (_ bv0 8))", "(= (_ bv2  8) (_ bv2  8))",
+        "(or true (not ))", "(not false) false", "(and true\ntrue)"
+    ] {
+        let ex = Ex {}
+        let _ = define_bool(mut ex, raw)
+        assert ex.term_error is .Some(_) && ex.text == ""
+        assert validate(export_terms(ex)) is .Err(_)
+    }
+}
+
+test "only supported typed scalars cross the SMT boundary" {
+    let ex = Ex {}
+    let a = Val.Int { t: "(_ bv255 8)", bits: 8, signed: true }
+    assert machine_sort(.F64) is .Unsupported
+    assert term_value(mut ex, a, machine_sort(.I8)) == .Some("(_ bv255 8)")
+    assert term_value(mut ex, lost("opaque"), .Bool) is .None && ex.term_error is .None
+    assert term_value(mut ex, a, machine_sort(.U8)) is .None && ex.term_error is .Some(_)
+    let kinds: Vec<LogicalSort> = [
+        .Unit, .MathInt, .Aggregate, .Reference, .Collection, .Unsupported,
+        .Bits { width: 0 }, .Bits { width: 129 }, .Machine { bits: 3, signed: false },
+        .Machine { bits: 128, signed: true }
+    ]
+    for sort in kinds {
+        let state = Ex {}
+        assert checked_term(mut state, sort, "true") is .None
+        assert state.term_error is .Some(_)
+    }
+    let seq = Ex {}
+    assert term_value(mut seq, .Seq { len: "(_ bv0 64)" }, machine_sort(.U64)) is .None
+    assert seq.term_error is .Some(_)
+}
+
+test "machine names, arbitrary-width extracts and widened products share one scoped namespace" {
+    let ex = Ex {}
+    let x = input(mut ex, "x", "(_ BitVec 64)", 64, true, false, [])
+    let u = fresh(mut ex, "(_ BitVec 64)", "opaque")
+    let product = define_bv(mut ex, 128, "(bvmul ((_ sign_extend 64) $x) ((_ sign_extend 64) $u))")
+    let low = define_bv(mut ex, 1, "((_ extract 0 0) $product)")
+    let check = define_bool(mut ex, "(= $low (_ bv1 1))")
+    assert ex.term_error is .None && x == "i0" && u == "u0" && product == "t1"
+    assert taint_of(ex, check) == .Some("opaque")
+    assert validate(export_terms(ex)) is .Ok(_)
+    let other = Ex {}
+    let _ = define_bv(mut other, 1, low)
+    assert other.term_error is .Some(_)
+    let _ = define_bool(mut ex, product)
+    assert ex.term_error is .Some(_)
+}
+
+test "a rejected binding never enters scope or permits a cached or solver-free answer" {
+    let clean = validation_example()
+    let reply = st_answer(script(clean, []), "@all\nsat\n@end\n")
+    assert verdicts(clean, reply) == [.Proved]
+    let ex = Ex { goals: clean.goals.clone() }
+    let _ = define_bv(mut ex, 8, "(bvadd (_ bv2 8) (_ bv0 16))")
+    let first = ex.term_error.clone()
+    let _ = define_bool(mut ex, "true")
+    term_fault(mut ex, "later mistake")
+    let bad = export_terms(ex)
+    assert first is .Some(_) && bad.term_error == first && bad.text == clean.text
+    assert !request_fits(bad) && script(bad, []) == ""
+    assert verdicts(bad)[0] is .Unknown && verdicts(bad, reply)[0] is .Unknown
+    assert checked_response(bad, [], reply, 0) is .None
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    question(clean, mut a)
+    question(bad, mut b)
+    assert a != b
+}
+
+test "bad sort declarations are refused before any declaration or fresh name is visible" {
+    for sort in ["Int", "Bool)", "(_ BitVec 0)", "(_ BitVec 129)", "Bool)\n(assert false"] {
+        let ex = Ex {}
+        let _ = fresh(mut ex, sort, "opaque")
+        assert ex.term_error is .Some(_) && ex.bindings.names.len() == 0 && ex.text == ""
+    }
+    let ex = Ex {}
+    let _ = input(mut ex, "wrong", "(_ BitVec 8)", 16, false, false, [])
+    assert ex.term_error is .Some(_) && ex.inputs.len() == 0 && ex.text == ""
+    let bad = Ex {}
+    let _ = input(mut bad, "flag", "Bool", 0, true, false, [])
+    assert bad.term_error is .Some(_) && bad.bindings.names.len() == 0
+}

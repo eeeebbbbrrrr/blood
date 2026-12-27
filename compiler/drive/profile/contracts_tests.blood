@@ -123,7 +123,11 @@ test "proof starts from the checks an earlier check saved, whole workspace or na
             let same_lib = staged_open_std("contracts reuse same std", mut disk, dir, id)
             let same_prof = qv2_test_profile()
             let same = profile_prove_k2(inv, ws, mut same_lib, id, req, mut same_prof)?
-            assert same.text == out.text && same.code == 0
+            assert same.code == 0 && !rep.metrics.report_hit
+            let hit = std.json.decode<ContractReport>(same.text.trim())?
+            assert hit.metrics.report_hit && hit.metrics.solve_ns == 0 && hit.metrics.batches == 0
+            hit.metrics = rep.metrics.clone()
+            assert hit == rep
             assert same_prof.query is .Some(warm) && warm.rebuilds == 0 && warm.rechecked == 0
             // Moving a line changes no function, but it does change the report.
             let lib_text = std.text.from_utf8_lossy(std.sys.Fs.read("$ws/src/lib.blood")?.view_of())

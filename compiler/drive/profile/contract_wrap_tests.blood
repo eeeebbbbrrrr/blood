@@ -24,11 +24,11 @@ test "a requested wrapping origin is unique, local and bound to the report" {
             assert m.guards.len() == 1 && m.guards[0].can_check_wrap
             origins.push(m.guards[0].origin.clone())
         }
-        let selected = origins[0]
-        let after = contract_inventory_run(dir, id, ["proof", "--list", "--no-wrap", selected, "app"])?
+        let selected = origins[0].clone()
+        let after = contract_inventory_run(dir, id, ["proof", "--list", "--no-wrap", selected.clone(), "app"])?
         assert after.code == 0
         let rep = std.json.decode<ContractReport>(after.text.trim())?
-        assert rep.expected == 2 && rep.no_wrap == [selected] && rep.manifest != before.manifest
+        assert rep.expected == 2 && rep.no_wrap == [selected.clone()] && rep.manifest != before.manifest
         assert rep.defs.len() == 1 && rep.defs[0].goals.any(|g| g.mode == WRAP_CLAIM && g.origin == selected)
         assert rep.defs[0].goals.any(|g| g.clause == "exit") && contract_reconciled(rep)
         let both = contract_inventory_run(dir, id, ["proof", "--list", "--no-wrap=$selected,${origins[1]}", "app"])?

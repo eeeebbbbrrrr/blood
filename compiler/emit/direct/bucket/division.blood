@@ -1,0 +1,37 @@
+namespace blood.emit
+
+/// A request for one operation in one unit of an uncached direct shard.
+/// The client's bytes never establish privacy or the number of callers.
+pub enum DivisionGuard {
+    Off
+    Reconstruct { unit: blood.link.UnitId, block: u32, step: u32 }
+    Replay { unit: blood.link.UnitId, evidence: Vec<u8> }
+}
+
+/// Recompute direct-call eligibility independently of the buffer inlining
+/// plan. These facts never change UnitInput linkage or inline attributes.
+priv fn emit_division_target(
+    guard: DivisionGuard,
+    ctx: DirectWorkerCtx,
+    ids: Vec<blood.link.UnitId>,
+    counted: Vec<bool>,
+    decs: Vec<blood.link.DecodedClosed>,
+    leaves: Vec<blood.link.DirectLeafCandidate>,
+    leaf_idxs: Vec<u64>,
+    private_ids: Set<blood.link.UnitId>,
+) -> Option<(blood.link.UnitId, u64)> {
+    let id = match guard {
+        .Off => return .None
+        .Reconstruct { unit, .. } | .Replay { unit, .. } => unit
+    }
+    if ctx.target != ctx.opts.target || ctx.target != "aarch64-apple-darwin" || !private_ids.contains(id) { return .None }
+    let candidates = Set.new<blood.link.UnitId>()
+    for i in 0..ids.len() {
+        if ids[i] != id { continue }
+        let f = decs[i].function
+        if counted[i] || f.export_name is .Some || f.signal_safe || compiler.calls_out(f) || !candidates.insert(id) { return .None }
+    }
+    let counts = emit_direct_private_call_sites(decs, leaves, leaf_idxs, move candidates)
+    let sites = counts.get_cloned(id) ?? 0u64
+    if sites == 0 { .None } else { .Some((id, sites)) }
+}

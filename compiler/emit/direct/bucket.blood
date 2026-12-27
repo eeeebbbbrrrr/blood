@@ -192,10 +192,8 @@ priv fn emit_verified_direct_unit(
     move verified: blood.prove.VerifiedUnit,
     metadata_base: u64,
     mut shard_glue: Set<str>,
-    evidence: Vec<u8> = [],
 ) -> compiler.UnitEmission fails { std.Malformed, compiler.BodyGap } {
-    let unit = blood.prove.replay_division(move verified, evidence)
-    compiler.emit_fn_unit_in_shard(unit.into_input(), metadata_base, mut shard_glue)?
+    compiler.emit_fn_unit_in_shard(verified.into_input(), metadata_base, mut shard_glue)?
 }
 
 /// Whether `refs` reaches `std.Box<T>` through `env.nominal_by_id`, so the unit's shard mirrors
@@ -306,9 +304,9 @@ priv fn emit_direct_pick_unit_leaf_idxs(
 /// with zero duplicate `available_externally` records. Each unit's body and refs move out of
 /// `job` into its decode, and each leaf moves into the bucket's `DirectLeafPool`, which every
 /// unit reads in place: no body is copied.
-/// The optional evidence applies to an uncached direct invocation only.
-/// Production cache lookups and ordinary compilation pass no evidence.
-pub fn emit_direct_run_bucket(ctx: DirectWorkerCtx, move job: DirectBucketJob, evidence: Vec<u8> = []) -> DirectBuiltShard fails { EmitFault } {
+/// The optional request applies to this uncached direct invocation only.
+/// Production cache lookups and ordinary compilation leave the guard off.
+pub fn emit_direct_run_bucket(ctx: DirectWorkerCtx, move job: DirectBucketJob, guard: DivisionGuard = .Off) -> DirectBuiltShard fails { EmitFault } {
     let skip_leaf_ids = Set.with_capacity<blood.link.UnitId>(job.units.len())
     for u in job.units { skip_leaf_ids.insert(u.id); () }
     let leaf_units = std.mem.replace<Vec<DirectFnUnit>>(mut job.leaf_units, [])
@@ -324,7 +322,7 @@ pub fn emit_direct_run_bucket(ctx: DirectWorkerCtx, move job: DirectBucketJob, e
             emit_direct_leaf_pool_push(mut pool, WorkerDecodedLeaf { cand, calls, source: lfu.source }, ctx.env)
         }
     }
-    emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, pool, raw_idxs, Vec.new<Option<blood.link.DecodedClosed>>(), evidence)?
+    emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, pool, raw_idxs, Vec.new<Option<blood.link.DecodedClosed>>(), guard)?
 }
 
 /// Mirror each small pure constant `mirrors` names into the shard as
@@ -353,7 +351,7 @@ priv fn emit_direct_run_bucket_core(
     pool: DirectLeafPool,
     raw_idxs: Vec<u64>,
     move pre: Vec<Option<blood.link.DecodedClosed>>,
-    evidence: Vec<u8> = [],
+    guard: DivisionGuard = .Off,
 ) -> DirectBuiltShard fails { EmitFault } {
     let locate = job.locate
     let sanitizer = job.sanitizer
@@ -397,7 +395,8 @@ priv fn emit_direct_run_bucket_core(
         emit_direct_buf_facts(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
     }
     let private_call_sites = emit_direct_private_buf_call_sites(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
-    // Both facts above read every raw leaf; `kept` names (in `raw_idxs` order) the pool leaves a
+    let selected = emit_division_target(guard, ctx, ids, counted, decs, pool.cands, raw_idxs, private_ids)
+    // The facts above read every raw leaf; `kept` names (in `raw_idxs` order) the pool leaves a
     // unit may attach, and `leaf_idx` maps each one's id to its position in `kept`.
     let nl = raw_idxs.len()
     let kept: Vec<u64> = Vec.with_capacity(nl)
@@ -494,7 +493,14 @@ priv fn emit_direct_run_bucket_core(
                 let verified = emit_direct_verify_unit_in(
                     move uin, attached.view_of(), ctx.env.label_by_id,
                 )?
-                emit_verified_direct_unit(move verified, metadata_base, mut shard_glue, evidence)?
+                let final_unit = if selected is .Some((target_id, sites)) && target_id == ids[idx] {
+                    match guard {
+                        .Off => move verified
+                        .Reconstruct { block, step, .. } => blood.prove.reconstruct_division(move verified, block, step, sites)
+                        .Replay { evidence, .. } => blood.prove.replay_division(move verified, evidence, sites)
+                    }
+                } else { move verified }
+                emit_verified_direct_unit(move final_unit, metadata_base, mut shard_glue)?
             } catch {
                 std.Malformed { at: mat } => fail EmitFault.Malformed { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), at: mat }
                 compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: emit_direct_unit_label(ids[idx], ctx.env.label_by_id, sym), reason }

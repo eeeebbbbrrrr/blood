@@ -2,14 +2,17 @@
 
 Use the verification compiler with Z3 on the path. Run the checks from
 this directory. The first proof command checks all public laws reached
-by these clients. Each of the last three commands should report a
-counterexample and exit with status 1.
+by these clients. The next two commands use abstract call results and
+should leave the postcondition unresolved. The last three give concrete
+counterexamples. All five negative checks exit with status 1.
 
 ```sh
 blood test
 blood proof --strict app.round_trip app.count_swap app.emit_equal app.partition_step app.merge_step app.disjoint app.same_index app.lower_done app.partition_unique app.extend_order
 blood proof --strict app.duplicate_emit
 blood proof --strict app.lose_repeat
+blood proof --strict app.duplicated_count
+blood proof --strict app.collapsed_count
 blood proof --strict app.skip_equal
 ```
 

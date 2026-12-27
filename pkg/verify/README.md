@@ -86,6 +86,34 @@ are empty.
 - Precondition failures return `Unknown` (`.EmptyProperties`, `.IncompleteSpace`, or `.InvalidSpec` for fairness law bits above 63) or `Violated` (`FailureKind.DuplicateLawBit` for shared bits or duplicate `fair` entries).
 - Folded spaces can never return `Proved` (so asserting `liveness`/`liveness_of` require `Exact<M, S>`; `try_liveness*` accept folded spaces and return `Violated` only when a quotient lasso replays concretely while staying fair and violating the property, otherwise `Unknown(.FoldedLiveness)` or the defensive `Unknown(.Internal)` fallback).
 
+### One-shot handoff and finite shutdown
+
+[Handoff](handoff.blood) models two tasks, a single flag write and a payload initialized
+before publication. Supply the model's loan, location and task identities, a unique write
+number for that flag, and the exact write from which the receiving task read. The publisher
+must hold the exclusive permission and issue one linear publication per event. Record every
+unsequenced third-party write through `interfere`. The model assumes complete, honest event
+inputs and neither extracts those events from source nor checks a runtime implementation.
+
+Release followed by a matching acquire carries the payload and permission. A SeqCst store
+or load supplies the corresponding edge only. Relaxed access at either end can leave an
+atomic payload stale. It cannot authorize access to a plain payload. Invalid store and
+load orders, interference, or another write with the same flag value cannot convey ownership.
+The symbolic checks `verify.publication_floor` and `verify.published_value` cover the edge
+condition and both choices of payload read. Scheduling, repeated publication, fences,
+read-modify-write chains and general weak-memory executions are outside this model.
+
+[Shutdown](shutdown.blood) checks a one-item protocol with a parent, worker and asynchronous
+callback. Cancellation before commitment returns the item to the parent. After commitment,
+the worker drains it and the callback must finish before exit. `review_shutdown` reports
+finite-graph safety, absence of blocked states and eventual join separately. Its arguments
+record the close order, explicit fairness laws and exploration limit. Weak fairness for
+the parent and worker means continuously ready work eventually runs. Weak fairness for
+the callback is an additional environment premise. No cancellation request is required.
+Removing any one law allows starvation. Joining before closing admits a circular wait.
+Truncation leaves the later claims open. The [tests](shutdown_tests.blood) replay the
+blocked prefix and the repeating schedules against the transition function.
+
 ### Conformance and refinement
 
 - Exact-only (`Exact<M, S>` on both `Spec` and `Space`; folded spaces and mismatched model types are rejected at compile time).

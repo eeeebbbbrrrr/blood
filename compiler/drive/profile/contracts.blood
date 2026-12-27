@@ -23,7 +23,13 @@ pub struct ContractInput { name: str, value: str }
 /// One expected check and its result. Only verdict, note and inputs change after discovery.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractGoal {
+    /// Snapshot-local key used by the BIR encoder.
     id: str = ""
+    /// Durable source key for typed clauses and feasibility probes.
+    origin: str = ""
+    ordinal: Option<u64> = .None
+    call: Option<u64> = .None
+    occurrence: u64 = 0
     operation: str = ""
     /// Upstream BIR annotation, never a solver verdict.
     mode: str = ""

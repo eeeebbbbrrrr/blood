@@ -1,0 +1,192 @@
+namespace blood.query;
+
+test "contract origins follow the exact link source across replay and an unpublished edit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn main() -> u64 { choose(3, true) }
+                pub fn choose<T>(x: u64, tag: T) -> u64 requires x > 0 ensures { r => r == x } { x }
+                """
+            let prepared = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer prepared.close()
+            let main = lr_find_id(mut prepared, IMAGE_WRITER, "main", 8)?
+            let choose = lr_find_id(mut prepared, IMAGE_WRITER, "choose", 8)?
+            let root = member_product(main, .Link)
+            let request = image_request(main, .Link)
+            let first = real_check(src, request)?
+            defer first.close()
+            assert first.is_clean()
+            let .Some(name) = first.binding(choose) else { assert false; return }
+            assert name.label == "choose"
+            let .Ok(source) = first.contract_origins(name)? else { assert false; return }
+            assert source.id == choose && source.expansion is .None
+            let original = source.origins
+            assert original.pre.len() == 1 && original.post.len() == 1
+            assert original.params.len() == 2 && original.result is .Some(_)
+            let wrong = blood_core.DefName { pkg: "other", ..name.clone() }
+            assert first.contract_origins(wrong)? is .Err(.Missing)
+
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer warm.close()
+            assert warm.is_clean()
+            let _ = warm.selected_link(root)?
+            let _ = warm.closed(root)?
+            let resident = warm.reader.cache.objects.len()
+            let .Ok(again) = warm.contract_origins(name)? else { assert false; return }
+            assert again.id == choose && again.origins.post[0].expr == original.post[0].expr
+            assert warm.reader.cache.objects.len() == resident
+            let .Some(caller) = warm.binding(main) else { assert false; return }
+            let .Ok(own) = warm.contract_origins(caller)? else { assert false; return }
+            assert own.id == main && own.origins.pre.len() == 0 && own.origins.calls.len() == 1
+
+            let edited = src.replace("ensures", "requires x < 10 ensures")
+            let staged = QuerySession.inspect(real_owner(edited)?, request)?
+            defer staged.close()
+            assert staged.is_clean() && staged.result.evaluated.fence != staged.result.owner
+            let _ = staged.selected_link(root)?
+            let _ = staged.closed(root)?
+            let .Ok(same) = staged.contract_origins(name)? else { assert false; return }
+            let newer = same.origins
+            assert same.id == choose && newer.pre.len() == 2 && newer.post.len() == 1
+            assert newer.post[0].expr != original.post[0].expr
+            let .Ok(unchanged) = warm.contract_origins(name)? else { assert false; return }
+            assert unchanged.origins.pre.len() == 1 && unchanged.origins.post[0].expr == original.post[0].expr
+            staged.release_for_emit()
+            assert (try staged.contract_origins(name)) is .Err(.Unavailable)
+
+            let moved = real_check(edited, request)?
+            defer moved.close()
+            assert moved.is_clean() && moved.result.owner != warm.result.owner
+            assert (try warm.contract_origins(name)) is .Err(.Source(.Superseded))
+            moved.reader.cache.pin.fence.generation.value += 1
+            assert (try moved.contract_origins(name)) is .Err(.Source(.Superseded))
+        }
+    }
+}
+
+test "typed failures use the pinned form even when the checked core omits a law body" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                struct Stop { value: u8 }
+                fn try_value(x: u8) -> u8 fails { Stop } requires x > 0 ensures { r => r == x } {
+                    if x == 1 { fail Stop { value: x } }
+                    x
+                }
+                """
+            let cs = real_check(src, cutoff_request())?
+            defer cs.close()
+            assert cs.is_clean()
+            let stop = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let fun = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let .Some(header) = cs.binding(stop) else { assert false; return }
+            assert cs.contract_origins(header)? is .Err(.Incompatible)
+            let .Some(name) = cs.binding(fun) else { assert false; return }
+            let .Some(raw) = cs.output_nocache(member_product(fun, .Check), .TypedCore)? else { assert false; return }
+            let core = decode_answer<CheckCore>(raw.view_of())?
+            assert core.law is .None
+            let .Ok(source) = cs.contract_origins(name)? else { assert false; return }
+            let origins = source.origins
+            assert source.id == fun && origins.pre.len() == 1 && origins.post.len() == 1
+            assert origins.failures.len() == 1 && origins.returns.len() == 1
+        }
+    }
+}
+
+test "origin lookup never schedules a missing check or pairs another function's source with it" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn first(x: u8) -> u8 requires x > 1 { x }
+                pub fn second(x: u8) -> u8 requires x > 2 { x }
+                """
+            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let b = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let sig = QuerySession.inspect(real_owner(src)?, image_request(a, .Contract))?
+            defer sig.close()
+            assert sig.is_clean()
+            let .Some(name) = sig.binding(a) else { assert false; return }
+            let count = sig.reader.wave.computed.len()
+            assert sig.contract_origins(name)? is .Err(.Missing)
+            assert sig.reader.wave.computed.len() == count
+
+            let cs = real_check(src, cutoff_request())?
+            defer cs.close()
+            assert cs.is_clean()
+            let .Some(raw) = cs.output_nocache(member_product(a, .Check), .TypedCore)? else { assert false; return }
+            let core = decode_answer<CheckCore>(raw.view_of())?
+            let .Some(first) = cs.member_at(a)? else { assert false; return }
+            let .Some(second) = cs.member_at(b)? else { assert false; return }
+            assert project_contract_source(first, core) is .Ok(_)
+            assert project_contract_source(second, core) is .Err(.Incompatible)
+            first.sidecar.owner = .Marker
+            assert project_contract_source(first, core) is .Err(.Incompatible)
+        }
+    }
+}
+
+test "a generated function requires its exact primary and one unambiguous declared output" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = ps_init_store()?
+            let owner = blood.store_v2.recover_tip("/ps-store")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("std", blood.PkgMeta { trust: .Std, ..ps_user_pkg("std", false) })
+                ("app", ps_user_pkg("app", true))
+            ]
+            ps_ingest_into(mut owner, pkgs, [
+                ("std/src/probe.blood", "std", LIVE_DERIVER_STD_SRC)
+                ("app/src/make.blood", "app", ps_target_fn_deriver())
+                ("app/src/todo.blood", "app", "namespace app.a;\n@derive(app.Make)\npub struct S.Todo { priv x: u64 }\n")
+            ])?
+            let runtime: Vec<RuntimeRoot> = []
+            let target: Option<blood_core.DefId> = .None
+            for e in owner.admit_catalog()? {
+                let full = blood.declared_join(e.name.ns, e.name.label)
+                if full == "app.a.S.Todo.make" { target = .Some(e.id) }
+                if e.name.ns == "std.rt" && blood.link.rt_known_helper(full) {
+                    runtime.push(RuntimeRoot { name: full, id: e.id })
+                }
+            }
+            let .Some(id) = target else { assert false; return }
+            owner.publish(mut cuts)?
+            let req = ps_request(pkgs, .Cold)
+            req.scope = .Roots([member_product(id, .Check)])
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }))
+            let cs = QuerySession.inspect(blood.store_v2.recover_tip("/ps-store")?, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            let .Some(member) = cs.member_at(id)? else { assert false; return }
+            let .Some((.Fn, primary, index)) = member_companion_stub(member) else { assert false; return }
+            assert primary != id && index == 0
+            let count = cs.reader.cache.objects.len()
+            let .Ok(source) = cs.contract_origins(member.name)? else { assert false; return }
+            assert source.id == id && source.origins.returns.len() == 1
+            assert source.expansion is .Some(slot) && slot.primary == primary && slot.index == index
+            assert cs.reader.cache.objects.len() == count
+
+            let product = member_product(primary, .Expand)
+            let .Some(raw) = cs.output_nocache(product, .Generated)? else { assert false; return }
+            let .Some(stub) = cs.member_at(primary)? else { assert false; return }
+            assert contract_companion(primary, member.name, index, stub, raw.view_of()) is .Err(.Incompatible)
+            assert contract_companion(id, member.name, index + 1, stub, raw.view_of()) is .Err(.Incompatible)
+            let content = decode_answer<blood_core.DefContent>(raw.view_of())?
+            let .Some(batch) = decode_generated_batch(content)? else { assert false; return }
+            let item = batch.entries[0].content
+            let duplicate = encode_generated_batch(GeneratedBatch { primary: .None, entries: [
+                GeneratedEntry { index, content: item.clone() }
+                GeneratedEntry { index, content: item.clone() }
+            ] })?
+            cs.reader.wave.computed.insert(product, [blood_core.Output { facet: .Generated, answer: .Ready(duplicate) }])
+            assert cs.contract_origins(member.name)? is .Err(.Incompatible)
+            let absent = encode_generated_batch(GeneratedBatch { primary: .Some(item.clone()), entries: [] })?
+            cs.reader.wave.computed.insert(product, [blood_core.Output { facet: .Generated, answer: .Ready(absent) }])
+            assert cs.contract_origins(member.name)? is .Err(.Missing)
+            cs.reader.wave.computed.insert(product, [])
+            assert cs.contract_origins(member.name)? is .Err(.Missing)
+        }
+    }
+}

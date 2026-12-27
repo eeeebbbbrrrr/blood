@@ -1,0 +1,115 @@
+/// Source observations for one checked declaration before expansion into concrete units.
+namespace blood.query;
+
+@derive(Copy, Eq)
+pub enum ContractSourceGap {
+    /// No candidate, member form or ready typed core at this pin.
+    Missing
+    /// A different binding, unsupported body kind or inconsistent payload.
+    Incompatible
+    /// The graph and definition failed a source correspondence check.
+    Projection { gap: blood.cfg.ContractOriginGap }
+}
+
+/// A named output is identified by its derive stub and declared output index.
+@derive(Copy)
+pub struct ContractExpansion {
+    pub primary: blood_core.DefId
+    pub index: u64
+}
+
+pub struct ContractDeclaration {
+    pub id: blood_core.DefId
+    pub expansion: Option<ContractExpansion>
+    pub origins: blood.cfg.ContractOrigins
+}
+
+/// Match the companion to the primary in both directions. The stored entries
+/// are indexed by the declared output, independent of their emission order.
+priv fn contract_companion(
+    id: blood_core.DefId, name: blood_core.DefName, index: u64, stub: MemberInput, raw: [u8],
+) -> Result<MemberInput, ContractSourceGap> {
+    if !(stub.sidecar.owner is .Marker) { return .Err(.Incompatible) }
+    let d = expand_hydrate(stub) ?? return .Err(.Incompatible)
+    let .Impl { derive_site: .Some(site), ops, .. } = d.kind else { return .Err(.Incompatible) }
+    let plan = blood.ingest.parse_primary_derive_site(site) ?? return .Err(.Incompatible)
+    if ops.len() != 0 || index >= plan.total { return .Err(.Incompatible) }
+    let pending = Set.new<u64>()
+    let members = Set.new<blood_core.DefId>()
+    for (out, slot) in plan.companions {
+        let .Some(.Follow { lineage }) = stub.targets.get_cloned(slot) else { return .Err(.Incompatible) }
+        let member = as_id(lineage)
+        if out >= plan.total || !pending.insert(out) || !members.insert(member) { return .Err(.Incompatible) }
+        if out == index && member != id { return .Err(.Incompatible) }
+    }
+    if !pending.contains(index) { return .Err(.Incompatible) }
+    let content = decode_answer<blood_core.DefContent>(raw) ?? return .Err(.Incompatible)
+    let .Some(batch) = (decode_generated_batch(content) ?? return .Err(.Incompatible)) else { return .Err(.Incompatible) }
+    let found: Option<MemberInput> = .None
+    for entry in batch.entries {
+        if !pending.remove(entry.index) { return .Err(.Incompatible) }
+        if entry.index == index {
+            found = .Some(decode_form(name.clone(), entry.content) ?? return .Err(.Incompatible))
+        }
+    }
+    if pending.len() != 0 { return .Err(.Missing) }
+    let count = batch.entries.len() + (if batch.primary is .Some(_) { 1u64 } else { 0u64 })
+    if count != plan.total { return .Err(.Incompatible) }
+    .Ok(found ?? return .Err(.Missing))
+}
+
+priv fn project_contract_source(input: MemberInput, core: CheckCore) -> Result<blood.cfg.ContractOrigins, ContractSourceGap> {
+    let .Checked { cfg, body_kind: .Fn, .. } = core.types else { return .Err(.Incompatible) }
+    if !(input.sidecar.owner is .Ordinary) { return .Err(.Incompatible) }
+    // Check carries its source alongside pure graphs. Other functions (including
+    // typed failures) depend on the same member form without duplicating it.
+    if core.law is .Some(body) {
+        if body.form.canon != input.form.canon || body.targets.len() != input.targets.len() { return .Err(.Incompatible) }
+        for i in 0..body.targets.len() {
+            if blood.ingest.slot_target_handle(body.targets[i]) != blood.ingest.slot_target_handle(input.targets[i]) {
+                return .Err(.Incompatible)
+            }
+        }
+    } else if qt_law_pure(cfg) { return .Err(.Incompatible) }
+    let def = expand_hydrate(input) ?? return .Err(.Incompatible)
+    match blood.cfg.contract_origins(cfg, def) {
+        .Ok(origins) => .Ok(origins)
+        .Err(gap) => .Err(.Projection { gap })
+    }
+}
+
+/// Resolve the exact source name, including its package and overload, against the
+/// same evaluated fence as the checked graph. A specialization's dispatch id may
+/// differ from the declaration returned here. Never run a producer or retain the
+/// decoded graph in the answer cache.
+pub fn QuerySession.contract_origins(
+    mut cs: QuerySession, name: blood_core.DefName,
+) -> Result<ContractDeclaration, ContractSourceGap> needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let candidate = fetch_input(mut cs.reader.owner, cs.result.evaluated.fence, blood.store_v2.candidate(name))?
+    let bytes = candidate.bytes ?? return .Err(.Missing)
+    let id = blood_core.unpacked<blood_core.DefId>(bytes) ?? return .Err(.Incompatible)
+    let .Some(input) = cs.member_at(id)? else { return .Err(.Missing) }
+    if input.name != name || cs.member_refused(id) { return .Err(.Incompatible) }
+    let raw = cs.output_nocache(member_product(id, .Check), .TypedCore)? ?? return .Err(.Missing)
+    let core = decode_answer<CheckCore>(raw.view_of()) ?? return .Err(.Incompatible)
+    let expansion: Option<ContractExpansion> = .None
+    if input.sidecar.owner is .Marker {
+        let .Some((.Fn, primary, index)) = member_companion_stub(input) else { return .Err(.Incompatible) }
+        if primary == id || cs.member_refused(primary) { return .Err(.Incompatible) }
+        let stub = cs.member_at(primary)? ?? return .Err(.Missing)
+        let generated = cs.output_nocache(member_product(primary, .Expand), .Generated)? ?? return .Err(.Missing)
+        input = match contract_companion(id, name, index, stub, generated.view_of()) {
+            .Ok(member) => member
+            .Err(gap) => return .Err(gap)
+        }
+        expansion = .Some(ContractExpansion { primary, index })
+    }
+    let origins = match project_contract_source(input, core) {
+        .Ok(value) => value
+        .Err(gap) => return .Err(gap)
+    }
+    live_fence(cs)?
+    .Ok(ContractDeclaration { id, expansion, origins })
+}

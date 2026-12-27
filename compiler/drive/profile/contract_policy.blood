@@ -28,13 +28,19 @@ priv fn contract_success(rep: ContractReport) -> bool {
     for m in rep.scope {
         if m.kind == "declaration" && m.root && m.coverage == "excluded" { continue }
         if m.limitation != "" || m.kind == "closure" || m.coverage == "excluded" || m.coverage == "unsupported" { return false }
+        let .Some(source) = m.source else { return false }
+        if source.key == "" || source.owner == "" || source.ownership == "" { return false }
         if m.signature == "" || m.body == "" || m.signature == absent || m.body == absent { return false }
         if m.expected == 0 && m.coverage != "trivial" { return false }
         if m.root { root = true }
     }
     if !root { return false }
+    let origins: Set<str> = []
     for d in rep.defs {
         if !d.goals.any(|g| g.clause == "exit" && g.verdict == "proved") { return false }
+        for g in d.goals {
+            if g.origin == "" || !origins.insert(g.origin.clone()) { return false }
+        }
     }
     true
 }

@@ -1,0 +1,315 @@
+namespace blood.cfg;
+
+/// One declaration in its own precondition or postcondition list. The false edge
+/// from branch ends at trap. Expression numbers belong to the source definition.
+@derive(Copy)
+pub struct ContractClauseOrigin { pub expr: u32, pub ordinal: u64, pub branch: BlockId, pub trap: BlockId }
+
+/// Calls sharing a source expression share its ordinal. Occurrence distinguishes
+/// copies within this checked graph. Cleanup names the innermost active begin
+/// operation. The call operation carries the ordered typed arguments.
+@derive(Copy)
+pub struct ContractCallOrigin {
+    pub expr: u32
+    pub ordinal: u64
+    pub occurrence: u64
+    pub block: BlockId
+    pub op: OpId
+    pub callee: blood.Callee
+    pub cleanup: Option<OpId> = .None
+}
+
+/// A normal value leaving the source body before the shared postconditions.
+@derive(Copy)
+pub struct ContractReturnOrigin { pub expr: u32, pub explicit: bool, pub block: BlockId, pub value: TempId }
+
+/// Keep the original Fallible, Raise or Interrupt, including every handler edge.
+pub struct ContractFailureOrigin { pub expr: u32, pub block: BlockId, pub term: Term }
+
+/// A parameter or the saved result, with its checked passing mode.
+@derive(Copy)
+pub struct ContractBindingOrigin { pub local: blood.LocalId, pub ty: blood.TyId, pub binder: blood.Binder }
+
+/// A scalar checked for traps before later proofs or specialization.
+@derive(Copy)
+pub struct ContractTrapOrigin { pub op: OpId, pub expr: u32 }
+
+/// A cleanup copy identified by its unwind token. The expression is the exit
+/// running this copy. Calls inside the cleanup have their own source sites.
+@derive(Copy)
+pub struct ContractCleanupOrigin { pub expr: u32, pub block: BlockId, pub begin: OpId, pub end: OpId }
+
+/// A projection of one checked, unexpanded function. Typed indices refer to
+/// that same CFG. The owner, specialization and target belong to its caller.
+pub struct ContractOrigins {
+    pub pre: Vec<ContractClauseOrigin> = []
+    pub post: Vec<ContractClauseOrigin> = []
+    pub params: Vec<ContractBindingOrigin> = []
+    pub result: Option<ContractBindingOrigin> = .None
+    pub returns: Vec<ContractReturnOrigin> = []
+    pub failures: Vec<ContractFailureOrigin> = []
+    pub cleanups: Vec<ContractCleanupOrigin> = []
+    pub calls: Vec<ContractCallOrigin> = []
+    pub overflow: std.meta.OverflowMode
+    pub trapping: Vec<ContractTrapOrigin> = []
+}
+
+/// A source or graph marker was absent, ambiguous or outside the supported shape.
+@derive(Eq, Copy)
+pub enum ContractOriginGap { Function, Clause, Binding, Return, Failure, Cleanup, Call }
+
+priv fn origin_expr(d: blood.Def, span: Option<u32>, gap: ContractOriginGap) -> u32 fails { ContractOriginGap } {
+    let .Some(expr) = span else { fail gap }
+    if expr.to_u64() >= d.exprs.len() { fail gap }
+    expr
+}
+
+/// The shared result is read back for the actual return. Its one definition
+/// copies the return scope's incoming join slot into the postcondition local.
+@derive(Copy)
+priv struct OriginJoin { block: BlockId, slot: PlaceId, local: blood.LocalId }
+
+priv fn origin_join(g: Cfg, body: u64) -> OriginJoin fails { ContractOriginGap } {
+    let saved: Option<PlaceId> = .None
+    for b in g.blocks.rows {
+        let .Return { value } = b.term else { continue }
+        if saved is .Some { fail .Binding }
+        for op in b.ops {
+            if g.op_view(op) is .Read { dst, site } && dst == value {
+                if saved is .Some { fail .Binding }
+                saved = .Some(g.use_site(site).place)
+            }
+        }
+        if saved is .None { fail .Binding }
+    }
+    let .Some(place) = saved else { fail .Binding }
+    let .Local { local } = g.place_view(place).root else { fail .Binding }
+    let li = blood.Ordinal.index(local)
+    if li < g.header.param_count.to_u64() || g.locals.rows[li].ty != g.header.ret ||
+        g.place_view(place).steps.len() != 0 { fail .Binding }
+    let join: Option<OriginJoin> = .None
+    for i in 0..g.blocks.rows.len() {
+        let b = g.blocks.rows[i]
+        for j in 0..b.ops.len() {
+            let op = b.ops[j]
+            let .Fill { dst, src } = g.op_view(op) else { continue }
+            if dst != place { continue }
+            if join is .Some || j == 0 || g.op_span(op) != .Some(body.to_u32()) { fail .Binding }
+            let .Read { dst: value, site } = g.op_view(b.ops[j - 1]) else { fail .Binding }
+            let use = g.use_site(site)
+            if value != src || !(use.how is .Move) || !(g.place_view(use.place).root is .Temp) ||
+                g.place_view(use.place).steps.len() != 0 { fail .Binding }
+            join = .Some(OriginJoin { block: blood.Ordinal.of(i), slot: use.place, local })
+        }
+    }
+    join ?? fail ContractOriginGap.Binding
+}
+
+priv fn origin_return(g: Cfg, d: blood.Def, block: BlockId, join: Option<OriginJoin>, mut out: ContractOrigins) fails { ContractOriginGap } {
+    let b = g.block_view(block)
+    let value: TempId = match b.term {
+        .Return { value } if join is .None => value
+        .Goto { to } => {
+            let .Some(j) = join else { return }
+            if to != j.block { return }
+            let found: Option<TempId> = .None
+            for op in b.ops {
+                if g.op_view(op) is .Fill { dst, src } && dst == j.slot {
+                    if found is .Some || g.op_span(op) != b.term_span { fail .Return }
+                    found = .Some(src)
+                }
+            }
+            found ?? fail ContractOriginGap.Return
+        }
+        _ => return
+    }
+    let expr = origin_expr(d, b.term_span, .Return)?
+    out.returns.push(ContractReturnOrigin { expr, explicit: d.exprs[expr.to_u64()] is .Return, block, value })
+}
+
+/// Collect in block order. Number the distinct source sites in expression order
+/// once, independent of the order or multiplicity of cleanup copies.
+priv fn origin_calls(g: Cfg, d: blood.Def, active: Map<OpId, OpId>, mut out: ContractOrigins) fails { ContractOriginGap } {
+    // Index the last copy while collecting, then reuse the index for source ordinals.
+    let sites = Map.new<u32, u64>()
+    for i in 0..g.blocks.rows.len() {
+        let block: BlockId = blood.Ordinal.of(i)
+        for op in g.blocks.rows[i].ops {
+            match g.op_view(op) {
+                .Call { callee } => {
+                    let expr = origin_expr(d, g.op_span(op), .Call)?
+                    let cleanup = active.lookup(op)
+                    let occurrence = if sites.lookup(expr) is .Some(last) {
+                        let prior = out.calls[last]
+                        if cleanup is .None || prior.cleanup is .None || prior.cleanup == cleanup || prior.callee != callee { fail .Call }
+                        prior.occurrence + 1
+                    } else { 0u64 }
+                    sites.insert(expr, out.calls.len())
+                    out.calls.push(ContractCallOrigin { block, op, expr, ordinal: 0, occurrence, callee, cleanup })
+                }
+                .Pure { traps: true } => {
+                    let expr = origin_expr(d, g.op_span(op), .Function)?
+                    out.trapping.push(ContractTrapOrigin { op, expr })
+                }
+                _ => ()
+            }
+        }
+    }
+    let ordinal = 0u64
+    let defers = 0u64
+    let has_errdefer = false
+    for i in 0..d.exprs.len() {
+        if d.exprs[i] is .Defer { defers += 1 }
+        if d.exprs[i] is .Errdefer { has_errdefer = true }
+        if sites.contains(i.to_u32()) {
+            sites.insert(i.to_u32(), ordinal)
+            ordinal += 1
+        }
+    }
+    if out.cleanups.len() < defers || (out.cleanups.len() != 0 && defers == 0 && !has_errdefer) { fail .Cleanup }
+    for c in mut out.calls { c.ordinal = sites.lookup(c.expr) ?? fail ContractOriginGap.Call }
+}
+
+@derive(Eq, Copy)
+priv struct OriginPath { phase: u64 = 0, bound: bool = false, token: Option<TempId> = .None }
+
+@derive(Copy)
+priv struct OriginCleanup { expr: u32, block: BlockId, op: OpId, parent: Option<TempId> }
+
+/// Require a single matched begin and end for each copy, including agreement
+/// about the enclosing token at every merge. More complex copies stay gaps.
+priv fn origin_cleanup(
+    g: Cfg, d: blood.Def, block: BlockId, mut state: OriginPath,
+    mut pending: Map<TempId, OriginCleanup>, mut active: Map<OpId, OpId>, mut out: ContractOrigins,
+) fails { ContractOriginGap } {
+    for op in g.block_view(block).ops {
+        match g.op_view(op) {
+            .Intrinsic { row: .UnwindBegin, dst, args } => {
+                let expr = origin_expr(d, g.op_span(op), .Cleanup)?
+                if args.len() != 0 || pending.contains(dst) { fail .Cleanup }
+                pending.insert(dst, OriginCleanup { expr, block, op, parent: state.token })
+                state.token = .Some(dst)
+            }
+            .Call => if state.token is .Some(token) {
+                let .Some(start) = pending.get_view(token) else { fail .Cleanup }
+                active.insert(op, start.op)
+            }
+            .Intrinsic { row: .UnwindEnd, args } => {
+                if args.len() != 1 { fail .Cleanup }
+                let .Temp { temp } = args[0] else { fail .Cleanup }
+                if state.token != .Some(temp) { fail .Cleanup }
+                let .Some(start) = pending.remove(temp) else { fail .Cleanup }
+                if g.op_span(op) != .Some(start.expr) { fail .Cleanup }
+                out.cleanups.push(ContractCleanupOrigin { expr: start.expr, block: start.block, begin: start.op, end: op })
+                state.token = start.parent
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn origin_clause(g: Cfg, d: blood.Def, branch: BlockId, trap: BlockId, expr: std.meta.Expr, ordinal: u64, post: bool) -> ContractClauseOrigin fails { ContractOriginGap } {
+    let b = g.block_view(trap)
+    let site = origin_expr(d, b.term_span, .Clause)?
+    if site.to_u64() != expr.id || b.term_span != g.block_view(branch).term_span || b.ops.len() != 0 { fail .Clause }
+    if post != (b.term is .Trap { kind: .EnsuresViolation }) { fail .Clause }
+    ContractClauseOrigin { expr: site, ordinal, branch, trap }
+}
+
+/// Every edge entering a merge must agree on the next declaration, whether
+/// the joined value is bound, and which cleanup is active. Advance only along
+/// the passing edge of a checked clause. Visiting a trap otherwise is a gap.
+priv fn origin_walk(g: Cfg, d: blood.Def, f: blood.DefFn, join: Option<OriginJoin>, mut out: ContractOrigins) fails { ContractOriginGap } {
+    let paths = Map.new<BlockId, OriginPath>()
+    let pending = Map.new<TempId, OriginCleanup>()
+    let active = Map.new<OpId, OpId>()
+    let traps = Set.new<BlockId>()
+    let queue: Vec<BlockId> = [g.entry]
+    paths.insert(g.entry, OriginPath {})
+    let pre = f.pre.len()
+    let total = pre + f.post.len()
+    let next = 0u64
+    while next < queue.len() {
+        let block = queue[next]
+        next += 1
+        let state = paths.lookup(block) ?? fail ContractOriginGap.Function
+        let b = g.block_view(block)
+        if term_is_contract_trap(b.term) { fail .Clause }
+        origin_cleanup(g, d, block, mut state, mut pending, mut active, mut out)?
+        origin_return(g, d, block, join, mut out)?
+        if b.term is .Fallible || b.term is .Raise || b.term is .Interrupt {
+            let expr = origin_expr(d, b.term_span, .Failure)?
+            out.failures.push(ContractFailureOrigin { expr, block, term: b.term.clone() })
+        }
+        if b.term is .Return && state.phase != total { fail .Clause }
+        let targets = term_targets(b.term)
+        if targets.len() == 0 && state.token is .Some { fail .Cleanup }
+        if b.term is .Branch { no, yes } && term_is_contract_trap(g.block_view(no).term) {
+            if yes == no || state.token is .Some || !traps.insert(no) { fail .Clause }
+            if state.phase < pre {
+                let i = state.phase
+                if i != out.pre.len() { fail .Clause }
+                out.pre.push(origin_clause(g, d, block, no, f.pre[i], i, false)?)
+            } else {
+                let i = state.phase - pre
+                if i >= f.post.len() || i != out.post.len() || !state.bound { fail .Clause }
+                out.post.push(origin_clause(g, d, block, no, f.post[i], i, true)?)
+            }
+            targets.truncate(1)
+            state.phase += 1
+        }
+        for to in targets {
+            if join is .Some(j) && to == j.block {
+                if !(b.term is .Goto) || state.bound || state.phase != pre { fail .Binding }
+                state.bound = true
+            }
+            if paths.lookup(to) is .Some(prior) {
+                if prior.token != state.token { fail .Cleanup }
+                if prior != state { fail .Clause }
+            } else {
+                paths.insert(to, state)
+                queue.push(to)
+            }
+        }
+    }
+    if out.pre.len() != pre || out.post.len() != f.post.len() || queue.len() + total != g.blocks.rows.len() { fail .Clause }
+    if pending.len() != 0 { fail .Cleanup }
+    origin_calls(g, d, active, mut out)?
+}
+
+priv fn origin_binding(g: Cfg, local: blood.LocalId) -> ContractBindingOrigin {
+    let row = g.locals.rows[blood.Ordinal.index(local)]
+    ContractBindingOrigin { local, ty: row.ty, binder: row.binder }
+}
+
+priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { ContractOriginGap } {
+    let .Fn { func } = d.kind else { fail .Function }
+    if func.body.id >= d.exprs.len() || g.header.param_count.to_u64() != func.params.len() { fail .Binding }
+    let same_mode = match func.overflow {
+        .Default => g.header.overflow is .Default
+        .Wrap => g.header.overflow is .Wrap
+        .Trap => g.header.overflow is .Trap
+    }
+    if !same_mode { fail .Function }
+    if (try g.validate_shape()) is .Err { fail .Function }
+    let out = ContractOrigins { overflow: g.header.overflow }
+    for i in 0..func.params.len() {
+        let binder: blood.Binder = match func.params[i].binder {
+            .View => .View
+            .Mut => .Mut
+            .Move => .Move
+        }
+        if g.locals.rows[i].binder != binder { fail .Binding }
+        out.params.push(origin_binding(g, blood.Ordinal.of(i)))
+    }
+    let join: Option<OriginJoin> = if func.post.len() == 0 { .None } else { .Some(origin_join(g, func.body.id)?) }
+    if join is .Some(j) { out.result = .Some(origin_binding(g, j.local)) }
+    origin_walk(g, d, func, join, mut out)?
+    out
+}
+
+/// Recover origins while the checked CFG and its source expression table are
+/// still paired. Report a gap instead of inferring an absent declaration.
+pub fn contract_origins(g: Cfg, d: blood.Def) -> Result<ContractOrigins, ContractOriginGap> {
+    try origin_extract(g, d)
+}

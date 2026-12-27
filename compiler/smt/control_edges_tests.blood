@@ -153,7 +153,8 @@ test "an impossible edge cannot consume a register or let a writer escape" {
     let _ = dead.consumed.insert(0)
     for dead_first in [false, true] {
         let joined = if dead_first { dead.clone() } else { q.st.clone() }
-        merge_state(mut q.ex, mut joined, if dead_first { q.st.clone() } else { dead.clone() })
+        if dead_first { merge_state(mut q.ex, mut joined, q.st) }
+        else { merge_state(mut q.ex, mut joined, dead) }
         assert joined.pc == "true" && joined.consumed.len() == 0
         assert joined.slots[0].id == q.st.slots[0].id && joined.slots[0].escaped is .None
     }

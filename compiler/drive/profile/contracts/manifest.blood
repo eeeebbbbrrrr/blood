@@ -56,7 +56,7 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
         .RtTrap => "trap"
         .TestCheck => "test"
         .CheckBounds | .BufSlice | .SliceSub | .MakeArrayRepeat | .BufFilled | .BufPush | .BufPop
-        | .StrByte | .StrSlice | .LoadLe | .StoreLe
+        | .StrByte | .StrSlice | .LoadLe | .StoreLe | .LaneGet | .LaneOp
         | .BufGet | .BufSet | .BufTruncate | .BufGrowU8 | .BufCopyBytes => "bounds"
         _ => return false
     }
@@ -211,6 +211,14 @@ priv fn contract_discover(
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
     let needs_exit = failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []
+    if member.specialization is .Some(s) && s.service is .Some(op) {
+        needs_exit = true
+        assumptions.push("Service ${op.service} operation ${op.name} uses ${op.provider}. The full scalar domain is admitted.")
+        assumptions.push("Each call may return any permitted result or typed error. Captures are read-only.")
+        if pr.promises is .Some(policy) && policy.observation is .Some(obs) {
+            assumptions.push("Each ${obs.name()} read is an independent choice. Counterexamples describe the service contract. Eventual return is unproved.")
+        }
+    }
     if member.specialization is .Some {
         assumptions.push("This proof covers only the concrete instance ${member.id} of ${member.name}. No universal claim is made.")
     }
@@ -259,6 +267,7 @@ priv fn contract_discover(
         }
     }
     let ownership = false
+    let vectors = false
     let buffers = false
     let bulk = false
     let domain = pr.induction is .Some || pr.ghosts.len() > 0 || blood.smt.recurrence_group(pr) is .Some ||
@@ -308,6 +317,14 @@ priv fn contract_discover(
             let start = d.goals.len()
             contract_guards(mut d, p, key, pr, inst)
             let rule = blood.link.proof_op(f, pr.types, inst.op)
+            if !vectors && inst.op is .LaneGet | .LaneOp | .LaneBinary | .LaneSplat {
+                vectors = true
+                if blood.link.portable_lanes(f, prog.target, bodies.ptr_width) {
+                    assumptions.push("Portable u8x16 BIR on ${prog.target}. Both scalar and vector choices must satisfy the contract. ISA lowering is trusted.")
+                } else {
+                    contract_expect(mut d, p, "$key/vector-target", .Unsupported, "target outside the portable vector profile")
+                }
+            }
             if inst.op is .LoadLe | .StoreLe && !(compiler.target_from_triple(prog.target) is .Some(arch) &&
                 blood.link.byte_profile(compiler.target_profile(arch).endian, 1)) {
                 contract_expect(mut d, p, "$key/layout", .Unsupported, "byte order or alignment outside the proof model")
@@ -436,7 +453,8 @@ priv fn contract_discover(
     }
     contract_control_flow(mut d, f, body, pr.induction is .Some)
     if ownership { assumptions.push("Final ownership and cleanup annotations come from the checked unit. Their runtime effects are trusted") }
-    if member.kind != "closure" && pr.method is .None && !contract_signature(prog.sigs, contract_signature_row(prog, u), f) {
+    if member.kind != "closure" && pr.method is .None && pr.service is .None &&
+        !contract_signature(prog.sigs, contract_signature_row(prog, u), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }
     if d.goals.len() != 0 { d.declaration = contract_span(ctx, .Decl { part: .Header }) }
@@ -499,7 +517,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v9", raw).hex()
+    blood.digest("blood.proof.manifest.v11", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be

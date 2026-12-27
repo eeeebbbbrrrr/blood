@@ -68,6 +68,12 @@ priv fn manifest_inventory(rep: ContractReport) {
 /// duplicate so checking the total alone cannot detect the corruption.
 priv fn manifest_damage(rep: ContractReport) {
     assert contract_reconciled(rep)
+    let stale = rep.clone()
+    stale.target = "different-target"
+    assert !contract_reconciled(stale)
+    stale = rep.clone()
+    stale.scope[0].premises.push("disabled target feature")
+    assert !contract_reconciled(stale)
     for i in 0..rep.scope.len() {
         let broken = rep.clone()
         broken.scope = [m.clone() for m in rep.scope if m.id != rep.scope[i].id]

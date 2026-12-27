@@ -157,10 +157,12 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             | .FsMkdir | .FsReadlink | .ProcessRun => .Unsupported
         }
         .LaneOp { kind, .. } => match kind {
-            .Load | .LoadSlice | .Store | .StoreSlice | .Movemask | .Select | .Swizzle | .Alignr
+            .Load | .Store | .Movemask | .Compress => lane_op(f, types, op)
+            .LoadSlice | .StoreSlice | .Select | .Swizzle | .Alignr
             | .Fma | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot | .SDot | .Madd
-            | .WidenU8 | .WidenI8 | .UsDot | .Compress => .Unsupported
+            | .WidenU8 | .WidenI8 | .UsDot => .Unsupported
         }
+        .LaneBinary | .LaneSplat | .LaneGet => lane_op(f, types, op)
         .StrByte | .StrSlice | .LoadLe | .StoreLe => byte_op(f, types, op)
         .Park { op: park, .. } => match park { .Wait | .WakeOne | .WakeAll => .Unsupported }
         .AtomicRmw { op: rmw, .. } => match rmw { .Xchg | .Add | .Sub | .And | .Or | .Xor => .Unsupported }
@@ -168,7 +170,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             match width { .U8 | .U16 | .U32 | .U64 => .Unsupported }
         .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
-        .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .MonotonicNs
+        .QuoteDef | .MonotonicNs
         | .WallNs | .TargetLinux | .SiteHere | .ConstructRec | .TakeRec
         | .StrEq | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
         | .BufDropFrom | .BufStrView | .ArenaSave | .ArenaRestore

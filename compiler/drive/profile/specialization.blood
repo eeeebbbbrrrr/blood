@@ -6,6 +6,7 @@ namespace blood.drive;
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractSpecialization {
     pub method: Option<ContractMethodClaim> = .None
+    pub service: Option<ContractServiceClaim> = .None
     pub request: str
     pub template: str
     pub arguments: Vec<str>
@@ -92,9 +93,12 @@ priv fn specialization_laws(prog: blood.query.ClosedBundle, row: u32, k: blood.l
 {
     let sig = prog.sigs.sig_view(row.to_u64())
     let .Fn { params, ret, needs, fails: errors, forwards_fails, intrinsic, .. } = sig.node else { return .None }
-    if intrinsic is .Some || errors.len() != 0 || forwards_fails || needs.len() != 0 || pr.f.fails is .Some ||
+    if intrinsic is .Some || errors.len() != 0 || forwards_fails || pr.f.fails is .Some ||
         sig.generics.len() != k.args.len() || params.len() != pr.f.params.len() ||
         !contract_signature(prog.sigs, .Some(row), pr.f) { return .None }
+    if needs.len() != 0 || blood.query.single_provider_key(k) {
+        let _ = service_need(prog, row, k, pr)?
+    }
     for i in 0..sig.generics.len() {
         if sig.generics[i].bounds.len() != k.bounds[i].len() { return .None }
     }
@@ -135,6 +139,7 @@ priv fn specialization(prog: blood.query.ClosedBundle, u: ContractUnit, member: 
     let laws = specialization_laws(prog, row, key, pr)?
     let template = contract_node_id(.Member { def: blood.query.as_lineage(dev.id) })
     let arguments = [specialization_label(key, a) for a in key.args]
+    if blood.query.single_provider_key(key) { arguments.push("needs ${service_need(prog, row, key, pr)?}") }
     let evidence: Vec<str> = []
     for selected in key.impls {
         let index = selected.def.to_u64()

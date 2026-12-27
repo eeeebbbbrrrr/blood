@@ -1,0 +1,76 @@
+namespace app;
+
+/// Independently consume precisely the first n inputs. The test checks
+/// the returned count as well as each destination, including duplicates.
+priv fn matches_filter(xs: [u8; 17], n: u8, limit: u8, result: [u8; 18]) -> bool {
+    let k = 0u64
+    for i in 0..n.to_u64() {
+        if xs[i] >= limit { continue }
+        if result[k] != xs[i] { return false }
+        k += 1
+    }
+    k == result[17].to_u64()
+}
+
+priv fn same_prefix(xs: [u8; 17], n: u8, limit: u8) -> bool {
+    let scalar = filter(xs, n, limit, false)
+    let lanes = filter(xs, n, limit, true)
+    matches_filter(xs, n, limit, scalar) && matches_filter(xs, n, limit, lanes)
+}
+
+test "every four-lane mask and permutation across both halves" {
+    for a in 0..4 {
+        for b in 0..4 {
+            if a == b { continue }
+            for c in 0..4 {
+                if c == a || c == b { continue }
+                let keys: [u64; 4] = [a, b, c, 6 - a - b - c]
+                for mask in 0..16 {
+                    let xs: [u8; 17] = [255u8; 17]
+                    for i in 0..4 {
+                        let at = i * 5
+                        if mask & (1u64 << i) != 0 { xs[at] = keys[i].to_u8() }
+                    }
+                    assert same_prefix(xs, 16, 128)
+                }
+            }
+        }
+    }
+}
+
+test "both scalar and vector paths agree at the load boundary and the tail" (seed: u64, mut t: std.Tape) {
+    let xs: [u8; 17] = [0u8; 17]
+    for i in 0..17 { xs[i] = t.pick(256).to_u8() }
+    let limit = t.pick(256).to_u8()
+    for n in [0u8, 1, 15, 16, 17] {
+        assert same_prefix(xs, n, limit) && same_prefix(xs, n, 0) && same_prefix(xs, n, 255)
+    }
+}
+
+test "out-of-order results, signed comparisons and a second tail consumption change the specification" {
+    let xs: [u8; 17] = [255, 1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60, 7, 70, 8, 1]
+    let output = filter(xs, 17, 10, true)
+    assert output[17] == 9 && output[0] == 1 && output[8] == 1
+    let wrong = output
+    wrong[0] = output[7]
+    wrong[7] = output[0]
+    assert !matches_filter(xs, 17, 10, wrong)
+    wrong = output
+    wrong[0] = 255
+    assert !matches_filter(xs, 17, 10, wrong)
+    wrong = output
+    wrong[9] = 1
+    wrong[17] += 1
+    assert !matches_filter(xs, 17, 10, wrong)
+}
+
+test "rank and cursor arithmetic account for the full store before truncation" {
+    for mask in [0u32, 1, 128, 0x8001, 0xffff] {
+        let count = selected(mask)
+        assert advance(9, 5, 25, count) == 5 + count
+    }
+    assert remainder(16, 15, 17, true) == 17
+    assert remainder(16, 16, 17, false) == 17
+    let xs: [u8; 16] = [255, 254, 253, 252, 8, 7, 6, 5, 4, 3, 2, 1, 0, 128, 126, 127]
+    for i in 0..16 { assert observe(xs, i) == xs[i] }
+}

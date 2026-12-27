@@ -36,6 +36,7 @@ pub enum LspAction {
     DidChange { doc: OpenDoc },
     DidSave { uri: str },
     DidClose { uri: str },
+    Proof { id: RpcId, request: ProofStatus, operation: str, token: u64, epoch: u64 },
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     DocumentSymbols { id: RpcId, doc: OpenDoc, token: u64 },
@@ -54,6 +55,7 @@ pub enum LspAction {
 pub enum LspReply {
     None,
     Diagnostics { batch: Vec<PublishDiagnosticsParams>, active_uris: Option<Set<str>> = .None },
+    Proof { id: RpcId, result: ProofStatus, token: u64, epoch: u64 },
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
     DocumentSymbols { id: RpcId, result: Vec<DocumentSymbol>, token: u64 },
@@ -87,6 +89,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
             active_uris: Option.None,
         },
         LspAction.DidClose { .. } => LspReply.None,
+        LspAction.Proof { id, request, token, epoch, .. } => LspReply.Proof { id, result: request, token, epoch },
         LspAction.Hover { id, token, .. } => LspReply.Hover { id, result: Option.None, token },
         LspAction.Definition { id, token, .. } => LspReply.Definition { id, result: Option.None, token },
         LspAction.DocumentSymbols { id, token, .. } => LspReply.DocumentSymbols { id, result: [], token },
@@ -105,6 +108,7 @@ pub enum ServerPhase {
 
 @derive(Copy, std.Eq)
 priv enum PendingRequestKind {
+    Proof,
     Hover,
     Definition,
     DocumentSymbols,
@@ -135,6 +139,7 @@ pub struct Server {
     published_uris: Set<str>,
     cancelled: Set<RpcId>,
     priv in_flight: Map<RpcId, PendingRequest>,
+    priv proof_epoch: u64 = 0,
     priv next_token: u64 = 1u64,
     exit_code: u8,
     priv exit_queued: bool = false,
@@ -355,6 +360,7 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         s.phase = ServerPhase.ShuttingDown
         return send_event(encode_rpc_response(rpc_ok_null(id)))
     }
+    if method == "blood/proof" { return proof_request(mut s, id, params_json) }
     if method == "textDocument/hover" {
         let params: TextDocumentPositionParams = try {
             std.json.decode<TextDocumentPositionParams>(params_json)?
@@ -476,6 +482,7 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str, unmatc
         let DidOpenTextDocumentParams { text_document } = move params
         let TextDocumentItem { uri, language_id, version, text } = move text_document
         let lookup_uri: str = uri.clone()
+        s.proof_epoch += 1
         s.docs.open(uri, language_id, version, text)
         return match s.docs.get_cloned(lookup_uri) {
             .Some(doc) => action_event(LspAction.DidOpen { doc }),
@@ -493,6 +500,7 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str, unmatc
         if !s.docs.apply_changes(move params, enc) {
             return []
         }
+        s.proof_epoch += 1
         return match s.docs.get_cloned(uri) {
             .Some(doc) => action_event(LspAction.DidChange { doc }),
             .None => [],
@@ -504,6 +512,7 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str, unmatc
         } catch {
             std.json.Bad { .. } => return [],
         }
+        s.proof_epoch += 1
         return action_event(LspAction.DidSave { uri: params.text_document.uri })
     }
     if method == "textDocument/didClose" {
@@ -514,6 +523,7 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str, unmatc
         }
         let DidCloseTextDocumentParams { text_document } = move params
         let TextDocumentIdentifier { uri } = move text_document
+        s.proof_epoch += 1
         let _ = s.docs.close(uri)
         return action_event(LspAction.DidClose { uri })
     }
@@ -788,6 +798,7 @@ pub fn Server.step_batch(mut s: Server, messages: Vec<str>) -> Vec<LspEvent> {
                             }
                             let enc: PositionEncoding = s.encoding
                             if s.docs.apply_changes(move params, enc) {
+                                s.proof_epoch += 1
                                 pending = Option.Some(uri)
                             }
                             i += 1u64
@@ -927,6 +938,7 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
             }
             out
         },
+        LspReply.Proof { id, result, token, epoch } => proof_reply(mut s, id, move result, token, epoch),
         LspReply.Hover { id, result, token } => {
             if !take_matching_in_flight(mut s, id, PendingRequestKind.Hover, token) {
                 return []

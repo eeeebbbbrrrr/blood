@@ -142,6 +142,8 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         let want: ProofRule = match ids[i] {
             .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
             .RotateLeft | .RotateRight | .BufNew => .Modeled
+            .SimdSplat | .SimdCompress | .SimdMovemask => .Modeled
+            .SimdLane | .SimdStore | .SimdLoad => .Evidence { need: .Guard }
             .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes | .MulHi | .ClmulU64 | .CarryingAdd | .BorrowingSub => .Modeled
             .SliceSub | .BufSlice | .BufSliceMut | .RtTrap | .BufFilled | .BufGet | .BufSet | .BufPop
             | .StoreU16Le | .StoreU32Le | .StoreU64Le | .LoadU32Le | .LoadU64Le | .StrSlice | .StrSliceCopy | .StrByte

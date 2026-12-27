@@ -1,0 +1,65 @@
+/// A closed service requirement is a specialization of a concrete
+/// function. The caller reads the function's own checked declaration.
+/// Each linked operation still owes its independent provider proof.
+namespace blood.drive;
+
+priv fn service_need(
+    prog: blood.query.ClosedBundle, row: u32, key: blood.link.CanonInstKey, pr: blood.smt.Proc,
+) -> Option<str> {
+    if !blood.query.single_provider_key(key) || pr.f.needs.len() != 0 || pr.f.wired.len() != 0 ||
+        pr.f.call_caps.len() != 0 || row.to_u64() >= prog.sigs.sig_count() { return .None }
+    let .Fn { needs, .. } = prog.sigs.sig_view(row.to_u64()).node else { return .None }
+    if needs.len() != 1 { return .None }
+    let target = blood.row_from(prog.sigs, row, needs[0])?
+    let owner = contract_call_id(prog.sigs, target)?
+    let service = prog.sigs.sig_view(target.to_u64())
+    let .Service { foreign: false, ops, .. } = service.node else { return .None }
+    let provider = key.defs[0]
+    let at = prog.def_rows.lookup(provider.id())?
+    if at.to_u64() >= prog.sigs.sig_count() || at.to_u64() >= prog.sigs.lineages.len() ||
+        prog.sigs.lineages[at.to_u64()] != provider { return .None }
+    let layer = prog.sigs.sig_view(at.to_u64())
+    let .Layer { services, routes, state, .. } = layer.node else { return .None }
+    if layer.hash != key.sigs[0] || state.len() != 0 || services.len() != 1 ||
+        routes.len() != ops.len() || blood.row_from(prog.sigs, at, services[0]) != .Some(target) { return .None }
+    let seen = false
+    for block in pr.f.blocks {
+        for inst in block.insts {
+            if inst.op is .CallFn | .CCall | .HostIo { return .None }
+            let .Call { callee, .. } = inst.op else { continue }
+            let k = callee.to_u64()
+            if k >= pr.refs.len() || k >= pr.callees.len() || pr.callees[k] is .None { return .None }
+            let content = pr.refs[k]?
+            let ui = prog.unit_by_hash.lookup(content)?
+            if ui >= prog.units.len() { return .None }
+            let .Instance { key: operation } = prog.units[ui].unit.origin else { return .None }
+            let body = operation.op?
+            if operation.def != provider || operation.args.len() != 0 || operation.impls.len() != 0 ||
+                blood.link.inst_hash_canonical(operation) != content { return .None }
+            let matched = false
+            for i in 0..routes.len() {
+                if !(routes[i] is .Written { body: id, has_requires: false, .. } &&
+                    blood.Ordinal.index(id) == body.to_u64()) { continue }
+                if matched || blood.check.service_shape(service, i.to_u32(), layer) is .None { return .None }
+                matched = true
+            }
+            if !matched { return .None }
+            seen = true
+        }
+    }
+    if !seen { return .None }
+    .Some(contract_node_id(.Member { def: blood.query.as_lineage(owner) }))
+}
+
+priv fn service_publication(sigs: blood.Sigs, row: u32, original: blood.SlotPath,
+    publication: blood.query.ProofInterface, projected: blood.SlotPath) -> bool
+{
+    if projected.forwarded || projected.slots.len() != 1 { return false }
+    let index = projected.slots[0].to_u64()
+    if index >= publication.dependencies.len() { return false }
+    let dependency = publication.dependencies[index]
+    let .Environment { origin: .Some(origin) } = dependency.kind else { return false }
+    let target = blood.row_from(sigs, row, original) ?? return false
+    contract_call_id(sigs, target) == .Some(dependency.id) &&
+        sigs.sig_view(target.to_u64()).node is .Service { foreign: false, origin: actual, .. } && actual == origin
+}

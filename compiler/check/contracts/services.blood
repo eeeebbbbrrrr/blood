@@ -1,0 +1,54 @@
+/// A service declaration permits the full domain of its arguments.
+/// Readable layer state is appended by layer_op_state. It is never a
+/// caller-controlled permission to change a captured value.
+namespace blood.check;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ServiceValue { Unit, Bool, Integer { bits: u8, signed: bool } }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct ServiceInput { pub ty: ServiceValue, pub writable: bool }
+
+@derive(Eq, bind.Pack)
+pub struct ServiceShape {
+    pub params: Vec<ServiceInput>
+    pub result: ServiceValue
+    pub state: Vec<str>
+}
+
+priv fn service_scalar(s: blood.Sig, ty: blood.TyId) -> Option<ServiceValue> {
+    let pos = blood.Ordinal.index(ty)
+    if pos >= s.types.nodes.len() { return .None }
+    match s.types.nodes[pos] {
+        .Unit => .Some(.Unit)
+        .Bool => .Some(.Bool)
+        .Int { bits, signed } if bits == 8 || bits == 16 || bits == 32 || bits == 64 =>
+            .Some(.Integer { bits, signed })
+        _ => .None
+    }
+}
+
+/// The ordinary operation checker validates type identity, parameter
+/// conventions and declared failures. Reconstruct the same signature
+/// independently here to compare it with the concrete executable ABI.
+pub fn service_shape(service: blood.Sig, op: u32, layer: blood.Sig) -> Option<ServiceShape> {
+    let .Service { ops, foreign: false, .. } = service.node else { return .None }
+    let .Layer { state, needs, ambient_caps, fails, cleanups, self_ty, .. } = layer.node else { return .None }
+    if op.to_u64() >= ops.len() || service.generics.len() != 0 || layer.generics.len() != 0 ||
+        needs.len() != 0 || ambient_caps != 0 || fails.len() != 0 || cleanups.len() != 0 || self_ty is .Some {
+        return .None
+    }
+    let decl = ops[op.to_u64()]
+    if decl.private || decl.symbol is .Some || decl.variadic_from is .Some ||
+        decl.from.len() != 0 || decl.ptr_params != 0 { return .None }
+    let inputs: Vec<ServiceInput> = []
+    for p in decl.params {
+        if p.binder is .Move { return .None }
+        inputs.push(ServiceInput { ty: service_scalar(service, p.ty)?, writable: p.binder is .Mut })
+    }
+    for field in state {
+        inputs.push(ServiceInput { ty: service_scalar(layer, field.ty)?, writable: false })
+    }
+    .Some(ServiceShape { params: inputs, result: service_scalar(service, decl.ret)?,
+        state: [field.name.clone() for field in state] })
+}

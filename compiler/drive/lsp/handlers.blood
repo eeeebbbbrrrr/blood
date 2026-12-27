@@ -600,6 +600,7 @@ priv fn lsp_backend_handle(
                 .Diagnostics { batch: [], active_uris: .Some(Set.new()) }
             }
         }
+        .Proof { id, request, token, epoch, .. } => .Proof { id, result: request, token, epoch }
         .Hover { id, doc, byte_offset, token } => {
             lsp_ensure_roots(mut be)
             let result: Option<blood.lsp.Hover> = if !be.has_indexed {
@@ -705,8 +706,9 @@ priv fn lsp_run_stdio(move cfg: LspBackendConfig) -> u8 {
         let srv = blood.lsp.Server.new(blood.BLOOD_VERSION.clone())
         let be = lsp_backend_new(move cfg)
         defer lsp_backend_close(mut be)
-        try {
-            blood.lsp.run_stdio(mut srv, |move action| lsp_backend_handle(mut be, move action))?
+        let job: Option<EditorProof> = .None
+        let code = try {
+            blood.lsp.run_stdio(mut srv, |move action| lsp_proof_dispatch(mut be, mut job, move action))?
         } catch {
             blood.lsp.FrameError { kind, message } => {
                 std.sys.Stdio.eprintln("blood lsp: frame error ($kind): $message")
@@ -717,5 +719,7 @@ priv fn lsp_run_stdio(move cfg: LspBackendConfig) -> u8 {
                 1u8
             }
         }
+        if move job is .Some(last) { abort_editor_proof(move last) }
+        code
     }
 }

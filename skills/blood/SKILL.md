@@ -5,15 +5,19 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
-Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
+The default store is `.blood/store` or `.blood/store-main`. Override with `--db DIR` or `$BLOOD_DB`. Verdicts sync default-branch edits unless `--frozen`.
 
-- **Inner loop:** edit, then run `blood test` (skip `check`/`lint`; checks selected tests & what they reach — may skip untested code like `main()`).
-- **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
-- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/blood-style.md`, `docs/lexicon.md`.
+- Loop with `blood test`. It checks selected tests and dependencies, possibly skipping `main()`.
+- Finish with `blood check`, `blood lint` and for binaries `blood build`.
+- See `AGENTS.md` and `docs/{compiler-workflow,blood-style,lexicon}.md`.
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
 The `v0.0.22` snapshot matches the syntax below.
+
+## Verifying contracts
+
+See `blood guide proof` and the [reference](../../docs/proof-reference.md). Inspect target and assumptions with `blood --json proof --list ROOT`, then use `--strict`. Poll or cancel `blood/proof` tickets and discard stale replies.
 
 ## Write this
 
@@ -98,7 +102,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Add a `Dep` instead of reimplementing (`blood guide packages` says what each one does):
+Find a `Dep` with `blood guide packages`.
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
 - **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
@@ -211,9 +215,9 @@ sample package, the workflow and the core laws.
 | Need | Read |
 |---|---|
 | Offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|proof\|ui\|perf` |
-| A `std` function | The signatures above first. Then, inside a project, `blood map --sig 'std.text.*'` for a module, or `blood map --sig 'std.*gzip*'` to search by name |
-| How one definition behaves | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; for a type, plain `blood show` adds its fields or variants |
-| What a package offers | Its `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once it's added |
-| A whole program | `examples/` |
+| A `std` function | In a project, `blood map --sig 'std.text.*'` or `blood map --sig 'std.*gzip*'` |
+| Definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; `blood show` lists fields or variants |
+| Package API | `pkg/` README or `blood map --sig 'csv.*'` |
+| Examples | `examples/` |
 | Language rules, errors, surprises | `references/{language,errors,traps}.md` |
 | Style and naming | `blood guide style\|naming` |

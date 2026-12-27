@@ -278,9 +278,10 @@ priv fn contract_discover(
     }) {
         if blood.link.portable_lanes(f, prog.target, bodies.ptr_width) &&
             (prog.target == "aarch64-apple-darwin" || prog.target == "x86_64-unknown-linux-gnu") {
-            assumptions.push("IEEE binary32/64 on ${prog.target}. Nearest ties to even, gradual underflow, no implicit contraction. NaN payloads are opaque.")
+            assumptions.push("IEEE binary32/64 on ${prog.target}. Nontrapping, nearest ties to even, gradual underflow, no implicit contraction. NaN payloads are opaque.")
         } else {
             limitation = "target outside the strict floating-point profile"
+            contract_expect(mut d, body, "float-target", .Unsupported, limitation)
         }
     }
     let vectors = false

@@ -59,7 +59,8 @@ priv fn contract_companion(
 }
 
 priv fn project_contract_source(input: MemberInput, core: CheckCore) -> Result<blood.cfg.ContractOrigins, ContractSourceGap> {
-    let .Checked { cfg, body_kind: .Fn, .. } = core.types else { return .Err(.Incompatible) }
+    let .Checked { cfg, body_kind, .. } = core.types else { return .Err(.Incompatible) }
+    if !(body_kind is .Fn | .Refined) { return .Err(.Incompatible) }
     if !(input.sidecar.owner is .Ordinary) { return .Err(.Incompatible) }
     // Check carries its source alongside pure graphs. Other functions (including
     // typed failures) depend on the same member form without duplicating it.
@@ -72,6 +73,7 @@ priv fn project_contract_source(input: MemberInput, core: CheckCore) -> Result<b
         }
     } else if qt_law_pure(cfg) { return .Err(.Incompatible) }
     let def = expand_hydrate(input) ?? return .Err(.Incompatible)
+    if (body_kind is .Refined) != (def.kind is .Refined) { return .Err(.Incompatible) }
     match blood.cfg.contract_origins(cfg, def) {
         .Ok(origins) => .Ok(origins)
         .Err(gap) => .Err(.Projection { gap })

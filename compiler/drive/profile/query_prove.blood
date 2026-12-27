@@ -628,8 +628,16 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
-            try { contract_sources(mut cs, units, bodies, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-            contract_manifest(prog, units, bodies, sites, mut contract_rep)
+            let origins = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep)? } catch {
+                fault => return qv2_b2b_qfault(fault, fmt)
+            }
+            if origins.len() != 0 {
+                let extra = Set.new<blood_core.DefName>()
+                for name in origins.values_view() { let _ = extra.insert(name.clone()) }
+                if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, extra, mut sites, fmt) is .Some(error) { return error }
+                contract_generated(origins, sites, mut contract_rep)
+            }
+            contract_freeze(mut contract_rep)
             if !contract_wrap_complete(contract_rep) {
                 return contract_error("invalid_scope", "--no-wrap needs a unique wrapping arithmetic origin in this scope", fmt)
             }

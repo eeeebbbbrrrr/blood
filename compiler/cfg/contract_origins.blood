@@ -220,15 +220,15 @@ priv fn origin_clause(g: Cfg, d: blood.Def, branch: BlockId, trap: BlockId, expr
 /// Every edge entering a merge must agree on the next declaration, whether
 /// the joined value is bound, and which cleanup is active. Advance only along
 /// the passing edge of a checked clause. Visiting a trap otherwise is a gap.
-priv fn origin_walk(g: Cfg, d: blood.Def, f: blood.DefFn, join: Option<OriginJoin>, mut out: ContractOrigins) fails { ContractOriginGap } {
+priv fn origin_walk(g: Cfg, d: blood.Def, requires_exprs: Vec<std.meta.Expr>, ensures_exprs: Vec<std.meta.Expr>, join: Option<OriginJoin>, mut out: ContractOrigins) fails { ContractOriginGap } {
     let paths = Map.new<BlockId, OriginPath>()
     let pending = Map.new<TempId, OriginCleanup>()
     let active = Map.new<OpId, OpId>()
     let traps = Set.new<BlockId>()
     let queue: Vec<BlockId> = [g.entry]
     paths.insert(g.entry, OriginPath {})
-    let pre = f.pre.len()
-    let total = pre + f.post.len()
+    let pre = requires_exprs.len()
+    let total = pre + ensures_exprs.len()
     let next = 0u64
     while next < queue.len() {
         let block = queue[next]
@@ -250,11 +250,11 @@ priv fn origin_walk(g: Cfg, d: blood.Def, f: blood.DefFn, join: Option<OriginJoi
             if state.phase < pre {
                 let i = state.phase
                 if i != out.pre.len() { fail .Clause }
-                out.pre.push(origin_clause(g, d, block, no, f.pre[i], i, false)?)
+                out.pre.push(origin_clause(g, d, block, no, requires_exprs[i], i, false)?)
             } else {
                 let i = state.phase - pre
-                if i >= f.post.len() || i != out.post.len() || !state.bound { fail .Clause }
-                out.post.push(origin_clause(g, d, block, no, f.post[i], i, true)?)
+                if i >= ensures_exprs.len() || i != out.post.len() || !state.bound { fail .Clause }
+                out.post.push(origin_clause(g, d, block, no, ensures_exprs[i], i, true)?)
             }
             targets.truncate(1)
             state.phase += 1
@@ -273,7 +273,7 @@ priv fn origin_walk(g: Cfg, d: blood.Def, f: blood.DefFn, join: Option<OriginJoi
             }
         }
     }
-    if out.pre.len() != pre || out.post.len() != f.post.len() || queue.len() + total != g.blocks.rows.len() { fail .Clause }
+    if out.pre.len() != pre || out.post.len() != ensures_exprs.len() || queue.len() + total != g.blocks.rows.len() { fail .Clause }
     if pending.len() != 0 { fail .Cleanup }
     origin_calls(g, d, active, mut out)?
 }
@@ -284,6 +284,17 @@ priv fn origin_binding(g: Cfg, local: blood.LocalId) -> ContractBindingOrigin {
 }
 
 priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { ContractOriginGap } {
+    if d.kind is .Refined { rule, .. } {
+        // stage_rule_total checks the predicate over one implicit view of
+        // the base. Its Boolean result has no contract join.
+        if rule.id >= d.exprs.len() || g.header.param_count != 1 || g.locals.rows.len() == 0 ||
+            !(g.locals.rows[0].binder is .View) { fail .Binding }
+        if (try g.validate_shape()) is .Err { fail .Function }
+        let out = ContractOrigins { overflow: g.header.overflow, guards: guard_candidates(g),
+            params: [origin_binding(g, blood.Ordinal.of(0))] }
+        origin_walk(g, d, [], [], .None, mut out)?
+        return out
+    }
     let .Fn { func } = d.kind else { fail .Function }
     if func.body.id >= d.exprs.len() || g.header.param_count.to_u64() != func.params.len() { fail .Binding }
     let same_mode = match func.overflow {
@@ -305,7 +316,7 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
     }
     let join: Option<OriginJoin> = if func.post.len() == 0 { .None } else { .Some(origin_join(g, func.body.id)?) }
     if join is .Some(j) { out.result = .Some(origin_binding(g, j.local)) }
-    origin_walk(g, d, func, join, mut out)?
+    origin_walk(g, d, func.pre, func.post, join, mut out)?
     out
 }
 

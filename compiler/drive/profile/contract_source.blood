@@ -125,8 +125,9 @@ priv fn contract_source(
 }
 
 priv fn contract_sources(
-    mut cs: blood.query.QuerySession, units: Vec<ContractUnit>, bodies: ContractBodies, mut rep: ContractReport,
-) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    mut cs: blood.query.QuerySession, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport,
+) -> Map<str, blood_core.DefName> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let names = Map.new<str, blood_core.DefName>()
     for at in 0..units.len() {
         let u = units[at]
         let m = rep.scope[u.member]
@@ -135,6 +136,12 @@ priv fn contract_sources(
         let projected = cs.contract_origins(u.def)?
         match projected {
             .Ok(declaration) => {
+                if declaration.expansion is .Some(slot) {
+                    let target = if query_derive_origin(mut cs, sites, slot.primary) is .Some(origin) {
+                        origin.show_target
+                    } else { slot.primary }
+                    if cs.binding(target) is .Some(name) { names.insert(m.id.clone(), name) }
+                }
                 let source = contract_source(m, rep.target, u.def, declaration, f)
                 rep.scope[u.member].source = .Some(move source)
             }
@@ -148,6 +155,7 @@ priv fn contract_sources(
             }
         }
     }
+    names
 }
 
 /// A call can have several lowered occurrences when a cleanup is copied.

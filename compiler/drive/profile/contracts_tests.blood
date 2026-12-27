@@ -34,10 +34,12 @@ test "the contract report names the clause, the input and the reason" {
     let member = ContractMember { id: "member", name: "app.f", package: "app", file: "a.blood", kind: "function", coverage: "contract", expected: 2, root: true }
     let rep = ContractReport { ok: false, targets: ["."], scope: [member], expected: 2, refuted: 1, unknown: 1,
         defs: [ContractDef { id: "member", name: "app.f", file: "a.blood", goals: [at, own] }] }
+    contract_diagnostics(mut rep)
     rep.manifest = contract_fingerprint(rep)
     let out = render_contract_report(rep, .Compact)
     assert out.code == 1
-    assert out.text == "root function app:app.f [member]  contract (2)\napp.f\n  REFUTED  a.blood:3:9  requires of app.take (a.blood:1:40)\n    when n = 7, b = 2\n  UNKNOWN  a.blood:5:2  ensures\n    it depends on a loop\n\n0 proved, 1 refuted, 1 unknown\n"
+    let keys = [g.diagnostic.key.clone() for g in rep.defs[0].goals]
+    assert out.text == "guarantee  advisory\nroot function app:app.f [member]  contract (2)\napp.f\n  REFUTED  a.blood:3:9  requires of app.take (a.blood:1:40)\n    goal ${keys[0]}  precondition (source unavailable)\n    failure path unavailable\n    when n = 7, b = 2\n  UNKNOWN  a.blood:5:2  ensures\n    goal ${keys[1]}  postcondition (source unavailable)\n    it depends on a loop\n\n0 proved, 1 refuted, 1 unknown\n"
     assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
 }
 

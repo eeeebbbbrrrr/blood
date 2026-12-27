@@ -1,0 +1,233 @@
+/// Project the frozen inventory to source diagnostics. The original BIR ID
+/// still joins solver answers and never serves as a durable source key.
+namespace blood.drive;
+
+/// Half-open, one-based positions in a file or, without an anchor, in the
+/// stored item. An absent span is different from the start of a file.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractSpan {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub end_line: u64
+    pub end_col: u64
+    pub anchored: bool
+    pub text: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractDiagnostic {
+    pub key: str = ""
+    /// A fallback key is scoped to this operation's rank. It is never proof
+    /// of correspondence between a generated check and a typed obligation.
+    pub fallback: bool = false
+    pub property: str = ""
+    /// The caller's expression for a call, otherwise the linked check.
+    pub site: Option<ContractSpan> = .None
+    /// The callee's clause, or the header for an evaluation of all its clauses.
+    pub declaration: Option<ContractSpan> = .None
+    /// The original expression before an inline copy acquired its caller's span.
+    pub original: Option<ContractSpan> = .None
+}
+
+priv fn contract_span(ctx: Option<blood.diag.StoreSpanContext>, site: blood.Site) -> Option<ContractSpan> {
+    let c = ctx ?? return .None
+    let r = blood.diag.resolve_store_site(c, site) ?? return .None
+    let lo = r.span.start
+    let hi = r.span.end
+    if hi <= lo || hi > r.source.len || !std.text.is_char_boundary(r.source, lo) ||
+        !std.text.is_char_boundary(r.source, hi) { return .None }
+    let end = blood.drive_core.byte_to_line_col_at(r.source, hi, r.start_line, r.start_col)
+    .Some(ContractSpan { file: r.span.path.clone(), line: r.loc.line, col: r.loc.col,
+        end_line: end.line, end_col: end.col, anchored: c.anchor is .Some, text: r.source[lo..hi].clone() })
+}
+
+priv fn contract_location(s: ContractSpan) -> str {
+    if s.anchored { "${s.file}:${s.line}:${s.col}" }
+    else { "${s.file} (item-relative ${s.line}:${s.col})" }
+}
+
+/// A generated expression has no coordinate in the type it was derived
+/// from. Display the owner's declaration separately, without borrowing
+/// expression IDs from a field initializer or a different method.
+priv fn contract_context(sites: ImportSites, name: blood_core.DefName, m: ContractMember) -> Option<blood.diag.StoreSpanContext> {
+    if m.source is .Some(source) && source.expansion != "" { return .None }
+    sites.context(name)
+}
+
+/// Resolve only through the names looked up by the query session. The
+/// checkout's text anchors use a different space of lineage identifiers.
+priv fn contract_generated(names: Map<str, blood_core.DefName>, sites: ImportSites, mut rep: ContractReport) {
+    if names.len() == 0 { return }
+    let indices = Map.new<str, u64>()
+    for i in 0..rep.scope.len() { indices.insert(rep.scope[i].id.clone(), i) }
+    for d in mut rep.defs {
+        let i = indices.lookup(d.id) ?? continue
+        let m = rep.scope[i]
+        if names.get_view(m.id) is .Some(n) {
+            d.generated_from = contract_span(sites.context(n), .Decl { part: .Header })
+        }
+        if !m.guards.any(|g| g.path.len() != 0) { continue }
+        let goals = Map.new<str, u64>()
+        for j in 0..d.goals.len() { goals.insert(d.goals[j].id.clone(), j) }
+        for g in m.guards {
+            if g.path.len() == 0 || g.goal == "" { continue }
+            let j = goals.lookup(g.goal) ?? continue
+            let id = g.expr ?? continue
+            let frame = g.path[g.path.len() - 1]
+            let n = names.get_view(frame.definition) ?? continue
+            d.goals[j].diagnostic.original = contract_span(sites.context(n), .Expr { id })
+        }
+    }
+}
+
+priv fn contract_property(g: ContractGoal) -> str {
+    match g.clause {
+        "requires" => if g.diagnostic.declaration is .Some(s) { s.text.clone() } else { "precondition (source unavailable)" }
+        "ensures" => if g.diagnostic.site is .Some(s) { s.text.clone() } else { "postcondition (source unavailable)" }
+        "requires-safety" => "evaluating the preconditions of ${g.callee} does not trap"
+        "domain" => "some input satisfies every entry condition"
+        "exit" => "some admitted input returns successfully"
+        "safety" => {
+            if g.operation == "assertion_failed" {
+                if g.diagnostic.original is .Some(s) { return "assertion holds at ${s.text}" }
+                if g.diagnostic.site is .Some(s) { return "assertion holds at ${s.text}" }
+                return "assertion holds"
+            }
+            if g.mode == WRAP_CLAIM { return "${g.operation} fits its integer type without wrapping" }
+            if g.mode == "unread refinement" { return "${g.operation} satisfies the unresolved refinement" }
+            if g.mode.starts_with("inclusive range [") {
+                if g.operation == "refinement predicate" { return "predicate agrees with the ${g.mode}" }
+                return "${g.operation} satisfies the ${g.mode}"
+            }
+            if g.diagnostic.original is .Some(s) { "${g.operation} does not trap in ${s.text}" }
+            else if g.diagnostic.site is .Some(s) { "${g.operation} does not trap in ${s.text}" }
+            else { "${g.operation} does not trap" }
+        }
+        _ => "unsupported operation ${g.operation}"
+    }
+}
+
+priv fn contract_guarantee(rep: ContractReport) -> str {
+    if rep.listed { "inventory" } else if rep.strict { "strict" } else { "advisory" }
+}
+
+/// Compute predecessors once. A chain explains why the member was selected,
+/// independently of any satisfying input or branch condition.
+priv fn contract_diagnostics(mut rep: ContractReport) {
+    rep.guarantee = contract_guarantee(rep)
+    let indices = Map.new<str, u64>()
+    let queue: Vec<u64> = []
+    let parent = Vec.filled(rep.scope.len(), Option<u64>.None)
+    for i in 0..rep.scope.len() {
+        indices.insert(rep.scope[i].id.clone(), i)
+        if rep.scope[i].root { queue.push(i); parent[i] = .Some(i) }
+    }
+    let at = 0u64
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        for dep in rep.scope[i].dependencies {
+            let j = indices.lookup(dep) ?? continue
+            if parent[j] is .Some { continue }
+            parent[j] = .Some(i)
+            queue.push(j)
+        }
+    }
+    for d in mut rep.defs {
+        let i = indices.lookup(d.id) ?? continue
+        let owner = if rep.scope[i].source is .Some(s) { s.key.clone() } else { d.id.clone() }
+        let chain: Vec<str> = []
+        while parent[i] is .Some(p) {
+            chain.push(rep.scope[i].id.clone())
+            if p == i { break }
+            i = p
+        }
+        chain.reverse()
+        d.dependency_chain = move chain
+        let ranks = Map.new<str, u64>()
+        for g in mut d.goals {
+            g.diagnostic.property = contract_property(g)
+            g.diagnostic.fallback = g.origin == ""
+            if g.origin != "" { g.diagnostic.key = g.origin.clone(); continue }
+            let role = "diagnostic/${g.clause}/${g.operation}"
+            let rank = ranks.lookup(role) ?? 0u64
+            g.diagnostic.key = contract_origin(owner, role, rep.target, .Some(rank))
+            ranks.insert(role, rank + 1)
+        }
+    }
+}
+
+priv fn contract_diagnostic_valid(g: ContractGoal, owner: str, members: Map<str, u64>, scope: Vec<ContractMember>,
+                                 guards: Map<str, str>) -> bool {
+    let x = g.diagnostic
+    if x.key == "" || x.fallback != (g.origin == "") || (!x.fallback && x.key != g.origin) ||
+        x.property != contract_property(g) { return false }
+    if x.site is .Some(s) && (s.file != g.file || s.line != g.line || s.col != g.col || s.anchored != g.located) { return false }
+    if g.gap != "" && (g.verdict != "unknown" ||
+        (g.gap != "missing" && g.gap != "timeout" && g.gap != "inconclusive")) { return false }
+    if g.verdict != "refuted" && (g.failure.len() != 0 || g.inputs.len() != 0) { return false }
+    if g.failure.len() == 0 { return true }
+    if g.failure[0].member != owner { return false }
+    if g.clause == "safety" && (g.failure.len() != 1 || g.failure[0].guard_id != x.key) { return false }
+    if g.callee_id != "" && (g.failure.len() < 2 || g.failure[1].member != g.callee_id) { return false }
+    for i in 0..g.failure.len() {
+        let step = g.failure[i]
+        let j = members.lookup(step.member) ?? return false
+        if scope[j].name != step.function || step.operation == "" { return false }
+        if step.guard_id != "" {
+            let target = guards.get_view(step.guard_id) ?? return false
+            if i + 1 != g.failure.len() || target != step.member { return false }
+        }
+        if i + 1 < g.failure.len() && (step.inst is .None || step.operation != "Call" || step.condition != "") { return false }
+        let path = step.blocks
+        if path.len() != 0 && (path.len() > 64 || path[0] != 0 || path[path.len() - 1] != step.block) { return false }
+    }
+    true
+}
+
+/// A saved report can be compared to the manifest from a trusted inventory.
+/// Validating its shape does not authenticate solver outcomes.
+priv fn decode_contract_report(text: str, manifest: str = "") -> Result<ContractReport, str> {
+    let rep = try {
+        // The typed decoder fills declared defaults. Never let it synthesize
+        // a current version or an advisory policy for an unversioned producer.
+        let raw = std.bytes.of_str(text)
+        let cursor = std.json.Cursor.new(raw.view_of())
+        for field in ["schema_version", "diagnostics_version", "guarantee"] {
+            if cursor.get_field(field)? is .None { return .Err("missing proof report field $field") }
+        }
+        std.json.decode<ContractReport>(text.trim())?
+    } catch { _ => return .Err("malformed proof report") }
+    if !contract_reconciled(rep) || (manifest != "" && rep.manifest != manifest) ||
+        !rep.scope.any(|m| m.root) || (rep.listed && rep.strict) ||
+        rep.unchecked != (if rep.listed { rep.expected } else { 0 }) { return .Err("incomplete or inconsistent proof report") }
+    .Ok(rep)
+}
+
+priv fn contract_related(mut text: str, d: ContractDef) {
+    if d.declaration is .Some(s) { text.push("  declared at ${contract_location(s)}\n") }
+    if d.generated_from is .Some(s) { text.push("  generated from ${contract_location(s)}\n") }
+    if d.dependency_chain.len() > 1 { text.push("  dependency chain  ${std.text.join(d.dependency_chain, " -> ")}\n") }
+}
+
+priv fn contract_explain(mut text: str, g: ContractGoal) {
+    let x = g.diagnostic
+    text.push("    goal ${x.key}  ${x.property}\n")
+    if x.original is .Some(s) { text.push("    original expression at ${contract_location(s)}\n") }
+    if g.gap != "" { text.push("    evidence ${g.gap}\n") }
+    if g.verdict != "refuted" { return }
+    if g.failure.len() == 0 { text.push("    failure path unavailable\n"); return }
+    for i in 0..g.failure.len() {
+        let step = g.failure[i]
+        let label = if i + 1 == g.failure.len() { "failed operation" } else { "call" }
+        text.push("    $label  ${step.function}  ${step.operation}  block ${step.block}")
+        if step.inst is .Some(at) { text.push(" instruction $at") }
+        if step.site is .Some(s) { text.push(" at ${contract_location(s)}  ${s.text}") }
+        text.push("\n")
+        if step.condition != "" { text.push("      failed check  ${step.condition}\n") }
+        if step.guard_id != "" { text.push("      guard ${step.guard_id}\n") }
+        if step.blocks.len() == 0 { text.push("      block path unavailable\n") }
+        else { text.push("      block path  ${std.text.join(["$b" for b in step.blocks], " -> ")}\n") }
+    }
+}

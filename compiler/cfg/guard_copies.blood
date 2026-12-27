@@ -1,0 +1,109 @@
+/// Guard provenance through block expansion. Coordinates on the source side
+/// never change when an inline copy takes its caller's span.
+namespace blood.cfg;
+
+/// The targeted definition or block literal, and the calling expression and
+/// op in its parent graph. A nonzero copy identifies an extra unwind chain.
+@derive(Copy, Eq, bind.Pack)
+pub struct GuardFrame {
+    pub def: blood.Hash
+    /// Logical method index on the final receiver of an impl or layer call.
+    pub method: Option<u32> = .None
+    pub closure: Option<u32>
+    pub expr: Option<u32>
+    pub op: u32
+    pub copy: u32 = 0
+}
+
+/// An empty path names the graph itself. A missing destination block records
+/// a dropped occurrence. A live terminator has a block and no operation.
+@derive(Eq, bind.Pack)
+pub struct GuardCopy {
+    pub source: GuardCandidate
+    pub path: Vec<GuardFrame> = []
+    pub block: Option<u32>
+    pub op: Option<u32>
+}
+
+/// Before expansion each guard occupies its own source coordinates.
+pub fn guard_copies(g: Cfg) -> Vec<GuardCopy> {
+    if g.guard_copies is .Some(rows) { return rows.clone() }
+    [GuardCopy { source: s, block: .Some(s.block), op: s.op } for s in guard_candidates(g)]
+}
+
+priv fn x_guard_add(mut d: XG, move row: GuardCopy) {
+    if row.source.kind is .Call && row.op is .Some(i) {
+        d.calls.insert(blood.Ordinal.of(i.to_u64()), d.guards.len())
+    }
+    d.guards.push(move row)
+}
+
+/// Call coordinates come from the source row, even for a copied block
+/// formal whose span already points at the outermost caller.
+priv fn x_guard_path(d: XG, call: OpId, def: blood.Hash, closure: Option<u32>, method: Option<u32> = .None) -> Vec<GuardFrame> fails { ExpandCfgStop } {
+    let i = d.calls.get_cloned(call) ?? fail x_bad()
+    let row = d.guards[i]
+    let path = row.path.clone()
+    path.push(GuardFrame { def, method, closure, expr: row.source.expr, op: row.source.op ?? fail x_bad() })
+    path
+}
+
+/// Partial copies add occurrences only for the selected unwind blocks.
+/// The complete copy already recorded any previously dropped candidates.
+priv fn x_copy_guards(mut d: XG, src: Cfg, m: XMap, c: XCopied, keep: Vec<bool>, partial: bool) fails { ExpandCfgStop } {
+    for row in move guard_copies(src) {
+        if row.block is .Some(b) {
+            let i = b.to_u64()
+            if i >= keep.len() { fail x_bad() }
+            if !keep[i] { continue }
+            row.block = .Some(blood.Ordinal.index(c.blocks[i]).to_u32())
+            if row.op is .Some(o) {
+                if o.to_u64() >= c.ops.len() { fail x_bad() }
+                let dest = c.ops[o.to_u64()] ?? fail x_bad()
+                row.op = .Some(blood.Ordinal.index(dest).to_u32())
+            }
+        } else if partial { continue }
+        let path = m.guard_path.clone()
+        path.append_copy(row.path)
+        row.path = move path
+        x_guard_add(mut d, move row)
+    }
+}
+
+/// A split moves the original terminator to the tail, even if that tail
+/// subsequently splits again. Operation owners come from the final blocks.
+priv fn x_guard_split(mut d: XG, head: BlockId, tail: BlockId) {
+    let first = d.term_source.remove(head) ?? head
+    d.term_source.insert(tail, first)
+}
+
+priv fn x_finish_guards(mut d: XG, ops: Vec<Option<OpId>>, blocks: Vec<Option<BlockId>>) {
+    let owners = Vec.filled(d.g.ops.rows.len(), Option<u32>.None)
+    for i in 0..d.blocks.len() {
+        for op in d.blocks[i].ops { owners[blood.Ordinal.index(op)] = .Some(i.to_u32()) }
+    }
+    let tails = Map.new<BlockId, BlockId>()
+    for tail in d.term_source.keys_view() {
+        if d.term_source.get_cloned(tail) is .Some(first) { tails.insert(first, tail) }
+    }
+    for row in mut d.guards {
+        let .Some(b) = row.block else { continue }
+        row.block = .None
+        if row.op is .Some(o) {
+            row.op = .None
+            if o.to_u64() < ops.len() && ops[o.to_u64()] is .Some(id) {
+                let i = blood.Ordinal.index(id)
+                row.block = owners[i]
+                row.op = .Some(i.to_u32())
+            }
+            continue
+        }
+        let head: BlockId = blood.Ordinal.of(b.to_u64())
+        let tail = tails.get_cloned(head) ?? head
+        let at = blood.Ordinal.index(tail)
+        let id = if blocks.len() == 0 { tail } else { blocks[at] ?? continue }
+        let i = blood.Ordinal.index(id)
+        // Wiring an unwind exit can replace an Unreachable with a Goto.
+        if d.blocks[i].term is .Trap | .Unreachable { row.block = .Some(i.to_u32()) }
+    }
+}

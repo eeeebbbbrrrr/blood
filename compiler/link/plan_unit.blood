@@ -419,7 +419,8 @@ priv fn plan_attach_sig_consts(mut m: compiler.BirModule, unit_refs: Vec<blood.U
 
 /// Planned -> `emit_bir` -> `infer_and_verify_unit` -> the unit's bytes.
 priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>, env: blood.Sigs, has_linear: bool) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
-    let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
+    let (f_raw, emission) = try { blood.cfg.emit_bir_traced(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
+    let before = guard_facts(f_raw)
     // `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
     plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
     let f = try {
@@ -440,7 +441,8 @@ priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.
     for (_, target) in write_env.forwarded_calls { forwarded_caps |= target.forwarded_caps }
     for call in g.spliced_calls { forwarded_caps |= call.forwarded_caps }
     let hash = solved_hash(strings, write_env.module.types, write_env.unit_refs, body, type_args, g.header.group, forwarded_caps)?
-    let unit = blood.Unit { hash, strings, types: write_env.module.types, refs: write_env.unit_refs, body, type_args: type_args.clone(), group: g.header.group, forwarded_caps }
+    let guard_bytes = guard_seal(g, emission, move before, hash)
+    let unit = blood.Unit { hash, strings, types: write_env.module.types, refs: write_env.unit_refs, body, type_args: type_args.clone(), group: g.header.group, forwarded_caps, guard_bytes }
     PlanUnitResult { unit, has_linear, function }
 }
 

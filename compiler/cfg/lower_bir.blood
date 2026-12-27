@@ -19,6 +19,14 @@ pub fn lower_bir(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.
     lower_failures_with_owner(source, sigs, extern_sigs, mut g, mut env, mut tails, mut owner)?
     lower_repeat_checks_with_owner(mut g, mut env, mut tails, mut owner)?
     lower_assert_checks(mut g, mut env)?
+    env.guard_splits.clear()
+    if g.blocks.rows.len() > nb {
+        for bi in 0..nb {
+            if blood.Ordinal.index(tails[bi]) != bi {
+                env.guard_splits.push((blood.Ordinal.of(bi), tails[bi], source.blocks.rows[bi].ops.clone()))
+            }
+        }
+    }
     lower_local_declarations(source, g, mut env)?
     lower_const_refs(sigs, g, mut env)
     tails

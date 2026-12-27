@@ -313,6 +313,7 @@ priv fn x_propagate_closure_caps(mut x: XOut, mut top: XG, made: Vec<bool>) fail
         if x_needs_closure_op_sync(x, x.closures.rows[i].body) {
             let d = XG.of(x.closures.rows[i].body)
             x_sync_closure_ops(x, mut d, false)?
+            d.g.guard_copies = .Some(move d.guards)
             seal_owned(mut d.g, move d.blocks, d.uses)
             let rows = blood.Column.take_rows(mut x.closures)
             rows[i].body = d.g

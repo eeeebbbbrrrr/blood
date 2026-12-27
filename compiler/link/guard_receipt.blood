@@ -1,0 +1,207 @@
+/// Proof provenance travels beside the solved body. No code generator reads it.
+/// Capture every guard before inference, including guards from generated code.
+/// Re-read the final facts from the exact decoded body when opening the receipt.
+namespace blood.link;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum GuardRole {
+    Binary { op: std.meta.BinOp }
+    Neg
+    Index { place: u32, hop: u32 }
+    Bounds
+    Utf8
+    Runtime
+    Trap { kind: compiler.BirTrapKind }
+    Repeat
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum GuardMode { Checked, Wrapping, Proved, IndexMax { max: u64 }, Explicit }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct GuardFact {
+    pub block: u32
+    pub inst: Option<u32>
+    pub role: GuardRole
+    pub mode: GuardMode
+}
+
+/// Only guards emitted by the given operation can be associated with it.
+/// Offsets refer to the guard array, never source expressions or spans.
+@derive(bind.Pack)
+pub struct GuardRoute {
+    pub site: blood.cfg.GuardCopy
+    pub offsets: Vec<u64> = []
+    pub gap: str = ""
+}
+
+@derive(bind.Pack)
+pub struct GuardReceipt {
+    pub routes: Vec<GuardRoute>
+    pub before: Vec<GuardFact>
+    pub unit: blood.Hash
+}
+
+pub fn guard_memory_bounds(op: compiler.BirOp) -> Option<compiler.Bounds> {
+    match op {
+        .StrSlice { bounds, .. } | .StrByte { bounds, .. } | .LoadLe { bounds, .. } | .StoreLe { bounds, .. }
+        | .BufGet { bounds, .. } | .BufSet { bounds, .. } | .BufPop { bounds, .. }
+        | .BufIntoStr { bounds, .. } | .BufStrView { bounds, .. } | .BufSlice { bounds, .. }
+        | .BufCopyBytes { bounds, .. } | .BufGrowU8 { bounds, .. } | .SliceSub { bounds, .. }
+        | .LaneGet { bounds, .. } | .CryptoSha1Blocks { bounds, .. } | .CryptoSha256Blocks { bounds, .. }
+        | .CryptoSha512Blocks { bounds, .. } | .CryptoAesCtrXor { bounds, .. } | .CryptoGhashBlocks { bounds, .. } => .Some(bounds)
+        .LaneOp { kind, bounds, .. } if kind is .Load | .LoadSlice | .Store | .StoreSlice | .Alignr => .Some(bounds)
+        .CheckBounds => .Some(.Checked)
+        _ => .None
+    }
+}
+
+priv fn guard_mode(bounds: compiler.Bounds) -> GuardMode {
+    match bounds {
+        .Proved => .Proved
+        .IndexMax { max } => .IndexMax { max }
+        .Checked => .Checked
+    }
+}
+
+/// Includes wrapping operations. A later NoWrap annotation on one of those
+/// describes an optimization, not an overflow precondition of the source.
+pub fn guard_binary(op: compiler.BirBinOp) -> Option<(std.meta.BinOp, GuardMode)> {
+    match op {
+        .IntAddChecked => .Some((.Add, .Checked))
+        .IntAddWrap => .Some((.Add, .Wrapping))
+        .IntAddNoWrap => .Some((.Add, .Proved))
+        .IntSubChecked => .Some((.Sub, .Checked))
+        .IntSubWrap => .Some((.Sub, .Wrapping))
+        .IntSubNoWrap => .Some((.Sub, .Proved))
+        .IntMulChecked => .Some((.Mul, .Checked))
+        .IntMulWrap => .Some((.Mul, .Wrapping))
+        .IntMulNoWrap => .Some((.Mul, .Proved))
+        .IntDivChecked => .Some((.Div, .Checked))
+        .IntDivNonZero => .Some((.Div, .Proved))
+        .IntRemChecked => .Some((.Rem, .Checked))
+        .IntRemNonZero => .Some((.Rem, .Proved))
+        .ShlChecked => .Some((.Shl, .Checked))
+        .ShlWrap => .Some((.Shl, .Wrapping))
+        .ShlInRange => .Some((.Shl, .Proved))
+        .ShrChecked => .Some((.Shr, .Checked))
+        .ShrWrap => .Some((.Shr, .Wrapping))
+        .ShrInRange => .Some((.Shr, .Proved))
+        _ => .None
+    }
+}
+
+priv fn guard_indices(place: compiler.BirPlace, slot: u32, at: GuardFact, mut out: Vec<GuardFact>) {
+    for j in 0..place.projections.len() {
+        if place.projections[j] is .Index { bounds, .. } {
+            out.push(GuardFact { role: .Index { place: slot, hop: j.to_u32() }, mode: guard_mode(bounds), ..at })
+        }
+    }
+}
+
+priv fn guard_inst(inst: compiler.BirInst, at: GuardFact, mut out: Vec<GuardFact>) {
+    let slot = 0u32
+    compiler.for_each_op_place(inst.op, |place, _| {
+        guard_indices(place, slot, at, mut out)
+        slot += 1
+    })
+    if inst.op is .DropSlot && inst.ownership is .Some(.Drop { access, .. }) {
+        guard_indices(compiler.access_place(access), 0, at, mut out)
+    }
+    if guard_memory_bounds(inst.op) is .Some(bounds) {
+        out.push(GuardFact { role: .Bounds, mode: guard_mode(bounds), ..at })
+    }
+    match inst.op {
+        .Binary { op, .. } | .LaneBinary { op, .. } => {
+            if guard_binary(op) is .Some((binary, mode)) {
+                out.push(GuardFact { role: .Binary { op: binary }, mode, ..at })
+            }
+        }
+        .Unary { op, .. } => {
+            let mode: GuardMode = match op {
+                .IntNegChecked => .Checked
+                .IntNegWrap => .Wrapping
+                .IntNegNoWrap => .Proved
+                _ => return
+            }
+            out.push(GuardFact { role: .Neg, mode, ..at })
+        }
+        .StrSlice => out.push(GuardFact { role: .Utf8, mode: .Checked, ..at })
+        .RtTrap => out.push(GuardFact { role: .Runtime, ..at })
+        .MakeArrayRepeat => out.push(GuardFact { role: .Repeat, ..at })
+        _ => ()
+    }
+}
+
+pub fn guard_facts(f: compiler.BirFunction) -> Vec<GuardFact> {
+    let out: Vec<GuardFact> = []
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        let at = GuardFact { block: b.to_u32(), inst: .None, role: .Runtime, mode: .Explicit }
+        for i in 0..block.insts.len() {
+            guard_inst(block.insts[i], GuardFact { inst: .Some(i.to_u32()), ..at }, mut out)
+        }
+        if block.term is .Trap { kind, .. } { out.push(GuardFact { role: .Trap { kind }, ..at }) }
+    }
+    out
+}
+
+priv fn guard_position(block: u32, inst: Option<u32>) -> u64 {
+    (block.to_u64() << 32) | (inst ?? std.u32.MAX).to_u64()
+}
+
+priv fn guard_routes(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, before: Vec<GuardFact>) -> Vec<GuardRoute> {
+    let starts = Map.new<u64, u64>()
+    for i in 0..before.len() {
+        let f = before[i]
+        let pos = guard_position(f.block, f.inst)
+        if !starts.contains(pos) { starts.insert(pos, i) }
+    }
+    let out: Vec<GuardRoute> = []
+    for copy in move blood.cfg.guard_copies(g) {
+        let row = GuardRoute { site: move copy }
+        if row.site.block is .Some(block) {
+            for w in move emission.positions(block, row.site.op) {
+                match move w {
+                    .Emitted { block: b, inst } => {
+                        let .Some(first) = starts.lookup(guard_position(b, inst)) else { continue }
+                        for i in first..before.len() {
+                            if before[i].block != b || before[i].inst != inst { break }
+                            row.offsets.push(i)
+                        }
+                    }
+                    .Missing { why } | .Elided { why } => row.gap = move why
+                }
+            }
+        } else { row.gap = "removed during CFG expansion" }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn guard_seal(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, move before: Vec<GuardFact>, unit: blood.Hash) -> Vec<u8> {
+    let routes = guard_routes(g, emission, before)
+    let bytes = blood_core.packed(GuardReceipt { routes, before, unit })
+    let digest = blood.digest("blood.proof.guards.v1", bytes)
+    bind.Pack.pack(digest, mut bytes.items)
+    bytes
+}
+
+/// Reject a stale side table even when its recorded location count still
+/// fits. The caller reads the final modes independently from the linked BIR.
+pub fn guard_receipt(unit: blood.Unit) -> Option<GuardReceipt> {
+    let actual = solved_hash(unit.strings, unit.types, unit.refs, unit.body, unit.type_args, unit.group, unit.forwarded_caps) ?? return .None
+    if actual != unit.hash { return .None }
+    let bytes = unit.guard_bytes.view_of()
+    guard_open(bytes, actual) ?? .None
+}
+
+priv fn guard_open(bytes: [u8], actual: blood.Hash) -> Option<GuardReceipt> fails { std.Malformed } {
+    let cursor = bind.reader(bytes) ?? return .None
+    let r: GuardReceipt = bind.Pack.unpack(bytes, mut cursor)?
+    if r.unit != actual { return .None }
+    let digest = blood.digest("blood.proof.guards.v1", bytes[0..cursor.at])
+    let stored: blood.Hash = bind.Pack.unpack(bytes, mut cursor)?
+    if cursor.at != bytes.len() || stored != digest { return .None }
+    .Some(move r)
+}

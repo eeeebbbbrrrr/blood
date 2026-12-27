@@ -41,6 +41,9 @@ pub struct Unit {
     refs: Vec<UnitRef>
     body: Vec<u8>
     type_args: Vec<TyTree>
+    /// Versioned proof provenance bound to the solved hash. This side table
+    /// grants no authority to emit code and is outside executable identity.
+    pub guard_bytes: Vec<u8> = []
 }
 
 /// A linker input, not a memo row: def identifies the binding for these pool-local nodes.

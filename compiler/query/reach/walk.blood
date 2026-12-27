@@ -57,7 +57,7 @@ priv fn reach_open_workspace_cache(
     if seal.bad != 0 || seal.pending != 0 || seal.pin != pin { fail .Miss }
     let request = QueryRequest {
         scope: .Workspace([]), index: .BranchGreen, mode: .Incremental,
-        catalog: .None, checkout: .None, parameters: strip_group_parameters(rq.parameters), ..rq.clone()
+        catalog: .None, checkout: .None, parameters: strip_pinned_parameters(rq.parameters), ..rq.clone()
     }
     for scope in [ReachScope.Workspace, ReachScope.Default, ReachScope.Bare] {
         match scope {
@@ -189,7 +189,7 @@ priv enum ReachPhase { Eager, Deferred, Ignored, Unsupported }
 priv fn reach_phase(phase: blood_core.Phase) -> ReachPhase {
     match phase {
         .Check | .Contract | .Expand => .Eager
-        .Access | .Instance | .Bake | .Behavior | .Emit | .Verify => .Deferred
+        .Access | .Instance | .Bake | .Behavior | .Emit | .Verify | .ProofResult => .Deferred
         .Link | .Test | .Unit | .CountedUnit => .Ignored
         .Members => .Unsupported
     }

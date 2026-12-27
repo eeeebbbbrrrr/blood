@@ -123,8 +123,9 @@ test "listed calls bind a private helper and seeded std at every revision and di
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-calls")?)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
-        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_NO_VERDICT_CACHE"])
         defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
         let id = contract_inventory_seed(dir, 158)?
         b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
         let original = """
@@ -136,6 +137,9 @@ test "listed calls bind a private helper and seeded std at every revision and di
         let revisions: Vec<str> = [original, changed.clone(), changed.replace("r >= x", "r > x")]
         let reports: Vec<ContractReport> = []
         let helper: Vec<ContractMember> = []
+        let caller: Vec<ProofObligations> = []
+        let cache = pk_cache()
+        cache.policy.modular = true
         for source in revisions {
             b2b_put("$dir/ws", "src/lib.blood", source)
             let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.run"])?
@@ -157,10 +161,15 @@ test "listed calls bind a private helper and seeded std at every revision and di
                     c.witness_body == callee.body)
             }
             helper.push(local[0].clone())
+            // Hold the caller's checked types and layouts fixed while varying
+            // its real imported promises and witness bodies across revisions.
+            caller.push(pk_keys(cache, root[0]))
             reports.push(move rep)
         }
         assert helper[0].body != helper[1].body && helper[0].interface_digest == helper[1].interface_digest
         assert helper[1].interface_digest != helper[2].interface_digest
         assert reports[0].interface_set == reports[1].interface_set && reports[1].interface_set != reports[2].interface_set
+        assert caller[0].universal == caller[1].universal && caller[0].feasibility != caller[1].feasibility
+        assert caller[1].universal != caller[2].universal
     }
 }

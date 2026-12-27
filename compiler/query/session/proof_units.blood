@@ -50,6 +50,7 @@ priv fn proof_signature(env: blood.Sigs, index: u64, fresh: FrontSigRow) -> bool
 /// facets. Never run a producer, construct an initial loan or trust a shell.
 priv fn proof_source(
     mut cs: QuerySession, prog: ClosedBundle, id: blood_core.DefId, body: InstanceBody, mut evidence: Vec<u8>,
+    mut binding: ProofUnitBinding,
 ) -> bool needs { std.sys.Fs } fails { QueryFault } {
     if cs.member_refused(id) { return false }
     let header = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return false
@@ -68,8 +69,11 @@ priv fn proof_source(
     if !proof_access(id, shell.row.def_hash, facts, access, body) { return false }
     bind.Pack.pack(blood_core.ready_digest(.Signature, header.view_of()), mut evidence.items)
     bind.Pack.pack(blood_core.ready_digest(.TypedCore, typed.view_of()), mut evidence.items)
-    bind.Pack.pack(blood_core.ready_digest(.ControlFlowLoan, loans.view_of()), mut evidence.items)
-    bind.Pack.pack(blood_core.ready_digest(.CheckedUnit, sealed.view_of()), mut evidence.items)
+    binding.hidden = shell.is_private
+    binding.reads.loans = blood_core.ready_digest(.ControlFlowLoan, loans.view_of())
+    binding.reads.checked = blood_core.ready_digest(.CheckedUnit, sealed.view_of())
+    bind.Pack.pack(binding.reads.loans, mut evidence.items)
+    bind.Pack.pack(binding.reads.checked, mut evidence.items)
     true
 }
 
@@ -89,7 +93,7 @@ priv fn proof_binding(cu: FinalUnit, row: DevRow, raw: InstanceBody) -> bool {
 /// concrete calls in this fence. Read the same facets on a warm close.
 priv fn proof_instance(
     mut cs: QuerySession, prog: ClosedBundle, row: DevRow, cu: FinalUnit, by_key: Map<DevKey, blood.Hash>,
-    mut evidence: Vec<u8>,
+    mut evidence: Vec<u8>, mut binding: ProofUnitBinding,
 ) -> Result<blood.link.LinkUnit, str> needs { std.sys.Fs } fails { QueryFault } {
     let projection = cs.output_nocache(row.key.projection(row.counted), .DevRow)? ?? return .Err("missing final unit projection")
     let record = decode_answer<UnitRecord>(projection.view_of()) ?? return .Err("malformed final unit projection")
@@ -103,12 +107,16 @@ priv fn proof_instance(
     for call in calls {
         if by_key.lookup(call.key) != .Some(call.id) { return .Err("unresolved or stale checked call") }
     }
-    if !proof_source(mut cs, prog, row.key.id, raw, mut evidence)? {
+    if !proof_source(mut cs, prog, row.key.id, raw, mut evidence, mut binding)? {
         return .Err("missing or inconsistent final types, effects or loan")
     }
+    binding.plain = raw.origin is .Plain && row.key.specialization is .None && raw.id == close_identity(row.key.id)
+    binding.targets = [call.key for call in calls]
+    binding.reads.concrete = blood_core.ready_digest(.CheckedUnit, bytes.view_of())
+    binding.reads.calls = blood_core.ready_digest(.Calls, edges.view_of())
     bind.Pack.pack(row, mut evidence.items)
-    bind.Pack.pack(blood_core.ready_digest(.CheckedUnit, bytes.view_of()), mut evidence.items)
-    bind.Pack.pack(blood_core.ready_digest(.Calls, edges.view_of()), mut evidence.items)
+    bind.Pack.pack(binding.reads.concrete, mut evidence.items)
+    bind.Pack.pack(binding.reads.calls, mut evidence.items)
     .Ok(blood.link.LinkUnit {
         id: raw.id, unit: move raw.unit, refs: move raw.refs, nominals: move raw.nominals,
         origin: close_origin_owned(move raw.origin), symbol: cu.unit.symbol.clone(), inst_digest: raw.inst_digest,
@@ -161,11 +169,34 @@ priv fn proof_nominals(mut cs: QuerySession, prog: ClosedBundle) -> bool needs {
     expected.len() == 0
 }
 
-/// Validate a selection in one clean session. The digest identifies checked
-/// evidence for advisory reports only. No emitter consumes it.
+/// Typed coordinates and observations captured by the same validation
+/// that produced the body, never reconstructed from report display names.
+@derive(std.Eq, bind.Pack)
+pub struct ProofUnitBinding {
+    pub slot: u64
+    pub key: DevKey
+    pub name: blood_core.DefName
+    pub plain: bool = false
+    pub hidden: bool = true
+    pub targets: Vec<DevKey> = []
+    pub reads: ProofReads = ProofReads {}
+}
+
+/// The aggregate seals the selected graph. Each entry in selection order
+/// separately pins the signature, typed graph, finalized loan, checked unit,
+/// concrete substitution and resolved dispatch edges read by proof_instance.
+@derive(std.Eq, bind.Pack)
+pub struct ProofUnitFacts {
+    pub report: blood.Hash
+    pub members: Vec<blood_core.ContentDigest>
+    pub bindings: Vec<ProofUnitBinding>
+}
+
+/// Validate a selection in one clean session. The digests identify checked
+/// evidence for advisory reports only. No emitter consumes them.
 pub fn QuerySession.validate_proof_units(
     mut cs: QuerySession, inputs: LinkInputs, prog: ClosedBundle, selected: Vec<u64>,
-) -> Result<(blood.Hash, Vec<compiler.BirFunction>), str> needs { std.sys.Fs } fails { QueryFault } {
+) -> Result<(ProofUnitFacts, Vec<compiler.BirFunction>), str> needs { std.sys.Fs } fails { QueryFault } {
     if cs.released is .Some { fail QueryFault.Unavailable }
     live_fence(cs)?
     if !cs.is_clean() || prog.target != inputs.request.target { return .Err("unsettled proof session or mismatched target") }
@@ -206,6 +237,8 @@ pub fn QuerySession.validate_proof_units(
         bind.Pack.pack(blood_core.ready_digest(.Signature, bytes.view_of()), mut evidence.items)
     }
     let units = Vec.with_capacity<blood.link.LinkUnit>(selected.len())
+    let members = Vec.with_capacity<blood_core.ContentDigest>(selected.len())
+    let bindings = Vec.with_capacity<ProofUnitBinding>(selected.len())
     for i in selected {
         if i >= prog.units.len() { return .Err("unknown proof unit") }
         let cu = prog.units[i]
@@ -213,10 +246,14 @@ pub fn QuerySession.validate_proof_units(
             return .Err("inconsistent closed unit index")
         }
         let r = rows.lookup(cu.id) ?? return .Err("unselected proof unit")
-        match proof_instance(mut cs, prog, inputs.units[r], cu, by_key, mut evidence)? {
+        let start = evidence.len()
+        let binding = ProofUnitBinding { slot: i, key: inputs.units[r].key, name: inputs.units[r].name.clone() }
+        match proof_instance(mut cs, prog, inputs.units[r], cu, by_key, mut evidence, mut binding)? {
             .Ok(lu) => units.push(move lu)
             .Err(why) => return .Err("${inputs.units[r].owner} $why")
         }
+        members.push(blood_core.digest("blood.proof.unit-facts.v1", evidence.view_of()[start..evidence.len()]))
+        bindings.push(move binding)
     }
     let scalars = Map.new<blood.Hash, blood.link.UnitConstSlice>()
     for c in prog.consts {
@@ -246,5 +283,7 @@ pub fn QuerySession.validate_proof_units(
         .Err(why) => return .Err(why.clone())
     }
     live_fence(cs)?
-    .Ok((blood.digest("blood.proof.final-units.v1", evidence), move bodies))
+    let basis = ProofUnitFacts { report: blood.digest("blood.proof.final-units.v1", evidence),
+        members: move members, bindings: move bindings }
+    .Ok((move basis, move bodies))
 }

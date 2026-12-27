@@ -29,6 +29,13 @@ test "proof validation uses the selected order and excludes stale units and summ
             }
             let .Ok((again, _)) = cs.validate_proof_units(inputs, prog, [1, 0])? else { assert false; return }
             assert hash == again
+            let .Ok((forward, _)) = cs.validate_proof_units(inputs, prog, [0, 1])? else { assert false; return }
+            assert forward.report != hash.report && forward.members.len() == 2
+            assert forward.members[0] == hash.members[1] && forward.members[1] == hash.members[0]
+            assert forward.members[0] != forward.members[1]
+            let leaf = if prog.units[0].content == close_identity(main) { 1u64 } else { 0u64 }
+            let .Ok((only, _)) = cs.validate_proof_units(inputs, prog, [leaf])? else { assert false; return }
+            assert only.members == [forward.members[leaf]] && only.report != forward.report
             let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
             defer warm.close()
             let .Ok((replayed, _)) = warm.validate_proof_units(inputs, prog, [1, 0])? else { assert false; return }
@@ -58,6 +65,17 @@ test "proof validation uses the selected order and excludes stale units and summ
             inputs.units[0].signature = save
             prog.units[0].unit.unit.guard_bytes.push(0)
             assert cs.validate_proof_units(inputs, prog, [0, 1])? is .Err
+
+            // Same generic declaration and caller ABI, different substitution.
+            let chosen = QuerySession.inspect(real_owner(src.replace("choose(3, true)", "choose(3, 1u64)"))?, request)?
+            defer chosen.close()
+            assert chosen.is_clean()
+            let newer = chosen.selected_link(root)?
+            let linked = chosen.closed(root)?
+            assert linked.units.len() == 2
+            let other = if linked.units[0].content == close_identity(main) { 1u64 } else { 0u64 }
+            let .Ok((changed, _)) = chosen.validate_proof_units(newer, linked, [0, 1])? else { assert false; return }
+            assert changed.report != forward.report && changed.members[other] != forward.members[leaf]
         }
     }
 }

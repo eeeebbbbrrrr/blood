@@ -8,6 +8,40 @@ priv fn exit_spec(expr: str, post: bool) -> ExitPredicate fails { blood.Rejected
     exit_predicate(tree, id, params, fields)?
 }
 
+test "exit stamps identify the bound claims including error variants and write permissions" {
+    let error = FailurePromise { variant: 1, permitted: .Some(exit_spec("mode != 1", false)?),
+        post: .Some(exit_spec("log == 3 && error.code == 17", true)?), writes: .Some([1u32]) }
+    let policy = ExitPromises { stamp: blood.zero_hash(), success: .Some(exit_spec("mode == 1", false)?),
+        errors: .Some([error.clone()]) }
+    let stamp = policy.semantic_stamp()
+    let moved = ExitPromises { stamp: blood.digest("different source", [1u8]),
+        success: .Some(exit_spec("  old(mode)   ==  1 ", false)?), ..policy.clone() }
+    assert moved.semantic_stamp() == stamp
+    let changes: Vec<FailurePromise> = [
+        FailurePromise { variant: 2, ..error.clone() }
+        FailurePromise { permitted: .Some(exit_spec("mode != 2", false)?), ..error.clone() }
+        FailurePromise { post: .Some(exit_spec("old(log) == 3 && error.code == 17", true)?), ..error.clone() }
+        FailurePromise { post: .None, ..error.clone() }
+        FailurePromise { writes: .Some([0u32]), ..error.clone() }
+        FailurePromise { writes: .Some([]), ..error.clone() }
+        FailurePromise { writes: .None, ..error.clone() }
+    ]
+    let seen: Set<blood.Hash> = []
+    assert seen.insert(stamp)
+    for change in changes {
+        let p = ExitPromises { errors: .Some([change.clone()]), ..policy.clone() }
+        assert seen.insert(p.semantic_stamp())
+    }
+    policy.errors = .None
+    assert seen.insert(policy.semantic_stamp())
+    policy.errors = .Some([])
+    assert seen.insert(policy.semantic_stamp())
+    policy.success = .None
+    assert seen.insert(policy.semantic_stamp())
+    policy.only_errors = true
+    assert seen.insert(policy.semantic_stamp())
+}
+
 test "one successful execution is distinct from required success and allowed failure" {
     let src = """
         namespace cases;

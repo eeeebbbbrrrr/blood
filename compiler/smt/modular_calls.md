@@ -44,6 +44,21 @@ Changing a body to `{ hi }` breaks the midpoint postcondition. A caller can reta
 conditional derivation, but strict verification must fail. Discharge proceeds from
 leaves. Recursive groups cannot use each other's promises as independent evidence.
 
+## Rechecking after an edit
+
+In advisory mode the driver can reuse a caller's conditional solver batch when only
+a callee implementation changes. The driver asks separately whether concrete calls
+and a successful return are reachable. It validates the complete encoding before
+splitting, keeps every entry assumption in both questions and checks that the
+conditional batch reads no witness-only definitions. A changed executable path can
+therefore require a new witness without repeating the conditional proof.
+
+The caller records each direct promise, including applicable refinement laws and
+error-write permissions. Concrete evidence also tracks the checked units, resolved
+dispatch choices, substitutions, constant values and ownership facts on reachable
+paths. The driver recomputes discharge over the selected implementations. A valid
+local proof never discharges its provider. Strict runs bypass both proof caches.
+
 ## Entry and exit rules
 
 1. Evaluate actual arguments once in ordinary Blood order. Save their values, including

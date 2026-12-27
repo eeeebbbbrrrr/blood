@@ -448,7 +448,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
 priv fn contract_manifest(
     mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
     bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport, move prepared: Option<Map<str, blood_core.DefName>> = .None,
-) -> Map<str, blood_core.DefName> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+) -> (Map<str, blood_core.DefName>, compiler.CsrScc) needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let names = prepared ?? contract_sources(mut cs, units, bodies, sites, mut rep)?
     let calls = contract_call_components(bodies)
     let selected: Set<str> = []
@@ -465,7 +465,7 @@ priv fn contract_manifest(
             names.insert(frame.definition.clone(), n)
         }
     }
-    names
+    (move names, move calls)
 }
 
 priv fn contract_freeze(mut rep: ContractReport) {

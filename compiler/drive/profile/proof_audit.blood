@@ -3,12 +3,23 @@
 /// for every replacement before returning the original answers.
 namespace blood.drive;
 
-priv fn proof_audited(encs: Vec<blood.smt.Encoding>, original: u64, answers: Vec<Vec<blood.smt.Verdict>>) -> Result<Vec<Vec<blood.smt.Verdict>>, str> {
-    if original > encs.len() || encs.len() != answers.len() { return .Err("incomplete set of rewrite answers") }
-    let next = original
+priv fn proof_audited(encs: Vec<blood.smt.Encoding>, original: u64, answers: Vec<Vec<blood.smt.Verdict>>,
+                      parts: Map<u64, ProofSplit> = Map.new()) -> Result<Vec<Vec<blood.smt.Verdict>>, str> {
+    if original > encs.len() || encs.len() != answers.len() || parts.len() > encs.len() - original {
+        return .Err("incomplete set of rewrite answers")
+    }
+    let probe = original
+    let next = original + parts.len()
     let accepted: Vec<Vec<blood.smt.Verdict>> = []
     for i in 0..original {
         if answers[i].len() != encs[i].goals.len() { return .Err("incomplete set of answers for batch $i") }
+        let all = if parts.get_view(i) is .Some(plan) {
+            if plan.witness != probe || probe >= original + parts.len() || answers[probe].len() != encs[probe].goals.len() {
+                return .Err("invalid witness answer for batch $i")
+            }
+            probe += 1
+            proof_rejoin(answers[i], answers[plan.witness], plan) ?? return .Err("incomplete witness projection for batch $i")
+        } else { answers[i].clone() }
         if encs[i].difference is .Some(root) {
             if next >= encs.len() || answers[next].len() != 1 || encs[next].goals.len() != 1 ||
                 encs[next].goals[0].key != "audit/replacements" || encs[next].goals[0].bad != root {
@@ -18,12 +29,12 @@ priv fn proof_audited(encs: Vec<blood.smt.Encoding>, original: u64, answers: Vec
             next += 1
             if status is .Refuted | .Unreachable { return .Err("inconsistent rewrite evidence for batch $i") }
             if !(status is .Proved) {
-                accepted.push([blood.smt.Verdict.Unknown { why: "unresolved rewrite equivalence" } for _ in encs[i].goals])
+                accepted.push([blood.smt.Verdict.Unknown { why: "unresolved rewrite equivalence" } for _ in all])
                 continue
             }
         }
-        accepted.push(answers[i].clone())
+        accepted.push(move all)
     }
-    if next != encs.len() { return .Err("unexpected replacement check") }
+    if probe != original + parts.len() || next != encs.len() { return .Err("unexpected witness or replacement check") }
     .Ok(move accepted)
 }

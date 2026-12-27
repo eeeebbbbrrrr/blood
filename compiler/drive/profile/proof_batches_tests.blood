@@ -1,0 +1,118 @@
+namespace blood.drive;
+
+priv fn pb_modular(term: str) -> blood.smt.Encoding {
+    let enc = sv_enc()
+    enc.text = "(define-fun t0 () Bool true)\n"
+    enc.witness_start = .Some(enc.text.len())
+    enc.text.push("(define-fun t1 () Bool $term)\n")
+    enc.goals[0].reach = "t0"
+    let entry = blood.smt.Goal { kind: .CallEntry { callee: "helper", expected: 0 },
+        key: "entry", site: .None, known: 0, reach: "true", bad: "false" }
+    let local = enc.goals[0].clone()
+    enc.goals.push(move entry)
+    enc.goals.push(move local)
+    enc.goals.push(blood.smt.Goal { kind: .NormalExit, key: "exit", site: .None, known: 0, reach: "t1", bad: "false" })
+    enc
+}
+
+test "mixed modular goals rejoin in source order and a failed rewrite audit also taints concrete probes" {
+    let enc = pb_modular("true")
+    enc.difference = .Some("false")
+    enc.replacements = 1
+    let rows: Vec<blood.smt.Encoding> = [enc]
+    let .Ok(parts) = proof_partition(mut rows) else { assert false; return }
+    assert rows.len() == 2 && parts.len() == 1 && rows[0].goals.len() == 2 && rows[1].goals.len() == 2
+    assert !rows[0].text.contains("t1") && rows[1].text.contains("t1")
+    let audit = blood.smt.replacement_query(rows[0])
+    rows.push(move audit)
+    let v: Vec<Vec<blood.smt.Verdict>> = [[.Proved, .Unreachable], [.Unreachable, .Proved], [.Proved]]
+    let .Ok(all) = proof_audited(rows, 1, v, parts) else { assert false; return }
+    assert all.len() == 1 && all[0] == [.Proved, .Unreachable, .Unreachable, .Proved]
+    v[2][0] = .Open
+    assert proof_audited(rows, 1, v, parts) is .Ok(a) && a[0].len() == 4 && a[0].all(|g| g is .Unknown)
+    v[1].clear()
+    assert proof_audited(rows, 1, v, parts) is .Err
+}
+
+test "a projected question cannot lose assertions or read a witness definition" {
+    let assertion = pb_modular("false")
+    assertion.text.push("(assert t1)\n")
+    let leak = pb_modular("false")
+    leak.goals[0].reach = "t1"
+    let mid = pb_modular("false")
+    mid.witness_start = .Some(7)
+    for enc in [assertion, leak, mid] {
+        assert blood.smt.request_fits(enc)
+        let rows: Vec<blood.smt.Encoding> = [enc.clone()]
+        assert proof_partition(mut rows) is .Err
+    }
+}
+
+test "an entry probe retains the identity of its earlier guard without importing the guard verdict" {
+    let p = blood.smt.SafetyPoint { block: 0, inst: .Some(1), role: .Binary }
+    let enc = pb_modular("true")
+    enc.goals[1].prior = .Some(p.key())
+    let broken: Vec<blood.smt.Encoding> = [enc.clone()]
+    assert proof_partition(mut broken) is .Err
+    enc.goals[0].key = p.key()
+    enc.goals[0].kind = .Safety { point: p }
+    let valid: Vec<blood.smt.Encoding> = [enc.clone()]
+    assert proof_partition(mut valid) is .Ok
+    assert valid[0].goals[0].kind is .Safety && valid[1].goals[0].kind is .CallEntry
+    assert valid[1].goals[0].prior is .None && valid[1].goals[0].key != enc.goals[1].key
+    assert enc.goals[1].prior == .Some(p.key())
+}
+
+test "changing only concrete feasibility asks the solver once and reuses the universal answer" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-split")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }),
+            policy: ProofPolicy { modular: true }, write: true, compiler: blood.zero_hash() }
+        let solver = sv_solver(dir, "good", RECEIPT_PROVED)
+        let first = pb_modular("true")
+        let other = pb_modular("(not false)")
+        let open = first.clone()
+        open.goals[3].blocked = .Some("no concrete execution")
+        assert proof_answers(cache, [solver.clone()], dir, [open], 1) is .Ok(a) && a[0][3] is .Unknown
+        assert proof_cache_rows(cache).len() == 1
+        assert pc_runs(dir, cache, solver, first) == 3
+        assert pc_runs(dir, cache, solver, other) == 4
+        assert pc_runs(dir, cache, solver, first) == 4
+        other.goals[0].key = "changed promise"
+        assert pc_runs(dir, cache, solver, other) == 5
+    }
+}
+
+test "implementation changes propagate through concrete paths without affecting independent callers" {
+    let rep = discharge_fixture()
+    let helper = rep.scope[1].clone()
+    let goals = rep.defs[1].clone()
+    for id in ["provider", "independent"] {
+        rep.scope.push(ContractMember { id: id.clone(), ..helper.clone() })
+        rep.defs.push(ContractDef { id: id.clone(), ..goals.clone() })
+    }
+    rep.scope[1].calls.push(ContractCall { block: 0, instruction: 2, target: "provider",
+        promise: helper.interface_digest.clone(), witness_body: helper.body.clone() })
+    let graph = compiler.csr_sccs([0u64, 1, 2, 2, 2], [1u64, 2])
+    let c = pk_cache()
+    c.policy.modular = true
+    let keys = [pk_keys(c, m) for m in rep.scope]
+    let facts = [blood_core.digest("fact", [i.to_u8()]) for i in 0..4]
+    let original = keys.clone()
+    assert proof_witnesses(rep, [0, 1, 2, 3], graph, facts, mut original)
+    facts[2] = blood_core.digest("different provider", [])
+    let revised = keys.clone()
+    assert proof_witnesses(rep, [0, 1, 2, 3], graph, facts, mut revised)
+    for i in 0..2 {
+        assert original[i].universal == revised[i].universal && original[i].feasibility != revised[i].feasibility
+    }
+    assert original[3] == revised[3] && discharge_calls(rep).all(|r| r.closed)
+    rep.defs[2].goals[1].verdict = "refuted"
+    let failed = discharge_calls(rep)
+    assert failed[0].conditional && failed[1].conditional
+    assert !failed[0].closed && !failed[1].closed && !failed[2].closed && failed[3].closed
+    rep.scope[2].body = "stale"
+    assert !proof_witnesses(rep, [0, 1, 2, 3], graph, facts, mut keys)
+}

@@ -46,6 +46,9 @@ pub fn CacheStamp.digest(pin: CacheStamp) -> blood_core.ContentDigest {
 /// This version also separates the producer from older Verify cache rows.
 priv const PROOF_WIRE: u32 = 2
 
+/// Only the demand-only answer graph and its descriptors consume this schema.
+priv const PROOF_RESULT_WIRE: u32 = 2
+
 /// Every probe uses the certificate for its own producer.
 @derive(Eq, bind.Pack, Copy)
 pub struct StageDomains {
@@ -73,6 +76,11 @@ pub fn StageDomains.at(d: StageDomains, phase: blood_core.Phase) -> blood_core.D
             policy: blood_core.digest("b2.query.proof-interface.v1",
                 blood_core.packed((PROOF_WIRE, (d.contract.policy, d.check.policy, d.access.policy))))
         }
+        .ProofResult => blood_core.DomainDigest {
+            space: d.check.space,
+            policy: blood_core.digest("b2.query.proof-result.v1",
+                blood_core.packed((PROOF_RESULT_WIRE, (PROOF_WIRE, d.check.policy))))
+        }
         .Emit | .Behavior => d.emit
         .Bake => d.bake
         .Instance => d.instance
@@ -83,7 +91,7 @@ pub fn StageDomains.at(d: StageDomains, phase: blood_core.Phase) -> blood_core.D
 
 /// Scheduled only by an explicit root or another product's read.
 priv fn demand_only(phase: blood_core.Phase) -> bool {
-    phase is .Instance | .Unit | .CountedUnit | .Link | .Bake | .Behavior | .Emit | .Test | .Verify
+    phase is .Instance | .Unit | .CountedUnit | .Link | .Bake | .Behavior | .Emit | .Test | .Verify | .ProofResult
 }
 
 /// A verified digest can answer comparisons until a producer asks for the bytes.

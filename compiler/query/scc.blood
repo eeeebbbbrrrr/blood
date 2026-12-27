@@ -13,7 +13,7 @@ pub struct QueryGroup { members: Vec<blood_core.Product> }
 fn recursive_phase(phase: blood_core.Phase) -> bool {
     match phase {
         .Contract | .Check | .Access => true
-        .Expand | .Members | .Emit | .Behavior | .Link | .Test | .Bake | .Instance | .Unit | .CountedUnit | .Verify => false
+        .Expand | .Members | .Emit | .Behavior | .Link | .Test | .Bake | .Instance | .Unit | .CountedUnit | .Verify | .ProofResult => false
     }
 }
 
@@ -32,7 +32,7 @@ fn member_rank(phase: blood_core.Phase) -> u64 {
         .Unit | .CountedUnit => 10
         .Link => 11
         .Test => 12
-        .Verify => 13
+        .Verify | .ProofResult => 13
     }
 }
 
@@ -1696,7 +1696,8 @@ priv fn solve_access_outcome(members: Vec<blood_core.Product>, fence: blood_core
                 fallback: [],
             })
         }
-        _ => return .Fallback
+        blood.own.SccGap { .. } => return .Fallback
+        blood.Unsupported { .. } => return .Fallback
     }
     let solve_ns = std.rt.monotonic_ns() - solve_begin
     if order.len() != 0 {

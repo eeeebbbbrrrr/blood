@@ -120,3 +120,22 @@ test "known fn values preserve lifted goals and mutable actuals without assuming
         assert partial.scope.any(|m| m.root && m.limitation != "")
     }
 }
+
+test "task packet snapshots cannot become live place reads in a callback or relay" {
+    let f = contract_missing_body()
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let make = compiler.BirInst { origin: .None, body_start: 0, body_len: 0,
+        op: .MakeStackFn { dst: 1, code: 0, captures: [.ByPlace { place, convention: .Read }] } }
+    f.reg_types = [0, 1]
+    f.blocks.push(compiler.BirBlock { id: 0, label: "entry", insts: [make],
+        term: .Return { value: 0, origin: .None }, loop_origin: .None })
+    let pr = blood.smt.Proc { name: "app.snapshot", f, refs: [], callees: [],
+        types: [.Unit, .Closure { params: [], ret: 0 }, .Scalar { scalar: .U8 }] }
+    assert !callback_borrows(pr)
+    pr.types[1] = .Closure { params: [], ret: 2 }
+    assert callback_borrows(pr)
+    pr.types[1] = .Closure { params: [], ret: 9 }
+    assert !callback_borrows(pr)
+    pr.f.reg_types = []
+    assert !callback_borrows(pr)
+}

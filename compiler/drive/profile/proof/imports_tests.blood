@@ -1,12 +1,13 @@
 namespace blood.drive;
 
 test "provider evidence needs the admitted revision, target options, model and compiler" {
-    let h = blood.hash_from_bytes([1u8; 32])
+    let h = blood.Hash { a: 1, b: 0, c: 2, d: 0 }
     let z = blood_core.ContentDigest.zero()
     let current = blood.query.as_digest(h)
     let meta = blood.PkgMeta { id: blood.PackageId { hi: 1, lo: 2 }, root: "std", entry: "",
         name: "std", trust: .Std, allow_ffi: false }
-    assert provider_revision(meta, true, .Some(current), .None) is .Some
+    let .Some((origin, upstream)) = provider_revision(meta, true, .Some(current), .None) else { assert false; return }
+    assert origin == "sysroot" && upstream == h.hex()
     assert provider_revision(meta, true, .None, .Some(h)) is .None
     assert provider_revision(meta, true, .Some(z), .Some(h)) is .None
     meta.trust = .User

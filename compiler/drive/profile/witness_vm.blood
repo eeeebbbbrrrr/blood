@@ -129,7 +129,7 @@ priv fn replay_program(program: blood.smt.Program, allowed: Vec<bool>, root: u64
         let vm = blood.prove.VerifiedModule.new(m)?
         vm.set_has_entry(false)
         for entry in m.functions { vm.check_unit(entry.function)? }
-    } catch { _ => return .None }
+    } catch { blood.prove.BirFault { .. } => return .None }
     .Some(ReplayProgram { module: move m, selected })
 }
 

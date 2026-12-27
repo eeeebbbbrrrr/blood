@@ -1,0 +1,86 @@
+/// Search obligations for the canonical bitmap domain, including an
+/// empty raw slice. Every position is a u64. Keys remain u16.
+namespace app;
+
+/// At an arbitrary observation, the two directions of order connect the
+/// chosen pivot to the full region it excludes. Equality stays on the right.
+pub fn ordered_cut(n: u64, pos: u64, p: u64, i: u64, pivot: u16, x: u16, key: u16) -> bool
+    requires pos <= p && p < n && n <= 4096u64
+    requires pos <= i && i < n
+    requires (i > p || x <= pivot) && (i < p || pivot <= x)
+    ensures { r => r }
+{
+    (pivot >= key || i > p || x < key) && (pivot < key || i < p || key <= x)
+}
+
+/// The first qualifying position cut is in the closed interval
+/// [base, base + len]. A pivot comparison is a query against that cut.
+pub fn halve(n: u64, base: u64, len: u64, cut: u64, pivot: u16, key: u16) -> bool
+    requires base <= n && n <= 4096u64 && len <= n - base && len > 1u64
+    requires base <= cut && cut <= base + len
+    requires (pivot < key) == (base + (len >> 1u64) < cut)
+    ensures { r => r }
+{
+    let half = len >> 1u64
+    let p = base + half
+    let start = base
+    if pivot < key { start += half }
+    let width = len - half
+    p < n && start <= cut && cut <= start + width &&
+        start + width <= base + len && width < len && width > 0u64
+}
+
+/// No access occurs for an empty residual interval.
+pub fn last(n: u64, base: u64, len: u64, cut: u64, head: u16, key: u16) -> u64
+    requires base <= n && n <= 4096u64 && len <= n - base && len <= 1u64
+    requires base <= cut && cut <= base + len
+    requires len == 0u64 || ((head < key) == (base < cut))
+    ensures { r => r == cut && r <= n }
+{
+    let lo = base
+    if len == 1u64 && head < key { lo += 1u64 }
+    lo
+}
+
+/// The caller owes pos <= n, even though the implementation returns
+/// pos unchanged for every pos >= n.
+pub fn gallop_start(n: u64, pos: u64, cut: u64, head: u16, key: u16) -> bool
+    requires pos <= cut && cut <= n && n <= 4096u64
+    requires pos == n || ((head < key) == (pos < cut))
+    ensures { r => r }
+{
+    if pos >= n || head >= key { return pos == cut }
+    let span = 1u64
+    let hi = pos + 1u64
+    pos < n && hi <= n && pos + (span >> 1u64) < cut && hi == pos + span
+}
+
+/// A continuing comparison guarantees hi = pos + span, so doubling
+/// before clamping is exact and the next lower endpoint is the old hi.
+pub fn gallop_step(n: u64, pos: u64, span: u64, hi: u64, cut: u64, pivot: u16, key: u16) -> bool
+    requires pos < n && n <= 4096u64 && span > 0u64 && span <= 8192u64
+    requires pos + (span >> 1u64) < cut && cut <= n
+    requires hi <= n && (hi == n || hi == pos + span)
+    requires hi < n && ((pivot < key) == (hi < cut)) && pivot < key
+    ensures { r => r }
+{
+    let doubled = span << 1u64
+    let next = pos + doubled
+    let upper = if next < n { next } else { n }
+    let lower = pos + (doubled >> 1u64)
+    doubled == span + span && doubled <= 8192u64 && lower == hi &&
+        lower < cut && hi < upper && upper <= n && n - upper < n - hi
+}
+
+/// At the last probe hi is an exclusive endpoint. It can itself be the
+/// answer, including the exhausted sentinel n. Halving applies unchanged.
+pub fn gallop_finish(n: u64, pos: u64, span: u64, hi: u64, cut: u64, pivot: u16, key: u16) -> bool
+    requires pos < n && n <= 4096u64 && span > 0u64 && span <= 8192u64
+    requires pos + (span >> 1u64) < cut && cut <= n && hi <= n
+    requires hi == n || (pivot >= key && ((pivot < key) == (hi < cut)))
+    ensures { r => r }
+{
+    let lo = pos + (span >> 1u64)
+    let len = hi - lo
+    pos <= lo && lo < cut && cut <= hi && lo + len == hi && len <= n - lo
+}

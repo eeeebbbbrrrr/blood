@@ -17,7 +17,7 @@ pub fn append_replay_body(mut m: compiler.BirModule, types: Vec<compiler.BirType
     }
     if map.len() == 0 { return false }
     let def = m.functions.len().to_u32()
-    let moved = try { relocate(move f, Reloc.of(move map, [], def))? } catch { _ => return false }
+    let moved = try { relocate(move f, Reloc.of(move map, [], def))? } catch { blood.Unsupported { .. } => return false }
     let sym = compiler.symbol_hash(compiler.public_symbol("replay.f$def"))
     m.refs.push(.Callee { sym })
     m.functions.push(compiler.BirFunctionEntry { def, function: move moved })

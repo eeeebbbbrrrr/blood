@@ -17,7 +17,7 @@ priv fn stamp_regression(mut row: MinimizedReport) {
 
 priv fn regression_input(text: str, rep: ContractReport, compiler_id: blood.Hash) -> Option<MinimizedReport> {
     if text.len() > REGRESSION_BYTES { return .None }
-    let row = try { std.json.decode<MinimizedReport>(text)? } catch { _ => return .None }
+    let row = (try std.json.decode<MinimizedReport>(text)).ok()?
     if row.witness_version != 1 || row.compiler_id != compiler_id.hex() || row.manifest != rep.manifest ||
         row.status != "checked-scalars" || !row.executed || row.goal == "" || row.checksum.len() != 64 ||
         row.reduced is .None || row.decoded is .None || std.json.encode(row) != text.trim() { return .None }
@@ -72,7 +72,7 @@ priv fn reproduce_witness(root: str, path: str, rep: ContractReport, prog: blood
         .Bytes { bytes } => bytes
         _ => return contract_error("invalid_reproduction", "expected a bounded workspace-relative case", .Json)
     }
-    let text = try { std.text.from_utf8(bytes)? } catch { _ => return contract_error("invalid_reproduction", "expected UTF-8 JSON", .Json) }
+    let text = (try std.text.from_utf8(bytes)).ok() ?? return contract_error("invalid_reproduction", "expected UTF-8 JSON", .Json)
     let row = regression_input(text, rep, compiler_id) ?? return contract_error("invalid_reproduction", "missing, stale or malformed reproduction case", .Json)
     let jobs = contract_jobs(units, bodies, sites, rep, .Raw, row.goal, true)
     let enc = replay_one(row.goal, rep, jobs) ?? return contract_error("invalid_reproduction", "unavailable counterexample goal", .Json)

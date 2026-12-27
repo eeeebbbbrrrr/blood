@@ -699,6 +699,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 }
                 .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
+            contract_boundaries(prog, units, evidence, mut bodies, mut contract_rep, identity.image, review)
             let (origins, components) = try { contract_manifest(mut cs, prog, units, mut bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }

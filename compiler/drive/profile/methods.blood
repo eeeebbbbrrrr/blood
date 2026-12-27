@@ -1,0 +1,40 @@
+/// An independently checked return obligation identifies the trait op,
+/// its concrete provider and the entire admitted receiver domain.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractMethodClaim {
+    pub id: str
+    pub law: str
+    pub domain: str
+    pub trait_id: str
+    pub operation: u32
+    pub implementation: str
+    pub provider: str
+}
+
+priv fn method_claim(prog: blood.query.ClosedBundle, u: ContractUnit, m: ContractMember, pr: blood.smt.Proc,
+    scalars: Map<blood.Hash, u64>, from_method: blood.query.ContractMethod,
+) -> Option<(ContractSpecialization, ContractSource)> {
+    let cu = prog.units[u.ui]
+    let .Instance { key } = cu.unit.origin else { return .None }
+    let dev = blood.query.proof_specialization(key)?
+    let request = contract_node_id(blood.query.close_node(dev))
+    if key.op is .None || m.id != request || dev.id != from_method.declaration.id ||
+        cu.content != blood.link.inst_hash_canonical(key) { return .None }
+    let law = from_method.law
+    let stamp = from_method.stamp
+    let method = blood.smt.MethodContract { law, stamp }
+    if blood.smt.method_contract(pr, method) is .None { return .None }
+    let trait_id = contract_node_id(.Member { def: blood.query.as_lineage(from_method.trait_id) })
+    let implementation = contract_node_id(.Member { def: blood.query.as_lineage(from_method.implementation) })
+    let selection = ContractMethodClaim { id: stamp.hex(), law: law.name(), domain: law.domain(),
+        trait_id, operation: from_method.operation, implementation: implementation.clone(), provider: from_method.provider.clone() }
+    let source = contract_source(m, prog.target, u.def, from_method.declaration, pr.f)
+    let constants = specialization_constants(pr.refs, scalars)
+    let laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Any for _ in pr.f.params] }
+    let identity = specialization_identity(prog, u, m, constants, laws, .Some(stamp))?
+    let claim = ContractSpecialization { request, template: source.owner.clone(), arguments: [law.domain()],
+        evidence: [implementation], constants, identity, method: .Some(move selection) }
+    .Some((move claim, move source))
+}

@@ -1,0 +1,94 @@
+/// Collect only reached BIR members. Policy construction and execution
+/// resolve the same rows. The comparison gate precedes any solver or cache.
+namespace blood.drive;
+
+priv fn boundary_member(rep: ContractReport, units: Vec<ContractUnit>, program: blood.smt.Program,
+                        at: u64, callee: u32) -> Option<BoundaryModel> {
+    let pr = program.procs[at]
+    let n = callee.to_u64()
+    if n >= pr.callees.len() { return .Some(boundary_opaque("package", "unresolved", rep.target)) }
+    let .Some(t) = pr.callees[n] else { return .Some(boundary_opaque("package", "unresolved", rep.target)) }
+    if t >= units.len() { return .Some(boundary_opaque("package", "unresolved", rep.target)) }
+    let m = rep.scope[units[t].member]
+    if m.package == rep.scope[units[at].member].package { return .None }
+    if !usable_promise(m) || program.procs[t].contract is .None || m.body == "" || m.body == blood.zero_hash().hex() {
+        return .Some(boundary_opaque("package", m.name, rep.target))
+    }
+    .Some(BoundaryModel { kind: "package", symbol: m.name.clone(), target: rep.target.clone(),
+        authority: "linked", implementation: m.body.clone(), dependencies: [m.id.clone(), m.interface_digest.clone()],
+        pointers: "checked arguments", mutation: "inout arguments subject to checked frames",
+        aliasing: "checked loans", ownership: "linked parameter conventions",
+        reentry: "closed call graph", effects: "conditional on the provider contract and successful discharge" })
+}
+
+priv fn boundary_operation(prog: blood.query.ClosedBundle, pr: blood.smt.Proc, op: compiler.BirOp,
+                           image: blood.Hash, platform: Option<blood.smt.PlatformFact>, glue: u64) -> Option<BoundaryModel> {
+    let target = prog.target
+    if op is .CCall { sig, .. } { return .Some(boundary_foreign(sig, target)) }
+    if op is .CallFn { return .Some(boundary_opaque("callback", "indirect", target)) }
+    if op is .HostIo { return .Some(boundary_opaque("host", compiler.bir_op_name(op), target)) }
+    let rule = blood.link.proof_op(pr.f, pr.types, op)
+    let .Some(symbol) = boundary_intrinsic(op) else {
+        if rule is .Unsupported { return .Some(boundary_opaque("intrinsic", compiler.bir_op_name(op), target)) }
+        return .None
+    }
+    let row = BoundaryModel { kind: "intrinsic", symbol: symbol.clone(), authority: "modeled",
+        target: target.clone(), implementation: image.hex() }
+    if op is .TargetLinux && platform is .Some(fact) {
+        row.authority = "trusted"
+        row.effects = platform_law(fact)
+    } else if !(rule is .Modeled | .Evidence { need: .Guard }) {
+        return .Some(boundary_opaque("intrinsic", symbol, target))
+    }
+    boundary_storage(op, mut row)
+    if image == blood.zero_hash() || !boundary_runtime(prog, boundary_bits(op, glue), mut row) {
+        return .Some(boundary_opaque("intrinsic", symbol, target))
+    }
+    .Some(move row)
+}
+
+priv fn boundary_entry(m: ContractMember, f: compiler.BirFunction, hidden: bool) -> Option<EntryBoundary> {
+    if hidden && f.export_name is .None { return .None }
+    let row = EntryBoundary { kind: if f.export_name is .Some { "abi" } else { "blood" },
+        symbol: f.export_name.clone() ?? m.name.clone(), runtime_requires: 0, matched: false }
+    if m.source is .Some(s) {
+        row.runtime_requires = s.pre.len()
+        row.matched = contract_corresponds(s, f)
+    }
+    .Some(move row)
+}
+
+priv fn contract_boundaries(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts,
+                           mut bodies: ContractBodies, mut rep: ContractReport, image: blood.Hash, review: ProofReviewRequest) {
+    let platform: Option<blood.smt.PlatformFact> = if review.active && review.requirement == "strict" && prog.target == rep.target &&
+        image != blood.zero_hash() { blood.smt.platform_fact(prog.target) } else { .None }
+    for i in 0..units.len() {
+        let member = units[i].member
+        let pr = bodies.program.procs[i]
+        let entry = boundary_entry(rep.scope[member], pr.f, evidence.bindings[i].hidden)
+        let glue = boundary_glue(pr.types)
+        let rows: Vec<BoundaryModel> = []
+        let seen = Set.new<str>()
+        let trusted = false
+        for block in pr.f.blocks {
+            for inst in block.insts {
+                let row = match inst.op {
+                    .Call { callee, .. } => boundary_member(rep, units, bodies.program, i, callee)
+                    _ => boundary_operation(prog, pr, inst.op, image, platform, glue)
+                }
+                if row is .Some(model) {
+                    let item = model.clone()
+                    if item.authority == "trusted" { trusted = true }
+                    boundary_stamp(mut item)
+                    if seen.insert(item.key.clone()) { rows.push(move item) }
+                }
+            }
+        }
+        if trusted {
+            bodies.program.procs[i].platform = platform
+            if review.baseline is .Some(old) { rep.model_review = old.checksum.clone() }
+        }
+        rep.scope[member].models = move rows
+        rep.scope[member].entry_boundary = move entry
+    }
+}

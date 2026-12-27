@@ -56,14 +56,19 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
         .RtTrap => "trap"
         .TestCheck => "test"
         .CheckBounds | .BufSlice | .SliceSub | .MakeArrayRepeat | .BufFilled | .BufPush | .BufPop
+        | .StrByte | .StrSlice | .LoadLe | .StoreLe
         | .BufGet | .BufSet | .BufTruncate | .BufGrowU8 | .BufCopyBytes => "bounds"
         _ => return false
     }
     let id = "${d.id}/$key/$role"
+    let guarded = false
+    let characters = !(op is .StrSlice)
     for i in first..d.goals.len() {
-        if d.goals[i].clause == "safety" && d.goals[i].id == id { return true }
+        if d.goals[i].clause != "safety" { continue }
+        if d.goals[i].id == id { guarded = true }
+        if d.goals[i].id == "${d.id}/$key/utf8" { characters = true }
     }
-    false
+    guarded && characters
 }
 
 /// Check every indexed projection, including call arguments and nested locations.
@@ -303,7 +308,12 @@ priv fn contract_discover(
             let start = d.goals.len()
             contract_guards(mut d, p, key, pr, inst)
             let rule = blood.link.proof_op(f, pr.types, inst.op)
+            if inst.op is .LoadLe | .StoreLe && !(compiler.target_from_triple(prog.target) is .Some(arch) &&
+                blood.link.byte_profile(compiler.target_profile(arch).endian, 1)) {
+                contract_expect(mut d, p, "$key/layout", .Unsupported, "byte order or alignment outside the proof model")
+            }
             match inst.op {
+                .TargetLinux if pr.platform is .Some => needs_exit = true
                 .Call { callee, args, .. } if rule is .Evidence { need: .Call } => {
                     // call_muts is a summary table. A row exists even for calls
                     // whose actual arguments are all passed by value or read.
@@ -385,6 +395,16 @@ priv fn contract_discover(
                 let p = contract_point(d.file, origin, ctx)
                 let first = d.goals.len()
                 contract_crossings(mut d, p, pr, b, .None, member.source, origin)
+                if pr.method is .Some(method) {
+                    let law = method.law
+                    let what = "result agrees with ${law.name()} on ${law.domain()}"
+                    let j = d.goals.len()
+                    contract_expect(mut d, p, method.point(b.to_u32()).key(), .Safety, what, "trait law")
+                    if member.source is .Some(src) {
+                        d.goals[j].ordinal = .Some(b)
+                        d.goals[j].origin = contract_origin(src.key, method.stamp.hex(), "", .Some(b))
+                    }
+                }
                 contract_exit_checks(mut d, p, member, pr, .Some(b.to_u32()))
                 for j in first..d.goals.len() {
                     if d.goals[j].origin == "" { limitation = "unresolved refined return" }
@@ -416,7 +436,7 @@ priv fn contract_discover(
     }
     contract_control_flow(mut d, f, body, pr.induction is .Some)
     if ownership { assumptions.push("Final ownership and cleanup annotations come from the checked unit. Their runtime effects are trusted") }
-    if member.kind != "closure" && !contract_signature(prog.sigs, contract_signature_row(prog, u), f) {
+    if member.kind != "closure" && pr.method is .None && !contract_signature(prog.sigs, contract_signature_row(prog, u), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }
     if d.goals.len() != 0 { d.declaration = contract_span(ctx, .Decl { part: .Header }) }
@@ -446,6 +466,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
     bind.Pack.pack(rep.instance, mut raw.items)
     bind.Pack.pack(rep.no_wrap, mut raw.items)
     bind.Pack.pack(rep.interface_set, mut raw.items)
+    bind.Pack.pack(rep.model_review, mut raw.items)
     bind.Pack.pack(rep.exit_digest, mut raw.items)
     bind.Pack.pack(rep.premises, mut raw.items)
     bind.Pack.pack(rep.scope, mut raw.items)
@@ -478,7 +499,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v6", raw).hex()
+    blood.digest("blood.proof.manifest.v9", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be
@@ -538,7 +559,7 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
     let seen: Set<str> = []
     for index in 0..rep.scope.len() {
         let m = rep.scope[index]
-        if members.contains(m.id) || m.id == "" { return false }
+        if members.contains(m.id) || m.id == "" || !boundary_inventory(m, rep.target) { return false }
         members.insert(m.id.clone(), index)
         if m.expected != 0 { pending += 1 }
         if (m.coverage == "excluded") != (m.reason != "") { return false }

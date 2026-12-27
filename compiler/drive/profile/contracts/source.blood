@@ -135,6 +135,20 @@ priv fn contract_sources(
         let u = units[at]
         let m = rep.scope[u.member]
         if m.kind == "closure" || m.reason != "" { continue }
+        if prog.units[u.ui].unit.origin is .Instance { key } && key.op is .Some {
+            if m.limitation == "" && cs.contract_method(key)? is .Some(method) &&
+                method_claim(prog, u, m, bodies.program.procs[at], bodies.program.scalars, method) is .Some((claim, source)) {
+                let pr = bodies.program.procs[at]
+                let laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Any for _ in pr.f.params] }
+                bodies.program.procs[at].laws = move laws
+                bodies.program.procs[at].method = .Some(blood.smt.MethodContract { law: method.law, stamp: method.stamp })
+                rep.scope[u.member].specialization = .Some(move claim)
+                rep.scope[u.member].source = .Some(move source)
+            } else {
+                rep.scope[u.member].limitation = "unresolved method, unsupported law or impure implementation"
+            }
+            continue
+        }
         let f = bodies.program.procs[at].f
         let projected = cs.contract_origins(u.def)?
         match projected {

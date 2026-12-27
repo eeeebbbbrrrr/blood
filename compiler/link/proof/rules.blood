@@ -161,7 +161,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             | .Fma | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot | .SDot | .Madd
             | .WidenU8 | .WidenI8 | .UsDot | .Compress => .Unsupported
         }
-        .StoreLe { width, .. } => match width { .U16 | .U32 | .U64 => .Unsupported }
+        .StrByte | .StrSlice | .LoadLe | .StoreLe => byte_op(f, types, op)
         .Park { op: park, .. } => match park { .Wait | .WakeOne | .WakeAll => .Unsupported }
         .AtomicRmw { op: rmw, .. } => match rmw { .Xchg | .Add | .Sub | .And | .Or | .Xor => .Unsupported }
         .AtomicLoad { width, .. } | .AtomicStore { width, .. } | .AtomicCmpXchg { width, .. } =>
@@ -170,8 +170,8 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
         .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .MonotonicNs
         | .WallNs | .TargetLinux | .SiteHere | .ConstructRec | .TakeRec
-        | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
-        | .LoadLe | .BufDropFrom | .BufStrView | .ArenaSave | .ArenaRestore
+        | .StrEq | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
+        | .BufDropFrom | .BufStrView | .ArenaSave | .ArenaRestore
         | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn | .MakeStackFn | .CallFn | .CCall
         | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
         | .RtAlloc | .RtFree | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet

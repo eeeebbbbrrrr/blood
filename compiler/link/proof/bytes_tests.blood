@@ -1,0 +1,32 @@
+namespace blood.link;
+
+test "byte operations require the linked endianness and an unaligned instruction" {
+    assert byte_profile(.Little, 1)
+    assert !byte_profile(.Big, 1)
+    for alignment in [0u64, 2, 4, 8, 16] { assert !byte_profile(.Little, alignment) }
+}
+
+test "a byte span cannot stand in for a typed object, a signed word or a string write" {
+    let types = rule_types()
+    types.push(.Slice { elem: 0 })
+    types.push(.Slice { elem: 5 })
+    types.push(.Str)
+    let f = osk_fn([(.ParamSink, 7)], 1, [7, 8, 9, 4, 3, 2, 0], 0, [])
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let store = compiler.BirOp.StoreLe { place, width: .U32, value: 4, index: 3, bounds: .Proved }
+    let ok: ProofRule = .Evidence { need: .Guard }
+    assert proof_op(f, types, store) == ok
+    for ty in [8u32, 9, 99] {
+        f.slots[0].ty = ty
+        assert proof_op(f, types, store) is .Unsupported
+    }
+    for src in [0u32, 1, 2, 9] {
+        let load = compiler.BirOp.LoadLe { dst: 3, src, index: 3, is_u64: true, bounds: .Proved }
+        assert (proof_op(f, types, load) == ok) == (src == 0 || src == 2)
+    }
+    assert proof_op(f, types, .LoadLe { dst: 5, src: 0, index: 3, is_u64: true, bounds: .Checked }) is .Unsupported
+    assert proof_op(f, types, .StrByte { dst: 6, src: 2, index: 3, bounds: .Checked }) == ok
+    assert proof_op(f, types, .StrByte { dst: 6, src: 0, index: 3, bounds: .Checked }) is .Unsupported
+    assert proof_op(f, types, .StrSlice { dst: 2, src: 2, start: 3, end: 4, bounds: .Proved }) == ok
+    assert proof_op(f, types, .StrSlice { dst: 2, src: 2, start: 5, end: 4, bounds: .Proved }) is .Unsupported
+}

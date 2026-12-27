@@ -1,0 +1,40 @@
+namespace blood.drive;
+
+test "resolve original trait ordinals across reordered methods on a scalar specialization" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-method")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 193)?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub trait Asc {
+                fn eq(a: Self, b: Self) -> bool;
+                fn less(a: Self, b: Self) -> bool;
+            }
+            impl Asc for u16 {
+                fn less(a: Self, b: Self) -> bool { a < b }
+                fn eq(a: Self, b: Self) -> bool { a == b }
+            }
+            pub fn lookup(a: u16, b: u16) -> bool { Asc.less(a, b) || Asc.eq(a, b) }
+            """)
+        let out = contract_inventory_run(dir, id, ["proof", "--list", "app.lookup"])?
+        if out.code != 0 { let _ = dbg(out.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(out.text.trim())?
+        let methods: Vec<ContractMethodClaim> = []
+        for m in rep.scope {
+            if m.root { continue }
+            let .Some(s) = m.specialization else { let _ = dbg(m.clone()); assert false; return }
+            let .Some(op) = s.method else { assert false; return }
+            assert op.provider == "implementation" && op.domain == "u16" && m.interface_digest == op.id
+            assert m.limitation == "" && m.progress is .Some(progress) && progress.required
+            assert rep.defs.any(|d| d.id == m.id && d.goals.any(|g| g.mode == "trait law" && g.verdict == "unchecked"))
+            methods.push(op.clone())
+        }
+        assert methods.len() == 2 && methods[0].id != methods[1].id
+        assert methods.any(|m| m.operation == 0 && m.law == "integer equality")
+        assert methods.any(|m| m.operation == 1 && m.law == "natural strict order")
+    }
+}

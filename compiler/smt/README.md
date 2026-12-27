@@ -35,6 +35,18 @@ passed. Calls can use a checked scalar header only for the matching request.
 An unresolved dictionary, open parameter or unsupported representation blocks strict
 success. The compiler grants no algebraic law from a trait bound alone.
 
+For a resolved scalar trait method, `specialization.method` gives the trait,
+operation ordinal, selected implementation, provider, machine domain and law ID.
+On signed or unsigned 8, 16, 32 and 64 bit integers the built-in proof rules for
+`less` and `lt` require natural strict order. The rule for `eq` requires integer
+equality. On unsigned inputs, `hash` must return the same value widened to u64.
+These intentionally strong specifications can reject other lawful orderings and
+hash functions. Each is a fresh obligation on every return for arbitrary arguments.
+A caller uses it conditionally until the selected body proves the rule, all its
+guards and termination. The supported fragment has read-only inputs, no failure
+or service effects and no nested calls. Unresolved defaults and generated bodies
+without a matching typed operation remain unsupported.
+
 Use [exit policies](exits.md) with `--exits FILE` to require successful returns, restrict typed
 failures and check postconditions or writes on specific errors.
 

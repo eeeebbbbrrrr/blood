@@ -73,6 +73,7 @@ pub struct XG {
     closure_of: Map<TempId, (OpId, blood.ClosureId)> = Map.new<TempId, (OpId, blood.ClosureId)>()
     /// Guard destinations use working ids until the last compaction.
     priv guards: Vec<GuardCopy> = []
+    priv inventory: GuardTally = GuardTally {}
     priv calls: Map<OpId, u64> = Map.new<OpId, u64>()
     priv term_source: Map<BlockId, BlockId> = Map.new<BlockId, BlockId>()
 }
@@ -355,6 +356,7 @@ pub fn XG.of(g: Cfg) -> XG {
         suppressed_calls: g.suppressed_calls.clone(),
     }
     let d = XG { g: base, blocks: g.blocks.rows.clone(), uses: g.uses.rows.clone(), ix: PlaceIndex.of(g) }
+    if !guard_intact(g) { d.inventory.invalid = true }
     for row in move guard_copies(g) { x_guard_add(mut d, move row) }
     for i: u64 in 0..d.g.ops.rows.len() {
         if d.g.ops.rows[i] is Op.Closure { dst, closure } { d.closure_of.insert(dst, (blood.Ordinal.of(i), closure)) }
@@ -457,7 +459,7 @@ priv fn x_keep_closures(mut g: Cfg, source: blood.Column<blood.ClosureId, CfgClo
 priv fn x_finish(mut x: XOut, move d: XG) -> Cfg fails { ExpandCfgStop } {
     let (ops, blocks) = try { compact_ids(mut d.g, mut d.blocks, mut d.uses, d.dead, [], mut x.closures)? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
     x_finish_guards(mut d, ops, blocks)
-    d.g.guard_copies = .Some(move d.guards)
+    x_seal_guards(mut d.g, move d.inventory, move d.guards)
     seal_owned(mut d.g, move d.blocks, d.uses)
     d.g
 }
@@ -505,6 +507,7 @@ priv fn x_capture_facts_exits(mut body: Cfg) {
     // checks the nested call frames and retains their original capture indices.
     body.spliced_calls = []
     body.guard_copies = .None
+    body.guard_inventory = .None
     let blocks = blood.Column.new<BlockId, Block>()
     for b in body.blocks.rows {
         let blk = b.clone()

@@ -1,0 +1,99 @@
+namespace blood.drive;
+
+test "answer and report stores reject earlier and later envelopes even with current records" {
+    provide { NoProofSignals, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-upgrade")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(answers) = cache.file else { assert false; return }
+        let .Some(reports) = cache.reports else { assert false; return }
+        let key = blood_core.input_digest(b"current")
+        let rep = ContractReport { ok: false, targets: ["app"], refuted: 1 }
+        proof_cache_save(cache, [key], [[.Proved]])
+        proof_report_keep(cache, key, rep)
+        let stored = proof_cache_rows(cache)
+        let kept = proof_report_rows(cache)
+        assert stored.len() == 1 && kept.len() == 1
+        let status = ""
+        // Use distant versions so the next routine cache bump cannot make a control current.
+        for version in ["0", "4294967295"] {
+            let a = blood.store_v2.envelope("blood.drive.proof-answers.v$version", blood_core.packed(stored).view_of())
+            let r = blood.store_v2.envelope("blood.drive.proof-reports.v$version", blood_core.packed(kept).view_of())
+            let _ = answers.save(a)
+            let _ = reports.save(r)
+            assert std.sys.Fs.read(answers.path)? == a && std.sys.Fs.read(reports.path)? == r
+            assert proof_cache_rows(cache).len() == 0 && proof_report_rows(cache).len() == 0
+            assert proof_cache_status(cache, false, key, mut status) is .None && status == "invalid-envelope"
+            proof_cache_save(cache, [key], [[.Unreachable]])
+            proof_report_keep(cache, key, rep)
+            let current = proof_cache_rows(cache)
+            assert current.len() == 1 && proof_cached_answers(current[0], 1) is .Some(row) && row[0] is .Unreachable
+            assert proof_cache_status(cache, false, key, mut status) is .Some(now) && now.report == rep
+        }
+    }
+}
+
+test "withdrawing a model requires new answers and reports while current answers still hit" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-withdrawal")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let withdrawn = cache.clone()
+        withdrawn.policy.model = 0
+        let solver = sv_solver(dir, "good", SV_PROVED)
+        let question = sv_enc()
+        question.goals[0].key = "ensures/1"
+        let control = question.clone()
+        control.goals[0].key = "ensures/2"
+        // Change only the model. The old observation would contradict the fresh solver.
+        assert pc_runs(dir, withdrawn, solver, question) == 1
+        let key = proof_cache_rows(cache)[0].key
+        proof_cache_save(withdrawn, [key], [[.Unreachable]])
+        assert proof_answers(withdrawn, [solver.clone()], dir, [question.clone()], 1) is .Ok(old) && old[0][0] is .Unreachable
+        let before = proof_report_key(withdrawn, ContractOptions {}, .Ok([solver.clone()]), [5u8]) ?? fail NotFound {}
+        let after = proof_report_key(cache, ContractOptions {}, .Ok([solver.clone()]), [5u8]) ?? fail NotFound {}
+        let status = ""
+        proof_report_keep(withdrawn, before, ContractReport { ok: true, targets: ["app"] })
+        assert proof_cache_status(withdrawn, false, before, mut status) is .Some
+        assert proof_cache_status(cache, false, after, mut status) is .None && status == "different-key"
+        assert pc_runs(dir, cache, solver, control) == 2
+        assert pc_runs(dir, cache, solver, question) == 3
+        assert pc_runs(dir, cache, solver, question) == 3
+        assert pc_runs(dir, cache, solver, control) == 3
+        proof_report_keep(cache, after, ContractReport { ok: true, targets: ["app"] })
+        assert proof_cache_status(cache, false, after, mut status) is .Some
+        let saved = blood_core.packed(proof_cache_rows(cache))
+        let reports = blood_core.packed(proof_report_rows(cache))
+        let strict = cache.clone()
+        strict.policy.strict = true
+        assert proof_cache_status(strict, false, after, mut status) is .None
+        assert pc_runs(dir, strict, solver, question) == 4
+        proof_report_keep(strict, after, ContractReport { ok: false, targets: ["app"], refuted: 1 })
+        assert blood_core.packed(proof_cache_rows(cache)) == saved
+        assert blood_core.packed(proof_report_rows(cache)) == reports
+    }
+}
+
+test "a recomputed checksum cannot authorize an unknown review or run receipt version" {
+    let rows: Vec<ReviewFact> = []
+    review_fact(mut rows, "", "requirement", "", "strict")
+    review_fact(mut rows, "member", "root", "", "selected")
+    let doc = ReviewManifest { facts: move rows }
+    assert review_stamp(mut doc) && review_decode(std.json.encode(doc)) is .Some
+    let rep = policy_case(true, "proved", "proved", "proved")
+    rep.status = proof_status(rep)
+    let cache = ProofCache { file: .None, write: false, compiler: blood.zero_hash(), policy: ProofPolicy { strict: true } }
+    let receipt = proof_run_receipt(rep, ProofReviewRequest {}, cache, ContractOptions { strict: true }, blood.zero_hash())
+    rep.receipt = .Some(receipt.clone())
+    assert proof_run_receipt_matches(rep, .None)
+    for version in [0u64, 4294967295u64] {
+        doc.version = version
+        assert review_stamp(mut doc)
+        assert review_decode(std.json.encode(doc)) is .None
+        let stale = ProofRunReceipt { version, checksum: "", ..receipt.clone() }
+        stale.checksum = proof_run_receipt_checksum(rep, stale)
+        rep.receipt = .Some(move stale)
+        assert !proof_run_receipt_matches(rep, .None)
+    }
+}

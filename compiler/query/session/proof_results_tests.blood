@@ -34,9 +34,11 @@ test "proof descriptors reject changed owners, mixed result kinds and unversione
     assert (try proof_record_from(wrong, bytes.view_of())) is .Err(.Inconsistent)
     assert (try proof_record_from(proof_product(owner), bytes.view_of())) is .Err(.Inconsistent)
     assert (try proof_record_from(member_product(owner, .ProofResult), bytes.view_of())) is .Err(.Inconsistent)
-    let old = blood_core.packed((PROOF_RESULT_WIRE - 1, row.clone()))
-    let previous = ProofRef { digest: blood_core.ready_digest(.ProofAnswer, old.view_of()), ..result }
-    assert (try proof_record_from(previous.product(), old.view_of())) is .Err(.Inconsistent)
+    for version in [PROOF_RESULT_WIRE - 1, PROOF_RESULT_WIRE + 1] {
+        let incompatible = blood_core.packed((version, row.clone()))
+        let other_wire = ProofRef { digest: blood_core.ready_digest(.ProofAnswer, incompatible.view_of()), ..result }
+        assert (try proof_record_from(other_wire.product(), incompatible.view_of())) is .Err(.Inconsistent)
+    }
     let verdict = blood_core.packed(blood.smt.Verdict.Proved)
     assert (try proof_record_from(wrong, verdict.view_of())) is .Err(.Inconsistent)
     bytes.push(0)

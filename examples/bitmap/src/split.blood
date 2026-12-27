@@ -1,0 +1,120 @@
+/// The pivot is the first key in the right half of the first array.
+/// The lower bound in the other array puts an equal key on that same side.
+namespace app;
+
+/// Compare any two cells using strict order around the first pivot and
+/// the lower-bound partition on the other side. No cross match survives.
+pub fn split_pivot(n: u64, m: u64, cut: u64, i: u64, j: u64, a: u16, b: u16, pivot: u16) -> bool
+    requires i < n && n <= 4096u64 && j < m && m <= 4096u64 && cut <= m
+    requires (i < (n >> 1u64)) == (a < pivot)
+    requires (j < cut) == (b < pivot)
+    ensures { ok => ok }
+{
+    let mid = n >> 1u64
+    let first = i < mid
+    let second = j < cut
+    mid < n && (!first || second || a < b) && (first || !second || b < a) &&
+        (a != b || first == second)
+}
+
+/// For an arbitrary key, the full intersection is the disjoint union of
+/// the two independent results. A left key precedes every right key.
+pub fn split_membership(pivot: u16, key: u16, a0: bool, a1: bool, b0: bool, b1: bool, right: u16) -> bool
+    requires (!(a0 || b0) || key < pivot) && (!(a1 || b1) || pivot <= key)
+    requires pivot <= right
+    ensures { ok => ok }
+{
+    let left_hit = a0 && b0
+    let right_hit = a1 && b1
+    let both = (a0 || a1) && (b0 || b1)
+    both == (left_hit || right_hit) && (!left_hit || (!right_hit && key < right))
+}
+
+/// Both reserves use the smaller input length on their own side.
+/// A zero reserve on either side means one input there is empty.
+pub fn split_capacity(n: u64, m: u64, cut: u64) -> bool
+    requires n > 0u64 && n <= 4096u64 && m <= 4096u64 && cut <= m
+    ensures { ok => ok }
+{
+    let mid = n >> 1u64
+    let left = if mid < cut { mid } else { cut }
+    let x = n - mid
+    let y = m - cut
+    let right = if x < y { x } else { y }
+    let total = left + right
+    mid < n && left <= mid && left <= cut && (left == mid || left == cut) &&
+        right <= x && right <= y && (right == x || right == y) &&
+        total <= n && total <= m && left <= total && total - left == right &&
+        (left != 0u64 || mid == 0u64 || cut == 0u64) &&
+        (right != 0u64 || x == 0u64 || y == 0u64)
+}
+
+/// Translate an absolute live cursor to its range-relative index. The
+/// next cursor may be the end sentinel, which has no readable cell.
+pub fn split_cursor(start: u64, stop: u64, cursor: u64, advance: bool) -> bool
+    requires start <= cursor && cursor < stop && stop <= 4096u64
+    ensures { ok => ok }
+{
+    let pos = cursor - start
+    let width = stop - start
+    let delta = if advance { 1u64 } else { 0u64 }
+    pos < width && start + pos == cursor && pos + delta <= width &&
+        cursor + delta - start == pos + delta && stop - cursor == width - pos
+}
+
+/// Apply one scalar step to either active range. The inactive half's
+/// capacity remains reserved even if it produced no matches at all.
+pub fn split_tail(left: bool, limit: u64, total: u64, n: u64, m: u64,
+                  i: u64, j: u64, k: u64, a: u16, b: u16) -> bool
+    requires limit <= total && total <= 4096u64 && n <= 4096u64 && m <= 4096u64
+    requires i < n && j < m && k <= i && k <= j
+    requires !left || n <= limit || m <= limit
+    requires left || n <= total - limit || m <= total - limit
+    ensures { ok => ok }
+{
+    let base = if left { 0u64 } else { limit }
+    let end = if left { limit } else { total }
+    let place = range_address(base, end, n, m, i, j, k)
+    let valid = range_step(n, m, i, j, k, a, b)
+    let next = place + (if a == b { 1u64 } else { 0u64 })
+    valid && place < total && next <= end &&
+        (!left || (place < limit && place == k)) &&
+        (left || (limit <= place && place - limit == k))
+}
+
+/// Observe any one word. If both sides are live, the right write cannot
+/// undo the left write. If one side is exhausted, its entire region stays
+/// unchanged. This also covers both sides stopping simultaneously.
+pub fn split_writes(limit: u64, total: u64, x: u64, y: u64, live_x: bool, live_y: bool,
+                    probe: u64, before: u16, a: u16, b: u16) -> bool
+    requires limit <= total && total <= 4096u64 && probe < total
+    requires x <= limit && (!live_x || x < limit)
+    requires limit <= y && y <= total && (!live_y || y < total)
+    ensures { ok => ok }
+{
+    let value = before
+    if live_x { value = range_store(total, x, probe, value, a) }
+    if live_y { value = range_store(total, y, probe, value, b) }
+    let first = live_x && probe == x
+    let second = live_y && probe == y
+    (!live_x || !live_y || x < y) && (!first || value == a) && (!second || value == b) &&
+        (first || second || value == before)
+}
+
+test "edge pivots, empty halves and both orders of exhaustion" {
+    assert split_capacity(64, 65, 0) && split_capacity(64, 65, 65)
+    assert split_capacity(4096, 4096, 2048) && split_capacity(1, 1, 1)
+    assert split_pivot(64, 1, 0, 32, 0, 77, 77, 77)
+    assert split_pivot(64, 1, 1, 32, 0, 77, 76, 77)
+    assert split_membership(7, 7, false, true, false, true, 7)
+    assert split_cursor(32, 64, 63, true) && split_cursor(32, 64, 32, false)
+    assert split_tail(true, 32, 32, 32, 65, 31, 64, 31, 1, 2)
+    assert split_tail(false, 0, 32, 32, 65, 31, 64, 31, 2, 1)
+    assert split_tail(false, 32, 64, 32, 32, 31, 31, 31, 65535, 65535)
+    for q in 0u64..4u64 {
+        assert split_writes(2, 4, 1, 2, true, true, q, 9, 1, 2)
+        assert split_writes(2, 4, 0, 2, false, true, q, 9, 1, 2)
+        assert split_writes(2, 4, 1, 4, true, false, q, 9, 1, 2)
+        assert split_writes(2, 4, 2, 4, false, false, q, 9, 1, 2)
+    }
+}

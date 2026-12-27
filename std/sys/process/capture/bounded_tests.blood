@@ -1,0 +1,160 @@
+/// A timed-out, cancelled or overlong capture never returns a usable prefix.
+namespace std;
+
+priv fn captured_test_command(stdout: bool, stderr: bool) -> std.sys.Command needs { std.sys.Env } {
+    let a = if stdout { "ABC" } else { "AB" }
+    let b = if stderr { "XYZ" } else { "XY" }
+    let cmd = if std.os.target() is .Windows {
+        std.sys.shell_command("(echo $a) & (echo $b) 1>&2")
+    } else { io_test_sh("printf $a; printf $b >&2") }
+    cmd.timeout_ns = 5_000_000_000
+    cmd
+}
+
+test "bounded capture counts each stream independently through wait and close" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let limit = if std.os.target() is .Windows { 4u64 } else { 2u64 }
+        for poll in [true, false] {
+            for (over_out, over_err) in [(false, false), (true, false), (false, true)] {
+                let cmd = captured_test_command(over_out, over_err)
+                let child = std.sys.spawn_captured(cmd, limit)?
+                let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = if poll {
+                    try child.wait_within(5_000_000_000)
+                } else { .Ok(.None) }
+                let pid = child.pid()
+                let output = try child.close()
+                if poll { assert pid == 0 }
+                if over_out || over_err {
+                    if poll { assert waited is .Err(e) && e.kind is .Other { code: 27 } }
+                    assert output is .Err(e) && e.kind is .Other { code: 27 }
+                } else {
+                    if poll { assert waited is .Ok(.Some(.Code { code: 0 })) }
+                    let .Ok(out) = output else { assert false; return }
+                    assert out.stdout.trim() == "AB" && out.stderr.trim() == "XY"
+                    assert out.status is .Code { code: 0 }
+                }
+            }
+        }
+    }
+}
+
+test "bounded capture terminates and reaps on limit or deadline before returning the fault" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let before = io_test_lowest_fd()?
+        for excessive in [true, false] {
+            let cmd = io_test_sh(if excessive { "printf extra; exec sleep 30" } else { "exec sleep 30" })
+            cmd.timeout_ns = if excessive { 5_000_000_000u64 } else { 100_000_000u64 }
+            let want = if excessive { std.sys.IoKind.Other { code: 27 } } else { std.sys.IoKind.TimedOut }
+            let child = std.sys.spawn_captured(cmd, 4)?
+            let pid = child.pid().to_i32()
+            let first = try child.wait_within(10_000_000_000)
+            let gone = io_test_gone(pid)
+            let again = try child.wait_within(0)
+            let ended = try child.close()
+            assert pid > 0 && gone
+            assert first is .Err(e) && e.kind == want
+            assert again is .Err(e) && e.kind == want
+            assert ended is .Err(e) && e.kind == want
+        }
+        assert before == io_test_lowest_fd()?
+    }
+}
+
+test "bounded capture successful close stops grandchildren after the leader has exited" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let cmd = io_test_sh("sleep 30 </dev/null >/dev/null 2>&1 & echo $!")
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_captured(cmd, 64)?
+        let out = child.close()?
+        let descendant = std.num.parse_u64(out.stdout.trim())?.to_i32()
+        assert out.status is .Code { code: 0 }
+        let stopped = io_test_gone(descendant)
+        if !stopped { let _ = try std.sys.Process.kill(descendant.to_u64(), std.sys.SIGKILL) }
+        assert descendant > 0 && stopped
+    }
+}
+
+test "bounded capture aborts a pending child when its task scope is cancelled" {
+    if std.os.target() is .Windows | .Wasm || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stopped: bool = scope {
+            let cmd = io_test_sh("exec sleep 30")
+            cmd.timeout_ns = 5_000_000_000
+            let started = try std.sys.spawn_captured(cmd, 64)
+            match move started {
+                .Err(_) => false
+                .Ok(child) => {
+                    let pid = child.pid().to_i32()
+                    let pending = try child.wait_within(0)
+                    std.tasks.scope_token().cancel()
+                    let waited = try child.wait_within(5_000_000_000)
+                    let out = try child.close()
+                    let interrupted = std.sys.IoKind.Other { code: std.os.EINTR }
+                    let next = try std.sys.spawn_captured(cmd, 64, 1024)
+                    let prevented = match move next {
+                        .Err(error) => error.kind == interrupted
+                        .Ok(other) => { other.abort(); false }
+                    }
+                    prevented && pending is .Ok(.None) && waited is .Err(e) && e.kind == interrupted &&
+                        out is .Err(err) && err.kind == interrupted && pid > 0 && io_test_gone(pid)
+                }
+            }
+        }
+        assert stopped
+    }
+}
+
+test "bounded capture keeps a cumulative per-stream cap without changing ordinary IoChild" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemProcess } {
+        let limit = std.sys.READ_CHUNK
+        let payload = std.text.repeat("z", limit + 1)
+        let cmd = io_test_sh("printf $payload")
+        cmd.timeout_ns = 5_000_000_000
+        let bounded = std.sys.spawn_captured(cmd, limit)?
+        let too_long = try bounded.close()
+        assert too_long is .Err(e) && e.kind is .Other { code: 27 }
+        let ordinary = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let out = ordinary.close()?
+        assert out.stdout == payload
+    }
+}
+
+test "bounded capture samples a growing leader and reaps it on memory excess" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let before = io_test_lowest_fd()?
+        // Hold more than 20 MiB of distinct strings in the leader itself,
+        // after a short quiet period and a seemingly complete reply.
+        let cmd = io_test_sh("printf done; sleep 0.05; exec awk 'BEGIN { s=\"0123456789\"; for(i=0;i<6;i++) s=s s; for(i=0;i<32768;i++) a[i]=s i; system(\"sleep 3\") }'")
+        cmd.timeout_ns = 5_000_000_000
+        for poll in [true, false] {
+            let child = std.sys.spawn_captured(cmd, 64, 8 * 1024 * 1024)?
+            let pid = child.pid().to_i32()
+            let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = if poll { try child.wait_within(5_000_000_000) } else { .Ok(.None) }
+            let gone = !poll || io_test_gone(pid)
+            let output = try child.close()
+            let want = std.sys.IoKind.Other { code: std.os.ENOMEM }
+            if poll { assert waited is .Err(e) && e.kind == want }
+            assert output is .Err(e) && e.kind == want
+            assert pid > 0 && gone && io_test_gone(pid)
+        }
+        assert before == io_test_lowest_fd()?
+    }
+}
+
+test "bounded capture permits quick exits with a generous memory budget" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cmd = captured_test_command(false, false)
+        for _ in 0..16 {
+            let child = std.sys.spawn_captured(cmd, 64, 512 * 1024 * 1024)?
+            let output = child.close()?
+            assert output.status is .Code { code: 0 }
+            assert output.stdout.trim() == "AB" && output.stderr.trim() == "XY"
+        }
+    }
+}

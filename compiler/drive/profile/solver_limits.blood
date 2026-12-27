@@ -1,0 +1,81 @@
+/// Budgets for materialized SMT queries and captured replies. An overrun
+/// invalidates the attempt. No prefix of a truncated answer is evidence.
+namespace blood.drive;
+
+priv const SOLVER_SCRIPT_BYTES: u64 = 16 * 1024 * 1024
+priv const SOLVER_BATCH_BYTES: u64 = 64 * 1024 * 1024
+priv const SOLVER_MEMORY_BYTES: u64 = 512 * 1024 * 1024
+priv const SOLVER_STREAM_BYTES: u64 = 4 * 1024 * 1024
+priv const SOLVER_GOALS: u64 = 65536
+priv const SOLVER_WORKERS: u64 = 8
+
+/// Only the CLI contract proof owns a watcher. Other profile modes and
+/// direct solver calls still honor their task cancellation scope.
+priv service ProofInterrupt {
+    fn pending() -> bool
+}
+
+priv layer NoProofSignals: ProofInterrupt {
+    fn pending() -> bool { false }
+}
+
+priv layer ProofSignals(watcher: std.sys.SignalWatcher): ProofInterrupt needs { std.sys.Signals } {
+    // Reading a signal consumes it. Keep cancelling while the scheduler
+    // reaps every lane and while the caller decides whether to save results.
+    let stopped: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    fn pending() -> bool {
+        if stopped.get() { return true }
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.None) { return false }
+        stopped.set(true)
+        true
+    }
+}
+
+priv fn solver_cancelled() -> bool needs { ProofInterrupt } {
+    std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED || ProofInterrupt.pending()
+}
+
+/// Bound the larger per-goal retry form before building any script. The
+/// unsliced declarations bound all slices. Reserve two 20-digit markers,
+/// commands and a possible get-value prefix for each goal. Input symbols
+/// consist of i plus a decimal index.
+priv fn solver_budget(encs: Vec<blood.smt.Encoding>) -> Option<str> needs { ProofInterrupt } {
+    let total = 0u64
+    let goals = 0u64
+    for enc in encs {
+        if solver_cancelled() { return .Some("proof cancelled") }
+        if enc.text.len() > SOLVER_SCRIPT_BYTES || enc.inputs.len() > SOLVER_SCRIPT_BYTES ||
+            enc.goals.len() > SOLVER_GOALS - goals { return .Some("solver query limit exceeded") }
+        goals += enc.goals.len()
+        let bytes = enc.text.len() + 128
+        for g in enc.goals {
+            if g.known > enc.inputs.len() || g.bad.len() > SOLVER_SCRIPT_BYTES || g.reach.len() > SOLVER_SCRIPT_BYTES {
+                return .Some("solver query limit exceeded")
+            }
+            bytes += 256 + g.bad.len() + g.reach.len()
+            if g.bad != "false" { bytes += 22 * g.known }
+            if bytes > SOLVER_SCRIPT_BYTES { return .Some("solver script limit exceeded") }
+        }
+        total += bytes
+        if bytes > SOLVER_SCRIPT_BYTES || total > SOLVER_BATCH_BYTES { return .Some("solver batch limit exceeded") }
+    }
+    .None
+}
+
+/// A completed poll has consumed all OS resources, even on a capture fault.
+priv fn solver_poll(mut child: std.sys.CapturedChild) -> bool needs { std.sys.Process } {
+    !((try child.wait_within(1000000)) is .Ok(.None))
+}
+
+priv fn solver_collect(move child: std.sys.CapturedChild, script: str) -> SolverReply needs { std.sys.Process } {
+    match try child.close() {
+        .Ok(got) => solver_reply(script, got)
+        .Err(std.sys.IoError { kind, .. }) => match kind {
+            .TimedOut => .Timeout
+            .Other { code } if code == std.os.ENOMEM => .Fault("solver memory budget exceeded")
+            .Other { code } if code == std.os.ENOSYS => .Fault("cannot monitor solver memory")
+            .Other { code: 27 } => .Fault("solver output limit exceeded")
+            _ => .Fault("cannot capture solver reply")
+        }
+    }
+}

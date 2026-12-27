@@ -305,7 +305,7 @@ priv fn win_spawn_stdin_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) ->
     win_spawn_stdin_in(cmd, std.sys.StdinMode.Pipe, group, console)?
 }
 
-priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> WinPipeChild fails { std.sys.IoError } {
+priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions, memory_bytes: u64) -> WinPipeChild fails { std.sys.IoError } {
     let group: WinGroupMode = if options.detached {
         WinGroupMode.Detached
     } else if options.own_group {
@@ -314,10 +314,10 @@ priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> Win
         WinGroupMode.Ungrouped
     }
     let console: WinConsoleMode = win_console_for(options.stdin is std.sys.StdinMode.Inherit, cmd.stdout, cmd.stderr)
-    win_spawn_stdin_in(cmd, options.stdin, group, console)?
+    win_spawn_stdin_in(cmd, options.stdin, group, console, memory_bytes)?
 }
 
-priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, group: WinGroupMode, console: WinConsoleMode) -> WinPipeChild fails { std.sys.IoError } {
+priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, group: WinGroupMode, console: WinConsoleMode, memory_bytes: u64 = 0) -> WinPipeChild fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, cmd.program)
     }
@@ -377,6 +377,7 @@ priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, g
             stdin_mode,
             group,
             console,
+            memory_bytes,
         )?
     } catch {
         e => {
@@ -564,9 +565,11 @@ priv fn win_pipe_close(
     program: str,
     mut out_bytes: std.Vec<u8>,
     mut err_bytes: std.Vec<u8>,
+    limit: u64 = std.sys.MAX_CAPTURE_BYTES,
+    finish_reads: bool = false,
 ) -> std.sys.Output fails { std.sys.IoError } {
     let started: u64 = wp.child.budget.started
-    let status: std.sys.Exit = win_pipe_close_exit(mut wp, program, mut out_bytes, mut err_bytes)?
+    let status: std.sys.Exit = win_pipe_close_exit(mut wp, program, mut out_bytes, mut err_bytes, limit, finish_reads)?
     let now: u64 = std.rt.monotonic_ns()
     let elapsed_ms: u64 = if now > started { (now - started) / 1000000u64 } else { 0u64 }
     std.sys.Output {
@@ -582,6 +585,8 @@ priv fn win_pipe_close_exit(
     program: str,
     mut out_bytes: std.Vec<u8>,
     mut err_bytes: std.Vec<u8>,
+    limit: u64 = std.sys.MAX_CAPTURE_BYTES,
+    finish_reads: bool = false,
 ) -> std.sys.Exit fails { std.sys.IoError } {
     winp_finalize_write_pipe(mut wp.stdin_pipe)
     if wp.stdin_pipe.in_flight && wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
@@ -590,7 +595,7 @@ priv fn win_pipe_close_exit(
         winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
     }
     let drain_err: std.Option<std.sys.IoError> = try {
-        winp_drain_single_child(wp.iocp, wp.entries_ptr, mut wp.child, program, mut out_bytes, mut err_bytes)?
+        winp_drain_single_child_limited(wp.iocp, wp.entries_ptr, mut wp.child, program, limit, mut out_bytes, mut err_bytes, finish_reads)?
         std.Option.None
     } catch {
         e => std.Option.Some { value: e },
@@ -645,7 +650,7 @@ priv fn win_pipe_close_exit(
     status
 }
 
-priv fn win_pipe_abort(mut wp: WinPipeChild) {
+priv fn win_pipe_abort(mut wp: WinPipeChild, bounded: bool = false) {
     winp_finalize_write_pipe(mut wp.stdin_pipe)
     winp_kill_child_tree(mut wp.child)
     if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
@@ -654,7 +659,8 @@ priv fn win_pipe_abort(mut wp: WinPipeChild) {
         winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
         winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
     }
-    let _ = winp_reap_child_handles(mut wp.child)
+    let wait_ms = if bounded { WINP_STUCK_REAP_MS } else { WINP_INFINITE }
+    let _ = winp_reap_child_handles_bounded(mut wp.child, wait_ms)
     if wp.entries_ptr != 0u64 {
         std.rt.cell_free(wp.entries_ptr)
         wp.entries_ptr = 0u64
@@ -806,6 +812,7 @@ priv fn win_pipe_wait_within(
     mut err_bytes: std.Vec<u8>,
     deadline: std.Option<u64>,
     drain: ReadDrain,
+    limit: u64 = std.sys.MAX_CAPTURE_BYTES,
 ) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
@@ -853,13 +860,13 @@ priv fn win_pipe_wait_within(
                     let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
                     if key == 0u64 {
                         try {
-                            winp_on_read_completion(mut wp.child.out_pipe, mut out_bytes, program, drain)?
+                            winp_on_read_completion_limited(mut wp.child.out_pipe, mut out_bytes, program, limit, drain)?
                         } catch {
                             e => if step_err is std.Option.None { step_err = std.Option.Some { value: e } },
                         }
                     } else if key == 1u64 {
                         try {
-                            winp_on_read_completion(mut wp.child.err_pipe, mut err_bytes, program, drain)?
+                            winp_on_read_completion_limited(mut wp.child.err_pipe, mut err_bytes, program, limit, drain)?
                         } catch {
                             e => if step_err is std.Option.None { step_err = std.Option.Some { value: e } },
                         }

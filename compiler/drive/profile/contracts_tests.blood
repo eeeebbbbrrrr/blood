@@ -42,7 +42,7 @@ test "the contract report names the clause, the input and the reason" {
 }
 
 test "proof --list finds each clause once, closures included, and a missing solver is an error" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
@@ -78,7 +78,7 @@ test "proof --list finds each clause once, closures included, and a missing solv
 }
 
 test "proof starts from the checks an earlier check saved, whole workspace or named targets" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-reuse")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }

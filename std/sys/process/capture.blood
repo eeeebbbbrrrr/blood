@@ -419,6 +419,10 @@ pub fn std.sys.SpawnOptions.piped() -> std.sys.SpawnOptions {
 /// `options.reset_sigpipe` is `true`). Fails `IoKind.Denied` when the active
 /// [[std.sys.Process]] layer does not authorize native spawning.
 pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io_with_memory(cmd, options, 0)?
+}
+
+priv fn std.sys.spawn_io_with_memory(cmd: std.sys.Command, options: std.sys.SpawnOptions, memory_bytes: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     if !std.sys.allows_native_spawn() {
         fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
     }
@@ -439,7 +443,7 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
         raw_win_args: cmd.raw_win_args.clone(),
     }
     if std.os.target() is .Windows {
-        let win: WinPipeChild = win_spawn_io(launched, options)?
+        let win: WinPipeChild = win_spawn_io(launched, options, memory_bytes)?
         return std.sys.IoChild {
             guard: PipeChildGuard.open(),
             child: empty_child(cmd.timeout_ns, 0u64),
@@ -638,13 +642,17 @@ pub fn std.sys.IoChild.try_wait(mut c: std.sys.IoChild) -> std.Option<std.sys.Ex
 /// Returns `Some(exit)` once exited, or `None` if still running after `timeout_ns` (or if the
 /// calling task scope is cancelled). Fails `IoKind.TimedOut` if `cmd.timeout_ns` expires.
 pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
+    std.sys.io_wait_bounded(mut c, timeout_ns, std.sys.MAX_CAPTURE_BYTES, 0)?
+}
+
+priv fn std.sys.io_wait_bounded(mut c: std.sys.IoChild, timeout_ns: u64, limit: u64, memory_bytes: u64) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
     if std.os.target() is .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, c.program)
     }
     let now: u64 = std.rt.monotonic_ns()
     let call_dl: std.Option<u64> = std.Option.Some { value: pipe_deadline_from(now, timeout_ns) }
     if std.os.target() is .Windows {
-        return win_pipe_wait_within(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, call_dl, ReadDrain.Capture)?
+        return win_pipe_wait_within(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, call_dl, ReadDrain.Capture, limit)?
     }
     provide { std.os.Libc, std.sys.ProcSys } {
         io_wait_within_posix(
@@ -656,13 +664,33 @@ pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> s
             c.program,
             call_dl,
             false,
+            limit,
+            memory_bytes,
         )?
     }
+}
+
+/// A fast exit can be visible before the first read, even after the deadline.
+priv fn capture_checkpoint(budget: std.sys.RunBudget, program: str) fails { std.sys.IoError } {
+    if io_scope_cancelled() { fail std.sys.io_of(std.os.EINTR, program) }
+    let _ = poll_wait_ns(budget, program)?
+}
+
+priv fn std.sys.capture_poll(mut child: std.sys.IoChild, timeout_ns: u64, limit: u64, memory_bytes: u64) -> bool fails { std.sys.IoError } {
+    let budget = if std.os.target() is .Windows { child.win.child.budget } else { child.child.budget }
+    capture_checkpoint(budget, child.program)?
+    let exited = std.sys.io_wait_bounded(mut child, timeout_ns, limit, memory_bytes)? is .Some(_)
+    capture_checkpoint(budget, child.program)?
+    exited
 }
 
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
 /// scoped `SIGPIPE` guard, and returns [[std.sys.Output]].
 pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.io_close_bounded(move c, std.sys.MAX_CAPTURE_BYTES, false)?
+}
+
+priv fn std.sys.io_close_bounded(move c: std.sys.IoChild, limit: u64, kill_survivors: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
@@ -670,11 +698,18 @@ pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { 
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if std.os.target() is .Windows {
-        return win_pipe_close(mut win, program, mut out_bytes, mut err_bytes)?
+        let budget = win.child.budget
+        let result = win_pipe_close(mut win, program, mut out_bytes, mut err_bytes, limit, kill_survivors)?
+        if kill_survivors { capture_checkpoint(budget, program)? }
+        return move result
     }
     provide { std.os.Libc, std.sys.ProcSys } {
         let started: u64 = child.budget.started
-        let status: std.sys.Exit = pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
+        // The bounded waiter already reaped the leader. Stop any remaining
+        // writers before reading the bytes queued at its exit.
+        if kill_survivors && child.phase is .Reaped { kill_child_phase(mut child) }
+        let status: std.sys.Exit = pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes, limit)?
+        if kill_survivors { capture_checkpoint(child.budget, program)? }
         let now: u64 = std.rt.monotonic_ns()
         let elapsed_ms: u64 = if now > started { (now - started) / 1_000_000u64 } else { 0u64 }
         std.sys.Output {
@@ -770,6 +805,10 @@ pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std
 /// with `SpawnOptions.detached = true` has no Job Object created for this handle, so `abort`
 /// terminates only the direct child process (not grandchildren, unlike POSIX `kill(-pid)`).
 pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.io_abort_with_reap(move c, false)
+}
+
+priv fn std.sys.io_abort_with_reap(move c: std.sys.IoChild, bounded: bool) needs { std.sys.Process } {
     let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
@@ -777,7 +816,7 @@ pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } 
         return
     }
     if std.os.target() is .Windows {
-        win_pipe_abort(mut win)
+        win_pipe_abort(mut win, bounded)
         return
     }
     provide { std.os.Libc, std.sys.ProcSys } {

@@ -416,13 +416,17 @@ priv fn darwin_rusage_fp() -> u64 {
 
 @overflow(trap)
 priv fn darwin_read_rusage_with_fp(fp: u64) -> Option<CRusageInfoV4> {
+    darwin_pid_rusage(fp, perf_getpid())
+}
+
+@overflow(trap)
+priv fn darwin_pid_rusage(fp: u64, pid: i32) -> Option<CRusageInfoV4> {
     if !(std.os.target() is .MacOs) {
         return .None
     }
     if fp == 0u64 {
         Option.None
     } else {
-        let pid: i32 = perf_getpid()
         let info: CRusageInfoV4 = CRusageInfoV4 { words: [0u64; 37] }
         let rc: i32 = provide { PerfSys } {
             PerfSys.call_proc_pid_rusage(fp, pid, RUSAGE_INFO_V4, mut info)
@@ -514,6 +518,26 @@ priv fn parse_be_stall_cpuinfo(bytes: [u8; 128], len: u64) -> Option<(u64, u8)> 
     }
 }
 
+priv fn linux_rss_bytes(path: str) -> Option<u64> {
+    let buf: StatmBuf = StatmBuf { bytes: [0u8; 128] }
+    let n = read_proc_small(path, mut buf)
+    if n <= 0 { return .None }
+    let pages = parse_statm_resident(buf.bytes, n.to_u64()) ?? return .None
+    let pg = provide { PerfSys } { PerfSys.getpagesize() }
+    if pg <= 0 { return .None }
+    mul_checked_u64(pages, pg.to_u64())
+}
+
+/// Only used while the child's owner still holds the unreaped PID. A new
+/// process can legitimately report zero resident pages during startup.
+priv fn std.captured_rss_bytes(pid: i32) -> Option<u64> {
+    if pid <= 0 { return .None }
+    if std.os.linux() { return linux_rss_bytes("/proc/$pid/statm") }
+    if !(std.os.target() is .MacOs) { return .None }
+    let info = darwin_pid_rusage(darwin_rusage_fp(), pid) ?? return .None
+    .Some(info.words[RI_RESIDENT_SIZE_WORD])
+}
+
 /// Current resident set size of this process in bytes, or `None` if the host cannot report it.
 /// Reads `/proc/self/statm` with zero heap allocations on Linux, `proc_pid_rusage`
 /// (`RUSAGE_INFO_V4.ri_resident_size`) on macOS, and `K32GetProcessMemoryInfo` (`WorkingSetSize`)
@@ -521,18 +545,8 @@ priv fn parse_be_stall_cpuinfo(bytes: [u8; 128], len: u64) -> Option<(u64, u8)> 
 @overflow(trap)
 pub fn std.perf.rss_bytes() -> Option<u64> {
     if std.os.linux() {
-        let buf: StatmBuf = StatmBuf { bytes: [0u8; 128] }
-        let n: i64 = read_proc_small("/proc/self/statm", mut buf)
-        if n <= 0i64 { return .None }
-        let pages: u64 = match parse_statm_resident(buf.bytes, n.to_u64()) {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        let pg: i32 = provide { PerfSys } { PerfSys.getpagesize() }
-        if pg <= 0i32 || pages == 0u64 {
-            return .None
-        }
-        mul_checked_u64(pages, pg.to_u64())
+        let rss = linux_rss_bytes("/proc/self/statm") ?? return .None
+        if rss > 0 { .Some(rss) } else { .None }
     } else if std.os.target() is .MacOs {
         match darwin_read_rusage_info() {
             .Some(value) => {

@@ -1,0 +1,90 @@
+/// Solver discovery may inspect the host PATH, but must never run a search helper.
+namespace blood.drive;
+
+/// A path written by the user selects that program. Check both the spelling
+/// and resolved file so a Windows alias cannot select a batch script.
+priv fn solver_explicit(name: str, style: blood.drive_core.PathStyle) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if !blood.drive_core.host_tool_candidate_executable(name, style) { return .None }
+    let path = std.sys.Fs.resolve(name) ?? return .None
+    if std.os.windows() && !std.path.is_fully_qualified_win(path) { return .None }
+    if !blood.drive_core.host_tool_candidate_executable(path, style) { return .None }
+    .Some(path)
+}
+
+/// Check every link hop, including directories a symlink leaves again. An
+/// absolute PATH entry can lead into the workspace even if its last target
+/// lies outside. Compare filesystem identities to cover aliases and case.
+priv fn solver_trusted(candidate: str, workspace: std.sys.FileId, uid: u32) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if !blood.drive_core.host_tool_candidate_executable(candidate, .Posix) { return .None }
+    let walk = std.path.resolve_start_in(.Posix, "", candidate)
+    loop {
+        let .Some(path) = std.path.resolve_next(mut walk) else { return .None }
+        let raw = std.os.lstat(path) ?? return .None
+        let st = std.sys.stat_meta(raw)
+        let owner = std.sys.stat_uid(raw)
+        if owner != uid && owner != 0 { return .None }
+        let id = st.file_id() ?? return .None
+        if id == workspace { return .None }
+        if st.kind is .Dir {
+            if !dir_mode_write_ok(st.mode, .AllowSticky) { return .None }
+            continue
+        }
+        // A sticky shared ancestor may contain a private tool directory.
+        // Never select an executable or link directly from the shared directory.
+        let parent = std.path.parent_in(.Posix, path) ?? return .None
+        let dir = std.os.lstat(parent) ?? return .None
+        if !dir_mode_write_ok(std.sys.stat_mode(dir), .NoGroupOtherWrite) { return .None }
+        if st.kind is .Symlink {
+            let target = std.sys.Fs.read_link(path) ?? return .None
+            std.path.resolve_link(mut walk, target, candidate) ?? return .None
+            continue
+        }
+        if !(st.kind is .File) || st.nlink != 1 || !dir_mode_write_ok(st.mode, .NoGroupOtherWrite) { return .None }
+        if !walk.queue.is_empty() || !blood.drive_core.host_tool_candidate_executable(path, .Posix) { return .None }
+        let current = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate)) ?? return .None
+        if current.file_id() != .Some(id) { return .None }
+        return .Some(path)
+    }
+}
+
+/// Windows lacks the POSIX owner and directory permission evidence used
+/// below. Require an explicit native program path on that host.
+priv fn solver_lookup(name: str, root: str, path_env: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if name == "" || hc_has_nul(name) { return .None }
+    let style = blood.drive_core.host_path_style()
+    if name.contains("/") || (style is .Windows && name.contains("\\")) { return solver_explicit(name, style) }
+    if style is .Windows { return .None }
+    let uid = std.os.current_euid() ?? return .None
+    let dir = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root)) ?? return .None
+    if !(dir.kind is .Dir) { return .None }
+    let workspace = dir.file_id() ?? return .None
+    let top = std.os.lstat("/") ?? return .None
+    if std.sys.stat_meta(top).file_id() == .Some(workspace) { return .None }
+    for entry in blood.drive_core.split_path_list(path_env, style) {
+        if !std.path.is_abs_in(.Posix, entry) || hc_has_nul(entry) { continue }
+        let candidate = std.path.join_in(.Posix, entry, name)
+        if solver_trusted(candidate, workspace, uid) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn solver_find_with(names: str, root: str, path_env: str) -> Result<Vec<Solver>, str> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<Solver> = []
+    for part in std.text.split(if names == "" { SOLVERS } else { names }, ",") {
+        let name = part.trim()
+        if name == "" { return .Err("empty solver name") }
+        match solver_lookup(name, root, path_env) {
+            .Some(path) => {
+                let program = if std.os.windows() { std.text.lower(blood.drive_core.strip_exe_suffix(name)) } else { name.clone() }
+                out.push(Solver { path, args: solver_args(program) })
+            }
+            .None => if names != "" { return .Err("solver `$name` not found or untrusted. Supply an executable path with --solver or use --list") }
+        }
+    }
+    if out.len() == 0 { return .Err("no solver found. Install one of ${SOLVERS.replace(",", ", ")}, supply an executable path with --solver or use --list") }
+    .Ok(out)
+}
+
+priv fn solver_find(names: str, root: str) -> Result<Vec<Solver>, str> needs { std.sys.Fs, std.os.Libc } {
+    solver_find_with(names, root, blood.drive_core.env_text("PATH"))
+}

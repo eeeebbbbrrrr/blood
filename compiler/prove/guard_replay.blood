@@ -82,7 +82,15 @@ priv fn guard_valid(u: compiler.UnitInput, block: u32, step: u32, definition: u3
         if b.term is .Interrupt || compiler.successors(b.term).contains(0u32) { return false }
         for i in 0..b.insts.len() {
             let inst = b.insts[i]
-            if inst.ownership is .Some || !guard_operation(inst.op) { return false }
+            if !guard_operation(inst.op) { return false }
+            // A scalar parameter copy may feed arithmetic. Require the
+            // ownership row and the operation to name the same root and
+            // register. Neither can replace the divisor's definition.
+            if inst.op is .LoadPlace { dst: loaded, place } {
+                let .Some(.Copy { dst: copied, access: .Root { at } }) = inst.ownership else { return false }
+                if loaded != copied || place.root != at.root || at.projections.len() != 0 ||
+                    at.root.to_u64() >= f.slots.len() || !(f.slots[at.root.to_u64()].kind is .ParamValue) { return false }
+            } else if inst.ownership is .Some { return false }
             if bi == 0 && i == definition.to_u64() { continue }
             let (one, two) = compiler.op_defs(inst.op)
             if one == .Some(rhs) || two == .Some(rhs) { return false }

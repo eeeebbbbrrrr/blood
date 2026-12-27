@@ -9,6 +9,26 @@ priv fn guard_runtime(move u: compiler.UnitInput) -> compiler.UnitInput fails { 
     move u
 }
 
+test "guard replay accepts a matching scalar parameter copy but never a loaded divisor" {
+    let u = guard_replay_unit()?
+    u.function.params = [compiler.BirParam { name: "x", slot: 0, ty: 1, convention: .Read }]
+    u.function.slots = [compiler.BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue }]
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    u.function.blocks[0].insts[0].op = .LoadPlace { dst: 0, place: place.clone() }
+    u.function.blocks[0].insts[0].ownership = .Some(.Copy { dst: 0, access: .Root { at: place.clone() } })
+    u.function = vt_const_counted(u.function.clone())
+    let ticket = guard_evidence(u, 0, 2).get()?
+    assert replay_guard(u, ticket) == .Some((0u32, 2u32))
+    let wrong = u.clone()
+    wrong.function.blocks[0].insts[0].ownership = .Some(.Copy { dst: 1, access: .Root { at: place.clone() } })
+    guard_refused(wrong)
+    wrong.function.blocks[0].insts[0].ownership = .None
+    guard_refused(wrong)
+    u.function.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 1, op: .IntDivChecked, lhs: 1, rhs: 0 }
+    guard_refused(u)
+    assert replay_guard(u, ticket) is .None
+}
+
 /// A direct internal unit. Step 2 divides the first register by the
 /// literal in the second register. The test harness can also pass zero.
 pub fn guard_replay_unit(divisor: u32 = 3) -> compiler.UnitInput fails { compiler.BodyGap } {

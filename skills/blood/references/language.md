@@ -170,55 +170,26 @@ let p: Option<u64> = .None
 let q: Option<u64> = .Some(42)
 ```
 
-A struct cannot contain itself inline (`unsupported_type`). Break the cycle with storage
-such as `Vec` or `Box`; wrapping the field in `Option` alone is not enough.
-`Box<T>` (`std/mem/box.blood`) is one value on the heap, owned by one handle: `Box.new(x)`,
-`.get()` (a copy, `T: std.Clone`), `.view()` (a read where it lies), `.set(x)`, `.take()`.
-`where` refines a type (`type Percent = u64 where self <= 100`) and traps at the
-constructor when broken. Over an unsigned base the checker proves the rule for a literal or a value
-guarded on its path (`if n <= 100 { .. }`); where it cannot, `type_mismatch` names the fix: `Percent(n)`
-traps, `Percent.check(n)` answers an `Option`.
-`requires cond` and `ensures { r => cond }` (legacy `ensures |r| cond` still parses; `ensures {}` is rejected) are runtime entry/exit contracts on free functions
-(pure, total `bool` clauses; unsupported on trait/impl, service/layer, and intrinsic ops) — not a
-general static proof system. A failing `requires` traps with `RequiresViolation` blaming the caller
-and its call site, and a failing `ensures` (skipped on `fail`) traps with `EnsuresViolation` blaming
-the callee; trivial unsigned-literal `requires` violations may be rejected statically
-(`contract_violation_static`). They also help remove redundant checks in the body, and
-`blood proof` asks external SMT solvers whether supported clauses can fail. This advice leaves runtime checks in place.
+A struct containing itself inline fails with `unsupported_type`. Use `Vec` or `Box`.
+`Option` alone still stores the value inline. `Box.new(x)` allocates one owned heap value.
+Use `.view()` to read, `.get()` to clone, `.set(x)` to replace or `.take()` to extract it.
 
-Use `blood --json proof --list [ROOT...]` to inspect the scope without a solver. Roots default to
-`.` and accept files, directories, packages, or exact symbols. Qualify ambiguous names as
-`pkg:ns.symbol`. The `scope` array includes dependencies and functions without contracts. Tests
-and unspecialized generic declarations carry a reason when skipped. Select a concrete specialization
-or closure by passing its reported `id` to `--instance ID` with the same roots. The link retains native
-callbacks as dependencies. Run separate commands for packages with different FFI grants or callbacks.
-Use `--target TRIPLE` to override `BLOOD_NATIVE_TARGET` or the host target.
-The inventory starts at linked BIR. Each member's `expected` count includes safety and domain
-checks. Match `defs` by member ID. Checks in list mode are `unchecked`. A solve keeps unsupported
-obligations visible as `unknown`. An `ensures` verdict alone does not establish overflow safety.
-Remove `--list` to check clauses, optionally choosing solvers with `--solver NAME,...`.
-By default, a counterexample exits 1 and unresolved obligations stay visible. Use
-`blood proof --strict [ROOT...]` to require a fresh, complete result for the selected scalar
-BIR and all dependencies. Unresolved guards, skipped work, extra premises, empty input domains
-and absence of successful returns also exit 1 in strict mode. A configuration error or an
-unrecovered solver failure exits 2. Listing and strict mode are mutually exclusive.
-Runtime checks remain in place. `blood profile --prove` inspects the compiler's own BIR checks.
+For `type Percent = u64 where self <= 100`, literals and guarded values can satisfy
+the rule statically. On `type_mismatch`, `Percent(n)` checks and traps on failure.
+`Percent.check(n)` returns an `Option`.
 
-To inspect one obligation, combine the inventory's `manifest`, a slash and the full
-`defs[].goals[].id`. Pass this selector to `blood proof --explain MANIFEST/ID [ROOT...]`
-with the same roots, target, instance and policy options. Add `--list` for a solver-free view.
-The exit status still covers the whole scope. The `--json` view includes `goal`, its premises,
-the dependency chain and `navigation`. Editor ranges use one-based lines and Unicode scalar
-columns with an exclusive end. Item-relative positions stay out of navigation. List again if
-the inventory changes.
-For modular proofs, `discharge.closed` describes the enclosing function, including its callees.
-Its local checks can pass even when an implementation proof remains open. Inspect `calls` for
-the affected targets in first-call order.
+Only free functions accept pure, total `bool` contracts. A false `requires cond` traps
+at the caller (`RequiresViolation`). Unsigned literals can trigger
+`contract_violation_static`. A false `ensures { r => cond }` traps in the callee
+(`EnsuresViolation`) on success only. `ensures |r| cond` also parses. `ensures {}` is invalid.
 
-For encodable checks, `blood --json proof --replay MANIFEST/ID [ROOT...]` reruns one solver
-question and exports private SMT scripts in `queries[].script`. Confirm `manifest` and `goal`
-match the selected inventory before comparing verdicts. Keep these scripts local because they can
-disclose program details. Explaining a goal never exports a solver query.
+`blood guide proof` covers solver selection, scope, diagnostics and exit codes.
+`blood --json proof --list` inventories checks without solving. Use `blood proof --strict`
+for fresh evidence including dependencies. Check overflow goals separately. Runtime checks remain.
+Check `discharge.closed` even when local goals pass. `--explain MANIFEST/ID` shows
+one-based line and Unicode scalar column ranges with exclusive ends. Keep
+`--json proof --replay` scripts private. `blood profile --prove` inspects the compiler's
+own checks.
 
 Tuples are `(a, b)`; read fields with `.0`/`.1` or `match p { (a, b) => .. }`.
 

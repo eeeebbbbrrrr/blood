@@ -38,9 +38,9 @@ priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, Pr
             probes.push(move q)
         }
         if claims.len() == 0 || probes.len() == 0 { continue }
-        let conditional = blood.smt.Encoding { text: text[0..at].clone(), inputs: encs[i].inputs.clone(),
+        let conditional = blood.smt.Encoding { mathematical: encs[i].mathematical, text: text[0..at].clone(), inputs: encs[i].inputs.clone(),
             goals: move claims, replacements: encs[i].replacements, difference: encs[i].difference.clone() }
-        let witness = blood.smt.Encoding { text: text.clone(), inputs: encs[i].inputs.clone(), goals: move probes }
+        let witness = blood.smt.Encoding { mathematical: encs[i].mathematical, text: text.clone(), inputs: encs[i].inputs.clone(), goals: move probes }
         if !blood.smt.request_fits(conditional) || !blood.smt.request_fits(witness) {
             return .Err("invalid conditional or concrete SMT projection")
         }

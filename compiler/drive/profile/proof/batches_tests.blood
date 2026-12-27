@@ -116,3 +116,16 @@ test "implementation changes propagate through concrete paths without affecting 
     rep.scope[2].body = "stale"
     assert !proof_witnesses(rep, [0, 1, 2, 3], graph, facts, mut keys)
 }
+
+test "loop and recursion witness partitions preserve the checked mixed integer grammar" {
+    let enc = pb_modular("(= t2 1)")
+    enc.text = "(define-fun t2 () Int 1)\n(define-fun t0 () Bool (> t2 0))\n"
+    enc.witness_start = .Some(enc.text.len())
+    enc.text.push("(define-fun t1 () Bool (= t2 1))\n")
+    assert !blood.smt.request_fits(enc)
+    enc.mathematical = true
+    assert blood.smt.request_fits(enc)
+    let rows: Vec<blood.smt.Encoding> = [move enc]
+    assert proof_partition(mut rows) is .Ok
+    assert rows.len() == 2 && rows.all(|e| e.mathematical && blood.smt.request_fits(e))
+}

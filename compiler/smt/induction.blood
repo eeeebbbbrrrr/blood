@@ -76,7 +76,10 @@ pub fn load_induction(mut pr: Proc, raw: [u8], move cuts: Vec<blood.cfg.LoopCut>
         if origins.contains(cut.origin) || !(headers.invariants.any(|r| r.origin == cut.origin) ||
             headers.measures.any(|r| r.origin == cut.origin)) { return .None }
         let frame = loop_frame(pr, cut)?
-        if frame.opaque { return .None }
+        if frame.opaque {
+            pr.logical_gap = .Some("cannot bound the writes of loop ${cut.origin}")
+            return .None
+        }
         frames.push(move frame)
         heads.insert(cut.head.to_u64(), i)
         origins.insert(cut.origin, i)

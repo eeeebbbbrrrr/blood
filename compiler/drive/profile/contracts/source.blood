@@ -160,7 +160,9 @@ priv fn contract_sources(
                                 let _ = contract_induction(mut bodies.program.procs[at], context, u.def.ns, trace,
                                     declaration.origins.logical, prog.units[u.ui].unit.unit.hash)
                             }
-                            .Err(.MissingTrace) => ()
+                            .Err(.MissingTrace) => {
+                                bodies.program.procs[at].logical_gap = .Some("loop metadata missing from the checked control flow")
+                            }
                             .Err(fault) => fail fault
                         }
                     } else {

@@ -80,7 +80,21 @@ impl RoleSink for LoopWrites {
         let touch = r.touch(g)
         if !(touch.access is .Fill | .Define | .Consume) && !(touch.access is .Hold { kind: .Mut }) { return }
         let root = match touch.operand {
-            .Site { site } => write_place_root(g, g.use_site(site).place)
+            .Site { site } => {
+                // A move out of an unprojected scalar join consumes the
+                // compiler temporary, never the local from which its bits
+                // were copied. The BIR frame still records its retirement.
+                let id = g.use_site(site).place
+                let i = blood.Ordinal.index(id)
+                if touch.access is .Consume && i < g.places.rows.len() {
+                    let p = g.places.rows[i]
+                    if p.steps.len() == 0 && p.root is .Temp { temp } && blood.Ordinal.index(temp) < g.temps.rows.len() {
+                        let k = g.temp_ty(temp).index()
+                        if k < g.types.nodes.len() && g.types.nodes[k] is .Bool | .Unit | .Int { return }
+                    }
+                }
+                write_place_root(g, id)
+            }
             .Place { place } => {
                 // Lowered value joins use private temp-rooted slots.
                 let p = g.places.rows[blood.Ordinal.index(place)]

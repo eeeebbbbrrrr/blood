@@ -125,6 +125,12 @@ priv fn checked_specs(tree: blood.Surface, move unit: LogicalUnit, env: LogicCat
         let predicates: Vec<u64> = []
         for i in 0..nodes.len() {
             if nodes[i].code is .Requires { predicates.push(i + 1) }
+            // Only the finite lemma checker can replay an earlier version
+            // of a local ghost. Keep every header and equation state-free.
+            if nodes[i].code is .Old && nodes[i].arity == 2 && nodes[0].code is .Lemma &&
+                i > build.parts[j].body && nodes[i + 2].code is .Name &&
+                nodes[i + 2].resolved.referent is .Binding { role: .Ghost, .. } &&
+                unit.ghost_moment(a, i + 2) is .Some(.Label { attachment, .. }) && attachment == a { continue }
             // A phase-sensitive or variant projection needs independent
             // state evidence before it can become a total expression.
             if nodes[i].code is .Old | .Field | .Size {

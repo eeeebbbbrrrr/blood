@@ -20,10 +20,12 @@ priv fn seal_erasure(move d: blood.codec.ProofDefinition) -> Vec<u8> fails { std
     blood.codec.encode_proofs(d)?
 }
 
+pub fn proof_inventory_digest(raw: [u8]) -> blood.Hash { blood.digest("blood.proof.inventory.v1", raw) }
+
 /// Pin the trailer across filling and sealing, including its presence.
 priv fn erasure_inventory(d: blood.Def) -> Option<blood.Hash> {
     if d.kind is .Fn { func } && func.logical.len() != 0 {
-        return .Some(blood.digest("blood.proof.inventory.v1", func.logical.view_of()))
+        return .Some(proof_inventory_digest(func.logical.view_of()))
     }
     .None
 }

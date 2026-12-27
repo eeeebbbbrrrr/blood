@@ -182,6 +182,7 @@ priv fn render_proof_explanation(rep: ContractReport, fmt: blood.diag.RenderForm
     }
     if view.navigation.len() == 0 { text.push("    no anchored source range available\n") }
     if view.dependency_chain.len() > 1 { text.push("dependency chain  ${std.text.join(view.dependency_chain, " -> ")}\n") }
+    if view.discharge is .Some(row) { progress_text(mut text, row) }
     if !rep.listed && view.discharge is .Some(row) && !row.closed {
         if row.conditional { text.push("The local proof remains conditional.\n") }
         else { text.push("The function still has unresolved checks.\n") }

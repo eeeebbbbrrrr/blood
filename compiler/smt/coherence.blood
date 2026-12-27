@@ -1,0 +1,140 @@
+/// A version is the prefix of a bounded edit history. BIR is traversed in
+/// forward order and every write carries its incoming path condition after
+/// its bounds check. Edits on another arm therefore have no effect. Copies
+/// freeze a prefix, and overlapping live views consult the same storage.
+namespace blood.smt;
+
+priv const EDIT_BOUND: u64 = 256
+
+priv struct SequenceEdit {
+    priv storage: ValueId
+    priv guard: str
+    priv index: str
+    priv value: Val
+}
+
+priv struct Selection {
+    priv source: ValueId
+    priv index: str
+    priv value: Val
+}
+
+/// Input observations form a finite function. Distinct index expressions
+/// need not denote distinct elements. Do not constrain unrelated sources.
+priv fn selected_element(mut ex: Ex, types: Vec<compiler.BirTypeNode>, elem: u32, id: ValueId, key: str, index: str) -> Val {
+    let v = leaf(mut ex, types, elem, "$key[$index]", true, .Element { base: id, index: index.clone() })
+    if !(v is .Int | .Bool) { return v }
+    for old in ex.selected { if old.source == id && old.index == index { return old.value.clone() } }
+    if ex.selected.len() >= EDIT_BOUND || ex.selected.len() > ex.remaining_fields { return lost("input selection budget") }
+    ex.remaining_fields -= ex.selected.len()
+    for k in 0..ex.selected.len() {
+        if ex.selected[k].source != id { continue }
+        let old = ex.selected[k].clone()
+        let equal = define_bool(mut ex, "(= $index ${old.index})")
+        v = join(mut ex, equal, old.value, v)
+    }
+    ex.selected.push(Selection { source: id, index: index.clone(), value: v.clone() })
+    v
+}
+
+priv fn sequence_version(mut ex: Ex, storage: ValueId, stop: u64, index: str, original: Val) -> Val {
+    if stop > ex.edits.len() || stop > ex.remaining_fields { return lost("sequence version budget") }
+    ex.remaining_fields -= stop
+    let value = original.clone()
+    for k in 0..stop {
+        if ex.edits[k].storage != storage { continue }
+        let edit = ex.edits[k].clone()
+        let equal = define_bool(mut ex, "(= $index ${edit.index})")
+        let here = both(mut ex, edit.guard, equal)
+        if here == "true" { value = edit.value.clone() }
+        else if here != "false" { value = join(mut ex, here, edit.value, value) }
+    }
+    value
+}
+
+priv fn sequence_escaped(ex: Ex, v: Val) -> bool {
+    match v {
+        .Obj { id, .. } => ex.viewed.contains(id)
+        .Window { data } => ex.viewed.contains(data.storage ?? data.id)
+        _ => false
+    }
+}
+
+priv fn writable_source(ex: Ex, pr: Proc, ty: u32, v: Val, place: compiler.BirPlace) -> bool {
+    if !ex.probes.safety || ex.elements_retired || place.projections.len() != 0 { return false }
+    if node(pr.types, ty) is .Buf && sequence_escaped(ex, v) { return false }
+    if !(node(pr.types, ty) is .Array | .Buf) || item_size(pr.types, ty, ex.probes.ptr_width) is .None { return false }
+    v is .Obj || (v is .Window { data } && data.frozen is .None)
+}
+
+/// No write rule for an arbitrary borrowed slice, a nested projection or a
+/// value with hidden mutable fields. The caller retires unknown aliases.
+priv fn record_element(mut ex: Ex, pr: Proc, fr: Frame, st: State, ty: u32, v: Val, index: u32, value: Val) -> bool {
+    if !ex.probes.safety || ex.elements_retired || ex.edits.len() >= EDIT_BOUND || st.uncertain is .Some { return false }
+    if st.pc == "false" { return true }
+    let shape = node(pr.types, ty)
+    if shape is .Buf && sequence_escaped(ex, v) { return false }
+    let elem = match shape {
+        .Array { elem, .. } | .Buf { elem } | .Slice { elem } => elem
+        _ => return false
+    }
+    let typed = match (node(pr.types, elem), value) {
+        (.Bool, .Bool) => true
+        (.Scalar { scalar }, .Int { bits, signed, .. }) => machine_sort(scalar) == .Machine { bits, signed }
+        _ => false
+    }
+    if !typed { return false }
+    let i = index_bits(mut ex, fr.regs[index.to_u64()])
+    let (storage, absolute) = match v {
+        .Obj { id, .. } if !(shape is .Slice) => (id, i.clone())
+        .Window { data } if data.frozen is .None && (!(shape is .Slice) || data.writable) =>
+            (data.storage ?? data.id, define_bv(mut ex, 64, "(bvadd ${data.start} $i)"))
+        _ => return false
+    }
+    ex.edits.push(SequenceEdit { storage, guard: st.pc.clone(), index: move absolute, value: value.clone() })
+    true
+}
+
+/// An array loaded by value is a snapshot, even before its destination is
+/// known. A live slice remains a view of later stores to that same source.
+priv fn frozen_array(ex: Ex, pr: Proc, ty: u32, v: Val, stop: u64) -> Val {
+    let .Array { len, .. } = node(pr.types, ty) else { return v.clone() }
+    if ex.elements_retired { return .Seq { len: bv(len.to_u64(), 64) } }
+    match v {
+        .Obj { id, key, .. } => {
+            let stride = item_size(pr.types, ty, ex.probes.ptr_width) ?? return .Seq { len: bv(len.to_u64(), 64) }
+            .Window { data: SequenceWindow { id, key: .Some(key.clone()), start: bv(0, 64),
+                len: bv(len.to_u64(), 64), stride, frozen: .Some(stop) } }
+        }
+        .Window { data } => {
+            let snapshot = data.clone()
+            if snapshot.frozen is .None { snapshot.frozen = .Some(stop) }
+            .Window { data: move snapshot }
+        }
+        _ => v.clone()
+    }
+}
+
+/// An array assignment copies initialized elements. The destination has
+/// independent storage even when both arrays start with identical values.
+priv fn placed_array(mut ex: Ex, pr: Proc, ty: u32, v: Val) -> Val {
+    let frozen = frozen_array(ex, pr, ty, v, ex.edits.len())
+    let .Window { data } = frozen else { return frozen }
+    let stop = data.frozen ?? return lost("missing array version")
+    if stop > ex.edits.len() { return lost("invalid array version") }
+    let storage = value_id(mut ex)
+    let old = data.storage ?? data.id
+    for k in 0..stop {
+        if ex.edits[k].storage == old {
+            if ex.edits.len() >= EDIT_BOUND { return .Seq { len: data.len.clone() } }
+            let edit = ex.edits[k].clone()
+            edit.storage = storage
+            ex.edits.push(move edit)
+        }
+    }
+    let copy = data.clone()
+    copy.storage = .Some(storage)
+    copy.frozen = .None
+    copy.writable = false
+    .Window { data: move copy }
+}

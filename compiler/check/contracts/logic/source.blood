@@ -4,7 +4,7 @@
 namespace blood.check;
 
 priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash, names: blood.Names,
-                            trace: bool, peers: LogicPeers = LogicPeers {}) -> (blood.ProofHostOwner, blood.Checked, blood.resolve.Presented)
+                            trace: bool, mut catalog: LogicCatalog, peers: LogicPeers = LogicPeers {}) -> (blood.ProofHostOwner, blood.Checked, blood.resolve.Presented)
     fails { blood.Rejected, blood.Unsupported, LogicFault } {
     let item = tree.items[index]
     let .Fn { body, generics, .. } = item.kind else { fail logic_fault(item.span, "expected a proof host function") }
@@ -37,7 +37,8 @@ priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash,
     }
     let seat = blood.ProofSeat { module, owner: logic_host_id(module, home),
         signature: sig.hash, body: checked.cfg.header.hash }
-    match blood.proof_checked_owner(tree, body, seat, checked, p) {
+    let types = checked_sequence_types(checked.cfg, mut catalog, item.span)?
+    match blood.proof_checked_owner(tree, body, seat, checked, p, types) {
         .Ok(host) => {
             // The stage hash checked above includes compilation context. The
             // executable comparison needs the actual graph, independent of
@@ -49,7 +50,7 @@ priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash,
     }
 }
 
-/// The input consists of annotated scalar functions and logical declarations.
+/// The input consists of annotated functions and logical declarations.
 /// There is no fixture resolver or synthetic checked host on this path.
 /// Reject every unsupported attachment, including on a second definition.
 pub fn check_closed_logic(text: str, module: blood.Hash, inherited: str = "", stored: Option<Vec<u8>> = .None)
@@ -75,21 +76,22 @@ priv fn logic_closed_tree(tree: blood.Surface, module: blood.Hash, stored: Optio
     let group = names.clone()
     let peers = logic_recursive_peers(tree, module, mut group)?
     let rows: Vec<blood.ProofHostOwner> = []
+    let env = LogicCatalog {}
     for i in 0..tree.items.len() {
         if !logic_annotated(tree, tree.items[i].span) { continue }
         if peers.ids.contains(i) {
-            let (owner, _, _) = logic_host_evidence(tree, i, module, group, false, peers)?
+            let (owner, _, _) = logic_host_evidence(tree, i, module, group, false, mut env, peers)?
             rows.push(move owner)
         } else {
-            let (owner, _, _) = logic_host_evidence(tree, i, module, names, false)?
+            let (owner, _, _) = logic_host_evidence(tree, i, module, names, false, mut env)?
             rows.push(move owner)
         }
     }
-    let unit = check_logical_module(tree, module, rows, LogicCatalog {}, stored)?
+    let unit = check_logical_module(tree, module, rows, env.clone(), stored)?
     if tree.proofs.items.len() == 0 { return unit }
     // Even a matching stored record establishes only typing. Check declared
     // functions and their dependency graph before exposing the unit.
-    let book = checked_specs(tree, move unit, LogicCatalog {}, [])?
+    let book = checked_specs(tree, move unit, env, [])?
     move book.unit
 }
 

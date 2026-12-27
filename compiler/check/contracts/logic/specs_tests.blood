@@ -13,6 +13,19 @@ priv fn spec_refused(text: str, env: LogicCatalog = LogicCatalog {}, reveals: Ve
     try { let _ = spec_library(text, env, reveals)?; false } catch { LogicFault { .. } => true, _ => ? }
 }
 
+test "only a lemma body can replay a named snapshot of one of its own ghosts" {
+    let src = "lemma fn prior(x: bool) @proof { ensures true; } { ghost b = x; snapshot saved; set b = !b; assert old[saved](b) == x; }"
+    let book = spec_library(src)?
+    let rows = check_lemmas(book.checked_unit())?
+    assert rows.len() == 1 && rows[0].status is .Established && rows[0].admitted == 2
+    let broken = spec_library(src.replace("== x", "!= x"))?
+    assert check_lemmas(broken.checked_unit())?[0].status is .Refuted
+    assert spec_refused(src.replace("old[saved](b)", "old[saved](x)"))?
+    assert spec_refused(src.replace("old[saved](b)", "old(x)"))?
+    assert spec_refused("lemma fn prior(x: bool) @proof { ensures old(x) == x; } {}")?
+    assert spec_refused("spec fn remember(x: bool) -> bool { old(x) }")?
+}
+
 test "ordered intersection and permutation are reusable proof declarations" {
     let env = LogicCatalog {}
     let byte = blood.proof_builtin_type("u8")

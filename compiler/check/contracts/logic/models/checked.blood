@@ -1,0 +1,42 @@
+/// Admit only scalar sequences with the compiler's checked element type.
+/// The collection sort describes contents. Executable length and storage
+/// remain properties of the actual array or slice at each use.
+namespace blood.check;
+
+priv fn checked_sequence_types(g: blood.cfg.Cfg, mut env: LogicCatalog, span: blood.TextSpan)
+    -> Map<u64, blood.Hash> fails { LogicFault } {
+    let types = Map.new<u64, blood.Hash>()
+    for i in 0..g.types.nodes.len() {
+        let elem = match g.types.nodes[i] {
+            .Array { elem, .. } | .Slice { elem } => elem.index()
+            _ => continue
+        }
+        if elem >= g.types.nodes.len() { fail logic_fault(span, "missing checked element type") }
+        let word = match g.types.nodes[elem] {
+            .Bool => "bool"
+            .Int { signed, bits } if bits == 8 || bits == 16 || bits == 32 || bits == 64 =>
+                if signed { "i$bits" } else { "u$bits" }
+            _ => continue
+        }
+        let element = blood.proof_builtin_type(word)
+        let sort = LogicSort.Sequence { element }
+        let name = "seq_$word"
+        let key = if env.models.lookup(name) is .Some(k) {
+            if env.types.lookup(k) != .Some(sort) { fail logic_fault(span, "inconsistent sequence specialization") }
+            k
+        } else {
+            let ty = install_logic_model(mut env, name, sort) ?? fail logic_fault(span, "missing sequence model")
+            ty.key
+        }
+        types.insert(i, key)
+    }
+    types
+}
+
+/// Resolve exactly the operations supported by the finite sequence solver.
+/// Rebuild the authenticated signature instead of trusting a call spelling.
+pub fn sequence_operation(ty: LogicType, name: str) -> Option<LogicCall> {
+    if !(ty.sort is .Sequence) || !(name == "equals" || name == "length" || name == "at" ||
+        name == "slice" || name == "store") { return .None }
+    model_operation(LogicCatalog {}, ty, "", name)
+}

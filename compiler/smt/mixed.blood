@@ -12,6 +12,7 @@ priv struct NumericTerm {
 priv struct NumericFrame {
     priv ghosts: GhostTerms = GhostTerms {}
     priv specs: ScalarSpecs = ScalarSpecs {}
+    priv sequences: Vec<SequenceBinding> = []
     priv types: Map<blood.Hash, blood.check.LogicType> = blood.check.logic_numeric_types()
     priv at: u64 = 1
     priv bound: Vec<ScalarBinding> = []
@@ -121,12 +122,13 @@ priv fn numeric_expr(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec
     let ty = t.sort
     if !(ty is .Bool | .Natural | .Integer | .Machine) { return .None }
     match node.code {
+        .Call if sequence_operation_at(nodes, frame.at - 1) is .None => return numeric_spec(mut ex, mut frame, nodes, args, out, entry, depth, node)
+        .Call | .Len | .Index => return sequence_observation(mut ex, mut frame, nodes, args, out, entry, depth, node)
         .Forall | .Exists if ty is .Bool => {
             let next = frame.at
             return scalar_group(mut ex, mut frame, nodes, args, out, entry, depth + 1, next - 1, next)
         }
         .Old if node.arity == 2 && !entry => return ghost_at(mut ex, mut frame, nodes, args, out, ty, depth)
-        .Call => return numeric_spec(mut ex, mut frame, nodes, args, out, entry, depth, node)
         .Literal => return integer_literal(node, ty)
         .Name => {
             match node.resolved.referent {
@@ -213,7 +215,9 @@ priv fn header_nodes(nodes: Vec<blood.codec.ProofNode>, closed: bool = false) ->
             .Ensures => post = true
             .Call if closed && n.resolved.referent is .Spec => ()
             .Name => if !(n.resolved.referent is .Binding { role: .Parameter | .Result | .Quantified, .. }) { return [] }
-            .Literal | .Unary | .Binary | .If | .Int | .Nat | .Narrow | .Binder | .Forall | .Exists => ()
+            .Literal | .Unary | .Binary | .If | .Int | .Nat | .Narrow | .Binder | .Forall | .Exists | .Len | .Index => ()
+            .Call => if sequence_operation_at(nodes, i) is .None { return [] }
+            .TypeArg => if i == 0 || !(nodes[i - 1].code is .Call) { return [] }
             .Old if n.arity == 1 => ()
             _ => return []
         }
@@ -235,14 +239,17 @@ pub fn load_scalar_claims(mut pr: Proc, bytes: [u8]) {
 /// must never discharge a runtime check or make a formerly reachable trap
 /// disappear. Thus we restrict only the logical questions and the two
 /// non-vacuity probes, after executing the body with its original domain.
-priv fn scalar_goals(mut ex: Ex, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome, specs: ScalarSpecs) -> Option<str> {
+priv fn scalar_goals(mut ex: Ex, pr: Proc, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome) -> Option<str> {
     if ex.used_contract || !ex.probes.domain || !ex.probes.normal_exit || !ex.probes.safety { return .None }
     let domain = for i in 0..ex.goals.len() {
         if ex.goals[i].kind is .Domain { break i }
     } else { return .None }
     let pre = ex.goals[domain].reach.clone()
-    let frame = NumericFrame { specs: specs.clone() }
+    let frame = NumericFrame { specs: pr.specs.clone() }
     ex.bindings.mathematical = true
+    if nodes.any(|n| n.code is .Call | .Len | .Index) {
+        frame.sequences = sequence_bindings(mut ex, pr, args, out)
+    }
     for i in 0..nodes[0].arity {
         if frame.at >= nodes.len() { return .None }
         let c = nodes[frame.at]
@@ -264,7 +271,7 @@ priv fn scalar_goals(mut ex: Ex, nodes: Vec<blood.codec.ProofNode>, args: Vec<Va
         let blocked = ex.gap.clone()
         push_goal(mut ex, .Ensures, .None, .None, reach, bad, 0, blocked)
         let last = ex.goals.len() - 1
-        ex.goals[last].key = "logical/${i + scalar_header_offset(specs)}"
+        ex.goals[last].key = "logical/${i + scalar_header_offset(pr.specs)}"
     }
     if frame.at != nodes.len() { return .None }
     ex.goals[domain].reach = pre.clone()

@@ -31,6 +31,7 @@ test "checked while keeps the false guard apart from break, continue and early r
     let site = trace.sites[0]
     assert site.form is .Conditional && site.parent is .None && site.state.len() == 0
     assert site.incoming.len() == 1 && site.back.len() == 2
+    assert !site.opaque_writes
     assert site.exits.len() == 3 && site.exits.any(|e| e.kind is .GuardFalse)
     assert site.exits.any(|e| e.kind is .Return && e.target is .None && e.value is .Some)
     assert site.exits.any(|e| e.kind is .Break && e.target == site.join)

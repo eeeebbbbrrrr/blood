@@ -9,6 +9,7 @@ pub struct ContractLogic {
     pub ordinal: u64 = 0
     pub role: str
     pub lemma: Option<ContractLemmaSite> = .None
+    pub apply_owner: str = ""
 }
 
 priv fn contract_logic_role(code: blood.codec.ProofCode) -> str {
@@ -61,7 +62,9 @@ priv fn contract_logic(raw: Vec<u8>) -> Vec<ContractLogic> {
             let at: u64 = 1
             for i in 0..root.arity {
                 let width = if a.nodes[at].code is .Decreases { a.nodes[at].arity } else { 0u64 }
-                out.push(ContractLogic { section: .Some(section), ordinal: i, role: contract_logic_role(a.nodes[at].code), width })
+                let apply_owner = if a.nodes[at].code is .Apply && a.nodes[at].arity == 1 &&
+                    a.nodes[at + 1].resolved.referent is .Lemma { id } { id.hex() } else { "" }
+                out.push(ContractLogic { section: .Some(section), ordinal: i, role: contract_logic_role(a.nodes[at].code), width, apply_owner })
                 let pending: u64 = 1
                 while pending > 0 {
                     pending = pending - 1 + a.nodes[at].arity
@@ -126,6 +129,8 @@ priv fn contract_logical_goals(mut d: ContractDef, m: ContractMember, ctx: Optio
         if step.role == "specification" && blood.smt.modeled_spec(pr.specs, i) { continue }
         if step.lemma is .Some(site) {
             contract_expect(mut d, point, "logical/$i", .Lemma, "finite lemma ${site.owner}")
+        } else if pr.ghosts.len() > 0 && step.role == "apply" && step.apply_owner != "" {
+            contract_expect(mut d, point, "logical/$i", .Ensures, APPLY_LEMMA, step.apply_owner)
         } else if pr.logical.len() > 0 && (step.role == "requires" || step.role == "ensures") {
             let op = if step.role == "requires" { "logical entry definedness" } else { "logical result and definedness" }
             contract_expect(mut d, point, "logical/$i", .Ensures, op)

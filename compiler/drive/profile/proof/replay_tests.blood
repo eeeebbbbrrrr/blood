@@ -75,7 +75,7 @@ test "strict deadlines bind review, receipt resources and live attempts without 
         let strict = cache.clone()
         strict.policy.strict = true
         strict.resources = selected.resources.clone()
-        assert proof_cache_tools(strict, [solver]) is .None
+        assert proof_cache_tools(strict, [solver.clone()]) is .None
         std.sys.Fs.write("$dir/delay", std.bytes.of_str("wait"))?
         let work = ProofMetrics {}
         let pending = ProofWrites {}

@@ -1,0 +1,23 @@
+namespace blood.smt;
+
+test "the selected no-wrap predicate cannot restrict a modular result" {
+    let probes = Feasibility { safety: true, normal_exit: true }
+    let cases: Vec<(compiler.BirBinOp, u64, u64, u64)> = [
+        (.IntSubWrap, 0, 1, 255), (.IntAddWrap, 255, 1, 0), (.IntMulWrap, 128, 2, 0)
+    ]
+    for (op, a, b, value) in cases {
+        let p = et_op_fn(2, op)
+        let regular = encode(p, 0, et_params(), probes)
+        assert !regular.goals.any(|g| g.kind is .Safety)
+        let observed = encode(p, 0, et_params(), probes, [(0, 3)])
+        assert validate(observed) is .Ok(_) && observed.goals.len() == regular.goals.len() + 1
+        let guard = safety_row(observed, "op/0/3/binary")
+        let post = safety_row(observed, "post/2")
+        let done = safety_row(observed, "exit")
+        assert ev_holds(observed, [a, b, value], guard.bad)
+        assert !ev_holds(observed, [1, 1, 0], guard.bad)
+        assert ev_holds(observed, [a, b, value], done.reach)
+        assert ev_holds(observed, [a, b, (value + 1) & 255], post.bad)
+        assert post.prior is .None
+    }
+}

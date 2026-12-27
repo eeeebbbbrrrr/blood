@@ -14,6 +14,8 @@ pub struct ContractOptions {
     strict: bool = false
     /// Restrict the selected graph to a concrete instance listed by a prior inventory.
     instance: str = ""
+    /// Optional absence of overflow at specific wrapping operations.
+    no_wrap: Vec<str> = []
 }
 
 /// One part of an input, such as `cents` or `xs.len()`, and its value.
@@ -69,6 +71,7 @@ pub struct ContractReport {
     targets: Vec<str>
     target: str = ""
     snapshot: str = ""
+    no_wrap: Vec<str> = []
     instance: str = ""
     /// Fingerprint of the selected members, trust boundary and expected checks before solving.
     manifest: str = ""
@@ -229,7 +232,13 @@ priv fn contract_missing_body() -> compiler.BirFunction {
 priv struct ContractJob { member: u64, enc: blood.smt.Encoding }
 
 /// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
-priv struct ContractPlan { member: u64, at: u64, params: Vec<blood.smt.Param>, domain: bool = false }
+priv struct ContractPlan {
+    member: u64
+    at: u64
+    params: Vec<blood.smt.Param>
+    domain: bool = false
+    no_wrap: Vec<(u64, u64)> = []
+}
 
 /// Parameter names affect diagnostics. The actual ranges are the same ones recorded
 /// during discovery, including a closure's missing argument information.
@@ -271,6 +280,11 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
         let .Some(domain) = wanted.lookup(rep.scope[u.member].id) else { continue }
         let plan = contract_plan(at, u.member, bodies.rules[at], sites.context(u.def))
         plan.domain = domain
+        for row in rep.scope[u.member].guards {
+            if row.can_check_wrap && row.goal != "" && row.bir_block is .Some(b) && row.bir_inst is .Some(i) {
+                plan.no_wrap.push((b.to_u64(), i.to_u64()))
+            }
+        }
         plans.push(move plan)
     }
     // Every body is decoded by now, and encoding one function only reads them.
@@ -278,7 +292,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let ptr_width = bodies.ptr_width
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width })
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width }, p.no_wrap)
         })
     }
     let out: Vec<ContractJob> = []

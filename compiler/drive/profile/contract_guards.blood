@@ -31,6 +31,7 @@ pub struct ContractGuard {
     pub after: str = ""
     pub status: str = ""
     pub goal: str = ""
+    pub can_check_wrap: bool = false
 }
 
 priv fn typed_guard_id(site: blood.cfg.GuardCandidate) -> str {
@@ -200,7 +201,10 @@ priv fn guard_attach(mut d: ContractDef, point: ContractPoint, ids: Map<str, u64
         return
     }
     row.status = if row.block is .None { "generated $state" } else { state.clone() }
-    if final.mode is .Wrapping { return }
+    if final.mode is .Wrapping {
+        row.can_check_wrap = row.origin != "" && (final.role is .Neg | .Binary { op: .Add | .Sub | .Mul })
+        return
+    }
     let id = guard_goal_id(d.id, final)
     let .Some(at) = ids.lookup(id) else {
         guard_gap(mut d, point, mut row, "guard missing from linked inventory")

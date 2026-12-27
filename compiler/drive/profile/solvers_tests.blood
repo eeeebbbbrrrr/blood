@@ -1,7 +1,9 @@
 /// The solver race, with shell scripts standing in for solvers.
 namespace blood.drive;
 
-priv const SV_PROVED: str = "echo '@bad 0'; echo unsat; echo '@reach 0'; echo sat; echo '@end'"
+// The folded violation needs only reachability, collectively on the first pass and
+// individually on retries. The cache tests also pass a solver flag before the script.
+priv const SV_PROVED: str = "if [ \"$$1\" = --x ]; then shift; fi; if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo sat; echo '@end'"
 
 priv fn sv_solver(dir: str, name: str, body: str) -> Solver needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     b2b_put(dir, name, "#!/bin/sh\necho $$$$ >> \"$dir/pids\"\n$body\n")
@@ -11,6 +13,28 @@ priv fn sv_solver(dir: str, name: str, body: str) -> Solver needs { std.sys.Fs, 
 
 priv fn sv_enc() -> blood.smt.Encoding {
     blood.smt.Encoding { text: "", inputs: [], goals: [blood.smt.Goal { kind: .Ensures, site: .None, known: 0, reach: "true", bad: "false", inexact: .None }] }
+}
+
+test "a solver process must finish cleanly and answer the script it received" {
+    let script = blood.smt.script(sv_enc(), [])
+    let good = std.sys.Output { status: .Code { code: 0 }, stdout: "@all\nsat\n@end\n", stderr: "" }
+    assert solver_reply(script, good) == good.stdout
+    assert solver_reply(script, std.sys.Output { timed_out: true, ..good.clone() }) == ""
+    assert solver_reply(script, std.sys.Output { stderr: "unsupported\n", ..good.clone() }) == ""
+    assert solver_reply(script, std.sys.Output { status: .Code { code: 1 }, ..good.clone() }) == ""
+    assert solver_reply(script, std.sys.Output { status: .Code { code: 2 }, ..good.clone() }) == ""
+    assert solver_reply(blood.smt.script(sv_enc(), [0]), good) == ""
+}
+
+test "a failing solver cannot win the retry race with an apparently complete reply" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-incomplete")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let failed = sv_solver(dir, "failed", "$SV_PROVED; exit 2")
+        let noisy = sv_solver(dir, "noisy", "$SV_PROVED; echo rejected >&2")
+        assert solver_answers([failed, noisy], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Open
+    }
 }
 
 test "the first definite answer wins and every other solver is killed" {

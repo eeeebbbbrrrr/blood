@@ -350,7 +350,11 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             return contract_error("bad_operand", "use --json proof with --replay or --minimize MANIFEST/ID without --list or --strict", fmt)
         }
         if options.list && options.strict { return contract_error("bad_operand", "--strict and --list cannot be combined", fmt) }
-        if !options.list {
+        if options.reproduce != "" && (options.list || options.strict || options.minimize ||
+            options.replay != "" || options.solver != "" || !(fmt is .Json)) {
+            return contract_error("bad_operand", "use --json proof --reproduce FILE without another proof mode or solver", fmt)
+        }
+        if !options.list && options.reproduce == "" {
             solvers = solver_find(options.solver, root)
             if options.solver != "" && solvers is .Err(why) { return contract_error("solver_unavailable", why, fmt) }
         }
@@ -426,7 +430,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         }
     }
     let observed_at = std.rt.monotonic_ns()
-    let replaying = contracts is .Some(o) && o.replay != ""
+    let replaying = contracts is .Some(o) && (o.replay != "" || o.reproduce != "")
     let kept = proof_cache(if strict || replaying { "" } else { inv.db.clone() }, inv.frozen, identity.image)
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
@@ -666,6 +670,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
             bind.Pack.pack(evidence, mut report_facts.items)
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
+            if opts.reproduce != "" {
+                return reproduce_witness(root, opts.reproduce, contract_rep, prog, units, bodies, sites, identity.image)
+            }
             if opts.replay != "" {
                 if !opts.replay.starts_with("${contract_rep.manifest}/") {
                     return contract_error("invalid_scope", "replay inventory changed, list this scope again", fmt)
@@ -675,7 +682,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     let jobs = contract_jobs(units, bodies, sites, contract_rep, .Raw, id, true)
                     let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)
                     let sig = witness_signature(prog, units, jobs[0].member)
-                    return render_minimized(id, contract_rep, move enc, sig, solvers, identity.image)
+                    return render_minimized(id, contract_rep, move enc, sig, units, bodies, jobs[0], solvers, identity.image)
                 }
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)

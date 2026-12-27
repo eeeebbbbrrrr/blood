@@ -13,6 +13,7 @@ pub enum SafetyRole {
     TestCheck
     Trap { kind: compiler.BirTrapKind }
     Refinement { crossing: Crossing }
+    Method { stamp: blood.Hash }
     Exit { claim: ExitClaim, stamp: blood.Hash }
 }
 
@@ -35,6 +36,9 @@ priv fn trap_guard(kind: compiler.BirTrapKind) -> bool {
 }
 
 pub fn SafetyPoint.key(point: SafetyPoint) -> str {
+    if point.role is .Method { stamp } {
+        return if point.inst is .None { "return/${point.block}/method/${stamp.hex()}" } else { "" }
+    }
     if point.role is .Trap { kind } {
         return if point.inst is .None && trap_guard(kind) { "trap/${point.block}" } else { "" }
     }
@@ -69,18 +73,19 @@ pub fn SafetyPoint.key(point: SafetyPoint) -> str {
         .Utf8 => "$op/utf8"
         .Runtime => "$op/trap"
         .TestCheck => "$op/test"
-        .Trap | .Refinement | .Exit => ""
+        .Trap | .Refinement | .Exit | .Method => ""
     }
 }
 
 /// On an unknown string the start and end are known boundaries. Interior
 /// offsets require the actual bytes. Abstract those choices independently.
-priv fn char_boundary(mut ex: Ex, text: Option<str>, i: str, n: str) -> str {
-    if text is .Some(s) && fold_literal(i) is .Some((at, _)) {
-        return if at <= s.len() && std.text.is_char_boundary(s, at) { "true" } else { "false" }
-    }
+priv fn char_boundary(mut ex: Ex, text: Val, i: str, n: str) -> str {
     let edge = define_bool(mut ex, "(or (= $i (_ bv0 64)) (= $i $n))")
     if edge == "true" { return edge }
+    if text_byte(mut ex, text, i) is .Int { t, bits: 8, signed: false } {
+        // On a validated string only continuation bytes have prefix 10.
+        return define_bool(mut ex, "(or $edge (not (= (bvand $t (_ bv192 8)) (_ bv128 8))))")
+    }
     witness_gap(mut ex, "an unknown UTF-8 boundary")
     let interior = fresh(mut ex, "Bool", "an unknown UTF-8 boundary")
     define_bool(mut ex, "(or $edge $interior)")

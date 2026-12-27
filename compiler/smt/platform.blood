@@ -1,0 +1,20 @@
+/// An authenticated target is a property of the compilation. Never read
+/// the machine executing the solver, and never infer an operating system
+/// from an unchecked triple substring.
+namespace blood.smt;
+
+@derive(Copy, Eq)
+pub struct PlatformFact { priv linux: bool }
+
+pub fn platform_fact(target: str) -> Option<PlatformFact> {
+    let platform = compiler.target_from_triple(target)?
+    let r = blood.intrinsics.row_at(.TargetLinux)
+    if !(r.id is .TargetLinux && r.result is .Absent && r.ret is .Bool) ||
+        !r.total || !r.deterministic || !r.target_abi || r.worker_sync || r.writes_elements || r.views_first ||
+        r.caps != 0 || r.args.len() != 0 || r.types.len() != 0 || r.short is .Some || r.element_of is .Some {
+        return .None
+    }
+    .Some(PlatformFact { linux: compiler.target_os_tag(platform) == 0 })
+}
+
+pub fn PlatformFact.is_linux(f: PlatformFact) -> bool { f.linux }

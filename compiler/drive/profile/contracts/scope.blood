@@ -26,6 +26,8 @@ pub struct ContractMember {
     /// None denotes an unavailable body. A scalar leaf has an empty plan.
     pub progress: Option<ProgressPlan> = .None
     pub interface_digest: str = ""
+    pub models: Vec<BoundaryModel> = []
+    pub entry_boundary: Option<EntryBoundary> = .None
     pub interface_status: str = ""
     dependencies: Vec<str> = []
     premises: Vec<str> = []
@@ -169,7 +171,7 @@ priv fn contract_scope(
                     .Instance { .. } => "specialization"
                     .Plain => if node is .Inst { .. } { "generated" } else { "function" }
                 }
-                if unit.origin is .Instance { key } && key.op is .None && key.args.len() > 0 {
+                if unit.origin is .Instance { key } && (key.op is .Some || key.args.len() > 0) {
                     if blood.query.proof_specialization(key) != .Some(row.key) ||
                         blood.link.inst_hash_canonical(key) != row.memo || unit.inst_digest is .None {
                         item.limitation = "unresolved concrete specialization request"

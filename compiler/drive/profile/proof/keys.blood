@@ -78,6 +78,17 @@ priv fn proof_obligations(cache: ProofCache, m: ContractMember, checked: blood_c
     bind.Pack.pack(m.guards, mut raw.items)
     bind.Pack.pack(m.failure_rows, mut raw.items)
     bind.Pack.pack(m.premises, mut raw.items)
+    bind.Pack.pack(m.entry_boundary, mut raw.items)
+    // Modular calls use the callee promise. Concrete reachability also
+    // binds its implementation through proof_witnesses below.
+    bind.Pack.pack(m.models.len(), mut raw.items)
+    for row in m.models {
+        bind.Pack.pack(row.authority, mut raw.items)
+        if cache.policy.modular && row.authority == "linked" {
+            let promise = BoundaryModel { key: "", implementation: "", ..row.clone() }
+            bind.Pack.pack(promise, mut raw.items)
+        } else { bind.Pack.pack(row.key, mut raw.items) }
+    }
     bind.Pack.pack(m.interface_digest, mut raw.items)
     bind.Pack.pack(m.interface_status, mut raw.items)
     bind.Pack.pack(exits, mut raw.items)
@@ -187,6 +198,7 @@ priv fn proof_witnesses(rep: ContractReport, members: Vec<u64>, calls: compiler.
             let member = rep.scope[members[i]]
             bind.Pack.pack(member.id, mut raw.items)
             bind.Pack.pack(facts[i], mut raw.items)
+            bind.Pack.pack(member.models, mut raw.items)
             bind.Pack.pack(member.calls.len(), mut raw.items)
             for dep in member.calls {
                 let k = index.lookup(dep.target) ?? return false

@@ -18,6 +18,7 @@ pub struct ContractDischarge {
     pub feasible: bool
     pub closed: bool = false
     pub outstanding: Vec<str> = []
+    pub imports: Vec<ImportDecision> = []
     /// A closed partial derivation can still require progress premises.
     pub progress: str = "incomplete"
     pub progress_blockers: Vec<ProgressSite> = []
@@ -57,6 +58,7 @@ priv fn contract_premises(units: Vec<ContractUnit>, bodies: ContractBodies, bind
 
 priv fn conditional_derivation(m: ContractMember, rep: ContractReport, d: Option<u64>) -> ContractDischarge {
     let row = ContractDischarge { member: m.id.clone(), conditional: false, feasible: false }
+    if !boundary_permitted(m, rep.model_review) { return row }
     if m.kind == "declaration" && m.root && m.coverage == "excluded" {
         row.closed = true
         return row
@@ -130,5 +132,6 @@ priv fn discharge_calls(rep: ContractReport) -> Vec<ContractDischarge> {
             result[i].outstanding.push(edge.target.clone())
         }
     }
+    boundary_imports(rep, by_id, mut result)
     result
 }

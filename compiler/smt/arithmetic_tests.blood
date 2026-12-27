@@ -1,0 +1,319 @@
+/// Independent scalar reference for the advisory encoder. Operands are raw bytes. Compute
+/// in signed 64-bit arithmetic, then apply the result policy. The reference never calls the
+/// VM, the encoder, its rewriter or the interpreter of emitted terms.
+namespace blood.smt;
+
+@derive(Copy, Eq)
+priv enum Expected {
+    Bits { n: u64 }
+    Truth { v: bool }
+    Trap
+    /// A proved operation with no defined arithmetic result. The VM must decline it.
+    Undefined
+}
+
+priv fn byte_number(x: u64, signed: bool) -> i64 {
+    if signed && x >= 128 { x.to_i64() - 256 } else { x.to_i64() }
+}
+
+priv fn byte_result(n: i64, signed: bool, wrap: bool, proved: bool) -> Expected {
+    let fits = if signed { n >= -128 && n <= 127 } else { n >= 0 && n <= 255 }
+    if wrap || fits { .Bits((n & 255).to_u64()) } else if proved { .Undefined } else { .Trap }
+}
+
+priv fn reference(op: compiler.BirBinOp, signed: bool, x: u64, y: u64) -> Expected {
+    let a = byte_number(x, signed)
+    let b = byte_number(y, signed)
+    match op {
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap => byte_result(a + b, signed, op is .IntAddWrap, op is .IntAddNoWrap)
+        .IntSubChecked | .IntSubWrap | .IntSubNoWrap => byte_result(a - b, signed, op is .IntSubWrap, op is .IntSubNoWrap)
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap => byte_result(a * b, signed, op is .IntMulWrap, op is .IntMulNoWrap)
+        .IntDivChecked | .IntRemChecked | .IntDivNonZero | .IntRemNonZero => {
+            if b == 0 || (a == -128 && b == -1) {
+                return if op is .IntDivNonZero | .IntRemNonZero { .Undefined } else { .Trap }
+            }
+            let q = a / b
+            let n = if op is .IntDivChecked | .IntDivNonZero { q } else { a - q * b }
+            .Bits((n & 255).to_u64())
+        }
+        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap => {
+            if y >= 8 && !(op is .ShlWrap | .ShrWrap) {
+                return if op is .ShlInRange | .ShrInRange { .Undefined } else { .Trap }
+            }
+            // Arithmetic right shift divides toward negative infinity.
+            let scale = 1i64 << (y % 8).to_i64()
+            let n = if op is .ShlChecked | .ShlInRange | .ShlWrap { a * scale }
+                else if a < 0 { (a - scale + 1) / scale } else { a / scale }
+            .Bits((n & 255).to_u64())
+        }
+        .BitAnd => .Bits(x & y)
+        .BitOr => .Bits(x | y)
+        .BitXor => .Bits(x ^ y)
+        .Eq => .Truth(a == b)
+        .Ne => .Truth(a != b)
+        .Lt => .Truth(a < b)
+        .Le => .Truth(a <= b)
+        .Gt => .Truth(a > b)
+        .Ge => .Truth(a >= b)
+        _ => { assert false; .Undefined }
+    }
+}
+
+/// Each row pins an example for unsigned 250 and signed -6, in both cases with operand 7.
+/// The same rows select the instructions for the exhaustive runs.
+priv fn byte_rules() -> Vec<(compiler.BirBinOp, Expected, Expected)> {
+    [
+        (.IntAddChecked, .Trap, .Bits(1))
+        (.IntSubChecked, .Bits(243), .Bits(243))
+        (.IntMulChecked, .Trap, .Bits(214))
+        (.IntAddWrap, .Bits(1), .Bits(1))
+        (.IntSubWrap, .Bits(243), .Bits(243))
+        (.IntMulWrap, .Bits(214), .Bits(214))
+        (.IntAddNoWrap, .Undefined, .Bits(1))
+        (.IntSubNoWrap, .Bits(243), .Bits(243))
+        (.IntMulNoWrap, .Undefined, .Bits(214))
+        (.IntDivChecked, .Bits(35), .Bits(0))
+        (.IntRemChecked, .Bits(5), .Bits(250))
+        (.IntDivNonZero, .Bits(35), .Bits(0))
+        (.IntRemNonZero, .Bits(5), .Bits(250))
+        (.ShlChecked, .Bits(0), .Bits(0))
+        (.ShrChecked, .Bits(1), .Bits(255))
+        (.ShlInRange, .Bits(0), .Bits(0))
+        (.ShrInRange, .Bits(1), .Bits(255))
+        (.ShlWrap, .Bits(0), .Bits(0))
+        (.ShrWrap, .Bits(1), .Bits(255))
+        (.BitAnd, .Bits(2), .Bits(2))
+        (.BitOr, .Bits(255), .Bits(255))
+        (.BitXor, .Bits(253), .Bits(253))
+        (.Eq, .Truth(false), .Truth(false))
+        (.Ne, .Truth(true), .Truth(true))
+        (.Lt, .Truth(false), .Truth(true))
+        (.Le, .Truth(false), .Truth(true))
+        (.Gt, .Truth(true), .Truth(false))
+        (.Ge, .Truth(true), .Truth(false))
+    ]
+}
+
+/// Collect the actual lowered result, surviving path and precondition trap goals. Tokenize
+/// once per instruction. [[ev_term]] interprets the SMT side only.
+priv fn scalar_terms(ex: Ex, pc: str, result: Val) -> Eval {
+    assert ex.taint.len() == 0
+    let term = match result {
+        .Int { t, .. } | .Bool { t } => t.clone()
+        _ => { assert false; "" }
+    }
+    let text = "${ex.text}$term\n$pc\n"
+    for g in ex.goals {
+        assert g.kind is .RequiresTrap { .. } && g.inexact is .None && g.blocked is .None
+        text.push("${g.reach}\n${g.bad}\n")
+    }
+    Eval { env: Map.new(), toks: ev_tokens(text), at: 0 }
+}
+
+priv fn scalar_frame() -> Frame {
+    Frame { regs: [], escaped: [], blame: .Some(Blame { callee: "f", at: 0, site: .None }) }
+}
+
+/// Lower a real BIR instruction. Indices 0 through 3 come from [[et_types]], followed by
+/// u16 and i16 for casts. Register two is always the destination.
+priv fn scalar_instruction(src: u32, dst: u32, move inst: compiler.BirOp) -> Eval {
+    let p = et_proc("f", et_fn(0, 0, dst, [src, src, dst], []), [])
+    p.types.push(.Scalar { scalar: .U16 })
+    p.types.push(.Scalar { scalar: .I16 })
+    let bits: u64 = if src >= 4 { 16 } else { 8 }
+    let signed = src == 3 || src == 5
+    let fr = scalar_frame()
+    fr.regs = if src == 1 { [.Bool { t: "x" }, .Bool { t: "y" }, .Unit] }
+        else { [.Int { t: "x", bits, signed }, .Int { t: "y", bits, signed }, .Unit] }
+    let ex = Ex {}
+    let st = State { slots: [], pc: "true" }
+    step(mut ex, Program { procs: [move p] }, 0, mut fr, mut st, et_inst(move inst), true, [])
+    if dst == 1 { assert fr.regs[2] is .Bool }
+    else {
+        let width: u64 = if dst >= 4 { 16 } else { 8 }
+        assert fr.regs[2] is .Int { bits: actual, signed: sign, .. } && actual == width && sign == (dst == 3 || dst == 5)
+    }
+    scalar_terms(ex, st.pc, fr.regs[2])
+}
+
+priv fn byte_terms(op: compiler.BirBinOp, signed: bool) -> Eval {
+    let ty: u32 = if signed { 3 } else { 2 }
+    let dst = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge { 1 } else { ty }
+    scalar_instruction(ty, dst, et_bin(2, ty, op, 0, 1))
+}
+
+/// The first guard is reached unconditionally. Each subsequent guard is reached exactly
+/// when the earlier ones passed. A trap must cut the path and violate one reached guard.
+priv fn terms_agree(mut e: Eval, x: Sv, y: Sv, want: Expected, width: u64) -> bool {
+    if want is .Undefined { return true }
+    e.env.insert("x", x)
+    e.env.insert("y", y)
+    e.at = 0
+    while e.toks[e.at] == "(" && e.toks[e.at + 1] == "define-fun" {
+        let name = e.toks[e.at + 2].clone()
+        e.at += 5
+        if e.toks[e.at] == "(" { while e.toks[e.at] != ")" { e.at += 1 } }
+        e.at += 1
+        let val = ev_term(mut e)
+        e.env.insert(name, val)
+        assert e.toks[e.at] == ")"
+        e.at += 1
+    }
+    let value = ev_term(mut e)
+    let .B { v: live } = ev_term(mut e) else { return false }
+    let trapped = false
+    while e.at < e.toks.len() {
+        let .B { v: reach } = ev_term(mut e) else { return false }
+        let .B { v: bad } = ev_term(mut e) else { return false }
+        if reach != !trapped || (bad && !reach) { return false }
+        if bad { trapped = true }
+    }
+    if want is .Trap { return !live && trapped }
+    if !live || trapped { return false }
+    match (want, value) {
+        (.Bits(n), .N { n: actual, bits }) => bits == width && n == actual
+        (.Truth(v), .B { v: actual }) => v == actual
+        _ => false
+    }
+}
+
+priv fn vm_agrees(v: Option<blood.eval.Val>, want: Expected) -> bool {
+    match (v, want) {
+        (.Some(.Bits(n)), .Bits(w)) => n == w
+        (.Some(.Bool(b)), .Truth(w)) => b == w
+        (.None, .Trap | .Undefined) => true
+        _ => false
+    }
+}
+
+priv fn byte_bits(n: u64) -> Sv { .N { n, bits: 8 } }
+
+priv fn check_pairs(signed: bool) {
+    let ty: compiler.BirTypeNode = .Scalar { scalar: if signed { .I8 } else { .U8 } }
+    let rules = byte_rules()
+    let checked = 0u64
+    let traps = 0u64
+    let undefined = 0u64
+    let extra = 0u64
+    let seen: Set<Vec<u8>> = []
+    for i in 0..rules.len() {
+        let (op, u, s) = rules[i]
+        let key: Vec<u8> = []
+        bind.Pack.pack(op, mut key.items)
+        assert seen.insert(move key)
+        assert reference(op, signed, 250, 7) == (if signed { s } else { u })
+        let e = byte_terms(op, signed)
+        for x in 0u64..256 {
+            for y in 0u64..256 {
+                let want = reference(op, signed, x, y)
+                if want is .Trap { traps += 1 }
+                if want is .Undefined { undefined += 1 }
+                // Proved signed division requires a positive divisor. Also compare the
+                // VM and SMT on negative divisors whenever the arithmetic is defined.
+                else if signed && y >= 128 && (op is .IntDivNonZero | .IntRemNonZero) { extra += 1 }
+                let vm = blood.eval.scalar_fold_binary(ty, op, .Bits(x), .Bits(y))
+                let vm_ok = vm_agrees(vm, want)
+                let smt_ok = terms_agree(mut e, byte_bits(x), byte_bits(y), want, 8)
+                if !vm_ok || !smt_ok {
+                    let _ = dbg("byte_rules[$i] signed=$signed x=$x y=$y vm_ok=$vm_ok smt_ok=$smt_ok")
+                    assert vm_ok && smt_ok
+                }
+                checked += 1
+            }
+        }
+    }
+    assert checked == 28 * 256 * 256
+    // Every checked trap has one undefined counterpart among the proved instructions.
+    // Counts per operator family are add/sub, mul, div/rem and left/right shifts.
+    let excluded: u64 = if signed { 2 * 16384 + 62463 + 2 * 257 + 2 * 63488 }
+        else { 2 * 32640 + 63568 + 2 * 256 + 2 * 63488 }
+    assert traps == excluded && undefined == excluded
+    // The sole undefined negative pair per operation is -128 divided by -1.
+    assert extra == (if signed { 2 * (256 * 128 - 1) } else { 0 })
+}
+
+test "every unsigned byte pair agrees with the arithmetic reference" { check_pairs(false) }
+test "every signed byte pair agrees with the arithmetic reference" { check_pairs(true) }
+
+test "byte negation and complement respect the signed minimum" {
+    let ops: Vec<compiler.BirUnaryOp> = [.IntNegChecked, .IntNegWrap, .IntNegNoWrap, .BitNot]
+    for op in ops { for signed in [true, false] {
+        if !signed && !(op is .BitNot) { continue }
+        let ty: u32 = if signed { 3 } else { 2 }
+        let e = scalar_instruction(ty, ty, .Unary { dst: 2, ty, op, src: 0 })
+        for x in 0u64..256 {
+            let want = if op is .BitNot { Expected.Bits(255 - x) }
+                else { byte_result(-byte_number(x, true), true, op is .IntNegWrap, op is .IntNegNoWrap) }
+            let vm = blood.eval.scalar_fold_unary(.Scalar { scalar: if signed { .I8 } else { .U8 } }, op, .Bits(x))
+            assert vm_agrees(vm, want)
+            assert terms_agree(mut e, byte_bits(x), byte_bits(0), want, 8)
+        }
+    } }
+}
+
+test "integer casts preserve, extend or truncate the specified bits" {
+    let cases: Vec<(compiler.BirCastKind, u32, u32)> = [
+        (.Bitcast, 2, 3), (.Bitcast, 3, 2), (.IntExtendSigned, 3, 5), (.IntExtendUnsigned, 2, 4),
+        (.IntTrunc, 4, 2), (.IntTrunc, 5, 3)
+    ]
+    let types: Vec<compiler.BirScalar> = [.U8, .I8, .U16, .I16]
+    for (kind, src, dst) in cases {
+        let e = scalar_instruction(src, dst, .Cast { dst: 2, src_ty: src, dst_ty: dst, kind, src: 0 })
+        let bits: u64 = if src >= 4 { 16 } else { 8 }
+        for n in 0u64..(1u64 << bits) {
+            let want = Expected.Bits(if kind is .IntExtendSigned && n >= 128 { 65280 + n } else { n % 256 })
+            let vm = blood.eval.scalar_fold_cast(types[src.to_u64() - 2], types[dst.to_u64() - 2], kind, .Bits(n))
+            assert vm_agrees(vm, want)
+            assert terms_agree(mut e, .N { n, bits }, byte_bits(0), want, if dst >= 4 { 16 } else { 8 })
+        }
+    }
+}
+
+test "Boolean lowering agrees with each truth table and the VM on legal scalar operations" {
+    let ops: Vec<compiler.BirBinOp> = [.Eq, .Ne, .BitXor, .BitAnd, .BitOr]
+    let neg = scalar_instruction(1, 1, .Unary { dst: 2, ty: 1, op: .BoolNot, src: 0 })
+    for x in [false, true] {
+        assert vm_agrees(blood.eval.scalar_fold_unary(.Bool, .BoolNot, .Bool(x)), .Truth(!x))
+        assert terms_agree(mut neg, .B(x), .B(false), .Truth(!x), 0)
+    }
+    for op in ops {
+        // Boolean bitwise operations exercise the encoder beyond scalar BIR's domain.
+        let legal = op is .Eq | .Ne
+        assert compiler.bir_binary_accepts(op, .Bool) == legal
+        let e = scalar_instruction(1, 1, et_bin(2, 1, op, 0, 1))
+        for x in [false, true] { for y in [false, true] {
+            let want = match op {
+                .Eq => x == y
+                .Ne | .BitXor => x != y
+                .BitAnd => x && y
+                .BitOr => x || y
+                _ => { assert false; false }
+            }
+            if legal { assert vm_agrees(blood.eval.scalar_fold_binary(.Bool, op, .Bool(x), .Bool(y)), .Truth(want)) }
+            assert terms_agree(mut e, .B(x), .B(y), .Truth(want), 0)
+        } }
+    }
+}
+
+test "a missing or unreachable trap guard fails the arithmetic comparison" {
+    // Each pair describes one guard's reachability and failure, in evaluation order.
+    for guards in ["", "false true", "true true true false", "true true false true"] {
+        let e = Eval { env: Map.new(), toks: ev_tokens("(_ bv0 8) false $guards"), at: 0 }
+        assert !terms_agree(mut e, byte_bits(0), byte_bits(0), .Trap, 8)
+    }
+}
+
+test "the arithmetic reference catches wrong signedness and a missing zero guard" {
+    let less = reference(.Lt, true, 128, 0)
+    assert less == .Truth(true)
+    let e = byte_terms(.Lt, true)
+    assert terms_agree(mut e, byte_bits(128), byte_bits(0), less, 8)
+    let unsigned = byte_terms(.Lt, false)
+    assert !terms_agree(mut unsigned, byte_bits(128), byte_bits(0), less, 8)
+    let zero = reference(.IntDivChecked, false, 7, 0)
+    assert zero == .Trap
+    let checked = byte_terms(.IntDivChecked, false)
+    assert terms_agree(mut checked, byte_bits(7), byte_bits(0), zero, 8)
+    let unguarded = byte_terms(.IntDivNonZero, false)
+    assert !terms_agree(mut unguarded, byte_bits(7), byte_bits(0), zero, 8)
+}

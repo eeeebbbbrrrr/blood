@@ -32,6 +32,7 @@ priv fn contract_condition(c: blood.smt.GuardCondition) -> str {
         .Utf8 => "start and end are UTF-8 character boundaries"
         .TestCheck => "test condition is true"
         .Trap => "explicit trap is unreachable"
+        .Refinement => "refinement law holds"
     }
 }
 
@@ -91,6 +92,9 @@ priv fn contract_route(
             expr = inst.origin
             op = compiler.bir_op_name(inst.op)
             if inst.op is .Binary { op: binary, .. } && prove_binary_site(binary) is .Some((what, _)) { op = what.clone() }
+        } else if b.term is .Return { origin, .. } {
+            op = "return"
+            expr = origin
         } else if b.term is .Trap { kind, origin } {
             op = compiler.trap_name(kind)
             expr = origin
@@ -112,6 +116,7 @@ priv fn contract_route(
             if trace.guards.lookup("${m.id}/${point.key()}") is .Some((i, j)) {
                 let guard = rep.defs[i].goals[j]
                 guard_id = guard.diagnostic.key.clone()
+                if check is .Refinement { condition = "${guard.operation} ${guard.mode}" }
                 if guard.diagnostic.original is .Some(original) { span = .Some(original.clone()) }
             }
         }

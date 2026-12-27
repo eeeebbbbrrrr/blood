@@ -106,79 +106,10 @@ pub struct ContractReport {
     defs: Vec<ContractDef> = []
 }
 
-/// Whether `ty`, read from signature row `row`, holds a refined type anywhere. Anything that can't
-/// be resolved counts, so a rule is never silently dropped.
-priv fn contract_refined(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, mut seen: Set<u32>) -> bool {
-    let i = blood.Ordinal.index(ty)
-    if i >= types.nodes.len() { return true }
-    match types.nodes[i] {
-        .View { elem } | .Mut { elem } | .Slice { elem } | .Array { elem, .. } | .Buf { elem } => contract_refined(sigs, row, types, elem, mut seen)
-        .Tuple { items } => { for t in items { if contract_refined(sigs, row, types, t, mut seen) { return true } }; false }
-        .Named { slot, args } => {
-            for t in args { if contract_refined(sigs, row, types, t, mut seen) { return true } }
-            let .Some(next) = blood.row_from(sigs, row, slot) else { return true }
-            if !seen.insert(next) { return false }
-            let sig = sigs.sig_view(next.to_u64())
-            match sig.node {
-                .Refined => true
-                .Struct { fields, .. } => { for f in fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } }; false }
-                .Enum { variants, .. } => {
-                    for v in variants { for f in v.fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } } }
-                    false
-                }
-                _ => false
-            }
-        }
-        _ => false
-    }
-}
-
-/// What parameter type `ty` promises: the exact range of a refined integer, or that some part of
-/// the value has a rule the solver is not told.
-priv fn contract_rule(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> blood.smt.ParamRule {
-    let i = blood.Ordinal.index(ty)
-    if i >= types.nodes.len() { return .Vague }
-    if types.nodes[i] is .View { elem } { return contract_rule(sigs, row, types, elem) }
-    if types.nodes[i] is .Named { slot, .. } && blood.row_from(sigs, row, slot) is .Some(next) {
-        let sig = sigs.sig_view(next.to_u64())
-        if sig.node is .Refined { base, law, .. } {
-            let bi = blood.Ordinal.index(base)
-            if bi >= sig.types.nodes.len() { return .Vague }
-            let .Int { signed, bits } = sig.types.nodes[bi] else { return .Vague }
-            let top: u64 = 1u64 << 63
-            let mask: u64 = if bits == 64 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1 }
-            // Signed spans are stored in the ordered rank `bits ^ (1 << 63)`.
-            let lo: u64 = if signed { top - (1u64 << (bits.to_u64() - 1)) } else { 0 }
-            let hi: u64 = if signed { top + ((1u64 << (bits.to_u64() - 1)) - 1) } else { mask }
-            let exact = true
-            for c in law.clauses {
-                match c {
-                    .InSpan { lo: l, hi: h } => { if l > lo { lo = l }; if h < hi { hi = h } }
-                    .Unread => exact = false
-                }
-            }
-            return if signed { .Span { lo: (lo ^ top) & mask, hi: (hi ^ top) & mask, exact } } else { .Span { lo, hi, exact } }
-        }
-    }
-    let seen: Set<u32> = []
-    if contract_refined(sigs, row, types, ty, mut seen) { .Vague } else { .Any }
-}
-
-priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, count: u64) -> Vec<blood.smt.ParamRule> {
-    if prog.def_rows.lookup(content) is .Some(row) && row.to_u64() < prog.sigs.sig_count() {
-        let sig = prog.sigs.sig_view(row.to_u64())
-        if sig.node is .Fn { params, .. } && params.len() == count {
-            return [contract_rule(prog.sigs, row, sig.types, p.ty) for p in params]
-        }
-    }
-    [blood.smt.ParamRule.Vague for _ in 0..count]
-}
-
 /// One procedure and parameter rule set per ready unit, in inventory order.
 priv struct ContractBodies {
     ptr_width: compiler.PtrWidth
     program: blood.smt.Program = blood.smt.Program { procs: [] }
-    rules: Vec<Vec<blood.smt.ParamRule>> = []
 }
 
 /// Bind a validated member using only the frozen inventory to resolve calls. Layouts and constants
@@ -230,9 +161,9 @@ priv fn contract_bodies(
         }
         rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
         // A lifted closure has no independent caller signature. Its parameters stay vague.
-        let rules = if rep.scope[u.member].kind == "closure" { [] }
-            else { contract_rules(prog, prog.units[u.ui].content, body.f.params.len()) }
-        bodies.rules.push(move rules)
+        if rep.scope[u.member].kind != "closure" {
+            body.laws = contract_rules(prog, prog.units[u.ui].content, body)
+        }
         bodies.program.procs.push(move body)
     }
     .Ok(move bodies)
@@ -299,7 +230,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     for at in 0..units.len() {
         let u = units[at]
         let .Some(domain) = wanted.lookup(rep.scope[u.member].id) else { continue }
-        let plan = contract_plan(at, u.member, bodies.rules[at], contract_context(sites, u.def, rep.scope[u.member]))
+        let plan = contract_plan(at, u.member, bodies.program.procs[at].laws.params, contract_context(sites, u.def, rep.scope[u.member]))
         plan.domain = domain
         for row in rep.scope[u.member].guards {
             if row.can_check_wrap && row.goal != "" && row.bir_block is .Some(b) && row.bir_inst is .Some(i) {

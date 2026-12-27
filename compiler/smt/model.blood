@@ -35,6 +35,7 @@ pub struct Feasibility {
 /// A closed function body and the tables its ids index.
 pub struct Proc {
     name: str
+    pub laws: Refinements = Refinements {}
     f: compiler.BirFunction
     types: Vec<compiler.BirTypeNode>
     refs: Vec<Option<blood.Hash>>
@@ -125,11 +126,12 @@ pub enum GuardCondition {
     Slice
     Utf8
     TestCheck
+    Refinement
     Trap
 }
 
 /// The dynamic call stack at a potential violation. A missing instruction
-/// identifies the block's terminating trap. These coordinates are diagnostic
+/// identifies the block's return or trap. These coordinates are diagnostic
 /// only and never affect the formula or the answer.
 @derive(Eq)
 pub struct GoalSite {

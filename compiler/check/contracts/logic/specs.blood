@@ -45,14 +45,14 @@ pub struct SpecBook {
     priv entries: Vec<SpecEntry>
 }
 
-priv fn SpecBook.checked_unit(book: SpecBook) -> view LogicalUnit from { book } { book.unit }
+pub fn SpecBook.checked_unit(book: SpecBook) -> view LogicalUnit from { book } { book.unit }
 
-priv fn SpecBook.entry(book: SpecBook, index: u64) -> Option<SpecEntry> {
+pub fn SpecBook.entry(book: SpecBook, index: u64) -> Option<SpecEntry> {
     if index >= book.entries.len() { return .None }
     .Some(book.entries[index].clone())
 }
 
-priv fn SpecBook.equation(book: SpecBook, caller: blood.Hash, node: u64) -> Option<SpecEquation> {
+pub fn SpecBook.equation(book: SpecBook, caller: blood.Hash, node: u64) -> Option<SpecEquation> {
     let entry = book.entries[book.local.lookup(caller)?]
     for call in entry.calls {
         if call.node != node { continue }

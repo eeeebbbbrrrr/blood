@@ -79,7 +79,7 @@ priv fn provider_revision(meta: blood.PkgMeta, durable: bool, upstream: Option<b
     if durable {
         let key = upstream?
         if !(meta.trust is .Std) || key.is_zero() { return .None }
-        return .Some(("sysroot", std.text.to_hex(blood_core.packed(key))))
+        return .Some(("sysroot", qv2_hex(key)))
     }
     let digest = manifests?
     if digest == blood.zero_hash() { return .None }
@@ -133,7 +133,7 @@ priv fn proof_imports(request: blood.query.QueryRequest, units: Vec<ContractUnit
         bind.Pack.pack(pr.f.target_features, mut material.items)
         bind.Pack.pack(proof_exit_stamp(pr), mut material.items)
         let row = ProofProvider { source, revision, context: blood.digest("blood.proof.provider-authority.v1", material).hex(),
-            checked: std.text.to_hex(blood_core.packed(facts.members[i])) }
+            checked: qv2_hex(facts.members[i]) }
         row.promise = provider_promise(m, rep.target, row)
         row.implementation = provider_implementation(m, row)
         if !provider_valid(m, rep.target, row) { return false }

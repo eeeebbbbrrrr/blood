@@ -1,0 +1,138 @@
+/// One merge of two strictly increasing ranges. Positions and output
+/// counts are relative to the start of this range unless stated otherwise.
+namespace app;
+
+/// The reserved interval is [base, end). Both reads must be live before
+/// even a speculative store. Either input length bounds the result.
+pub fn range_address(base: u64, end: u64, n: u64, m: u64, i: u64, j: u64, k: u64) -> u64
+    requires base <= end && end <= 4096u64
+    requires n <= 4096u64 && m <= 4096u64 && (n <= end - base || m <= end - base)
+    requires i < n && j < m && k <= i && k <= j
+    ensures { p => base <= p && p < end && p == base + k }
+{
+    base + k
+}
+
+/// One iteration. The checked sum never exceeds 8192 and therefore
+/// denotes the mathematical sum of the remaining lengths exactly.
+pub fn range_step(n: u64, m: u64, i: u64, j: u64, k: u64, a: u16, b: u16) -> bool
+    requires n <= 4096u64 && m <= 4096u64
+    requires i < n && j < m && k <= i && k <= j
+    ensures { ok => ok }
+{
+    let before = (n - i) + (m - j)
+    let used = k
+    let x = i
+    let y = j
+    used += if a == b { 1u64 } else { 0u64 }
+    x += if a <= b { 1u64 } else { 0u64 }
+    y += if a >= b { 1u64 } else { 0u64 }
+    let after = (n - x) + (m - y)
+    i <= x && x <= n && j <= y && y <= m && used <= x && used <= y &&
+        (a != b || (used == k + 1u64 && x == i + 1u64 && y == j + 1u64)) &&
+        (a >= b || (used == k && x == i + 1u64 && y == j)) &&
+        (a <= b || (used == k && x == i && y == j + 1u64)) &&
+        after < before && before <= 8192u64
+}
+
+/// At an arbitrary key, left and right describe membership strictly
+/// after the heads. A committed key precedes both live heads.
+pub fn range_membership(a: u16, b: u16, key: u16, seen: bool, left: bool, right: bool, common: bool) -> bool
+    requires (!left || a < key) && (!right || b < key)
+    requires !seen || (key < a && key < b)
+    requires common == (seen || ((key == a || left) && (key == b || right)))
+    ensures { ok => ok }
+{
+    let append = a == b && key == a
+    let xs = left || (a > b && key == a)
+    let ys = right || (b > a && key == b)
+    let prefix = seen || append
+    common == (prefix || (xs && ys)) && (!prefix || (!xs && !ys)) && (!append || !seen)
+}
+
+/// The prefix remains strictly below either suffix. A smaller discarded
+/// head is strictly below every later key on the opposite side.
+pub fn range_order(a: u16, b: u16, used: bool, old_key: u16, later: u16, first: bool, tail: bool) -> bool
+    requires !used || (old_key < a && old_key < b)
+    requires !first || (tail && a < later) || (!tail && a == later)
+    requires first || (tail && b < later) || (!tail && b == later)
+    ensures { ok => ok }
+{
+    let keep = tail || (if first { a > b } else { b > a })
+    (!used || a != b || old_key < a) &&
+        (!keep || ((!used || old_key < later) && (a != b || a < later))) &&
+        (first || a >= b || a < later) && (!first || b >= a || b < later)
+}
+
+/// Exhausting either suffix eliminates the residual intersection.
+pub fn range_finish(n: u64, m: u64, i: u64, j: u64, seen: bool, left: bool, right: bool, common: bool) -> bool
+    requires i <= n && j <= m && (i == n || j == m)
+    requires (!left || i < n) && (!right || j < m)
+    requires common == (seen || (left && right))
+    ensures { ok => ok }
+{
+    seen == common
+}
+
+/// Read back any initialized output cell after the unconditional store.
+/// The old word can be arbitrary, including a prior speculative value.
+pub fn range_store(length: u64, at: u64, probe: u64, before: u16, word: u16) -> u16
+    requires length <= 4096u64 && at < length && probe < length
+    ensures { r => (probe != at || r == word) && (probe == at || r == before) }
+{
+    if probe == at { word } else { before }
+}
+
+/// A mismatch cannot expose the stored word. The next match replaces
+/// it, leaves the earlier prefix untouched and commits exactly one cell.
+pub fn range_overwrite(length: u64, k: u64, probe: u64, before: u16, a: u16, b: u16, hit: u16) -> bool
+    requires length <= 4096u64 && k < length && probe < length && a != b
+    ensures { ok => ok }
+{
+    let tentative = range_store(length, k, probe, before, a)
+    let pending = k + (if a == b { 1u64 } else { 0u64 })
+    let committed = range_store(length, pending, probe, tentative, hit)
+    let count = pending + 1u64
+    pending == k && count <= length && (probe >= pending || tentative == before) &&
+        (probe != k || (probe < count && committed == hit)) && (probe == k || committed == before)
+}
+
+/// The observed slot belongs to the returned array exactly when it is
+/// in the committed prefix. A count of zero selects the absent result.
+pub fn range_visible(length: u64, k: u64, probe: u64) -> bool
+    requires k <= length && length <= 4096u64
+    ensures { visible => visible == (probe < k) && (!visible || probe < length) }
+{
+    if k == 0u64 { return false }
+    probe < k
+}
+
+test "speculative writes leave both inputs unchanged and truncate the final discarded key" {
+    let xs: [u16; 3] = [1, 2, 7]
+    let ys: [u16; 3] = [2, 4, 5]
+    let out = Vec.filled<u16>(3u64, 0u16)
+    assert out.len() == 3 && out[0] == 0 && out[1] == 0 && out[2] == 0
+    let i = 0u64
+    let j = 0u64
+    let k = 0u64
+    {
+        let ov: [u16] = std.buf.slice_mut<u16>(mut out.items, 0u64, 3u64)
+        while i < 3 && j < 3 {
+            let a = xs[i]
+            let b = ys[j]
+            let at = range_address(0, 3, 3, 3, i, j, k)
+            assert range_step(3, 3, i, j, k, a, b)
+            ov[at] = a
+            k += if a == b { 1u64 } else { 0u64 }
+            i += if a <= b { 1u64 } else { 0u64 }
+            j += if a >= b { 1u64 } else { 0u64 }
+        }
+    }
+    assert k == 1 && out[0] == 2 && out[1] == 7
+    assert range_overwrite(3, 0, 0, 0, 1, 2, 2)
+    assert range_visible(3, k, 0) && !range_visible(3, k, 1)
+    out.truncate(k)
+    assert out.len() == 1 && out[0] == 2
+    assert xs[0] == 1 && xs[1] == 2 && xs[2] == 7
+    assert ys[0] == 2 && ys[1] == 4 && ys[2] == 5
+}

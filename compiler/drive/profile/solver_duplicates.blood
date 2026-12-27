@@ -1,0 +1,39 @@
+/// Two functions may have the same complete logical question, even if they
+/// were emitted into different batches. Reconcile all their observations
+/// before publishing either answer or deduplicating their cache entries.
+namespace blood.drive;
+
+priv fn solver_merge_claim(mut earlier: Option<SolverClaim>, next: Option<SolverClaim>) -> Option<str> {
+    let .Some(b) = next else { return .None }
+    if earlier is .Some(a) {
+        if a.sat != b.sat { return .Some("${solver_origin(a)} vs ${solver_origin(b)}") }
+    } else { earlier = .Some(b) }
+    .None
+}
+
+priv fn solver_duplicates(encs: Vec<blood.smt.Encoding>, mut batches: Vec<SolverBatch>) -> Option<str> {
+    if encs.len() < 2 { return .None }
+    let seen = Map.new<blood.Hash, u64>()
+    for i in 0..encs.len() {
+        let raw: Vec<u8> = []
+        blood.smt.question(encs[i], mut raw)
+        let key = blood.digest("blood.proof.duplicate.v1", raw)
+        let .Some(j) = seen.lookup(key) else { seen.insert(key, i); continue }
+        let aggregate = batches[i].aggregate
+        if solver_merge_claim(mut batches[j].aggregate, aggregate) is .Some(why) {
+            return .Some("solver disagreement on aggregate reachability (duplicate batches $j and $i, $why)")
+        }
+        if batches[i].goals.len() != batches[j].goals.len() { return .Some("duplicate solver question changed size") }
+        for k in 0..batches[i].goals.len() {
+            let bad = batches[i].goals[k].bad
+            let reach = batches[i].goals[k].reach
+            if solver_merge_claim(mut batches[j].goals[k].bad, bad) is .Some(why) {
+                return .Some("solver disagreement (duplicate batches $j and $i, goal $k, violation $why)")
+            }
+            if solver_merge_claim(mut batches[j].goals[k].reach, reach) is .Some(why) {
+                return .Some("solver disagreement (duplicate batches $j and $i, goal $k, reachability $why)")
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,145 @@
+/// Concrete checks at the BIR boundaries used alongside the arithmetic reference. Type
+/// indices 0–3 are the usual unit, bool, u8 and i8. Each test supplies its remaining types.
+namespace blood.smt;
+
+priv struct Probe { program: Program, ex: Ex, fr: Frame, st: State }
+
+priv fn probe(extra: Vec<compiler.BirTypeNode>, regs: Vec<u32>, slots: Vec<u32>) -> Probe {
+    let p = et_proc("f", et_fn(0, slots.len(), 0, regs.clone(), []), [])
+    for ty in extra { p.types.push(ty.clone()) }
+    for i in 0..slots.len() { p.f.slots[i].ty = slots[i] }
+    let fr = scalar_frame()
+    fr.regs = [Val.Unit for _ in regs]
+    fr.escaped = [Option<str>.None for _ in slots]
+    let st = State { slots: [Val.Unit for _ in slots], pc: "true" }
+    Probe { program: Program { procs: [move p] }, ex: Ex {}, fr, st }
+}
+
+priv fn feed(mut q: Probe, ops: Vec<compiler.BirOp>) {
+    for op in ops { step(mut q.ex, q.program, 0, mut q.fr, mut q.st, et_inst(op.clone()), true, [0]) }
+}
+
+test "constants, copies and aggregate projections preserve the selected value" {
+    let q = probe([.Struct { def: 0 }, .Tuple { items: [2, 2] }, .Enum { def: 1 }, .Scalar { scalar: .U32 }],
+        [2, 2, 2, 2, 4, 5, 2, 2, 6, 7, 2, 7, 2], [6])
+    let hash = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    q.program.procs[0].refs.push(.Some(hash))
+    q.program.scalars.insert(hash, 42)
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 7 } }
+        .LoadConstDef { dst: 1, def_hash: 0 }
+        .Copy { dst: 2, src: 0 }
+        .BlackBox { dst: 3, src: 1, ty: 2 }
+        .MakeStruct { dst: 4, struct_hash: 0, fields: [2, 3] }
+        .MakeTuple { dst: 5, ty: 5, elems: [3, 2] }
+        .ExtractField { dst: 6, base_ty: 4, base: 4, field_idx: 1 }
+        .ExtractField { dst: 7, base_ty: 5, base: 5, field_idx: 1 }
+        .MakeEnum { dst: 8, enum_hash: 1, variant_idx: 1, fields: [6] }
+        .ExtractEnumTag { dst: 9, enum_hash: 1, src: 8 }
+        .ExtractEnumField { dst: 10, enum_hash: 1, variant_idx: 1, field_idx: 0, src: 8 }
+        et_store(0, 8)
+        .ReadRecTag { dst: 11, enum_hash: 1, place: et_place(0) }
+        .LoadConstDef { dst: 12, def_hash: 1 }
+    ])
+    assert q.fr.regs[6] == .Int { t: "(_ bv42 8)", bits: 8, signed: false }
+    assert q.fr.regs[7] == .Int { t: "(_ bv7 8)", bits: 8, signed: false }
+    assert q.fr.regs[9] == .Int { t: "(_ bv1 32)", bits: 32, signed: false }
+    assert q.fr.regs[10] == q.fr.regs[6] && q.fr.regs[11] == q.fr.regs[9]
+    assert q.fr.regs[12] is .Lost
+}
+
+test "a field store preserves its sibling, a move, drop or mutable loan loses the slot" {
+    let q = probe([.Tuple { items: [2, 2] }, .View { elem: 2 }, .Mut { elem: 2 }], [2, 2, 2, 5, 2, 6, 2], [4, 2])
+    q.st.slots[0] = .Obj { key: "pair", vague: false }
+    let left = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let right = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 2 }] }
+    feed(mut q, [
+        .LoadPlace { dst: 0, place: right.clone() }
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 12 } }
+        .StorePlace { place: left.clone(), src: 1 }
+        .LoadPlace { dst: 1, place: left }
+        .LoadPlace { dst: 2, place: right }
+        et_store(1, 1)
+        .LendPlace { dst: 3, place: et_place(1) }
+        .TakeSlot { dst: 4, slot: 1 }
+    ])
+    assert q.fr.regs[0] is .Int && q.fr.regs[0] == q.fr.regs[2]
+    assert q.fr.regs[1] == .Int { t: "(_ bv12 8)", bits: 8, signed: false }
+    assert q.fr.regs[3] == q.fr.regs[1] && q.fr.regs[4] == q.fr.regs[1]
+    assert q.st.slots[1] is .Lost
+    feed(mut q, [et_store(1, 1), .DropSlot { slot: 1 }])
+    assert q.st.slots[1] is .Lost
+    feed(mut q, [et_store(1, 1), .LendPlace { dst: 5, place: et_place(1) }, et_load(6, 1)])
+    assert q.fr.regs[6] is .Lost
+}
+
+test "checked subranges enforce both endpoints and compute the half-open length" {
+    for buffer in [false, true] {
+        let q = probe([.Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Buf { elem: 2 }], [4, 4, 5, 5, 4, 4], [5, 6])
+        q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+        q.fr.regs[1] = .Int { t: "y", bits: 64, signed: false }
+        q.fr.regs[2] = .Seq { len: "(_ bv4 64)" }
+        q.st.slots[1] = .Seq { len: "(_ bv4 64)" }
+        if buffer {
+            feed(mut q, [
+                .BufSlice { dst: 3, elem_ty: 2, place: et_place(1), start: 0, end: 1, bounds: .Checked, writable: true }
+                .BufLen { dst: 5, source: .Place { place: et_place(1) } }
+            ])
+            assert q.fr.regs[5] == .Int { t: "(_ bv4 64)", bits: 64, signed: false }
+        } else {
+            feed(mut q, [.SliceSub { dst: 3, elem_ty: 2, src: 2, start: 0, end: 1, bounds: .Checked }])
+        }
+        feed(mut q, [et_store(0, 3), .SliceLen { dst: 4, place: et_place(0) }])
+        let e = scalar_terms(q.ex, q.st.pc, q.fr.regs[4])
+        for x in 0u64..6 { for y in 0u64..6 {
+            let want: Expected = if x <= y && y <= 4 { .Bits(y - x) } else { .Trap }
+            assert terms_agree(mut e, .N { n: x, bits: 64 }, .N { n: y, bits: 64 }, want, 64)
+        } }
+    }
+}
+
+test "sequence lengths count bytes or elements while indexed values remain abstract" {
+    let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 4 }, .Str], [4, 6, 4, 2], [5])
+    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    q.st.slots[0] = .Obj { key: "a", vague: false }
+    feed(mut q, [
+        .StrConst { dst: 1, value: "é" }
+        .StrLen { dst: 2, src: 1 }
+        .CheckBounds { place: et_place(0), index: 0 }
+    ])
+    let e = scalar_terms(q.ex, q.st.pc, q.fr.regs[2])
+    for n in 0u64..6 {
+        let want: Expected = if n < 4 { .Bits(2) } else { .Trap }
+        assert terms_agree(mut e, .N { n, bits: 64 }, byte_bits(0), want, 64)
+    }
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds: .Checked }] }
+    feed(mut q, [.LoadPlace { dst: 3, place }])
+    assert q.fr.regs[3] is .Int { t, .. } && taint_of(q.ex, t) is .Some(_)
+}
+
+test "a switch separates successful returns from a trap and interruption" {
+    let f = et_fn(1, 0, 2, [2], [
+        et_block(0, [et_load(0, 0)], .Switch { discr: 0, discr_ty: .U8, cases: [
+            compiler.BirSwitchCase { case: 1, block: 1 }, compiler.BirSwitchCase { case: 2, block: 2 }
+        ], default_bb: 3 })
+        et_block(1, [], .Trap { kind: .AssertionFailed, origin: .None })
+        et_block(2, [], .Interrupt { origin: .None })
+        et_block(3, [], .Return { value: 0, origin: .None })
+    ])
+    let ex = Ex {}
+    let arg = leaf(mut ex, et_types(), 2, "x", false)
+    let end = run(mut ex, Program { procs: [et_proc("f", f, [])] }, 0, [arg.clone()], "true", .None, false, [0])
+    assert end.value == arg
+    let enc = Encoding { text: ex.text.clone(), inputs: ex.inputs.clone(), goals: [] }
+    for n in 0u64..256 { assert ev_holds(enc, [n], end.pc) == (n != 1 && n != 2) }
+}
+
+test "unsupported arithmetic taints dependent goals and an explicit trap stops the path" {
+    let enc = encode(et_op_fn(2, .RotateLeft), 0, et_params())
+    assert enc.goals.len() == 1 && enc.goals[0].inexact is .Some(_)
+    assert enc.goals[0].bad != "false"
+    let q = probe([], [2, 2], [])
+    feed(mut q, [.RtTrap { kind: 0, site: 1 }])
+    assert q.st.pc == "false"
+    assert q.ex.goals.len() == 1 && q.ex.goals[0].bad == "true"
+}

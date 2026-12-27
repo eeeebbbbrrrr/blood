@@ -41,6 +41,7 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
         let rep = ContractReport { ok: true, targets: ["app.main"], target: prog.target.clone() }
         let .Ok(units) = contract_scope(link, prog, sites, mut rep) else { assert false; return }
         let .Ok(bodies) = contract_bodies(prog, units, sites, mut rep) else { assert false; return }
+        contract_sources(mut read.cs, units, bodies, mut rep)?
         contract_manifest(prog, units, bodies, sites, mut rep)
         assert contract_reconciled(rep)
         let jobs = contract_jobs(units, bodies, sites, rep)

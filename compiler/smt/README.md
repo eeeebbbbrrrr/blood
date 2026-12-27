@@ -38,6 +38,30 @@ one source clause. Each direct call with preconditions also has an obligation fo
 of those preconditions. A single trap refutes it. The advisory encoder can miss guards, so the
 absence of such a counterexample leaves safety open.
 
+### Following a clause across edits
+
+The optional `source` record on a member describes the checked declaration. Its
+`owner` can differ from the dispatch member. A generated function also needs an
+`expansion` tying the producing declaration to its output slot. The record includes
+ordered preconditions and postconditions, parameter and result binders, return and
+failure paths, cleanup copies, call sites and the overflow mode. The `ownership`
+digest binds the concrete ownership annotations to the report.
+
+For a contract, its evaluation or a feasibility check, compare the goal's `origin`
+across edits within the same workspace lineage. It includes the target, source
+member, concrete instance, signature and kind of check. At a call, it also includes
+the concrete callee and its source key. The zero-based `ordinal` identifies a clause,
+`call` is the source call ordinal and `occurrence` separates copies such as repeated
+cleanup. Inserting a new clause or call can renumber later ones. A changed owner,
+signature, target or expansion can replace these keys. Paths and display locations
+are recomputed separately. A stable origin by itself never permits proof reuse.
+
+The checked graph and BIR coordinates refer to the reported snapshot. Guard and
+unsupported entries still use BIR coordinates. A missing or ambiguous source
+projection blocks strict acceptance. Lifted closures and unsupported generated
+forms have no independent declaration projection. Ownership annotations still
+depend on the compiler. No solver result authenticates the lowering.
+
 The `manifest` fingerprint covers the inventory and premises before solving. Both commands
 use that inventory. Listing stops before encoding. A solve gives an explicit unknown for any
 check that cannot be answered. New, repeated or mismatched clause results fail reconciliation.

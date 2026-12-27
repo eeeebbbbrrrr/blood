@@ -12,8 +12,11 @@ priv struct SliceInput {
 /// argument, callback, callee or writable view can supply witness contents.
 pub fn slice_model_input(pr: Proc, ty: u32) -> bool {
     let .Slice { elem } = node(pr.types, ty) else { return false }
-    pr.induction is .Some && pr.callees.len() == 0 && pr.f.params.all(|q| q.convention is .Read) &&
-        pr.logical.any(|n| n.code is .Call | .Index | .Len) && primitive_element(pr.types, elem) is .Some
+    // The linker's first reference is Here, even when no call exists.
+    // Reject executable calls (including self calls) at their actual sites.
+    pr.induction is .Some && pr.f.params.all(|q| q.convention is .Read) &&
+        pr.logical.any(|n| n.code is .Call | .Index | .Len) && primitive_element(pr.types, elem) is .Some &&
+        !pr.f.blocks.any(|b| b.insts.any(|i| i.op is .Call | .CallFn | .CCall | .MakeFn | .MakeStackFn))
 }
 
 priv fn slice_input(mut ex: Ex, pr: Proc, ty: u32, source: Val) -> Val {

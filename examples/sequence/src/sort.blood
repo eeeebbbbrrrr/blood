@@ -1,0 +1,41 @@
+namespace app;
+
+/// Sort the three middle cells in place and return their median. Only
+/// those cells may be written. The last clause matches each output cell
+/// to a distinct input position, even when two or three values coincide.
+pub fn sort_middle(mut xs: [u8; 5]) -> u8
+    @proof {
+        modifies(xs[math.nat(1)], xs[math.nat(2)], xs[math.nat(3)]);
+        ensures { r => r == seq_u8.at(xs, 2) };
+        ensures { r => seq_u8.at(xs, 0) == seq_u8.at(old(xs), 0) && seq_u8.at(xs, 4) == seq_u8.at(old(xs), 4) };
+        ensures { r => seq_u8.at(xs, 1) <= seq_u8.at(xs, 2) && seq_u8.at(xs, 2) <= seq_u8.at(xs, 3) };
+        ensures { r =>
+            (seq_u8.at(xs, 1) == seq_u8.at(old(xs), 1) &&
+                ((seq_u8.at(xs, 2) == seq_u8.at(old(xs), 2) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 3)) ||
+                 (seq_u8.at(xs, 2) == seq_u8.at(old(xs), 3) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 2)))) ||
+            (seq_u8.at(xs, 1) == seq_u8.at(old(xs), 2) &&
+                ((seq_u8.at(xs, 2) == seq_u8.at(old(xs), 1) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 3)) ||
+                 (seq_u8.at(xs, 2) == seq_u8.at(old(xs), 3) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 1)))) ||
+            (seq_u8.at(xs, 1) == seq_u8.at(old(xs), 3) &&
+                ((seq_u8.at(xs, 2) == seq_u8.at(old(xs), 1) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 2)) ||
+                 (seq_u8.at(xs, 2) == seq_u8.at(old(xs), 2) && seq_u8.at(xs, 3) == seq_u8.at(old(xs), 1))))
+        };
+    }
+{
+    if xs[1] > xs[2] {
+        let a = xs[1]
+        xs[1] = xs[2]
+        xs[2] = a
+    }
+    if xs[2] > xs[3] {
+        let b = xs[2]
+        xs[2] = xs[3]
+        xs[3] = b
+    }
+    if xs[1] > xs[2] {
+        let c = xs[1]
+        xs[1] = xs[2]
+        xs[2] = c
+    }
+    xs[2]
+}

@@ -1,5 +1,26 @@
 namespace blood.smt;
 
+test "a reserved self reference permits a closed slice loop but an actual call does not" {
+    let f = et_fn(1, 0, 4, [4], [
+        et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("local", move f, [.Some(0)])
+    pr.refs.push(.Some(blood.digest("here", [1u8])))
+    pr.types.push(.Slice { elem: 2 })
+    pr.logical = [blood.codec.ProofNode { code: .Len, arity: 1 }]
+    assert !slice_model_input(pr, 4)
+    pr.induction = .Some(Induction { cuts: [], rows: [], no_wrap: [], frames: [], heads: Map.new(),
+        defs: blood.codec.ProofDefinition { scopes: [] }, headers: blood.check.LoopHeaders {} })
+    assert slice_model_input(pr, 4)
+    pr.f.params[0].convention = .Inout
+    assert !slice_model_input(pr, 4)
+    pr.f.params[0].convention = .Read
+    pr.f.blocks[0].insts.push(et_inst(.Call { dst: 0, callee: 0, args: [] }))
+    assert !slice_model_input(pr, 4)
+    pr.f.blocks[0].insts[1].op = .CallFn { dst: 0, callee: 0, args: [] }
+    assert !slice_model_input(pr, 4)
+}
+
 test "symbolic slice reads share one address relation across observations and runtime access" {
     let q = probe([.Slice { elem: 2 }], [], [4])
     q.ex.bindings.mathematical = true

@@ -33,6 +33,7 @@ its own build steps.
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`interval/`](interval/README.md) | Proving strict progress and a half-size bound from different midpoint contracts |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
+| [`search-cost/`](search-cost/README.md) | Bounding the byte comparisons and heap space of an executable binary search |
 | [`sequence/`](sequence/README.md) | Proving interval partitions, order and per-key counts with reusable contracts |
 | [`vector/`](vector/README.md) | Checking byte spans, byte order and UTF-8 boundaries |
 

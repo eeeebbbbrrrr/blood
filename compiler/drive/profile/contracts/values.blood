@@ -12,8 +12,9 @@ priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.Nominal
     match t {
         .Unit | .Bool => true
         .Str => depth == 0
-        .Simd => depth == 0 && blood.link.byte_vector(t)
-        .Scalar { scalar } => !compiler.is_float(scalar)
+        .Simd => depth == 0 && (blood.link.byte_vector(t) ||
+            (t is .Simd { lane, width: 2 } && (lane is .F32 | .F64)))
+        .Scalar { scalar } => !compiler.is_float(scalar) || (depth == 0 && !(scalar is .F16))
         .Tuple { items } => {
             for item in items {
                 if !contract_value_type(layouts, types, refs, item, mut fuel, depth + 1) { return false }

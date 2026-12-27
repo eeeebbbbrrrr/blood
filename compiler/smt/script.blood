@@ -45,7 +45,9 @@ priv fn script_header(enc: Encoding) -> str {
 }
 
 priv fn asking(enc: Encoding, questions: str) -> str {
-    let prefix = "${script_header(enc)}; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
+    let body = "${sliced(enc.text, questions)}$questions"
+    let defs = if enc.mathematical { fp_definitions(body) } else { "" }
+    let prefix = "${script_header(enc)}; question ${question_stamp(enc)}\n$defs$body"
     if prefix.len() > REQUEST_LIMIT - 80 { return "" }
     "$prefix(echo \"${request_end(prefix)}\")\n"
 }

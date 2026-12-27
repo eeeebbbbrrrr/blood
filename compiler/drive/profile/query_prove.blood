@@ -394,6 +394,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
     let limit_opt: Option<u64> = if req.limit_explicit { Option.Some(req.limit) } else { Option<u64>.None }
 
     let disk = blood.drive_core.system_disk()
+    if req.mode is .Contracts { .. } { review.manifests = qv2_manifest_hash(mut disk, root) }
     let request = qv2_request(inv.db, inv.cmd, identity)
     request.copy_answers = false
     let store_dir = k2_store_dir(inv.db)
@@ -702,7 +703,18 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
             contract_boundaries(prog, units, evidence, mut bodies, mut contract_rep, identity.image, review)
-            let (origins, components) = try { contract_manifest(mut cs, prog, units, mut bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
+            if opts.search_bound {
+                let roots = [i for i in 0..units.len() if contract_rep.scope[units[i].member].root]
+                let selected = [m.id.clone() for m in contract_rep.scope if m.root]
+                if selected.len() != 1 || roots.len() != 1 || bodies.program.procs[roots[0]].f.blocks.len() == 0 ||
+                    contract_rep.scope[units[roots[0]].member].kind != "function" {
+                    return contract_error("invalid_scope", "--search-bound needs one concrete function body", fmt)
+                }
+            }
+            if !proof_imports(request, units, bodies, evidence, identity.image, review, mut policy, mut contract_rep) {
+                return contract_error("invalid_interface", "missing or incompatible package proof evidence", fmt)
+            }
+            let (origins, components) = try { contract_manifest(mut cs, prog, units, mut bodies, sites, mut contract_rep, .Some(move source_names), opts.search_bound)? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }
             if origins.len() != 0 {
@@ -745,7 +757,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 return rendered
             }
             kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: bodies.ptr_width, strict,
-                modular: contract_rep.interface_set != "" }
+                search_bound: opts.search_bound, modular: contract_rep.interface_set != "" }
             // Current receipts cover acyclic solver dependencies. Recheck
             // finite cases and close recursive groups on every attempt.
             if !opts.list && (bodies.lemma_bytes.len() != 0 ||
@@ -805,7 +817,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                         let reused = rep.clone()
                         reused.metrics = report_reused(rep.metrics, observed_at, tools)
                         reused.metrics.query_receipt = required
-                        return proof_deliver(move reused, root, review, kept, opts, sources, fmt)
+                        return proof_deliver(move reused, root, review, kept, opts, sources, fmt, lib)
                     }
                     status = "invalid-receipt"
                 }
@@ -834,7 +846,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             if settled && kept.write && (!needs_receipt || receipt is .Some) && report_key is .Some(key) {
                 proof_report_keep(kept, key, contract_rep, receipt)
             }
-            return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
+            return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt, lib)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -878,6 +890,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
         if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
         if exit_source is .Some { return contract_error("invalid_exits", "no linked body for the exit policy", fmt) }
         if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
+        if opts.search_bound { return contract_error("invalid_scope", "--search-bound needs one concrete function body", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
         if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
@@ -891,7 +904,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             if out is .Some(result) { return result }
         }
         kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: review.width, strict }
-        return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
+        return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt, lib)
     }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None

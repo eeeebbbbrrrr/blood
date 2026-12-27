@@ -1,0 +1,102 @@
+/// Strict binary32 and binary64. Keep FP terms separate even at a
+/// bit-vector wire boundary, so no integer comparison can observe NaN bits.
+namespace blood.smt;
+
+priv fn fp_bits(x: Val, w: u64) -> Option<str> {
+    if x is .Floating { t, width } {
+        if width == w && (w == 32 || w == 64) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn fp_pair(mut ex: Ex, fr: Frame, lane: compiler.BirScalar, op: compiler.BirOp) -> Option<Val> {
+    if !(lane is .F32 | .F64) { return .None }
+    let w = compiler.bit_width(lane)
+    match op {
+        .LaneSplat { src, .. } => {
+            let value = fr.regs[src.to_u64()]
+            if fp_bits(value, w) is .None { return .None }
+            .Some(.Rec { fields: Vec.filled(2, value.clone()) })
+        }
+        .LaneGet { src, index, .. } => {
+            let .Rec { fields } = fr.regs[src.to_u64()] else { return .None }
+            if fields.len() != 2 || fields.any(|v| fp_bits(v, w) is .None) { return .None }
+            let at = index_bits(mut ex, fr.regs[index.to_u64()])
+            let hi = define_bool(mut ex, "(= $at ${bv(1, 64)})")
+            .Some(join(mut ex, hi, fields[1], fields[0]))
+        }
+        .LaneOp { kind: .Fma, args, .. } if args.len() == 3 => {
+            let .Rec { fields: a } = fr.regs[args[0].to_u64()] else { return .None }
+            let .Rec { fields: b } = fr.regs[args[1].to_u64()] else { return .None }
+            let .Rec { fields: c } = fr.regs[args[2].to_u64()] else { return .None }
+            if a.len() != 2 || b.len() != 2 || c.len() != 2 { return .None }
+            let fields: Vec<Val> = []
+            for i in 0..2 {
+                let x = fp_bits(a[i], w)?
+                let y = fp_bits(b[i], w)?
+                let z = fp_bits(c[i], w)?
+                fields.push(fp_define(mut ex, w, "(bfp${w}_fma $x $y $z)"))
+            }
+            .Some(.Rec { fields: move fields })
+        }
+        _ => .None
+    }
+}
+
+priv fn fp_define(mut ex: Ex, width: u64, expr: str) -> Val {
+    ex.bindings.mathematical = true
+    .Floating { t: define_bv(mut ex, width, expr), width }
+}
+
+priv fn fp_binary(mut ex: Ex, w: u64, op: compiler.BirBinOp, a: Val, b: Val) -> Val {
+    let x = fp_bits(a, w) ?? return lost("left floating operand")
+    let y = fp_bits(b, w) ?? return lost("right floating operand")
+    let name = match op {
+        .Eq | .Ne => "eq"
+        .Lt => "lt"
+        .Le => "leq"
+        .Gt => "gt"
+        .Ge => "geq"
+        .FloatAdd => "add"
+        .FloatSub => "sub"
+        .FloatMul => "mul"
+        .FloatDiv => "div"
+        // BIR's truncating remainder differs from SMT fp.rem.
+        _ => return lost("unmodeled floating operation")
+    }
+    let expr = "(bfp${w}_$name $x $y)"
+    if op is .FloatAdd | .FloatSub | .FloatMul | .FloatDiv {
+        return fp_define(mut ex, w, expr)
+    }
+    ex.bindings.mathematical = true
+    let predicate = if op is .Ne { "(not $expr)" } else { expr.clone() }
+    .Bool { t: define_bool(mut ex, predicate) }
+}
+
+priv fn fp_cast(mut ex: Ex, kind: compiler.BirCastKind, s: compiler.BirScalar,
+    d: compiler.BirScalar, value: Val) -> Val {
+    if !compiler.bir_cast_ok(kind, s, d) || s is .F16 || d is .F16 {
+        return lost("unmodeled floating conversion")
+    }
+    let w = compiler.bit_width(s)
+    let n = compiler.bit_width(d)
+    if compiler.is_float(s) {
+        let x = fp_bits(value, w) ?? return lost("floating source")
+        if kind is .FloatExtend | .FloatTrunc { return fp_define(mut ex, n, "(bfp${n}_resize $x)") }
+        if kind is .FloatToIntSatUnsigned | .FloatToIntSatSigned {
+            let signed = compiler.is_signed_int(d)
+            let sign = if signed { "s" } else { "u" }
+            ex.bindings.mathematical = true
+            let t = define_bv(mut ex, n, "(bfp${w}_sat_$sign$n $x)")
+            return .Int { t, bits: n, signed }
+        }
+        return lost("observing floating payload bits")
+    }
+    let x = as_bits(mut ex, value, w, compiler.is_signed_int(s))
+    if kind is .Bitcast { return .Floating { t: x, width: w } }
+    if kind is .IntToFloatSigned | .IntToFloatUnsigned {
+        let sign = if compiler.is_signed_int(s) { "s" } else { "u" }
+        return fp_define(mut ex, n, "(bfp${n}_from_$sign$w $x)")
+    }
+    lost("unmodeled floating destination")
+}

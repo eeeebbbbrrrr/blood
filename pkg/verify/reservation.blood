@@ -1,0 +1,41 @@
+/// A single client may borrow one unit of a fixed u64 budget, refund
+/// it, and repeat arbitrarily often. Redundant requests stutter. There
+/// are no external writes and capacity stays fixed for a run.
+///
+/// The state is a mutable balance and a flag returned for the next call.
+/// On entry and exit a free client has the entire balance. A client
+/// holding the reservation has exactly one unit less.
+namespace verify
+
+priv fn reservation_initial(capacity: u64, mut free: u64) -> bool
+    ensures { held => (!held && free == capacity) || (held && capacity > 0u64 && free == capacity - 1u64) }
+{
+    free = capacity
+    false
+}
+
+/// The executable transition is the closure obligation. A counterexample
+/// here is a one-step failure from an admitted state. Establish reachability
+/// separately before treating it as a trace from initialization.
+priv fn reservation_step(capacity: u64, mut free: u64, held: bool, take: bool) -> bool
+    requires (!held && free == capacity) || (held && capacity > 0u64 && free == capacity - 1u64)
+    ensures { active => (!active && free == capacity) || (active && capacity > 0u64 && free == capacity - 1u64) }
+{
+    if take {
+        if held || free == 0u64 { return held }
+        free -= 1u64
+        true
+    } else {
+        if held { free += 1u64 }
+        false
+    }
+}
+
+/// The bound alone is true at every reachable state but is too weak
+/// to justify a refund from every state satisfying it.
+priv fn reservation_safe(capacity: u64, free: u64, held: bool) -> bool
+    requires (!held && free == capacity) || (held && capacity > 0u64 && free == capacity - 1u64)
+    ensures { safe => safe }
+{
+    free <= capacity
+}

@@ -405,7 +405,17 @@ the same compiler, target and solver.
 
 ### Query format
 
-For machine contracts the [encoder](encode.blood) emits a subset of SMT-LIB 2 `QF_BV` with Boolean and
+The strict floating-point profile uses SMT-LIB floating-point operations
+with bit-vector inputs and outputs. The [operation table](ieee_ops.blood)
+supplies the permitted formats, arities, conversion rules and definitions.
+It requires binary32 or binary64, nontrapping arithmetic, nearest rounding
+with ties to even, gradual underflow and explicit fusion only. A two-lane
+fused multiply-add rounds once. The profile covers macOS arm64 and Linux
+x86-64. NaN comparisons follow ordered equality and negated equality.
+Payload bits cannot be inspected. Truncating remainder, half precision
+and unsupported targets leave an open obligation.
+
+For integer machine contracts the [encoder](encode.blood) emits a subset of SMT-LIB 2 `QF_BV` with Boolean and
 fixed-width bit-vector terms. Inputs use `Bool` or 8, 16, 32 or 64 bits. Intermediate
 terms can reach 128 bits for overflow checks. Signedness comes from operators such
 as `bvslt` and `bvult`. The [validator](validate.blood) checks the entire encoding
@@ -762,7 +772,7 @@ references are the Git blobs for the [runtime](../../std/rt/buf.blood)
   values support exact element selection within a fixed expansion budget.
   A possible write through an uncertain alias discards the old element facts.
 - Unsupported cases include loops and recursion outside the induction fragment,
-  floating point, calls through function values and generic templates without
+  floating point outside the profile above, unresolved function values and generic templates without
   a concrete instance.
 - **Struct inputs are any field values.** A counterexample may name a value that no public function can
   build. State the invariant in `requires`, or read the verdict as "this function alone does not

@@ -1,0 +1,158 @@
+/// A declaration names the promise, never a result. The current provider
+/// must also be present in the closed graph and pass ordinary discharge.
+namespace blood.drive;
+
+priv const PROVIDER_WIRE: u32 = 1
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProofProvider {
+    pub version: u32 = PROVIDER_WIRE
+    pub source: str
+    pub revision: str
+    pub context: str
+    pub checked: str
+    pub promise: str = ""
+    pub implementation: str = ""
+}
+
+/// The publication digest remains the query's own identity. Package and
+/// language policy qualify it only at the point of cross-package use.
+priv fn provider_promise(m: ContractMember, target: str, row: ProofProvider) -> str {
+    let raw = blood_core.packed(row.version)
+    bind.Pack.pack(row.source, mut raw.items)
+    bind.Pack.pack(row.revision, mut raw.items)
+    bind.Pack.pack(row.context, mut raw.items)
+    bind.Pack.pack(target, mut raw.items)
+    bind.Pack.pack(m.package, mut raw.items)
+    bind.Pack.pack(m.id, mut raw.items)
+    bind.Pack.pack(m.signature, mut raw.items)
+    bind.Pack.pack(m.interface_status, mut raw.items)
+    bind.Pack.pack(m.interface_digest, mut raw.items)
+    blood.digest("blood.proof.provider-contract.v1", raw).hex()
+}
+
+priv fn provider_implementation(m: ContractMember, row: ProofProvider) -> str {
+    let raw = blood_core.packed(row.promise)
+    bind.Pack.pack(row.checked, mut raw.items)
+    bind.Pack.pack(m.body, mut raw.items)
+    blood.digest("blood.proof.provider-body.v1", raw).hex()
+}
+
+priv fn provider_valid(m: ContractMember, target: str, row: ProofProvider) -> bool {
+    if row.version != PROVIDER_WIRE || (row.source != "sysroot" && row.source != "workspace" && row.source != "locked") ||
+        target == "" || m.package == "" || !usable_promise(m) { return false }
+    for text in [row.revision.clone(), row.context.clone(), row.checked.clone(), m.signature.clone(), m.body.clone()] {
+        let hash = blood.Hash.from_hex(text) ?? return false
+        if hash == blood.zero_hash() { return false }
+    }
+    row.promise == provider_promise(m, target, row) && row.implementation == provider_implementation(m, row)
+}
+
+/// A linked boundary is the existing inventory of imported contracts.
+/// Unsupported and trusted operations have their own discharge rules.
+priv fn linked_providers(rep: ContractReport) -> Option<Set<str>> {
+    let ids = Set.new<str>()
+    for m in rep.scope {
+        for model in m.models {
+            if model.authority != "linked" { continue }
+            if model.kind != "package" || model.dependencies.len() != 2 { return .None }
+            let _ = ids.insert(model.dependencies[0].clone())
+        }
+    }
+    .Some(move ids)
+}
+
+priv fn providers_current(rep: ContractReport, members: Map<str, u64>) -> bool {
+    let pending = linked_providers(rep) ?? return false
+    for m in rep.scope {
+        // Start from each actual call as well. Dropping both the boundary
+        // and the provider must not turn an import into a local call.
+        for edge in m.calls {
+            let i = members.lookup(edge.target) ?? return false
+            let callee = rep.scope[i]
+            if callee.package == m.package { continue }
+            if edge.promise != callee.interface_digest || edge.witness_body != callee.body { return false }
+            if usable_promise(callee) {
+                if !m.models.any(|r| r.authority == "linked" && r.symbol == callee.name && r.dependencies.len() == 2 &&
+                    r.dependencies[0] == edge.target && r.dependencies[1] == edge.promise &&
+                    r.implementation == edge.witness_body) { return false }
+            } else if !m.models.any(|r| r.kind == "package" && r.authority == "unsupported" &&
+                r.symbol == callee.name) { return false }
+        }
+        let .Some(row) = m.provider else { continue }
+        if !pending.remove(m.id) || !provider_valid(m, rep.target, row) { return false }
+    }
+    pending.len() == 0
+}
+
+/// The sysroot's immutable upstream key includes the installed library
+/// revision. Other packages live under the admitted manifests and lock.
+/// Never infer a library's authority from the spelling of its package.
+priv fn provider_revision(meta: blood.PkgMeta, durable: bool, upstream: Option<blood_core.ContentDigest>,
+                          manifests: Option<blood.Hash>) -> Option<(str, str)> {
+    if durable {
+        let key = upstream?
+        if !(meta.trust is .Std) || key.is_zero() { return .None }
+        return .Some(("sysroot", qv2_hex(key)))
+    }
+    let digest = manifests?
+    if digest == blood.zero_hash() { return .None }
+    .Some((if meta.is_external { "locked" } else { "workspace" }, digest.hex()))
+}
+
+/// Bind the normalized model revision, proof wire, current toolchain and
+/// target options. Solver scheduling and whether we are listing are not
+/// part of the mathematical interface.
+priv fn provider_context(domain: blood_core.DomainDigest, image: blood.Hash, policy: ProofPolicy,
+                         options: blood.query.CloseOptions) -> blood.Hash {
+    let raw = blood_core.packed(domain)
+    bind.Pack.pack(image, mut raw.items)
+    bind.Pack.pack(policy, mut raw.items)
+    bind.Pack.pack(options, mut raw.items)
+    blood.digest("blood.proof.provider-context.v1", raw)
+}
+
+/// Public declarations have already passed QuerySession.proof_interface
+/// and the link has supplied fresh validate_proof_units facts. No installed
+/// answer is accepted as provider evidence.
+priv fn proof_imports(request: blood.query.QueryRequest, units: Vec<ContractUnit>, bodies: ContractBodies,
+                      facts: blood.query.ProofUnitFacts, image: blood.Hash, review: ProofReviewRequest,
+                      mut policy: Vec<ReviewFact>, mut rep: ContractReport) -> bool {
+    let pending = linked_providers(rep) ?? return false
+    if pending.len() == 0 { return true }
+    if image == blood.zero_hash() || facts.members.len() != units.len() || facts.bindings.len() != units.len() ||
+        bodies.program.procs.len() != units.len() { return false }
+    let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return false
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return false
+    if target.triple != rep.target { return false }
+    let model = ProofPolicy { target: rep.target.clone(), ptr_width: bodies.ptr_width }
+    let context = provider_context(request.domains.at(.Verify), image, model, target.options)
+    for i in 0..units.len() {
+        let u = units[i]
+        if u.member >= rep.scope.len() { return false }
+        let m = rep.scope[u.member]
+        if !pending.remove(m.id) { continue }
+        let binding = facts.bindings[i]
+        let pr = bodies.program.procs[i]
+        if facts.members[i].is_zero() || binding.name != u.def || binding.slot != u.ui || u.key != .Some(binding.key) ||
+            m.id != contract_node_id(blood.query.close_node(binding.key)) || m.package != u.def.pkg ||
+            m.provider is .Some || pr.contract is .None { return false }
+        let input = request.parameters.get_cloned(blood.query.pkg_meta_key(m.package)) ?? return false
+        let meta = blood_core.unpacked<blood.PkgMeta>(input) ?? return false
+        let (source, revision) = provider_revision(meta, request.durable.contains(m.package), request.upstream,
+                                                   review.manifests) ?? return false
+        let material = blood_core.packed(context)
+        bind.Pack.pack(meta, mut material.items)
+        bind.Pack.pack(pr.f.target_mask, mut material.items)
+        bind.Pack.pack(pr.f.target_features, mut material.items)
+        bind.Pack.pack(proof_exit_stamp(pr), mut material.items)
+        let row = ProofProvider { source, revision, context: blood.digest("blood.proof.provider-authority.v1", material).hex(),
+            checked: qv2_hex(facts.members[i]) }
+        row.promise = provider_promise(m, rep.target, row)
+        row.implementation = provider_implementation(m, row)
+        if !provider_valid(m, rep.target, row) { return false }
+        if review.active { review_fact(mut policy, m.id, "model", "provider", row.promise) }
+        rep.scope[u.member].provider = .Some(move row)
+    }
+    pending.len() == 0
+}

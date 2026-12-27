@@ -29,6 +29,7 @@ pub struct ContractMember {
     /// None denotes an unavailable body. A scalar leaf has an empty plan.
     pub progress: Option<ProgressPlan> = .None
     pub interface_digest: str = ""
+    pub provider: Option<ProofProvider> = .None
     pub models: Vec<BoundaryModel> = []
     pub entry_boundary: Option<EntryBoundary> = .None
     pub interface_status: str = ""

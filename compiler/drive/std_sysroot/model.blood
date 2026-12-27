@@ -4,6 +4,9 @@ namespace blood.drive
 /// admission mount the sealed rows; never render or re-bind library files.
 struct QueryStd {
     dir: str = ""
+    /// Re-resolve the CLI's library selection at proof delivery. A directly
+    /// mounted library pins its own directory. Neither path is a proof key.
+    proof_db: Option<str> = .None
     packages: Vec<blood.PkgMeta> = []
     image: blood.Hash = blood.zero_hash()
     key: blood_core.ContentDigest = blood_core.ContentDigest.zero()

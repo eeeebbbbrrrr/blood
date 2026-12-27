@@ -61,6 +61,11 @@ priv fn compact_lanes(mut ex: Ex, values: Vec<Val>, lanes: Vec<str>) -> Val {
 priv fn lane_value(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, op: compiler.BirOp) -> Option<Val> {
     if !ex.probes.safety { return .None }
     match op {
+        .LaneSplat { ty, .. } | .LaneGet { ty, .. } | .LaneOp { ty, kind: .Fma, .. }
+            if node(pr.types, ty) is .Simd { width: 2, .. } => {
+            let .Simd { lane, .. } = node(pr.types, ty) else { return .None }
+            fp_pair(mut ex, fr, lane, op)
+        }
         .LaneSplat { ty, src, .. } if node(pr.types, ty) is .Simd { lane: .U8, width: 16 } => {
             let item = fr.regs[src.to_u64()]
             if !(item is .Int { bits: 8, signed: false }) { return .None }

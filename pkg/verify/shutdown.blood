@@ -1,0 +1,161 @@
+/// Finite shutdown protocol for a single task, a capacity-one channel,
+/// one transferable value and a callback. The state graph describes this
+/// protocol only. No primitive or application is assumed to refine it.
+namespace verify
+
+@derive(Eq, Copy)
+pub enum CloseOrder { CloseThenJoin, JoinThenClose }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ShutdownStep { Spawn, Offer, Receive, Dispatch, Complete, Cancel, Close, Exit, Join, Delay }
+
+/// Scheduling the worker does not oblige the environment to return from a
+/// callback. Each law is an independent premise of eventual shutdown.
+@derive(Eq, Ord, Hash, Copy)
+pub enum ShutdownLaw { Parent, Worker, Callback }
+
+pub struct ShutdownReview {
+    pub order: CloseOrder
+    pub max_states: u64
+    pub fair: Vec<Fairness<ShutdownLaw>>
+    pub safety: Proof<ShutdownStep>
+    pub deadlock: Proof<ShutdownStep>
+    pub progress: Proof<ShutdownStep>
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SenderPhase { Start, Ready, Offered, Joined }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ReceiverPhase { New, Waiting, Holding, Running, Drained, Exited }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ShutdownState {
+    priv parent: SenderPhase = .Start
+    priv worker: ReceiverPhase = .New
+    priv closed: bool = false
+    priv cancelled: bool = false
+    priv sent: bool = false
+    priv queued: bool = false
+    priv reclaimed: bool = false
+    priv completed: bool = false
+}
+
+priv fn shutdown_done(s: ShutdownState) -> bool { s.parent is .Joined && s.closed }
+
+/// Cancellation before commitment returns the item to its sender. After
+/// commitment, cancellation cannot revoke it from the queue, worker or
+/// callback. Closing permits a final receive and precedes worker exit.
+priv fn shutdown_next(order: CloseOrder, s: ShutdownState, step: ShutdownStep) -> Option<ShutdownState> {
+    let n = s
+    match step {
+        .Spawn if s.parent is .Start => {
+            n.parent = .Ready
+            n.worker = .Waiting
+        }
+        .Offer if s.parent is .Ready => {
+            n.parent = .Offered
+            if s.cancelled { n.reclaimed = true }
+            else { n.queued = true; n.sent = true }
+        }
+        .Receive if s.worker is .Waiting && s.queued => {
+            n.queued = false
+            n.worker = .Holding
+        }
+        .Dispatch if s.worker is .Holding => n.worker = .Running
+        .Complete if s.worker is .Running => {
+            n.completed = true
+            n.worker = .Drained
+        }
+        .Cancel if !s.cancelled && !(s.worker is .New | .Exited) => n.cancelled = true
+        .Close if !s.closed && ((order is .CloseThenJoin && s.parent is .Offered) ||
+                                (order is .JoinThenClose && s.parent is .Joined)) => n.closed = true
+        .Exit if s.closed && !s.queued && (s.worker is .Waiting | .Drained) => n.worker = .Exited
+        .Join if s.parent is .Offered && s.worker is .Exited => n.parent = .Joined
+        _ => return .None
+    }
+    .Some(n)
+}
+
+priv const SHUTDOWN_ACTIONS: [ShutdownStep; 9] = [
+    .Spawn, .Offer, .Receive, .Dispatch, .Complete, .Cancel, .Close, .Exit, .Join
+]
+
+/// A scheduler can ignore a runnable task. A nonterminal state with no
+/// action must still have no successor for the deadlock detector.
+priv fn shutdown_delay(order: CloseOrder, s: ShutdownState) -> bool {
+    if shutdown_done(s) { return true }
+    for action in SHUTDOWN_ACTIONS {
+        if shutdown_next(order, s, action) is .Some { return true }
+    }
+    false
+}
+
+priv fn shutdown_safe(s: ShutdownState) -> bool {
+    let held = s.worker is .Holding | .Running
+    let copies = 0u8
+    for owns in [s.parent is .Start | .Ready, s.queued, held, s.completed, s.reclaimed] {
+        if owns { copies += 1 }
+    }
+    copies == 1 && s.sent == (s.queued || held || s.completed) &&
+        (!s.reclaimed || s.cancelled) &&
+        (!(s.worker is .Exited) || (s.closed && (s.completed || s.reclaimed))) &&
+        (!(s.parent is .Joined) || s.worker is .Exited)
+}
+
+impl Model<ShutdownState, ShutdownStep> for CloseOrder {
+    fn init(_order: Self, mut out: Vec<ShutdownState>) { out.push(ShutdownState {}) }
+    fn actions(order: Self, s: ShutdownState, mut out: Vec<ShutdownStep>) {
+        let before = out.len()
+        for step in SHUTDOWN_ACTIONS {
+            if shutdown_next(order, s, step) is .Some { out.push(step) }
+        }
+        if shutdown_done(s) || out.len() > before { out.push(.Delay) }
+    }
+    fn step(order: Self, s: ShutdownState, step: ShutdownStep) -> Option<ShutdownState> {
+        if step is .Delay { return if shutdown_delay(order, s) { .Some(s) } else { .None } }
+        shutdown_next(order, s, step)
+    }
+    fn check(_order: Self, s: ShutdownState, mut broken: Vec<FailureId>) {
+        if !shutdown_safe(s) { broken.push(FailureId.invariant("shutdown", .Custom("ownership or join"))) }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ShutdownGoal { Joined }
+
+impl Temporal<ShutdownState, ShutdownStep, ShutdownGoal, ShutdownLaw> for CloseOrder {
+    fn holds(_order: Self, _goal: ShutdownGoal, s: ShutdownState) -> bool { shutdown_done(s) }
+    fn law(_order: Self, a: ShutdownStep) -> Option<ShutdownLaw> {
+        match a {
+            .Spawn | .Offer | .Close | .Join => .Some(.Parent)
+            .Receive | .Dispatch | .Exit => .Some(.Worker)
+            .Complete => .Some(.Callback)
+            .Cancel | .Delay => .None
+        }
+    }
+    fn law_bit(_order: Self, law: ShutdownLaw) -> u8 {
+        match law { .Parent => 0, .Worker => 1, .Callback => 2 }
+    }
+}
+
+/// Prove safety on the finite graph first. A separate walk looks for states
+/// with no successor. Only then ask whether every fair execution eventually
+/// joins. A partial walk cannot establish either of the later claims.
+pub fn review_shutdown(order: CloseOrder, fair: Vec<Fairness<ShutdownLaw>>, max_states: u64) -> ShutdownReview {
+    let machine = spec<CloseOrder, ShutdownState, ShutdownStep>(order)
+    let options = ExploreOptions { name: "shutdown", max_states: .Some(max_states) }
+    let safe = machine.try_explore(options)
+    let deadlock: Proof<ShutdownStep> = .Unknown { reason: .IncompleteSpace, detail: "safety remains open" }
+    let progress: Proof<ShutdownStep> = .Unknown { reason: .IncompleteSpace, detail: "shutdown may be blocked" }
+    if safe.verdict is .Proved {
+        options.deadlock = true
+        let checked = machine.try_explore(options)
+        deadlock = checked.verdict.clone()
+        if deadlock is .Proved {
+            let props: Vec<Property<ShutdownGoal>> = [.Eventually { pred: .Joined }]
+            progress = machine.try_liveness_of(safe.space, props, fair, .{ name: "shutdown" })
+        }
+    }
+    ShutdownReview { order, max_states, fair: fair.clone(), safety: safe.verdict.clone(), deadlock, progress }
+}

@@ -175,18 +175,13 @@ priv fn bare(line: str) -> str {
     if l.len() > 1 && l.starts_with("\"") && l.ends_with("\"") { l[1..l.len() - 1].clone() } else { l.clone() }
 }
 
-priv fn missing_model(line: str, code: u8) -> bool {
-    if line == "(error \"the context is unsatisfiable\")" || line == "(error \"model is not available\")" { return code == 0 }
-    // Accept a Z3 location, never arbitrary text or a second error on the same line.
-    if line.len() > 128 { return false }
-    let rest = line.strip_prefix("(error \"line ") ?? return false
-    let location = std.text.strip_suffix(rest, ": model is not available\")") ?? return false
-    let parts = std.text.split(location, " column ")
-    if parts.len() != 1 && parts.len() != 2 { return false }
-    if code == 1 && parts.len() != 2 { return false }
-    for part in parts { if decimal(part) is .None { return false } }
-    if parts[0] == "0" { return false }
-    true
+/// A trusted solver adapter may forward Z3's output and exit status. Accept
+/// exit 1 only for the exact Z3 diagnostic at this particular get-value.
+/// Matching the protocol does not authenticate the solver or its answers.
+priv fn missing_model(line: str, code: u8, at: u64, column: u64) -> bool {
+    if line == "(error \"line $at column $column: model is not available\")" { return true }
+    code == 0 && (line == "(error \"the context is unsatisfiable\")" ||
+        line == "(error \"model is not available\")" || line == "(error \"line $at: model is not available\")")
 }
 
 /// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the

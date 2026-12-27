@@ -33,7 +33,7 @@ priv fn st_one(move inexact: Option<str>, answer: str) -> Verdict {
 }
 
 test "only a clean unsat proves a goal" {
-    assert st_one(.None, "@bad 0\nunsat\n(error \"line 9: model is not available\")\n@reach 0\nsat\n@end\n") is .Proved
+    assert st_one(.None, "@bad 0\nunsat\n(error \"line 11: model is not available\")\n@reach 0\nsat\n@end\n") is .Proved
     assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunsat\n@end\n") is .Unreachable
     assert st_one(.None, "@bad 0\nunknown\n@reach 0\nsat\n@end\n") is .Open
     assert st_one(.None, "") is .Open
@@ -75,7 +75,7 @@ test "even a missing model error is fatal without a get-value request" {
     let g = st_goal(.None)
     g.known = 0
     let enc = st_enc([g])
-    let bad = "@bad 0\nunsat\n(error \"line 9 column 12: model is not available\")\n@all\nsat\n@end\n"
+    let bad = "@bad 0\nunsat\n(error \"line 11 column 19: model is not available\")\n@all\nsat\n@end\n"
     assert !script(enc, []).contains("get-value")
     assert st_verdicts(enc, bad) == [.Open]
     assert st_verdicts(enc, "@bad 0\nunsat\n@all\nsat\n@end\n") == [.Proved]

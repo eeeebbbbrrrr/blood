@@ -1,0 +1,20 @@
+namespace blood.drive;
+
+test "a conjunction over the same reach cannot contradict its individual answers" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-same-reach")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let enc = sv_enc()
+        enc.goals.push(sv_enc().goals[0].clone())
+        enc.text = "(declare-const i0 Bool)\n"
+        enc.inputs = [blood.smt.Input { key: "x", sym: "i0", bits: 0, signed: false, vague: false }]
+        for g in mut enc.goals { g.reach = "i0"; g.known = 1 }
+        let both = sv_solver(dir, "both", "if grep -q '@all' \"$$1\"; then echo '@all'; echo unsat; else echo '@reach 0'; echo sat; echo '@reach 1'; echo sat; fi; echo \"$$end\"")
+        assert solver_answers([both.clone()], dir, [enc.clone()], 1) is .Err(why) && why.contains("identical assertions")
+        let mixed = sv_solver(dir, "mixed", "if grep -q '@all' \"$$1\"; then echo '@all'; echo unknown; else echo '@reach 0'; echo sat; echo '@reach 1'; echo unsat; fi; echo \"$$end\"")
+        assert solver_answers([mixed], dir, [enc.clone()], 1) is .Err(why) && why.contains("identical assertions")
+        enc.goals[1].reach = "(not i0)"
+        assert solver_answers([both], dir, [enc], 1) is .Ok(ans) && ans[0].len() == 2 && ans[0].all(|v| v is .Proved)
+    }
+}

@@ -11,8 +11,40 @@ priv fn solver_merge_claim(mut earlier: Option<SolverClaim>, next: Option<Solver
     .None
 }
 
+priv fn solver_same_formula(mut claims: Map<str, SolverClaim>, formula: str, status: Option<SolverClaim>) -> bool {
+    let .Some(answer) = status else { return true }
+    if claims.lookup(formula) is .Some(first) { return first.sat == answer.sat }
+    claims.insert(formula.clone(), answer)
+    true
+}
+
+/// Repeating an assertion in a conjunction has no logical effect. If
+/// distinct paths are conjoined, they can be satisfiable separately while
+/// their conjunction remains unsatisfiable.
+priv fn solver_formulas(enc: blood.smt.Encoding, batch: SolverBatch) -> bool {
+    let claims = Map.new<str, SolverClaim>()
+    let first: Option<u64> = .None
+    let same = true
+    for k in 0..enc.goals.len() {
+        let g = enc.goals[k]
+        if g.blocked is .Some { continue }
+        if first is .Some(index) {
+            if g.reach != enc.goals[index].reach { same = false }
+        } else { first = .Some(k) }
+        if !solver_same_formula(mut claims, g.bad, batch.goals[k].bad) ||
+            !solver_same_formula(mut claims, g.reach, batch.goals[k].reach) { return false }
+    }
+    if same && first is .Some(index) {
+        return solver_same_formula(mut claims, enc.goals[index].reach, batch.aggregate)
+    }
+    true
+}
+
 priv fn solver_duplicates(encs: Vec<blood.smt.Encoding>, mut batches: Vec<SolverBatch>) -> Option<str> {
-    if encs.len() < 2 { return .None }
+    if encs.len() == 1 {
+        if !solver_formulas(encs[0], batches[0]) { return .Some("solver disagreement on identical assertions in batch 0") }
+        return .None
+    }
     let seen = Map.new<blood.Hash, u64>()
     for i in 0..encs.len() {
         let raw: Vec<u8> = []
@@ -34,6 +66,9 @@ priv fn solver_duplicates(encs: Vec<blood.smt.Encoding>, mut batches: Vec<Solver
                 return .Some("solver disagreement (duplicate batches $j and $i, goal $k, reachability $why)")
             }
         }
+    }
+    for i in seen.values_view() {
+        if !solver_formulas(encs[i], batches[i]) { return .Some("solver disagreement on identical assertions in batch $i") }
     }
     .None
 }

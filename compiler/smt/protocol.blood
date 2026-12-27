@@ -114,11 +114,29 @@ priv fn complete(text: str, mut pos: u64, expected: str) -> bool {
     bare(next_line(text, mut pos) ?? return false) == expected && next_line(text, mut pos) is .None
 }
 
-@derive(Copy)
 priv struct ReplyScan {
     priv code: u8
+    priv request: str
+    priv offset: u64 = 0
+    priv line: u64 = 0
     priv errors: u64 = 0
     priv filter_work: u64 = 0
+}
+
+/// Advance once per requested model, even when the solver emits no values.
+/// The stamped script is bounded ASCII with one command per line. Z3 reports
+/// the one-based line and zero-based column of the final closing parenthesis.
+priv fn next_projection(mut scan: ReplyScan) -> Option<(u64, u64)> {
+    while scan.offset < scan.request.len() {
+        let start = scan.offset
+        let end = scan.request.find_from("\n", start) ?? return .None
+        scan.offset = end + 1
+        scan.line += 1
+        if scan.request[start..end].starts_with("(get-value (") {
+            return .Some((scan.line, end - start - 1))
+        }
+    }
+    .None
 }
 
 /// Consume at most one model or one recognized missing-model diagnostic for
@@ -126,10 +144,11 @@ priv struct ReplyScan {
 priv fn values_at(text: str, mut pos: u64, inputs: Vec<Input>, status: SatStatus,
                    mut scan: ReplyScan, mut row: QueryEvidence) -> Option<Vec<(str, str)>> {
     if inputs.len() == 0 { return .Some([]) }
+    let (at, column) = next_projection(mut scan) ?? return .None
     row.model = .Missing
     let start = pos
     let line = next_line(text, mut pos) ?? return .None
-    if status != .Sat && missing_model(line, scan.code) {
+    if status != .Sat && missing_model(line, scan.code, at, column) {
         scan.errors += 1
         return .Some([])
     }
@@ -162,10 +181,11 @@ priv fn settle_reach(mut row: QueryEvidence, status: SatStatus) {
 /// marker are mandatory. The driver separately checks stderr and signal exits.
 pub fn checked_response(enc: Encoding, only: Vec<u64>, answer: str, code: u8) -> Option<ValidatedResponse> {
     if code > 1 || !answer_fits(answer) { return .None }
-    let marker = end_marker(script(enc, only)) ?? return .None
+    let request = script(enc, only)
+    let marker = end_marker(request) ?? return .None
     let rows = [QueryEvidence { verdict: initial_verdict(g) } for g in enc.goals]
     let pos = 0u64
-    let scan = ReplyScan { code }
+    let scan = ReplyScan { code, request }
     let asked = 0u64
     for i in if only.len() == 0 { [i for i in 0..enc.goals.len()] } else { only.clone() } {
         let g = enc.goals[i]

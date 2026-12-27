@@ -42,12 +42,12 @@ test "a projected drop inventories every index and records the lost update" {
 }
 
 test "a proved string range can still split a UTF-8 character at either endpoint" {
-    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 2 }, .Proved]
-    for bounds in modes {
+    let modes: Vec<(compiler.Bounds, str)> = [(.Checked, "checked"), (.IndexMax { max: 2 }, "index <= 2"), (.Proved, "BIR proved")]
+    for (bounds, mode) in modes {
         let op = compiler.BirOp.StrSlice { dst: 3, src: 2, start: 0, end: 1, bounds }
         let goals = guard_fixture(op.clone(), .None)
         assert goals.len() == 2
-        assert goals.any(|g| g.clause == "safety" && g.operation == "StrSlice" && g.mode == contract_bounds(bounds))
+        assert goals.any(|g| g.clause == "safety" && g.operation == "StrSlice" && g.mode == mode)
         assert goals.any(|g| g.clause == "safety" && g.operation == "utf8_boundary" && g.mode == "checked")
         for (lo, hi) in [(0u64, 1u64), (1, 2), (0, 2)] {
             let h = blood.eval.heap_new()

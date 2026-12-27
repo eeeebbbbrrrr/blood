@@ -54,7 +54,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
         let place = compiler.access_place(access)
         if place.projections.len() != 0 {
             contract_expect(mut d, p, "$key/drop", "unsupported", "projected drop")
-            operands.places.push(move place)
+            operands.places = [move place]
         }
     }
     let places = operands.places

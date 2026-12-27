@@ -1,0 +1,57 @@
+namespace blood.emit
+
+/// Serialize and relocate both bodies. The planner must establish the
+/// callee's direct caller count during emission. No UnitInput flags cross
+/// this boundary from the small replay fixture.
+test "an uncached direct shard reconstructs a private scalar guard only at the selected call target" {
+    let name = "fixture.guard_replay"
+    let caller_name = "fixture.divide_caller"
+    let uid = blood.link.unit_id_name(compiler.public_symbol(name))
+    let caller_id = blood.link.unit_id_name(compiler.public_symbol(caller_name))
+    let original = blood.prove.guard_replay_unit()?
+    let leaf = ed_fn_unit_of(name, 8901, original.function, [.Here], [.Some(ed_hash(8901))], [
+        .Some(.Unit { id: uid })
+    ], original.types)?
+    // The single-call helper refers to type slot zero. Give that slot the
+    // actual U32 result type on both the caller and its imported ABI.
+    let result: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U32 }]
+    let call = ed_u64_call_fn(1)
+    call.overflow = .Some(.Trap)
+    let caller = ed_fn_unit_of(caller_name, 8902, call, [.Here, .Here], [.Some(ed_hash(8902)), .Some(ed_hash(8901))], [
+        .Some(.Unit { id: caller_id }), .Some(.Unit { id: uid })
+    ], result)?
+    let abi = blood.link.CalleeAbi { id: uid, params: [], return_type: 0, caller_site: false, types: result.clone(), defs: [] }
+    let table = efc_sample_table("aarch64-apple-darwin", false)?
+    table.callees = [FrozenCalleeEntry { id: uid, abi, failure: .None }]
+    let ctx = emit_direct_worker_ctx_from_table(move table)?
+    let job = DirectBucketJob {
+        bucket: ShardBucket.body(9u8), spec_digest: ed_hash(8903), units: [move caller, leaf.clone()], private_units: [uid]
+    }
+    let original_ir = emit_direct_run_bucket(ctx, job.clone())?.ir
+    assert std.text.count(original_ir, "\ndz_trap_") == 1
+    assert std.text.count(original_ir, "udiv i32") == 1
+    assert std.text.count(original_ir, "define internal fastcc ") == 1
+    let selected = emit_direct_run_bucket(ctx, job.clone(), .Reconstruct { unit: uid, block: 0, step: 2 })?.ir
+    assert !selected.contains("dz_trap_")
+    assert std.text.count(selected, "udiv i32") == 1
+    assert std.text.count(selected, "define internal fastcc ") == 1
+    assert std.text.count(selected, "define hidden fastcc ") == 1
+    let stale = blood.prove.guard_evidence(blood.prove.guard_replay_unit(7)?, 0, 2).get()?
+    assert emit_direct_run_bucket(ctx, job.clone(), .Replay { unit: uid, evidence: move stale })?.ir == original_ir
+    assert emit_direct_run_bucket(ctx, job.clone(), .Reconstruct { unit: uid, block: 0, step: 1 })?.ir == original_ir
+    assert emit_direct_run_bucket(ctx, job.clone(), .Reconstruct { unit: caller_id, block: 0, step: 2 })?.ir == original_ir
+
+    // A real call alone is insufficient. The shard must also own all
+    // callers. Conversely, a private body alone has no direct caller.
+    let shared = job.clone()
+    shared.private_units = []
+    let shared_ir = emit_direct_run_bucket(ctx, shared.clone())?.ir
+    assert shared_ir.contains("dz_trap_")
+    assert emit_direct_run_bucket(ctx, move shared, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == shared_ir
+    let alone = DirectBucketJob {
+        bucket: ShardBucket.body(10u8), spec_digest: ed_hash(8904), units: [move leaf], private_units: [uid]
+    }
+    let alone_ir = emit_direct_run_bucket(ctx, alone.clone())?.ir
+    assert alone_ir.contains("dz_trap_")
+    assert emit_direct_run_bucket(ctx, move alone, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == alone_ir
+}

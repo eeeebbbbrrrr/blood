@@ -14,6 +14,10 @@ The [tutorial](README.md) selects a closed group of bodies. Its result applies t
 | Array intersection | 31 named scalar step functions | Source correspondence and the transition arguments remain separate |
 | Services and imports | Selected scalar providers and model identities | Unsupported effects, opaque callbacks and unknown foreign calls stay open |
 | ABI | Guarded public and foreign entry points | An external caller still has to pass the runtime check |
+| Floating point | [Selected binary32 and binary64 operations](../../compiler/smt/README.md#query-format) | macOS arm64 and Linux x86-64 with the default nontrapping rounding environment. No NaN payload claims |
+| Library providers | Linked declarations and matched current bodies | An opaque binary with the right symbol cannot discharge a provider |
+| [Search costs](../search-cost/README.md) | Byte comparisons and additional BIR heap storage | Excludes elapsed time and backend allocation |
+| [Protocol models](../../pkg/verify/README.md) | Selected handoff, shutdown, finite refinement and reservation invariants | Scheduler fairness and the completeness of a modeled state need separate justification |
 | Optional optimization | No removal in the tutorial or ordinary proof commands | No solver verdict authorizes unchecked emission |
 
 ## Repeat the target check

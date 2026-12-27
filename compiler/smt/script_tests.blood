@@ -71,6 +71,23 @@ test "only the one error a missing model causes is excused" {
     assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunknown\n@end\n") is .Open
 }
 
+test "cvc5 reports an unavailable model only for a requested projection after unsat" {
+    let enc = st_enc([st_goal(.None)])
+    let request = script(enc, [0])
+    let msg = "(error \"cannot get value unless after a SAT or UNKNOWN response.\")"
+    let body = "\"@bad 0\"\nunsat\n$msg\n\"@reach 0\"\nsat\n\"@end\"\n"
+    let answer = st_answer(request, body)
+    assert checked_response(enc, [0], answer, 0) is .Some(v) && v.evidence(0).verdict is .Proved
+    assert checked_response(enc, [0], answer, 1) is .None
+    for invalid in ["sat", "unknown"] {
+        assert checked_response(enc, [0], answer.replace("unsat", invalid), 0) is .None
+    }
+    assert checked_response(enc, [0], answer.replace(msg, "$msg\n$msg"), 0) is .None
+    assert checked_response(enc, [0], answer.replace("response.", "response"), 0) is .None
+    enc.goals[0].known = 0
+    assert checked_response(enc, [0], st_answer(script(enc, [0]), body), 0) is .None
+}
+
 test "even a missing model error is fatal without a get-value request" {
     let g = st_goal(.None)
     g.known = 0

@@ -1,0 +1,42 @@
+namespace blood.check;
+
+test "structural mutual recursion on a finite sequence requires a checked strict suffix at every call" {
+    let env = LogicCatalog {}
+    let _ = install_logic_model(mut env, "Bits", .Sequence { element: blood.proof_builtin_type("bool") }).get()?
+    let src = """
+        spec fn even(xs: Bits) -> bool @proof { decreases(math.len(xs)); } {
+            if 1 <= math.len(xs) { odd(Bits.slice(xs, 1, math.len(xs))) } else { true }
+        }
+        spec fn odd(ys: Bits) -> bool @proof { decreases(math.len(ys)); } {
+            if 1 <= math.len(ys) { even(Bits.slice(ys, 1, math.len(ys))) } else { false }
+        }
+        """
+    let book = spec_library(src, env)?
+    let a = book.entry(0).get()?
+    let b = book.entry(1).get()?
+    assert a.calls.len() == 1 && a.calls[0].statement == b.statement && b.calls[0].statement == a.statement
+    assert a.calls[0].definition is .None && book.equation(a.owner, a.calls[0].node) is .None
+    let reveal = SpecReveal { caller: a.owner, node: a.calls[0].node, target: b.owner }
+    assert spec_refused(src, env, [reveal])?
+    assert spec_refused(src.replace("Bits.slice(ys, 1, math.len(ys))", "ys"), env)?
+    assert spec_refused(src.replace("if 1 <= math.len(ys)", "if true"), env)?
+    assert spec_refused(src.replace("decreases(math.len(xs))", "decreases(math.len(xs), math.len(xs))"), env)?
+    let edit = spec_library(src.replace("else { false }", "else { true }"), env)?
+    assert edit.entry(0).get()?.implementation != a.implementation
+    assert edit.entry(1).get()?.statement != b.statement
+    assert spec_library(src, env)?.entry(0).get()?.implementation == a.implementation
+}
+
+test "a recursive tuple may reset its suffix only after a strictly smaller prefix" {
+    let src = """
+        spec fn size(a: math.nat, b: math.nat) -> math.nat @proof { decreases(a, b); } {
+            if 1 <= b { size(a, b - 1) } else { if 1 <= a { size(a - 1, 8) } else { 0 } }
+        }
+        """
+    let book = spec_library(src)?
+    assert book.entry(0).get()?.calls.len() == 2
+    assert spec_refused(src.replace("size(a, b - 1)", "size(a + 1, b - 1)"))?
+    assert spec_refused(src.replace("size(a, b - 1)", "size(a, b - 0)"))?
+    assert spec_refused(src.replace("if 1 <= a", "if true"))?
+    assert spec_refused(src.replace("a - 1", "a"))?
+}

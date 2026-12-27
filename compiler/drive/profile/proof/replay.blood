@@ -63,18 +63,37 @@ priv fn replay_status(v: blood.smt.Verdict, g: blood.smt.Goal) -> str {
     }
 }
 
+/// Replay a prefix violation separately. Its UNSAT result must never
+/// replace a universal judgment or count as equivalence evidence.
+priv fn replay_base(enc: blood.smt.Encoding) -> Option<blood.smt.Encoding> {
+    if enc.goals.len() != 1 || !blood.smt.request_fits(enc) { return .None }
+    let g = enc.goals[0]
+    let .Some(bad) = g.base_bad else { return .None }
+    let q = blood.smt.Goal { kind: .Ensures, key: "base/${g.key}", site: g.site,
+        reach: "true", bad: bad.clone(), known: g.known }
+    .Some(blood.smt.Encoding { goals: [q], text: enc.text.clone(), inputs: enc.inputs.clone(), mathematical: enc.mathematical })
+}
+
 priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs: Vec<blood.smt.Encoding>,
                    compiler_id: blood.Hash) -> Result<ReplayReport, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if encs[0].difference is .Some {
         let audit = blood.smt.replacement_query(encs[0])
         encs.push(move audit)
     }
+    let variants: Vec<str> = ["folded", "unfolded"]
+    if encs.len() == 3 { variants.push("equivalence") }
+    for i in 0..2 {
+        if replay_base(encs[i]) is .Some(probe) {
+            encs.push(move probe)
+            variants.push(if i == 0 { "folded-base" } else { "unfolded-base" })
+        }
+    }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
     let queries: Vec<ReplayQuery> = []
     for i in 0..encs.len() {
         let script = blood.smt.script(encs[i], [0])
         let request = blood.smt.end_marker(script) ?? return .Err("unavailable single-goal request")
-        let variant = match i { 0 => "folded", 1 => "unfolded", _ => "equivalence" }
+        let variant = variants[i].clone()
         queries.push(ReplayQuery { variant, script, request, verdict: "unknown" })
     }
     let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
@@ -95,8 +114,10 @@ priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs
         queries[i].verdict = replay_status(answers[i][0], encs[i].goals[0])
     }
     let agrees = queries[0].verdict != "unknown" && queries[0].verdict == queries[1].verdict &&
-                 (queries.len() == 2 || queries[2].verdict == "proved")
+                 (encs[0].difference is .None || queries[2].verdict == "proved") &&
+                 !queries.any(|q| (q.variant == "folded-base" || q.variant == "unfolded-base") && q.verdict == "refuted")
     .Ok(ReplayReport {
+        theory: if encs[0].mathematical { "BV+Int" } else { "QF_BV" },
         manifest: rep.manifest.clone(), goal: id.clone(), target: rep.target.clone(),
         compiler_id: compiler_id.hex(), tool_digests: move tools, tools: metrics.solvers.clone(),
         queries: move queries, agrees,

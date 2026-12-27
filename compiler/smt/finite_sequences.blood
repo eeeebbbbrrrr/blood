@@ -1,0 +1,129 @@
+/// Finite executable arrays enter logic through one checked sequence model
+/// per primitive element type. Unbounded or abstract collection contents
+/// remain unresolved. No element equality is inferred from addresses.
+namespace blood.smt;
+
+priv const MODEL_ELEMENTS: u64 = 64
+
+priv struct FiniteSequence {
+    priv ty: blood.Hash
+    priv elem: blood.check.LogicType
+    priv items: Vec<str>
+    priv length: str
+    priv valid: str = "true"
+}
+
+priv struct SequenceBinding {
+    priv role: blood.ProofRole
+    priv index: u32
+    priv entry: bool
+    priv value: FiniteSequence
+}
+
+/// A fixed input needs a complete witness of every element. Only the
+/// logical sequence path currently requests this expansion at entry.
+pub fn fixed_model_input(pr: Proc, ty: u32) -> bool {
+    if ty.to_u64() >= pr.types.len() { return false }
+    let .Array { elem, len } = pr.types[ty.to_u64()] else { return false }
+    len.to_u64() <= MODEL_ELEMENTS && elem.to_u64() < pr.types.len() &&
+        primitive_element(pr.types, elem) is .Some && pr.logical.any(|n| n.code is .Call | .Index | .Len)
+}
+
+/// Materialize only unrefined fixed arrays of machine integers or booleans.
+/// Abstract slice witnesses have a different domain and stay inexact.
+priv fn fixed_input(mut ex: Ex, pr: Proc, ty: u32, source: Val) -> Val {
+    let .Obj { id, key, vague: false } = source else { return source.clone() }
+    let .Array { elem, len } = node(pr.types, ty) else { return source.clone() }
+    let n = len.to_u64()
+    if n > MODEL_ELEMENTS || n > ex.remaining_fields || primitive_element(pr.types, elem) is .None { return source.clone() }
+    let stride = item_size(pr.types, ty, ex.probes.ptr_width) ?? return source.clone()
+    if n > sequence_limit(ex.probes.ptr_width, stride) { return source.clone() }
+    let values: Vec<Val> = []
+    for k in 0..n {
+        let index = bv(k, 64)
+        let item = leaf(mut ex, pr.types, elem, "$key[$index]", false, .Element { base: id, index: index.clone() })
+        if !exact_product(item) { return source.clone() }
+        values.push(move item)
+    }
+    ex.remaining_fields -= n
+    ex.arrays.insert(id, move values)
+    .Window { data: SequenceWindow { id, key: .None, start: bv(0, 64), len: bv(n, 64), stride } }
+}
+
+priv fn primitive_element(types: Vec<compiler.BirTypeNode>, elem: u32) -> Option<blood.check.LogicType> {
+    let name = match node(types, elem) {
+        .Bool => "bool"
+        .Scalar { scalar } if !compiler.is_float(scalar) => {
+            let bits = compiler.bit_width(scalar)
+            if compiler.is_signed_int(scalar) { "i$bits" } else { "u$bits" }
+        }
+        _ => return .None
+    }
+    blood.check.logic_numeric_types().lookup(blood.proof_builtin_type(name))
+}
+
+/// Check the full specialization before interpreting a typed model call.
+/// A name, proof-site location or result type cannot identify an operation.
+priv fn sequence_operation_at(nodes: Vec<blood.codec.ProofNode>, i: u64) -> Option<str> {
+    if i + 1 >= nodes.len() || !(nodes[i].code is .Call) || !(nodes[i + 1].code is .TypeArg) { return .None }
+    let n = nodes[i]
+    let .Spec { id } = n.resolved.referent else { return .None }
+    for word in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        let element = blood.proof_builtin_type(word)
+        let ty = blood.check.logic_collection(.Sequence { element })?
+        if ty.key != nodes[i + 1].resolved.ty { continue }
+        for name in ["equals", "store", "slice", "length", "at"] {
+            let c = blood.check.sequence_operation(ty, name)?
+            if c.id == id && c.evidence == n.evidence && c.result.key == n.resolved.ty &&
+                n.arity == c.params.len() + 1 { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn bound_sequence(mut ex: Ex, pr: Proc, ty: u32, v: Val, entry: bool) -> Option<FiniteSequence> {
+    if ex.elements_retired || !concrete_window(v) { return .None }
+    let (elem, count) = match node(pr.types, ty) {
+        .Array { elem, len } => (elem, len.to_u64())
+        .Slice { elem } => {
+            let .Window { data } = v else { return .None }
+            let (n, width) = fold_literal(data.len)?
+            if width != 64 { return .None }
+            (elem, n)
+        }
+        _ => return .None
+    }
+    if count > MODEL_ELEMENTS || count > ex.remaining_fields { return .None }
+    let element = primitive_element(pr.types, elem)?
+    let seq = blood.check.logic_collection(.Sequence { element: element.key })?
+    let .Window { data } = v else { return .None }
+    if data.len != bv(count, 64) || data.stride != item_size(pr.types, ty, ex.probes.ptr_width)? { return .None }
+    let observed = data.clone()
+    if entry { observed.frozen = .Some(0) }
+    let source = Val.Window { data: move observed }
+    let items: Vec<str> = []
+    ex.remaining_fields -= count
+    for i in 0..count {
+        let item = sequence_item(mut ex, pr, source, elem, bv(i, 64))
+        let t = integer_bound(mut ex, item, element.sort)?
+        items.push(move t.value)
+    }
+    .Some(FiniteSequence { ty: seq.key, elem: element, items: move items, length: "$count" })
+}
+
+priv fn sequence_bindings(mut ex: Ex, pr: Proc, args: Vec<Val>, out: Outcome) -> Vec<SequenceBinding> {
+    let result: Vec<SequenceBinding> = []
+    for i in 0..pr.f.params.len() {
+        let ty = pr.f.params[i].ty
+        if i < args.len() && bound_sequence(mut ex, pr, ty, args[i], true) is .Some(v) {
+            result.push(SequenceBinding { role: .Parameter, index: i.to_u32(), entry: true, value: move v })
+        }
+        if i < out.finals.len() && bound_sequence(mut ex, pr, ty, out.finals[i], false) is .Some(v) {
+            result.push(SequenceBinding { role: .Parameter, index: i.to_u32(), entry: false, value: move v })
+        }
+    }
+    if bound_sequence(mut ex, pr, pr.f.return_type, out.value, false) is .Some(v) {
+        result.push(SequenceBinding { role: .Result, index: 0, entry: false, value: move v })
+    }
+    result
+}

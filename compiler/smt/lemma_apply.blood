@@ -1,0 +1,66 @@
+/// Instantiate only a complete, locally checked lemma. An application owes
+/// defined actuals and its own premises. Its fact is scoped to the remaining
+/// proof steps and guarded by those premises, never asserted globally.
+namespace blood.smt;
+
+priv struct GhostApplication {
+    priv admitted: str
+    priv fact: str
+    priv blocked: Option<str> = .None
+}
+
+priv fn missing_application(why: str) -> GhostApplication {
+    GhostApplication { admitted: "false", fact: "true", blocked: .Some(why.clone()) }
+}
+
+priv fn ghost_apply(mut ex: Ex, mut caller: NumericFrame, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome,
+                    inventory: blood.Hash, lemmas: Option<blood.check.LemmaBook>) -> Option<GhostApplication> {
+    if caller.at >= nodes.len() { return .None }
+    let call = nodes[caller.at]
+    let .Lemma { id } = call.resolved.referent else { return .None }
+    if !(call.code is .Call) || call.evidence != blood.proof_no_evidence() ||
+        call.resolved.ty != blood.proof_builtin_type("()") { return .None }
+    caller.at += 1
+    // Evaluate even unused formals in the caller's lexical and snapshot scope.
+    let actuals: Vec<(blood.Hash, NumericTerm)> = []
+    let admitted = "true"
+    for _ in 0..call.arity {
+        if caller.at >= nodes.len() { return .None }
+        let ty = nodes[caller.at].resolved.ty
+        let value = numeric_expr(mut ex, mut caller, nodes, args, out, false)?
+        admitted = both(mut ex, admitted, value.valid)
+        actuals.push((ty, move value))
+    }
+    let missing = "lemma not established for this proof inventory or expansion budget"
+    let .Some(book) = lemmas else { return .Some(missing_application(missing)) }
+    let .Some(claim) = book.header(inventory, id, caller.fuel) else { return .Some(missing_application(missing)) }
+    let header = claim.clauses
+    if header.len() == 0 || !(header[0].code is .Header) || claim.formals.len() != actuals.len() { return .None }
+    caller.fuel -= header.len() + actuals.len()
+    if scalar_quant_gap(header) is .Some(why) { return .Some(missing_application(why)) }
+    let frame = NumericFrame { fuel: caller.fuel }
+    for i in 0..actuals.len() {
+        let binding = claim.formals[i]
+        let (key, value) = actuals[i]
+        if !(binding.referent is .Binding { role: .Formal, .. }) || binding.ty != key ||
+            frame.types.lookup(key)?.sort != value.ty { return .None }
+        frame.bound.push(ScalarBinding { binding, value: value.value.clone() })
+    }
+    let empty = Outcome { value: .Unit, pc: "true", finals: [] }
+    let guaranteed = "true"
+    for _ in 0..header[0].arity {
+        if frame.at >= header.len() { return .None }
+        let c = header[frame.at]
+        if c.arity != 1 || !(c.code is .Requires | .Ensures) { return .None }
+        frame.at += 1
+        let v = numeric_expr(mut ex, mut frame, header, [], empty, true)?
+        if !(v.ty is .Bool) { return .None }
+        let holds = both(mut ex, v.valid, v.value)
+        if c.code is .Requires { admitted = both(mut ex, admitted, holds) }
+        else { guaranteed = both(mut ex, guaranteed, holds) }
+    }
+    if frame.at != header.len() { return .None }
+    caller.fuel = frame.fuel
+    let fact = define_bool(mut ex, "(or ${negate(admitted)} $guaranteed)")
+    .Some(GhostApplication { admitted: move admitted, fact })
+}

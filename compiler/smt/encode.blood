@@ -20,6 +20,9 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    priv rank: Option<MeasureValue> = .None
+    priv concrete_prefix: bool = false
+    priv remaining_fields: u64 = 65536
     priv used_contract: bool = false
     /// Exclude impossible fresh choices from whole-outcome tests only.
     priv choices: str = "true"
@@ -51,6 +54,13 @@ priv struct Ex {
     /// `blocks` at which calls below the current direct call stop being followed.
     limit: u64 = 0
     next_value: u64 = 0
+    /// Fixed literals live once per construction, including array repeats.
+    priv arrays: Map<ValueId, Vec<Val>> = Map.new()
+    priv edits: Vec<SequenceEdit> = []
+    priv selected: Vec<Selection> = []
+    priv viewed: Set<ValueId> = Set.new()
+    /// Unmodelled aliases and writes retire observations conservatively.
+    priv elements_retired: bool = false
     leaves: Map<LeafSource, Val> = Map.new()
     inputs: Vec<Input> = []
     goals: Vec<Goal> = []
@@ -66,6 +76,7 @@ priv struct Blame { callee: str, at: u64, site: Option<u32> }
 priv struct SlotValue { id: ValueId, value: Val, escaped: Option<str> }
 
 priv struct State {
+    priv active: Map<str, u32> = Map.new()
     /// Paths on which each mutable parameter was written, including nested calls.
     written: Vec<str> = []
     slots: Vec<SlotValue>
@@ -101,6 +112,8 @@ priv fn escape_slot(mut ex: Ex, mut st: State, s: u64, why: str) {
 priv struct Way { state: State, from: str }
 
 priv struct Frame {
+    priv tags: Map<u32, TagSource> = Map.new()
+    priv observed: Vec<bool> = []
     regs: Vec<Val>
     blame: Option<Blame>
     /// Only the root frame owns guard positions in this member's manifest.
@@ -155,7 +168,7 @@ priv fn define(mut ex: Ex, sort: LogicalSort, whole: str) -> str {
     // already name immutable versions. Fresh unknowns remain distinct.
     if ex.shared.get_cloned(expr) is .Some(name) { return name }
     let name = "t${ex.bindings.next}"
-    let wire = wire_sort(term.sort) ?? return "invalid"
+    let wire: Sort = if ex.bindings.mathematical && term.sort is .MathInt { .Integer } else { wire_sort(term.sort) ?? return "invalid" }
     if !emit_binding(mut ex, "(define-fun $name () ${sort_text(wire)} $expr)") { return "invalid" }
     if taint_of(ex, expr) is .Some(why) { ex.taint.insert(name.clone(), why) }
     ex.shared.insert(expr, name.clone())
@@ -259,7 +272,9 @@ priv fn item_size(types: Vec<compiler.BirTypeNode>, ty: u32, ptr: compiler.PtrWi
         match node(types, t) {
             .View { elem } | .Mut { elem } => t = elem
             .Str => return .Some(1)
-            .Slice { elem } | .Buf { elem } => {
+            .Array { elem, .. } | .Slice { elem } | .Buf { elem } => {
+                if elem.to_u64() >= types.len() { return .None }
+                if types[elem.to_u64()] is .Scalar { scalar } { return .Some(compiler.scalar_layout(scalar).size) }
                 let m = compiler.empty_module()
                 m.types = types.clone()
                 let memo = compiler.abi_memo_at(m, ptr)
@@ -279,9 +294,7 @@ priv fn leaf_len(mut ex: Ex, key: str, vague: bool, base: ValueId, types: Vec<co
     if ex.leaves.get_cloned(.Length { base }) is .Some(.Seq { len }) { return len }
     let ptr = ex.probes.ptr_width
     let size = item_size(types, ty, ptr)
-    let limit = if size is .Some(n) && n != 0 {
-        std.num.min(compiler.CAP_LIMIT, compiler.max_type_bytes(ptr) / n + 1)
-    } else { compiler.CAP_LIMIT }
+    let limit = if size is .Some(n) { sequence_limit(ptr, n) + 1 } else { compiler.CAP_LIMIT }
     let sym = input(mut ex, k, "(_ BitVec 64)", 64, false, vague || size is .None, [])
     if size is .None {
         let why = "the element layout of `$key` is unknown"
@@ -338,6 +351,7 @@ priv fn len_of(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, v: Val) ->
     }
     match v {
         .Seq { len } => len.clone()
+        .Window { data } => data.len.clone()
         .Obj { id, key, vague } => leaf_len(mut ex, key, vague, id, types, ty)
         .Lost { why } => fresh(mut ex, "(_ BitVec 64)", why)
         _ => fresh(mut ex, "(_ BitVec 64)", "a value of unexpected shape")
@@ -356,8 +370,11 @@ priv fn nominal_of(pr: Proc, ty: u32) -> Option<Nominal> {
 }
 
 priv fn field(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, i: u64, field_ty: u32) -> Val {
+    if v is .Obj | .Upd && product_width(pr, base_ty, i, field_ty) is .None { return .Uninit }
     match v {
+        .Uninit => .Uninit
         .Rec { fields } if i < fields.len() => fields[i].clone()
+        .Rec => .Uninit
         .Obj { id, key, vague } => {
             let label = if nominal_of(pr, base_ty) is .Some(n) && i < n.fields.len() { n.fields[i].clone() } else { "$i" }
             leaf(mut ex, pr.types, field_ty, "$key.$label", vague, .Field { base: id, index: i })
@@ -371,6 +388,8 @@ priv fn field(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, i: u64, field_ty: u32)
     }
 }
 
+/// Storage lookup only. Executable observations first establish the
+/// active discriminant through checked_payload.
 priv fn payload(mut ex: Ex, pr: Proc, base_ty: u32, v: Val, variant: u32, i: u64, field_ty: u32) -> Val {
     match v {
         .Var { alts, .. } => {
@@ -455,6 +474,7 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
     let _ = term_value(mut ex, .Bool { t: cond.clone() }, .Bool)
     if a == b { return a.clone() }
     match (a, b) {
+        (.Uninit, _) | (_, .Uninit) => .Uninit
         (.Bool { t: x }, .Bool { t: y }) => .Bool { t: define_bool(mut ex, "(ite $cond $x $y)") }
         (.Int { t: x, bits, signed }, .Int { t: y, bits: other, signed: sign }) if bits == other && signed == sign =>
             .Int { t: define_bv(mut ex, bits, "(ite $cond $x $y)"), bits, signed }
@@ -463,6 +483,9 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
             lost("incompatible machine sorts at control-flow join")
         }
         (.Seq { len: x }, .Seq { len: y }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond $x $y)") }
+        (.Window { data: x }, .Window { data: y }) => join_windows(mut ex, cond, x, y)
+        (.Window { data }, .Seq { len }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond ${data.len} $len)") }
+        (.Seq { len }, .Window { data }) => .Seq { len: define_bv(mut ex, 64, "(ite $cond $len ${data.len})") }
         (.Rec { fields: xs }, .Rec { fields: ys }) if xs.len() == ys.len() =>
             .Rec { fields: [join(mut ex, cond, xs[i], ys[i]) for i in 0..xs.len()] }
         (.Var { tag: x, alts: xs }, .Var { tag: y, alts: ys }) => {
@@ -471,6 +494,7 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
             for xa in xs {
                 let merged = xa.clone()
                 for ya in ys {
+                    if ya.variant == xa.variant && ya.fields.len() != xa.fields.len() { return .Uninit }
                     if ya.variant == xa.variant && ya.fields.len() == xa.fields.len() {
                         merged.fields = [join(mut ex, cond, xa.fields[i], ya.fields[i]) for i in 0..xa.fields.len()]
                     }
@@ -486,6 +510,7 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
         (.Upd { base, sets }, .Upd { base: other, sets: more }) if base == other => join_puts(mut ex, cond, base, sets, more)
         (.Upd { base, sets }, _) if base.len() == 1 && base[0] == b => join_puts(mut ex, cond, base, sets, [])
         (_, .Upd { base, sets }) if base.len() == 1 && base[0] == a => join_puts(mut ex, cond, base, [], sets)
+        _ if !complete_value(a) || !complete_value(b) => .Uninit
         (.Lost, _) => a.clone()
         (_, .Lost) => b.clone()
         _ => lost("a value two paths build differently")
@@ -512,6 +537,7 @@ priv fn join_puts(mut ex: Ex, cond: str, base: Vec<Val>, xs: Vec<Put>, ys: Vec<P
 priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
     if src.pc == "false" { return }
     if dst.pc == "false" { dst = src.clone(); return }
+    merge_tags(mut dst, src)
     for s in 0..dst.slots.len() {
         let a = src.slots[s]
         let b = dst.slots[s]
@@ -693,7 +719,8 @@ priv fn push_goal(mut ex: Ex, move kind: GoalKind, site: Option<u32>, clause: Op
 priv fn slot_ty(f: compiler.BirFunction, slot: u32) -> u32 { f.slots[slot.to_u64()].ty }
 
 priv fn read_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace) -> Val {
-    read_through(mut ex, pr, fr, mut st, place, place.projections.len())
+    let value = read_through(mut ex, pr, fr, mut st, place, place.projections.len())
+    initialized_value(mut ex, mut st, move value)
 }
 
 priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, count: u64) -> Val {
@@ -702,21 +729,19 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
     let ty = pr.f.slots[root].ty
     for k in 0..count {
         let hop = place.projections[k]
+        if v is .Uninit { uncertain_path(mut ex, mut st, "projection of uninitialized storage") }
         match hop {
             .Field { field_idx, field_ty } => v = field(mut ex, pr, ty, v, field_idx, field_ty)
-            .Variant { variant_idx, field_idx, field_ty } => v = payload(mut ex, pr, ty, v, variant_idx, field_idx, field_ty)
+            .Variant { variant_idx, field_idx, field_ty } => v = checked_payload(mut ex, pr, mut st, ty, v, variant_idx, field_idx, field_ty)
             .Index { index, elem_ty, bounds } => {
                 let i = index_bits(mut ex, fr.regs[index.to_u64()])
                 if check_bounds(ex, bounds) {
-                    let n = len_of(mut ex, pr.types, ty, v)
-                    let ok = define_bool(mut ex, "(bvult $i $n)")
+                    let (n, domain) = sequence_extent(mut ex, mut st, pr, ty, v)
+                    let local = define_bool(mut ex, "(bvult $i $n)")
+                    let ok = both(mut ex, domain, local)
                     assume(mut ex, fr, mut st, ok, .Projection { hop: k }, .Index { place: fr.place, hop: k.to_u32() })
                 }
-                // Equal terms name one element. Different terms may too, so the value is inexact.
-                v = match v {
-                    .Obj { id, key, .. } => leaf(mut ex, pr.types, elem_ty, "$key[$i]", true, .Element { base: id, index: i.clone() })
-                    _ => lost("an element of a sequence")
-                }
+                v = if st.pc == "false" { lost("a trapped sequence access") } else { sequence_item(mut ex, pr, v, elem_ty, i) }
             }
             .Deref { mutable, .. } => {
                 if mutable { v = lost("a value behind a `mut` reference") }
@@ -731,12 +756,20 @@ priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: comp
 
 /// `cur`, of type `ty`, after storing `v` at the hops of `place` from `k` on. Fields beside the
 /// written one keep their value, and a sequence keeps its length but forgets its elements.
-priv fn stored(mut ex: Ex, pr: Proc, ty: u32, cur: Val, place: compiler.BirPlace, k: u64, v: Val) -> Val {
+priv fn stored(mut ex: Ex, pr: Proc, mut st: State, ty: u32, cur: Val, place: compiler.BirPlace, k: u64, v: Val) -> Val {
     if k == place.projections.len() { return v.clone() }
     match place.projections[k] {
         .Field { field_idx, field_ty } => {
+            if cur is .Obj | .Upd && product_width(pr, ty, field_idx, field_ty) is .None {
+                uncertain_path(mut ex, mut st, "write outside the declared product fields")
+                return .Uninit
+            }
+            if cur is .Uninit {
+                let partial = empty_product(mut ex, pr, ty, field_idx, field_ty) ?? return .Uninit
+                return stored(mut ex, pr, mut st, ty, partial, place, k, v)
+            }
             let old = field(mut ex, pr, ty, cur, field_idx, field_ty)
-            let now = stored(mut ex, pr, field_ty, old, place, k + 1, v)
+            let now = stored(mut ex, pr, mut st, field_ty, old, place, k + 1, v)
             match cur {
                 .Rec { fields } if field_idx < fields.len() => {
                     let next = fields.clone()
@@ -756,7 +789,12 @@ priv fn stored(mut ex: Ex, pr: Proc, ty: u32, cur: Val, place: compiler.BirPlace
                 _ => lost("a value changed in part")
             }
         }
-        .Index => .Seq { len: len_of(mut ex, pr.types, ty, cur) }
+        .Variant => stored_payload(mut ex, pr, mut st, ty, cur, place, k, v)
+        .Index if cur is .Uninit => .Uninit
+        .Index => {
+            ex.elements_retired = true
+            .Seq { len: len_of(mut ex, pr.types, ty, cur) }
+        }
         _ => lost("a value changed in part")
     }
 }
@@ -765,22 +803,32 @@ priv fn stored(mut ex: Ex, pr: Proc, ty: u32, cur: Val, place: compiler.BirPlace
 priv fn replace_place(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, v: Val) {
     let root = place.root.to_u64()
     let cur = st.slots[root].value.clone()
-    let next = stored(mut ex, pr, pr.f.slots[root].ty, cur, place, 0, v)
+    let next = stored(mut ex, pr, mut st, pr.f.slots[root].ty, cur, place, 0, v)
     set_slot(mut ex, mut st, root, move next)
 }
 
 priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
-    // The update forgets all elements at the first index. Reach the last checked
-    // index first, without creating an input for the element about to be overwritten.
+    // Reach the last checked index before storing. Do not create an
+    // input for an element about to be overwritten.
     let k = place.projections.len()
     while k > 0 {
         k -= 1
         if place.projections[k] is .Index { index, bounds, .. } && check_bounds(ex, bounds) {
             let base = read_through(mut ex, pr, fr, mut st, place, k)
             let ty = if k == 0 { slot_ty(pr.f, place.root) } else { compiler.proj_ty(place.projections[k - 1]) }
-            let n = len_of(mut ex, pr.types, ty, base)
-            check_index(mut ex, fr, mut st, index, n, .Index { place: fr.place, hop: k.to_u32() })
+            let (n, domain) = sequence_extent(mut ex, mut st, pr, ty, base)
+            check_index(mut ex, fr, mut st, index, n, .Index { place: fr.place, hop: k.to_u32() }, domain)
+            if k == 0 && place.projections.len() == 1 && record_element(mut ex, pr, fr, st, ty, base, index, v) { return }
             break
+        }
+    }
+    if ex.probes.safety && place.projections.len() == 0 {
+        let ty = slot_ty(pr.f, place.root)
+        if node(pr.types, ty) is .Array {
+            if sequence_escaped(ex, st.slots[place.root.to_u64()].value) { ex.elements_retired = true }
+            let copy = placed_array(mut ex, pr, ty, v)
+            replace_place(mut ex, pr, mut st, place, copy)
+            return
         }
     }
     replace_place(mut ex, pr, mut st, place, v)
@@ -796,16 +844,18 @@ priv fn check_bounds(ex: Ex, bounds: compiler.Bounds) -> bool {
     ex.probes.safety || !(bounds is .Proved)
 }
 
-priv fn check_index(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, role: SafetyRole = .Bounds) {
+priv fn check_index(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, role: SafetyRole = .Bounds, domain: str = "true") {
     let i = index_bits(mut ex, fr.regs[index.to_u64()])
-    let ok = define_bool(mut ex, "(bvult $i $len)")
+    let local = define_bool(mut ex, "(bvult $i $len)")
+    let ok = both(mut ex, domain, local)
     assume(mut ex, fr, mut st, ok, .Index, role)
 }
 
 /// The VM checks the remaining length. Adding the span to the index can wrap.
-priv fn check_span(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, span: str) {
+priv fn check_span(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, span: str, domain: str) {
     let i = index_bits(mut ex, fr.regs[index.to_u64()])
-    let ok = define_bool(mut ex, "(and (bvule $i $len) (bvule $span (bvsub $len $i)))")
+    let local = define_bool(mut ex, "(and (bvule $i $len) (bvule $span (bvsub $len $i)))")
+    let ok = both(mut ex, domain, local)
     assume(mut ex, fr, mut st, ok, .Span)
 }
 
@@ -818,13 +868,14 @@ priv fn lane_extent(mut ex: Ex, pr: Proc, ty: u32, bytes: bool) -> str {
 }
 
 priv fn load_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, src: u32, index: u32, span: str) {
-    let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()])
-    check_span(mut ex, fr, mut st, index, n, span)
+    let (n, domain) = sequence_extent(mut ex, mut st, pr, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()])
+    check_span(mut ex, fr, mut st, index, n, span, domain)
 }
 
 priv fn store_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, index: u32, span: str, bounds: compiler.Bounds) {
-    let n = place_len(mut ex, pr, fr, mut st, place)
-    if check_bounds(ex, bounds) { check_span(mut ex, fr, mut st, index, n, span) }
+    let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
+    if check_bounds(ex, bounds) { check_span(mut ex, fr, mut st, index, n, span, domain) }
+    ex.elements_retired = true
     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
 }
 
@@ -832,6 +883,7 @@ priv fn store_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compil
 /// Nothing that writes through a slice can change its length.
 priv fn write_elements(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace) {
     let n = place_len(mut ex, pr, fr, mut st, place)
+    ex.elements_retired = true
     replace_place(mut ex, pr, mut st, place, Val.Seq { len: n })
 }
 
@@ -1043,12 +1095,21 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let recursive = target is .Some(t) && (for s in stack { if s == t { break true } } else { false })
     let top = stack.len() == 1
     if fr.safety && target is .Some(t) { refined_arguments(mut ex, st, p.procs[t], origin, vals) }
-    let followable = readable && !recursive && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit)
+    let joint = top && ex.probes.modular && ex.rank is .Some && target is .Some(t) && recurrence_peer(pr, p.procs[t])
+    let followable = readable && (!recursive || joint) && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit)
     let first_goal = ex.goals.len()
     let abstracted: Option<Outcome> = .None
     if ex.probes.modular && top && followable && target is .Some(t) && scalar_inout(pr, args) {
         ex.entry_guards = 0
         let b = Blame { callee: label.clone(), at: t, site: origin }
+        if joint {
+            if clause { term_fault(mut ex, "recursive call inside a precondition"); return }
+            let .Some(smaller) = recurrence_step(mut ex, p.procs[t], vals, st, origin) else {
+                term_fault(mut ex, "unmodeled recursive measure")
+                return
+            }
+            st.pc = move smaller
+        }
         abstracted = modular_call(mut ex, p.procs[t], vals, st.pc, b)
         if abstracted is .None { ex.goals.truncate(first_goal) }
         else { ex.used_contract = true }
@@ -1067,6 +1128,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         let next = stack.clone()
         next.push(t)
         let start = first_goal
+        if top && fr.safety { scalar_call_goals(mut ex, p.procs[t], t, vals, st.pc, origin) }
         let out = match abstracted {
             .Some(result) => move result
             .None => run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next)
@@ -1097,7 +1159,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
                     }
                     replace_place(mut ex, pr, mut st, place, out.finals[i])
                 }
-                else if convention is .Move { replace_place(mut ex, pr, mut st, place, lost("a moved value")) }
+                else if convention is .Move { replace_place(mut ex, pr, mut st, place, .Uninit) }
             }
         }
         return
@@ -1127,6 +1189,11 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
     let pr = p.procs[at]
     fr.site = inst.origin
     fr.place = 0
+    if fr.tags.len() != 0 {
+        let (dst, aux) = compiler.op_defs(inst.op)
+        if dst is .Some(reg) { let _ = fr.tags.remove(reg) }
+        if aux is .Some(reg) { let _ = fr.tags.remove(reg) }
+    }
     if st.consumed.len() != 0 || st.masks.len() != 0 {
         let operands = compiler.local_operands(inst.op)
         if !(inst.op is .UnwindEnd) && operands.reads.any(|r| st.masks.contains(r)) {
@@ -1165,32 +1232,57 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             let v = cast(mut ex, pr, kind, src_ty, dst_ty, fr.regs[src.to_u64()].clone())
             fr.regs[dst.to_u64()] = v
         }
+        .MakeTuple { dst, ty, elems } if node(pr.types, ty) is .Array => {
+            let items = [fr.regs[r.to_u64()].clone() for r in elems]
+            fr.regs[dst.to_u64()] = array_window(mut ex, pr, mut st, ty, elems.len(), move items)
+        }
+        .MakeArrayRepeat { dst, len, elem, .. } => {
+            let ty = pr.f.reg_types[dst.to_u64()]
+            // The count check emitted before construction remains a
+            // separate trap. Here the repeated value must fit the actual
+            // fixed destination and the target byte span.
+            if fr.safety {
+                let admissible = if item_size(pr.types, ty, ex.probes.ptr_width) is .Some(stride) &&
+                    node(pr.types, ty) is .Array { len: n, .. } {
+                    n == len && len.to_u64() <= sequence_limit(ex.probes.ptr_width, stride)
+                } else {
+                    uncertain_path(mut ex, mut st, "unavailable repeat layout")
+                    false
+                }
+                assume(mut ex, fr, mut st, if admissible { "true" } else { "false" }, .Span)
+            }
+            let items: Vec<Val> = [fr.regs[elem.to_u64()].clone()]
+            fr.regs[dst.to_u64()] = array_window(mut ex, pr, mut st, ty, len.to_u64(), move items)
+        }
         .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } =>
             fr.regs[dst.to_u64()] = .Rec { fields: [fr.regs[r.to_u64()].clone() for r in fields] }
         .ExtractField { dst, base_ty, base, field_idx } => {
             let v = field(mut ex, pr, base_ty, fr.regs[base.to_u64()].clone(), field_idx, pr.f.reg_types[dst.to_u64()])
-            fr.regs[dst.to_u64()] = v
+            fr.regs[dst.to_u64()] = initialized_value(mut ex, mut st, move v)
         }
         .MakeEnum { dst, variant_idx, fields, .. } => {
             let alt = Alt { variant: variant_idx, fields: [fr.regs[r.to_u64()].clone() for r in fields] }
             fr.regs[dst.to_u64()] = .Var { tag: bv(variant_idx.to_u64(), 32), alts: [move alt] }
         }
         .ExtractEnumTag { dst, src, .. } => {
-            let t = tag_of(mut ex, pr, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
-            fr.regs[dst.to_u64()] = tag_register(mut ex, pr, dst, t)
+            let v = fr.regs[src.to_u64()].clone()
+            read_tag(mut ex, pr, mut fr, pr.f.reg_types[src.to_u64()], dst, v)
         }
         .ReadRecTag { dst, place, .. } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
-            let t = tag_of(mut ex, pr, compiler.place_ty(pr.f, place), v)
-            fr.regs[dst.to_u64()] = tag_register(mut ex, pr, dst, t)
+            read_tag(mut ex, pr, mut fr, compiler.place_ty(pr.f, place), dst, v)
         }
         .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
-            let v = payload(mut ex, pr, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone(), variant_idx, field_idx, pr.f.reg_types[dst.to_u64()])
-            fr.regs[dst.to_u64()] = v
+            let v = checked_payload(mut ex, pr, mut st, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()],
+                variant_idx, field_idx, pr.f.reg_types[dst.to_u64()])
+            fr.regs[dst.to_u64()] = initialized_value(mut ex, mut st, move v)
         }
         .LoadPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
-            fr.regs[dst.to_u64()] = v
+            let ty = pr.f.reg_types[dst.to_u64()]
+            fr.regs[dst.to_u64()] = if ex.probes.safety && node(pr.types, ty) is .Array {
+                frozen_array(ex, pr, ty, v, ex.edits.len())
+            } else { move v }
         }
         .LendPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
@@ -1198,6 +1290,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                 .View => fr.regs[dst.to_u64()] = v
                 .Slice if is_sequence(pr, place) => {
                     let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
+                    ex.elements_retired = true
                     fr.regs[dst.to_u64()] = .Seq { len: n.clone() }
                     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
@@ -1206,8 +1299,9 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .StorePlace { place, src } => write_place(mut ex, pr, fr, mut st, place, fr.regs[src.to_u64()])
         .TakeSlot { dst, slot } => {
-            fr.regs[dst.to_u64()] = st.slots[slot.to_u64()].value.clone()
-            set_slot(mut ex, mut st, slot.to_u64(), lost("a moved value"))
+            let v = st.slots[slot.to_u64()].value.clone()
+            fr.regs[dst.to_u64()] = initialized_value(mut ex, mut st, move v)
+            set_slot(mut ex, mut st, slot.to_u64(), .Uninit)
         }
         .DropSlot { slot } => {
             // A projected drop is applied by ownership_update below. Clearing
@@ -1218,7 +1312,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     uncertain_path(mut ex, mut st, "indirect or mismatched drop")
                     set_slot(mut ex, mut st, slot.to_u64(), lost("an indirect drop"))
                 }
-            } else { set_slot(mut ex, mut st, slot.to_u64(), lost("a dropped value")) }
+            } else { set_slot(mut ex, mut st, slot.to_u64(), .Uninit) }
         }
         .UnwindBegin { dst } => {
             // The runtime's incoming mask depth is opaque. Only restoring the
@@ -1232,18 +1326,23 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .TraceFail => ()
         .CheckBounds { place, index } => {
-            let n = place_len(mut ex, pr, fr, mut st, place)
-            check_index(mut ex, fr, mut st, index, n)
+            let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
+            check_index(mut ex, fr, mut st, index, n, .Bounds, domain)
         }
         .BufGet { dst, source, index, bounds, take } => {
             // IndexMax still checks against the runtime length. Proved discharges
             // only this access, so always evaluate any checks in the source place.
+            let item = lost("an element of a buffer")
             match source {
                 .Place { place } => {
                     let v = read_place(mut ex, pr, fr, mut st, place)
                     if check_bounds(ex, bounds) {
-                        let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
-                        check_index(mut ex, fr, mut st, index, n)
+                        let (n, domain) = sequence_extent(mut ex, mut st, pr, compiler.place_ty(pr.f, place), v)
+                        check_index(mut ex, fr, mut st, index, n, .Bounds, domain)
+                    }
+                    if !take && st.pc != "false" && (v is .Obj | .Window) && observes_element(mut fr, pr.f, dst) {
+                        let i = index_bits(mut ex, fr.regs[index.to_u64()])
+                        item = sequence_item(mut ex, pr, v, pr.f.reg_types[dst.to_u64()], i)
                     }
                 }
                 .Const => if check_bounds(ex, bounds) {
@@ -1251,14 +1350,18 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     check_index(mut ex, fr, mut st, index, n)
                 }
             }
-            fr.regs[dst.to_u64()] = lost("an element of a buffer")
+            fr.regs[dst.to_u64()] = item
             if take { forget(mut ex, mut fr, mut st, pr, inst.op) }
         }
-        .BufSet { place, index, bounds, .. } => {
+        .BufSet { place, index, bounds, elem, taken } => {
             // Check and retain the same length, even when a resize made it unknown.
-            let n = place_len(mut ex, pr, fr, mut st, place)
-            if check_bounds(ex, bounds) { check_index(mut ex, fr, mut st, index, n) }
-            replace_place(mut ex, pr, mut st, place, .Seq { len: n })
+            let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
+            if check_bounds(ex, bounds) { check_index(mut ex, fr, mut st, index, n, .Bounds, domain) }
+            let ty = compiler.place_ty(pr.f, place)
+            if taken || place.projections.len() != 0 || !record_element(mut ex, pr, fr, st, ty, st.slots[place.root.to_u64()].value, index, fr.regs[elem.to_u64()]) {
+                ex.elements_retired = true
+                replace_place(mut ex, pr, mut st, place, .Seq { len: n })
+            }
         }
         .LoadLe { dst, src, index, is_u64, bounds } => {
             if check_bounds(ex, bounds) {
@@ -1321,10 +1424,10 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         | .StrSlice { dst, src, start, end, bounds } if ex.probes.safety || inst.op is .SliceSub => {
             let a = index_bits(mut ex, fr.regs[start.to_u64()])
             let b = index_bits(mut ex, fr.regs[end.to_u64()])
+            let ty = pr.f.reg_types[src.to_u64()]
+            let v = fr.regs[src.to_u64()]
             if check_bounds(ex, bounds) {
-                let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
-                let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
-                assume(mut ex, fr, mut st, ok, .Slice)
+                let n = range_guard(mut ex, pr, fr, mut st, ty, v, a, b)
                 if inst.op is .StrSlice {
                     let text = fr.literals.get_cloned(src)
                     let left = char_boundary(mut ex, text, a, n)
@@ -1333,7 +1436,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                     assume(mut ex, fr, mut st, valid, .Utf8, .Utf8)
                 }
             }
-            fr.regs[dst.to_u64()] = .Seq { len: define_bv(mut ex, 64, "(bvsub $b $a)") }
+            let view = sub_window(mut ex, pr, ty, v, a, b, st.pc != "false" && inst.op is .SliceSub)
+            fr.regs[dst.to_u64()] = view
         }
         .LoadConstDef { dst, def_hash } => {
             let bits: Option<u64> = if def_hash.to_u64() < pr.refs.len() && pr.refs[def_hash.to_u64()] is .Some(h) { p.scalars.lookup(h) } else { .None }
@@ -1351,15 +1455,16 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             let a = index_bits(mut ex, fr.regs[start.to_u64()])
             let b = index_bits(mut ex, fr.regs[end.to_u64()])
             let v = read_place(mut ex, pr, fr, mut st, place)
+            let ty = compiler.place_ty(pr.f, place)
             if writable || check_bounds(ex, bounds) {
-                let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
-                if check_bounds(ex, bounds) {
-                    let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
-                    assume(mut ex, fr, mut st, ok, .Slice)
+                let n = if check_bounds(ex, bounds) { range_guard(mut ex, pr, fr, mut st, ty, v, a, b) }
+                    else { len_of(mut ex, pr.types, ty, v) }
+                if writable && !writable_source(ex, pr, ty, v, place) {
+                    ex.elements_retired = true
+                    replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
-                if writable { replace_place(mut ex, pr, mut st, place, .Seq { len: n }) }
             }
-            fr.regs[dst.to_u64()] = .Seq { len: define_bv(mut ex, 64, "(bvsub $b $a)") }
+            fr.regs[dst.to_u64()] = sub_window(mut ex, pr, ty, v, a, b, st.pc != "false", writable)
         }
         .TestCheck { ok, .. } if ex.probes.safety => {
             let pass = as_bool(mut ex, fr.regs[ok.to_u64()])
@@ -1376,6 +1481,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             forget(mut ex, mut fr, mut st, pr, op)
         }
     }
+    follow_tag(mut fr, inst.op)
     if inst.ownership is .Some(row) { ownership_update(mut ex, pr, mut st, row) }
 }
 
@@ -1383,8 +1489,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
 /// first, then retire the source on this path without rewriting its SSA term.
 priv fn ownership_update(mut ex: Ex, pr: Proc, mut st: State, row: compiler.OwnershipOp) {
     match retired(row) {
-        .Place { place } => replace_place(mut ex, pr, mut st, place, lost("a transferred value"))
-        .Scope { slots } => for s in slots { set_slot(mut ex, mut st, s.to_u64(), lost("an expired local")) }
+        .Place { place } => replace_place(mut ex, pr, mut st, place, .Uninit)
+        .Scope { slots } => for s in slots { set_slot(mut ex, mut st, s.to_u64(), .Uninit) }
         .Register { reg } => { let _ = st.consumed.insert(reg) }
         .None => ()
     }
@@ -1393,6 +1499,7 @@ priv fn ownership_update(mut ex: Ex, pr: Proc, mut st: State, row: compiler.Owne
 /// Loses whatever `op` may write.
 priv fn forget(mut ex: Ex, mut fr: Frame, mut st: State, pr: Proc, op: compiler.BirOp) {
     let what = compiler.bir_op_name(op)
+    if !(writes(pr.types, pr.f, op) is .Some(ws) && ws.len() == 0) { ex.elements_retired = true }
     match op {
         .LaneOp { place: .Some(place), .. } | .CryptoSha1Blocks { state: place, .. }
         | .CryptoSha256Blocks { state: place, .. } | .CryptoSha512Blocks { state: place, .. } if is_sequence(pr, place) => {
@@ -1417,14 +1524,25 @@ priv fn forget(mut ex: Ex, mut fr: Frame, mut st: State, pr: Proc, op: compiler.
 priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
     if !ex.probes.enabled() || ex.gap is .Some(_) { return }
     let exact = match op {
-        .LoadPlace { place, .. } => place.projections.len() == 0 ||
-            (place.projections.len() == 1 && ((place.projections[0] is .Field && scalar_record(st.slots[place.root.to_u64()].value)) ||
-                (place.projections[0] is .Variant && exact_variant(st.slots[place.root.to_u64()].value))))
-        .StorePlace { place, .. } => place.projections.len() == 0
-        .ExtractField { base, .. } => scalar_record(fr.regs[base.to_u64()])
-        .MakeStruct { dst, .. } => scalar_record(fr.regs[dst.to_u64()])
-        .MakeEnum { dst, .. } => exact_variant(fr.regs[dst.to_u64()])
-        .ExtractEnumTag { src, .. } | .ExtractEnumField { src, .. } => exact_variant(fr.regs[src.to_u64()])
+        .LoadPlace { place, dst } => place.projections.len() == 0 ||
+            (ex.probes.safety && place.projections.len() == 1 && place.projections[0] is .Index &&
+                concrete_window(st.slots[place.root.to_u64()].value) && exact_product(fr.regs[dst.to_u64()])) ||
+            (place.projections.all(|p| p is .Field | .Variant) && exact_product(fr.regs[dst.to_u64()]))
+        .StorePlace { place, .. } => place.projections.len() == 0 ||
+            (ex.probes.safety && place.projections.len() == 1 && place.projections[0] is .Index &&
+                !ex.elements_retired && concrete_window(st.slots[place.root.to_u64()].value)) ||
+            (place.projections.all(|p| p is .Field | .Variant) && exact_product(st.slots[place.root.to_u64()].value, true))
+        .ExtractField { base, .. } => exact_product(fr.regs[base.to_u64()])
+        .MakeStruct { dst, .. } | .MakeTuple { dst, .. } | .MakeEnum { dst, .. } | .MakeArrayRepeat { dst, .. } =>
+            exact_product(fr.regs[dst.to_u64()]) || concrete_window(fr.regs[dst.to_u64()])
+        .BufSlice { dst, place, .. } => ex.probes.safety && place.projections.len() == 0 &&
+            concrete_window(fr.regs[dst.to_u64()])
+        .SliceSub { dst, .. } => ex.probes.safety && concrete_window(fr.regs[dst.to_u64()])
+        .SliceLen { place, .. } | .CheckBounds { place, .. } => ex.probes.safety && place.projections.len() == 0 &&
+            concrete_window(st.slots[place.root.to_u64()].value)
+        .ExtractEnumTag { src, .. } | .ExtractEnumField { src, .. } => exact_product(fr.regs[src.to_u64()])
+        .ReadRecTag { place, .. } => place.projections.all(|p| p is .Field | .Variant) &&
+            exact_product(st.slots[place.root.to_u64()].value)
         .UnwindBegin | .UnwindEnd | .TraceFail => return
         .TestCheck | .StrConst | .StrSlice | .StrLen => ex.probes.safety
         .Binary { op: b, .. } => ex.probes.safety || !(b is .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange)
@@ -1476,6 +1594,8 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         }
         if pos[t.to_u64()] <= pos[b] { header[t.to_u64()] = true }
     } }
+    let induction = top && ex.probes.safety && !ex.concrete_prefix && pr.induction is .Some
+    let walk = InductiveState {}
     let written = all_writes(pr.types, f)
     let clauses = match clause_walk(f, edges) {
         .Some(shape) => shape.entry
@@ -1486,7 +1606,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             [false for _ in 0..f.blocks.len()]
         }
     }
-    let slots = [slot_value(mut ex, lost("a local with no value yet")) for _ in 0..f.slots.len()]
+    let slots = [slot_value(mut ex, .Uninit) for _ in 0..f.slots.len()]
     for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = slot_value(mut ex, args[i].clone()) } }
     let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], blame: .None, safety: top && ex.probes.safety }
     let ways: Vec<Vec<Way>> = [[] for _ in 0..f.blocks.len()]
@@ -1498,13 +1618,26 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         if ways[b].len() == 0 { continue }
         ex.blocks += 1
         let st = enter(mut ex, ways[b])
-        if header[b] {
+        if induction && pr.induction is .Some(plan) && plan.heads.lookup(b) is .Some(k) {
+            if clauses[b] || iteration_enter(mut ex, plan, k, args, mut st, mut fr, mut walk) is .None {
+                uncertain_path(mut ex, mut st, "unmodeled loop entry or iteration frame")
+            }
+        } else if header[b] && !(top && ex.concrete_prefix) {
             uncertain_path(mut ex, mut st, "a control-flow loop without a proved invariant")
             for s in 0..st.slots.len() { if written[s] { set_slot(mut ex, mut st, s, lost("a value a loop changes")) } }
         }
         let in_clause = clause || clauses[b]
         fr.blame = if in_clause { blame.clone() } else { .None }
+        let cut = false
         for i in 0..f.blocks[b].insts.len() {
+            // A concrete base case witnesses a return without using the
+            // very hypothesis under induction. Drop this path in full.
+            if ex.concrete_prefix && f.blocks[b].insts[i].op is .Call { callee, .. } &&
+                callee.to_u64() < pr.callees.len() && pr.callees[callee.to_u64()] is .Some(t) &&
+                t < p.procs.len() && recurrence_peer(pr, p.procs[t]) {
+                cut = true
+                break
+            }
             if top { ex.root_block = b; ex.root_inst = i }
             let site = GoalSite { proc: at, block: b, inst: .Some(i) }
             ex.route.push(site)
@@ -1520,6 +1653,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // to lose when the execution has already stopped.
             if st.pc != "false" { witness_step(mut ex, fr, st, f.blocks[b].insts[i].op) }
         }
+        if cut { continue }
         match f.blocks[b].term {
             .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } =>
                 if st.consumed.contains(r) { term_fault(mut ex, "terminator reads a moved register") }
@@ -1607,18 +1741,31 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             }
         }
         if in_clause && entry_gap is .None { entry_gap = st.uncertain.clone() }
-        for (t, cond) in go {
+        for edge in 0..go.len() {
+            let (t, cond) = go[edge]
             // Include the path to the branch. An unvisited test must not
             // constrain the input chosen by an independent minimization run.
             if ex.probes.observe_edges && go.len() > 1 && ex.edges.len() <= WITNESS_EDGES {
                 ex.edges.push("(and ${st.pc} $cond)")
             }
-            // A back edge adds nothing: its header already forgot whatever this turn changed.
-            if pos[t.to_u64()] <= pos[b] { continue }
+            if pos[t.to_u64()] <= pos[b] {
+                if induction && pr.induction is .Some(plan) {
+                    let next = both(mut ex, st.pc, cond)
+                    let child = State { pc: next, ..st.clone() }
+                    edge_tag(mut child, fr, f.blocks[b].term, edge)
+                    if !(plan.heads.lookup(t.to_u64()) is .Some(k) &&
+                        iteration_back(mut ex, plan, k, b, edge, args, child, walk) is .Some) {
+                        uncertain_path(mut ex, mut st, "unmodeled loop continuation")
+                    }
+                }
+                continue
+            }
             let next = both(mut ex, st.pc, cond)
             // No input takes this way. Only a check that is reported needs to be seen to say so.
             if next == "false" && !top && !clause && !clauses[t.to_u64()] { continue }
-            ways[t.to_u64()].push(Way { state: State { pc: next, ..st.clone() }, from: st.pc.clone() })
+            let child = State { pc: next, ..st.clone() }
+            edge_tag(mut child, fr, f.blocks[b].term, edge)
+            ways[t.to_u64()].push(Way { state: move child, from: st.pc.clone() })
         }
     }
     if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
@@ -1655,7 +1802,8 @@ priv fn finish_exits(mut ex: Ex, f: compiler.BirFunction, move exits: Vec<(State
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`
 /// clauses of the functions it calls directly. Optional feasibility goals share that walk.
 /// The normal exit probe asks for one successful execution and enables call entry probes.
-pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}, no_wrap: Vec<(u64, u64)> = []) -> Encoding {
+pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}, no_wrap: Vec<(u64, u64)> = [],
+              lemmas: Option<blood.check.LemmaBook> = .None) -> Encoding {
     let ex = Ex { probes }
     for pair in no_wrap { let _ = ex.no_wrap.insert(pair) }
     let pr = p.procs[at]
@@ -1670,7 +1818,11 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
         for j in 0..i { if j < params.len() && params[j].name == name { name = "$name (parameter ${i + 1})"; break } }
         let vague = rule is .Vague || rule is .Span { exact: false, .. }
         let v = leaf(mut ex, pr.types, q.ty, name, vague, .Parameter { index: i })
-        if vague || q.ty.to_u64() >= pr.types.len() || !(v is .Unit | .Int | .Bool) ||
+        if rule is .Any && probes.safety && probes.normal_exit && probes.domain && q.convention is .Read &&
+            fixed_model_input(pr, q.ty) {
+            v = fixed_input(mut ex, pr, q.ty, v)
+        }
+        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool) && !concrete_window(v)) ||
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }
@@ -1678,19 +1830,57 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
         }
         args.push(move v)
     }
-    let saved = if probes.modular && probes.normal_exit { args.clone() } else { [] }
+    let recursive = recurrence_group(pr) is .Some
+    if recursive {
+        if !probes.safety || !probes.domain || !probes.normal_exit || !probes.modular {
+            term_fault(mut ex, "recursive induction requires full modular probes")
+        }
+        let value = recurrence_value(mut ex, pr, args)
+        if value is .None { term_fault(mut ex, "unmodeled recursive entry measure") }
+        ex.rank = move value
+    }
+    let induction = pr.induction is .Some
+    if pr.induction is .Some(plan) {
+        if !probes.safety || !probes.domain || !probes.normal_exit || pr.promises is .Some ||
+            !plan.no_wrap.all(|pair| ex.no_wrap.contains(pair)) {
+            term_fault(mut ex, "induction requires full safety, domain, descent and return checks")
+        }
+    }
+    let saved = if (induction || probes.modular) && probes.normal_exit { args.clone() } else { [] }
+    let logical = if pr.logical.len() > 0 || pr.ghosts.len() > 0 { args.clone() } else { [] }
     let result = run(mut ex, p, at, move args, "true", .None, false, [at])
+    if recursive && recurrence_entry(mut ex) is .None { term_fault(mut ex, "missing recursive entry domain") }
+    let exit = result.pc.clone()
+    let logical_gap = pr.logical_gap.clone()
+    if pr.logical.len() > 0 && logical_gap is .None {
+        if scalar_goals(mut ex, pr, pr.logical, logical, result) is .Some(reach) {
+            exit = move reach
+        } else {
+            logical_gap = .Some("unmodeled logical header")
+        }
+    }
+    if pr.ghosts.len() > 0 && logical_gap is .None && ghost_goals(mut ex, pr, logical, lemmas) is .None {
+        logical_gap = .Some("unmodeled ghost value, unavailable snapshot or exhausted proof budget")
+    }
+    if logical_gap is .Some(why) {
+        // A witness for the executable domain alone need not satisfy the
+        // logical preconditions. Keep native guard questions independent.
+        for g in mut ex.goals {
+            if g.kind is .Domain || g.key.starts_with("logical/") { g.blocked = .Some(why.clone()) }
+        }
+        witness_gap(mut ex, why)
+    }
     // Seal every conditional term, including the rewrite root, before the
     // concrete walk appends any implementation-dependent definitions.
     let replacements = ex.differences.len()
     let difference = any_difference(mut ex)
     let witness_start: Option<u64> = .None
     if probes.normal_exit {
-        if ex.used_contract {
+        if ex.used_contract || induction || recursive {
             witness_start = .Some(ex.text.len())
-            concrete_exit(mut ex, p, at, move saved)
+            concrete_exit(mut ex, p, at, move saved, induction || recursive)
         }
-        else { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
+        else { push_goal(mut ex, .NormalExit, .None, .None, exit, "false", 0, ex.gap.clone()) }
     }
     if pr.promises is .Some {
         if !probes.domain || !probes.normal_exit || !probes.safety {

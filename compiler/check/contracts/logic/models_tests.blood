@@ -1,0 +1,187 @@
+namespace blood.check;
+
+priv fn model_byte(n: u64) -> LogicModel fails { std.NotFound } {
+    LogicModel.number(logic_builtin("u8").get()?, std.bigint.BigInt.from_u64(n)).get()?
+}
+
+priv fn model_octets(data: [u64]) -> LogicModel fails { std.NotFound } {
+    let items: Vec<LogicModel> = []
+    for n in data { items.push(model_byte(n)?) }
+    LogicModel.sequence(blood.proof_builtin_type("u8"), items).get()?
+}
+
+test "sequence slices include the empty end and updates respect same and disjoint addresses" {
+    let xs = model_octets([3, 5, 8])?
+    let empty = model_octets([])?
+    assert xs.slice(3, 3).get()? == empty && empty.slice(0, 0).get()? == empty
+    assert empty.at(0) is .None && xs.at(3) is .None && xs.slice(4, 4) is .None
+    assert xs.slice(2, 1) is .None && xs.slice(0, 4) is .None
+    assert xs.slice(0, 1).get()?.concat(xs.slice(1, 3).get()?).get()? == xs
+    let changed = xs.store(1, model_byte(9)?).get()?
+    assert changed.at(1).get()? == model_byte(9)? && changed.at(2) == xs.at(2)
+    assert xs.at(1).get()? == model_byte(5)?
+    assert xs.store(0, LogicModel.truth(true)) is .None && xs.store(3, model_byte(1)?) is .None
+    assert xs.contains(model_byte(5)?) == .Some(true) && xs.contains(LogicModel.truth(true)) is .None
+}
+
+test "set equality alone cannot witness multiset preservation" {
+    let a = model_octets([3, 3, 8])?
+    let b = model_octets([8, 3, 8])?
+    let c = model_octets([8, 3, 3])?
+    let set = a.frequencies(false).get()?
+    let bag = a.frequencies(true).get()?
+    assert set == b.frequencies(false).get()? && bag != b.frequencies(true).get()?
+    assert bag == c.frequencies(true).get()? && a != c && bag != set
+    let three = model_byte(3)?
+    assert bag.count(three).get()?.to_str() == "2"
+    assert bag.count(model_byte(2)?).get()?.is_zero()
+    assert bag.size().get()?.to_str() == "3" && set.size().get()?.to_str() == "2"
+    let hi = std.bigint.BigInt.from_u64(std.u64.MAX)
+    assert bag.with_count(three, hi).get()?.size().get()?.to_str() == "18446744073709551616"
+    assert bag.with_count(three, hi.neg()) is .None
+    assert bag.with_count(three, std.bigint.BigInt.zero()).get()?.contains(three) == .Some(false)
+    assert set.include(three, false).get()?.contains(three) == .Some(false)
+    assert set.include(three, true).get()? == set
+}
+
+test "map equality ignores insertion order and a missing key has no value" {
+    let byte = blood.proof_builtin_type("u8")
+    let empty = LogicModel.empty(.FiniteMap { index: byte, value: logic_boolean().key }).get()?
+    let a = model_byte(9)?
+    let b = model_byte(10)?
+    let yes = LogicModel.truth(true)
+    let no = LogicModel.truth(false)
+    let m = empty.put(a, yes).get()?.put(b, no).get()?
+    assert m == empty.put(b, no).get()?.put(a, yes).get()?
+    assert m.lookup(b).get()? == no && empty.lookup(b) is .None
+    let changed = m.put(a, no).get()?
+    assert changed.lookup(a).get()? == no && changed.lookup(b) == m.lookup(b)
+    assert changed.erase(b).get()?.lookup(b) is .None
+    assert m.put(b, b) is .None && m.put(no, no) is .None
+    assert empty.contains(a) == .Some(false) && empty.contains(no) is .None
+}
+
+test "record and sparse discriminant projections require the selected typed payload" {
+    let b = model_byte(7)?
+    let key = b.ty().key
+    let owner = blood.digest("owner", [3u8])
+    let fields: Vec<blood.Hash> = [key, logic_boolean().key]
+    let record = logic_layout(owner, [ModelCase { fields: fields.clone() }]).get()?
+    let product = LogicModel.product(record, .None, [b.clone(), LogicModel.truth(false)]).get()?
+    assert product.field(.None, 0).get()? == b
+    let changed = product.with_field(.None, 1, LogicModel.truth(true)).get()?
+    assert changed != product && changed.field(.None, 0).get()? == b
+    assert changed.field(.Some(0), 0) is .None && changed.with_field(.None, 1, b) is .None
+    let empty = ModelCase { tag: .Some(5) }
+    let payload = ModelCase { tag: .Some(251), fields: [key] }
+    let cases = logic_layout(owner, [empty, payload.clone()]).get()?
+    let x = LogicModel.product(cases, .Some(251), [b.clone()]).get()?
+    assert x.active(251) == .Some(true) && x.field(.Some(251), 0).get()? == b
+    assert x.field(.Some(5), 0) is .None && x.field(.Some(1), 0) is .None
+    assert LogicModel.product(cases, .Some(5), [b.clone()]) is .None
+    assert LogicModel.product(cases, .Some(251), []) is .None
+    assert LogicModel.product(cases, .Some(251), [LogicModel.truth(true)]) is .None
+    assert logic_layout(owner, [payload.clone(), payload.clone()]) is .None
+    let none = LogicModel.optional(key, .None).get()?
+    let some = LogicModel.optional(key, .Some(b.clone())).get()?
+    assert some.field(.Some(1), 0).get()? == b && none.field(.Some(1), 0) is .None
+    assert none != some && LogicModel.optional(key, .Some(LogicModel.truth(false))) is .None
+}
+
+test "physical view equations bind offsets, initialized extent, storage and the untouched frame" {
+    let key = blood.digest("storage", [1u8])
+    let other = blood.digest("storage", [2u8])
+    let ty = logic_builtin("u8").get()?
+    let all = logic_words(key, ty, [0, 1, 1, 2, std.u64.MAX], 4).get()?
+    assert all.length() == 4 && all.slice(4, 4).get()?.length() == 0
+    assert all.slice(4, 5) is .None && all.slice(5, 5) is .None
+    assert logic_words(key, ty, [0, 256], 2) is .None
+    assert logic_words(key, ty, [0], 2) is .None
+    assert logic_view(key, all.contents().get()?, 1, std.u64.MAX) is .None
+    let a = all.slice(1, 2).get()?
+    let b = all.slice(1, 4).get()?.slice(1, 2).get()?
+    let one = model_byte(1)?
+    assert a.contents() == b.contents()
+    assert a.read_agrees(key, 0, 1, one) && b.read_agrees(key, 0, 2, one)
+    assert !a.read_agrees(key, 0, 2, one) && !b.read_agrees(other, 0, 2, one)
+    assert !a.read_agrees(key, 1, 2, one) && !a.read_agrees(key, std.u64.MAX, 0, one)
+    let now = logic_words(key, ty, [0, 9, 1, 2], 4).get()?
+    let corrupt = logic_words(key, ty, [0, 9, 8, 2], 4).get()?
+    let fresh = logic_words(other, ty, [0, 9, 1, 2], 4).get()?
+    let nine = model_byte(9)?
+    assert a.write_agrees(0, 1, nine, now.slice(1, 2).get()?)
+    assert !a.write_agrees(0, 1, nine, corrupt.slice(1, 2).get()?)
+    assert !a.write_agrees(0, 1, nine, fresh.slice(1, 2).get()?)
+    assert !a.write_agrees(0, 2, nine, now.slice(1, 2).get()?)
+    assert a.read_agrees(key, 0, 1, one) && now.read_agrees(key, 1, 1, nine)
+    let signed = logic_words(key, logic_builtin("i8").get()?, [255], 1).get()?
+    assert signed.contents().get()?.at(0).get()?.integer().get()?.to_str() == "-1"
+}
+
+test "catalogue operations bind a model identity and reject stale signatures without granting facts" {
+    let env = LogicCatalog {}
+    let byte = blood.proof_builtin_type("u8")
+    let seq = install_logic_model(mut env, "Octets", .Sequence { element: byte }).get()?
+    let tree = blood.parse_proof_source("spec fn load_at(xs: Octets, i: math.nat) -> u8 { Octets.at(xs, i) }")?
+    let module = blood.digest("module", [4u8])
+    let unit = check_logical_module(tree, module, [], env.clone())?
+    assert unit.obligations.len() == 1 && unit.obligations[0].check is .Spec
+    let index = unit.obligations[0].node
+    let nodes = unit.proof.definition.attachments[0].nodes
+    let call = nodes[index]
+    let .Spec { id } = call.resolved.referent else { assert false; return }
+    assert nodes[index + 1].code is .TypeArg && nodes[index + 1].resolved.ty == seq.key
+    let xs = model_octets([6, 7])?
+    let one = LogicModel.number(logic_math(true), std.bigint.BigInt.from_u64(1)).get()?
+    let end = LogicModel.number(logic_math(true), std.bigint.BigInt.from_u64(2)).get()?
+    assert logic_model_apply(env, id, call.evidence, [xs.clone(), one.clone()]).get()? == model_byte(7)?
+    assert logic_model_apply(env, id, call.evidence, [xs.clone(), end]) is .None
+    assert logic_model_apply(env, id, call.evidence, [xs.clone(), model_byte(1)?]) is .None
+    assert logic_model_apply(env, id, module, [xs.clone(), one.clone()]) is .None
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let restored = check_logical_module(tree, module, [], env.clone(), .Some(bytes))?
+    assert restored.numeric_key == unit.numeric_key && restored.obligations == unit.obligations
+    assert (try check_logical_module(tree, module, [], LogicCatalog {})) is .Err
+    let at = for i in 0..env.calls.len() { if env.calls[i].id == id { break i } } else { assert false; return }
+    for i in 0..5 {
+        let bad = env.clone()
+        if i == 0 { bad.calls[at].evidence = module }
+        if i == 1 { bad.calls[at].result = logic_math(false) }
+        if i == 2 { bad.calls[at].pure = false }
+        if i == 3 { bad.calls[at].id = module }
+        if i == 4 { bad.calls[at].params[1] = logic_builtin("u8").get()? }
+        assert logic_model_apply(bad, id, call.evidence, [xs.clone(), one.clone()]) is .None
+        assert (try check_logical_module(tree, module, [], move bad)) is .Err
+    }
+}
+
+test "model source expressions preserve ranges, collection identity and proof dependencies" {
+    let env = LogicCatalog {}
+    let byte = blood.proof_builtin_type("u8")
+    let _ = install_logic_model(mut env, "Octets", .Sequence { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Counts", .Multiset { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Unique", .FiniteSet { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Choice", .Optional { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Index", .FiniteMap { index: byte, value: byte }).get()?
+    let module = blood.digest("module", [5u8])
+    for src in [
+        "spec fn bag(xs: Octets, x: u8) -> math.nat { Counts.count(Octets.as_multiset(xs), x) }",
+        "spec fn prefix(xs: Octets) -> Octets { Octets.slice(xs, 0, math.len(xs)) }",
+        "spec fn head(xs: Octets) -> u8 { xs[math.nat(0)] }",
+        "spec fn find(m: Index, k: u8) -> u8 { Index.lookup(m, k) }",
+        "spec fn read(x: Choice) -> u8 { Choice.payload(x) }"
+    ] {
+        let unit = check_logical_module(blood.parse_proof_source(src)?, module, [], env.clone())?
+        assert unit.obligations.len() > 0
+    }
+    for src in [
+        "spec fn bad(xs: Octets) -> Counts { Octets.as_set(xs) }",
+        "spec fn bad(xs: Octets) -> bool { Counts.equals(Octets.as_set(xs), Octets.as_multiset(xs)) }",
+        "spec fn bad(xs: Octets) -> Octets { Octets.slice(xs, -1, 0) }",
+        "spec fn bad(m: Index, k: u8) -> u8 { m[k] }",
+        "spec fn bad(x: Choice) -> u8 { Choice.unsafe_get(x) }"
+    ] {
+        let tree = blood.parse_proof_source(src)?
+        assert (try check_logical_module(tree, module, [], env.clone())) is .Err
+    }
+}

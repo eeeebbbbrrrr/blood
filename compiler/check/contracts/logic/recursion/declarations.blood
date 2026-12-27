@@ -1,0 +1,84 @@
+/// Rebuild all declared call edges from the checked units. An external
+/// declaration binds its exported statement. Current implementations
+/// still enter the group key and must pass their own checks.
+namespace blood.check;
+
+@derive(Copy)
+priv struct RecursionDecl {
+    priv source: u64
+    priv attachment: u64
+}
+
+priv fn declaration_member(a: blood.codec.ProofAttachment, part: blood.codec.ProofDeclarationParts)
+    -> Option<RecursionMember> {
+    let width = 0u64
+    for n in a.nodes {
+        if n.code is .Decreases {
+            if width != 0 || n.arity == 0 { return .None }
+            width = n.arity
+        }
+    }
+    let id = RecursionId { module: a.seat.module, owner: a.seat.owner, instance: a.seat.signature }
+    let kind: RecursionKind = if a.nodes[0].code is .Lemma { .Lemma } else { .Specification }
+    .Some(RecursionMember { id, kind, statement: part.header_key, definition: part.full_key, width })
+}
+
+priv fn declaration_edges(unit: LogicalUnit, imports: Vec<LogicalUnit>, refs: Vec<RecursionDecl>, env: LogicCatalog,
+                          by_owner: Map<blood.Hash, u64>, rows: Vec<RecursionMember>, j: u64) -> Option<Vec<RecursionEdge>> {
+    let src = refs[j]
+    let nodes = lemma_unit(unit, imports, src.source).proof.definition.attachments[src.attachment].nodes
+    let ends = logic_subtree_ends(nodes)
+    let calls: Vec<RecursionEdge> = []
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if !(n.code is .Call) { continue }
+        let id = spec_target(n)?
+        let .Some(t) = by_owner.lookup(id) else {
+            // Built-in collection observations have a checked type
+            // argument and evidence key instead of a proof declaration.
+            if spec_model(env, n) is .None || n.arity < 2 || !(nodes[i + 1].code is .TypeArg) { return .None }
+            continue
+        }
+        let dst = refs[t]
+        let a = lemma_unit(unit, imports, dst.source).proof.definition.attachments[dst.attachment]
+        if src.source == dst.source {
+            if n.evidence != blood.proof_no_evidence() { return .None }
+        } else if a.visibility != 1 || n.evidence != rows[t].statement { return .None }
+        let lemma = rows[t].kind is .Lemma
+        if (n.resolved.referent is .Lemma) != lemma || n.arity != a.nodes[1].arity { return .None }
+        let ret = if lemma { blood.proof_builtin_type("()") } else { a.nodes[n.arity + 2].resolved.ty }
+        if n.resolved.ty != ret { return .None }
+        let arg = i + 1
+        for k in 0..n.arity {
+            if nodes[arg].code is .TypeArg || nodes[arg].resolved.ty != a.nodes[k + 2].resolved.ty { return .None }
+            arg = ends[arg]
+        }
+        calls.push(RecursionEdge { block: src.attachment, at: i, target: t })
+    }
+    .Some(move calls)
+}
+
+/// Indices follow the root declarations, then each import in supplied
+/// order. A missing checked specialization leaves the graph unavailable.
+pub fn declaration_groups(unit: LogicalUnit, imports: Vec<LogicalUnit> = [], env: LogicCatalog = LogicCatalog {})
+    -> Option<Vec<RecursionGroup>> {
+    let refs: Vec<RecursionDecl> = []
+    let rows: Vec<RecursionMember> = []
+    let by_owner = Map.new<blood.Hash, u64>()
+    for source in 0..(imports.len() + 1) {
+        let origin = lemma_unit(unit, imports, source)
+        let parts = (try lemma_parts(origin)).ok()?
+        for part in parts {
+            let a = origin.proof.definition.attachments[part.attachment]
+            if by_owner.contains(a.seat.owner) { return .None }
+            by_owner.insert(a.seat.owner, rows.len())
+            refs.push(RecursionDecl { source, attachment: part.attachment })
+            rows.push(declaration_member(a, part)?)
+        }
+    }
+    for j in 0..rows.len() {
+        let calls = declaration_edges(unit, imports, refs, env, by_owner, rows, j)?
+        rows[j].calls = move calls
+    }
+    recursion_groups(rows)
+}

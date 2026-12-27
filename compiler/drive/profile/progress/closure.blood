@@ -1,0 +1,111 @@
+/// The ordinary closure proves claims on completed executions. This
+/// additional pass never upgrades that result or uses an exit witness
+/// as a ranking argument.
+namespace blood.drive;
+
+priv fn progress_phase(d: ContractDef, source: ContractSource, goals: Map<str, u64>, index: u64,
+                       phase: str, mut row: ContractDischarge) {
+    let key = "logical/$index/$phase"
+    let reason = "missing loop measure evidence"
+    if goals.lookup("${d.id}/$key") is .Some(i) {
+        let g = d.goals[i]
+        if g.clause == "ensures" && g.origin == contract_origin(source.key, "logical/$phase", "", .Some(index)) {
+            if g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "unchecked" { return }
+            reason = if phase.starts_with("back/") { "loop descent unproved" } else { "loop bound unproved" }
+        }
+    }
+    row.progress_blockers.push(ProgressSite { reason, site: key })
+}
+
+priv fn progress_loops(m: ContractMember, d: ContractDef, plan: ProgressPlan, mut row: ContractDischarge) {
+    if plan.loops.len() == 0 { return }
+    let goals = Map.with_capacity<str, u64>(d.goals.len())
+    for i in 0..d.goals.len() { goals.insert(d.goals[i].id.clone(), i) }
+    let used = Set.new<u64>()
+    let remaining = d.goals.len()
+    for cut in plan.loops {
+        if cut.continuations == 0 { continue }
+        if cut.measure is .Some(index) && m.source is .Some(source) &&
+            index < source.logical.len() && source.logical[index].role == "decreases" &&
+            source.logical[index].width != 0 && used.insert(index) && cut.continuations <= remaining {
+            remaining -= cut.continuations
+            progress_phase(d, source, goals, index, "entry", mut row)
+            progress_phase(d, source, goals, index, "head", mut row)
+            for j in 0..cut.continuations { progress_phase(d, source, goals, index, "back/$j", mut row) }
+        } else {
+            row.progress_blockers.push(ProgressSite { reason: "missing loop measure", site: "loop/${cut.head}" })
+        }
+    }
+}
+
+priv fn progress_local(rep: ContractReport, m: ContractMember, def: Option<u64>, mut row: ContractDischarge) {
+    if rep.listed { row.progress = "unchecked" }
+    if m.kind == "declaration" { row.progress = "not-applicable"; return }
+    let .Some(plan) = m.progress else {
+        row.progress_blockers.push(ProgressSite { reason: "missing progress evidence", site: "body" })
+        return
+    }
+    row.progress_blockers = plan.premises.clone()
+    if !(m.source is .Some(s) && s.key != "" && s.owner != "" && s.ownership != "") {
+        row.progress_blockers.push(ProgressSite { reason: "unverified source", site: "body" })
+    }
+    if plan.direct != m.calls.len() {
+        row.progress_blockers.push(ProgressSite { reason: "incomplete call inventory", site: "body" })
+    }
+    let n = row.progress_blockers.len()
+    if def is .Some(i) {
+        let d = rep.defs[i]
+        progress_loops(m, d, plan, mut row)
+        for g in d.goals {
+            let reason = if g.clause == "unsupported" && g.id.starts_with("${m.id}/loop/") { "unverified loop" }
+                else if g.id.ends_with("/recursive") {
+                    if g.clause == "unsupported" { "unverified recursion" }
+                    else if g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "unchecked" { continue }
+                    else if g.id.ends_with("/logical/0/recursive") { "recursive bound unproved" }
+                    else { "recursive descent unproved" }
+                } else { continue }
+            row.progress_blockers.push(ProgressSite { reason, site: g.id.clone() })
+        }
+    } else if plan.loops.len() != 0 {
+        row.progress_blockers.push(ProgressSite { reason: "missing loop evidence", site: "body" })
+    }
+    if rep.listed { return }
+    if row.progress_blockers.len() > n { row.progress = "potential-divergence" }
+    else if n != 0 { row.progress = "conditional" }
+}
+
+/// Joint proofs have already checked every recursive edge, entry and
+/// external provider. Propagate exclusions over those same reverse edges.
+/// A single blocked member taints every peer and every transitive caller
+/// exactly once, even when the dependency is used at several call sites.
+priv fn discharge_progress(rep: ContractReport, mut rows: Vec<ContractDischarge>, parents: Vec<Vec<u64>>,
+                           by_id: Map<str, u64>) {
+    if rep.listed { return }
+    let queue: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].closed && rows[i].conditional && rows[i].feasible && rows[i].progress_blockers.len() == 0 {
+            rows[i].progress = "proved"
+        } else { queue.push(i) }
+    }
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let t = queue[cursor]
+        cursor += 1
+        for i in parents[t] {
+            if rows[i].progress != "proved" { continue }
+            rows[i].progress = "conditional"
+            queue.push(i)
+        }
+    }
+    for i in queue {
+        for edge in rep.scope[i].calls {
+            if by_id.lookup(edge.target) is .Some(t) && rows[t].progress == "proved" &&
+                usable_promise(rep.scope[t]) && edge.promise == rep.scope[t].interface_digest &&
+                edge.witness_body == rep.scope[t].body { continue }
+            rows[i].progress_blockers.push(ProgressSite {
+                reason: "callee termination unproved", site: "op/${edge.block}/${edge.instruction}", target: edge.target.clone(),
+            })
+            if rows[i].progress == "incomplete" { rows[i].progress = "conditional" }
+        }
+    }
+}

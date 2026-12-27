@@ -1,0 +1,46 @@
+namespace blood.drive;
+
+priv fn recursive_discharge() -> ContractReport fails { std.NotFound } {
+    let rep = discharge_fixture()
+    rep.scope[0].interface_status = "declared"
+    rep.scope[0].interface_digest = rep.interface_set.clone()
+    rep.scope[1].calls.push(ContractCall { target: "f", promise: rep.interface_set.clone(), witness_body: "b", block: 0, instruction: 1 })
+    for i in 0..2 {
+        let source = rep.scope[i].source.clone().get()?
+        source.logical = [ContractLogic { role: "decreases", width: 1 }]
+        rep.scope[i].source = .Some(move source)
+    }
+    let groups = recursion_inventory(rep).get()?
+    assert groups.len() == 1 && groups[0].rule is .Descent { width: 1 }
+    for i in 0..2 {
+        let source = rep.scope[i].source.clone().get()?
+        let point = ContractPoint { file: "a.blood", line: 2, col: 1, located: true }
+        for path in ["logical/0/recursive", "op/0/1/recursive"] {
+            let n = rep.defs[i].goals.len()
+            contract_expect(mut rep.defs[i], point, path, .Ensures, "descent")
+            rep.defs[i].goals[n].origin = recursive_origin(source, groups[0].key, path)
+            rep.defs[i].goals[n].verdict = "proved"
+            rep.scope[i].expected += 1
+        }
+    }
+    move rep
+}
+
+test "recursive discharge is atomic across every edge, definition, interface and member" {
+    let ready = recursive_discharge()?
+    assert discharge_calls(ready).all(|r| r.closed)
+    for change in 0..8 {
+        let rep = ready.clone()
+        match change {
+            0 => rep.defs[0].goals[4].verdict = "refuted"
+            1 => rep.defs[1].goals[3].verdict = "unreachable"
+            2 => { rep.defs[1].goals.truncate(4); rep.scope[1].expected = 4 }
+            3 => rep.scope[1].calls[0].instruction = 2
+            4 => rep.scope[1].signature = "stale"
+            5 => rep.defs[1].goals[1].verdict = "unknown"
+            6 => rep.scope[1].interface_status = "unavailable"
+            _ => rep.defs[1].goals[2].verdict = "no-exit"
+        }
+        assert discharge_calls(rep).all(|r| !r.closed)
+    }
+}

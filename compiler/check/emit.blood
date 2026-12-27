@@ -91,6 +91,7 @@ pub struct ClosureFrame {
 }
 pub struct CfgBuilder {
     g: blood.cfg.Cfg
+    priv loop_log: LoopLog = LoopLog {}
     blocks: Vec<blood.cfg.Block> = []
     /// Version of the graph read by snapshot(). Advance at the primitive writes
     /// (including in-place rewrites); cursor movement alone changes no proof.
@@ -248,6 +249,7 @@ pub fn CfgBuilder.start(move types: blood.Types, move locals: blood.Column<blood
 }
 pub fn CfgBuilder.new_block(mut b: CfgBuilder) -> blood.cfg.BlockId {
     let id: blood.cfg.BlockId = blood.Ordinal.of(b.blocks.len())
+    if b.loop_log.enabled { loop_note_block(mut b) }
     b.epoch += 1
     b.blocks.push(blood.cfg.Block { ops: [], term: blood.cfg.Term.Open, loop_head: Option.None })
     if b.op_index_valid { b.block_max_op.push(0u32) }

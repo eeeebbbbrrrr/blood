@@ -1,0 +1,123 @@
+namespace blood.check;
+
+priv fn quant_fixture(body: str, args: str = "", env: LogicCatalog = LogicCatalog {})
+    -> LogicalUnit fails { blood.Rejected, LogicFault }
+{
+    let t = blood.parse_proof_source("spec fn formula($args) -> bool { $body }")?
+    check_logical_module(t, blood.digest("quantifier", [1u8]), [], env.clone())?
+}
+
+priv fn quant_anchor(unit: LogicalUnit) -> u64 {
+    let nodes = unit.proof.definition.attachments[0].nodes
+    for i in 0..nodes.len() { if nodes[i].code is .Forall | .Exists { return i } }
+    assert false
+    0
+}
+
+priv fn quant_example(body: str, options: QuantOptions = QuantOptions {}) -> QuantReport fails { blood.Rejected, LogicFault } {
+    let unit = quant_fixture(body)?
+    logic_quantify(unit, LogicCatalog {}, 0, quant_anchor(unit), options)?
+}
+
+test "exact natural prefixes and closed existential witnesses retain their mathematical domains" {
+    let prefix = quant_example("forall (i: math.nat) { i >= 8 || i + 1 <= 8 }")?
+    assert prefix.verdict is .Valid && prefix.trials.tuples == 8
+    let false_prefix = quant_example("forall (i: math.nat) { !(i < 5) || i < 3 }")?
+    assert false_prefix.verdict is .Refuted && false_prefix.trials.tuples == 5
+    assert false_prefix.trials.witness[0].integer().get()?.to_str() == "3"
+    let empty = quant_example("forall (i: math.nat) { i >= 0 || i / 0 > 0 }")?
+    assert empty.verdict is .Valid && empty.trials.tuples == 0
+    let impossible = quant_example("exists (i: math.nat) { i < 0 && i / 0 > 0 }")?
+    assert impossible.verdict is .Refuted && impossible.trials.tuples == 0
+    let exists = quant_example("exists (z: math.int) { z == -18446744073709551616 }")?
+    assert exists.verdict is .Valid && exists.trials.tuples == 1
+    assert exists.trials.witness[0].integer().get()?.to_str() == "-18446744073709551616"
+    let self_bound = quant_example("forall (n: math.nat) { n >= n + 1 || n < 3 }")?
+    assert self_bound.verdict is .Open { stop } && stop.reason is .Unbounded
+}
+
+test "all relevant assignments owe definedness even after finding a witness" {
+    let good = quant_example("forall (x: u8) { x == 0 || 255u8 / x > 0 }")?
+    assert good.verdict is .Valid && good.trials.tuples == 256
+    let bad = quant_example("exists (x: u8) { x == 0 || 5u8 / (2u8 - x) > 0 }")?
+    assert bad.verdict is .Open { stop } && stop.reason is .Undefined
+    assert bad.trials.answer is .None && bad.trials.witness.len() == 1
+    let branch = quant_example("forall (x: bool) { if x { x } else { !x || 1u8 / 0u8 == 0 } }")?
+    assert branch.verdict is .Valid
+}
+
+test "typed binders distinguish nested shadowing and reject external capture" {
+    let unit = quant_fixture("forall (x: bool) { (exists (x: bool) { x }) && (x || !x) }")?
+    let i = quant_anchor(unit)
+    let plan = logic_quant_plan(unit, 0, i)?
+    assert plan.groups.len() == 2
+    let nodes = unit.proof.definition.attachments[0].nodes
+    let inner = plan.groups[1]
+    assert nodes[i + 1].resolved != nodes[inner.node + 1].resolved
+    let result = logic_quantify(unit, LogicCatalog {}, 0, i)?
+    assert result.verdict is .Valid && result.trials.tuples == 6
+    let leaked = QuantInput { unit: unit.numeric_key, attachment: 0, node: inner.body, value: LogicModel.truth(false) }
+    let forged = logic_quantify(unit, LogicCatalog {}, 0, i, QuantOptions {}, [leaked])?
+    assert forged.verdict is .Open { stop } && stop.reason is .InvalidBinding
+}
+
+priv fn quant_view(body: str, enabled: bool) -> QuantReport fails { blood.Rejected, LogicFault, std.NotFound } {
+    let env = LogicCatalog {}
+    let _ = install_logic_model(mut env, "Octets", .Sequence { element: blood.proof_builtin_type("u8") }).get()?
+    let unit = quant_fixture(body, "xs: Octets", env)?
+    let i = quant_anchor(unit)
+    let options = QuantOptions { triggers: enabled }
+    let plan = logic_quant_plan(unit, 0, i, options)?
+    assert (plan.groups[0].trigger is .Some) == enabled
+    let nodes = unit.proof.definition.attachments[0].nodes
+    let formal = for j in i..nodes.len() {
+        if nodes[j].code is .Name && nodes[j].resolved.referent is .Binding { role: .Formal, .. } { break j }
+    } else { fail std.NotFound {} }
+    let xs = QuantInput { unit: unit.numeric_key, attachment: 0, node: formal, value: model_octets([3, 5, 8])? }
+    logic_quantify(unit, env, 0, i, options, [xs], .Some(plan))?
+}
+
+test "guarded sequence reads check only a valid prefix and never generalize an observation" {
+    let guarded = "forall (i: math.nat) { !(i < math.len(xs)) || xs[i] < 10 }"
+    for enabled in [false, true] {
+        let report = quant_view(guarded, enabled)?
+        assert report.verdict is .Open { stop } && stop.reason is .Instance
+        assert report.trials.answer == .Some(true) && report.trials.tuples == 3
+        assert (report.trials.triggered > 0) == enabled
+        let bad = quant_view("forall (i: u8) { xs[i] < 10 }", enabled)?
+        assert bad.verdict is .Open { stop } && stop.reason is .Undefined
+    }
+}
+
+test "sampled truth and exhausted fuel remain diagnostics outside a proof" {
+    let test_all = "forall (n: math.nat) { n < 8 }"
+    let small = quant_example(test_all, QuantOptions { samples: 4 })?
+    assert small.trials.answer == .Some(true) && small.trials.tuples == 4 && small.trials.sampled
+    assert small.verdict is .Open { stop } && stop.reason is .Sampled
+    let larger = quant_example(test_all, QuantOptions { samples: 10 })?
+    assert larger.trials.answer == .Some(false) && larger.verdict is .Open { stop } && stop.reason is .Sampled
+    let low = quant_example("forall (x: bool) { x || !x }", QuantOptions { fuel: 1 })?
+    assert low.trials.answer is .None && low.verdict is .Open { stop } && stop.reason is .Fuel
+    for theory in [QuantTheory.QfBv, QuantTheory.QuantifiedSmt] {
+        let solver = quant_example("exists (x: bool) { x }", QuantOptions { theory })?
+        assert solver.verdict is .Open { stop } && stop.reason is .UnsupportedTheory
+    }
+}
+
+test "cached instantiation plans revalidate binder sites, theory, fuel and source" {
+    let body = "forall (x: bool, y: bool) { !(x && y) || x }"
+    let unit = quant_fixture(body)?
+    let i = quant_anchor(unit)
+    let plan = logic_quant_plan(unit, 0, i)?
+    let cold = logic_quantify(unit, LogicCatalog {}, 0, i)?
+    let warm = logic_quantify(unit, LogicCatalog {}, 0, i, QuantOptions {}, [], .Some(plan.clone()))?
+    assert cold.verdict is .Valid && cold.verdict == warm.verdict && warm.trials.tuples == 4
+    assert cold.trials.visits == warm.trials.visits
+    let altered = quant_fixture("forall (x: bool, y: bool) { !(x && y) || !x }")?
+    assert (try logic_quantify(altered, LogicCatalog {}, 0, i, QuantOptions {}, [], .Some(plan.clone()))) is .Err
+    assert (try logic_quantify(unit, LogicCatalog {}, 0, i, QuantOptions { fuel: 12 }, [], .Some(plan.clone()))) is .Err
+    assert (try logic_quantify(unit, LogicCatalog {}, 0, i, QuantOptions { theory: .QfBv }, [], .Some(plan.clone()))) is .Err
+    let wrong = plan.clone()
+    wrong.groups[0].body += 1
+    assert (try logic_quantify(unit, LogicCatalog {}, 0, i, QuantOptions {}, [], .Some(wrong))) is .Err
+}

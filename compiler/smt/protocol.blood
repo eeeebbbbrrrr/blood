@@ -70,6 +70,7 @@ priv fn within_budget(enc: Encoding, only: Vec<u64>) -> bool {
         if g.prior is .Some(key) { bytes += key.len() }
         if g.blocked is .Some(why) { bytes += why.len() }
         if g.inexact is .Some(why) { bytes += why.len() }
+        if g.base_bad is .Some(bad) { bytes += bad.len() }
         match g.kind {
             .Requires { callee } | .RequiresTrap { callee, .. } | .CallEntry { callee, .. } => bytes += callee.len()
             _ => ()
@@ -96,6 +97,7 @@ priv fn bounded_goals(move enc: Encoding, exhausted: bool) -> Encoding {
         g.reach = "false"
         g.known = 0
         g.inexact = .None
+        g.base_bad = .None
     }
     enc
 }
@@ -191,12 +193,17 @@ priv fn values_at(text: str, mut pos: u64, inputs: Vec<Input>, status: SatStatus
     .Some(pairs)
 }
 
-priv fn settle_reach(mut row: QueryEvidence, status: SatStatus) {
+priv fn settle_reach(mut row: QueryEvidence, status: SatStatus, g: Goal) {
     row.reach = .Some(status)
     // Preserve both answers for disagreement quarantine without deciding either way.
     if row.bad is .Some(.Sat) && status == .Unsat { row.verdict = .Open; return }
     if row.bad is .Some(.Unsat) {
         row.verdict = match status { .Sat => .Proved, .Unsat => .Unreachable, .Unknown => .Open }
+        // A successful concrete prefix proves existence. A negative answer
+        // cannot exclude executions that cross one or more loop latches.
+        if g.kind is .NormalExit && g.inexact is .Some(why) && status == .Unsat {
+            row.verdict = .Unknown { why: why.clone() }
+        }
     }
 }
 
@@ -227,7 +234,7 @@ pub fn checked_response(enc: Encoding, only: Vec<u64>, answer: str, code: u8) ->
         }
         if only.len() != 0 {
             let reach = status_at(answer, mut pos, "@reach $i") ?? return .None
-            settle_reach(mut rows[i], reach)
+            settle_reach(mut rows[i], reach, enc.goals[i])
         }
     }
     let all: Option<SatStatus> = .None
@@ -236,8 +243,8 @@ pub fn checked_response(enc: Encoding, only: Vec<u64>, answer: str, code: u8) ->
         all = .Some(status)
         // Failure of a conjunction cannot establish any particular conjunct.
         if status == .Sat || (asked == 1 && status == .Unsat) {
-            for row in mut rows {
-                if row.bad is .Some(_) { settle_reach(mut row, status) }
+            for i in 0..rows.len() {
+                if rows[i].bad is .Some(_) { settle_reach(mut rows[i], status, enc.goals[i]) }
             }
         }
     }
@@ -256,7 +263,7 @@ pub fn checked_reaches(enc: Encoding, first: ValidatedResponse, answer: str, cod
     let pos = 0u64
     for i in selected {
         let reach = status_at(answer, mut pos, "@reach $i") ?? return .None
-        settle_reach(mut rows[i], reach)
+        settle_reach(mut rows[i], reach, enc.goals[i])
     }
     if !complete(answer, mut pos, marker) { return .None }
     .Some(ValidatedResponse { rows, all: first.all, marker })

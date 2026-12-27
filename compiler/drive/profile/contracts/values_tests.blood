@@ -1,0 +1,31 @@
+namespace blood.drive;
+
+test "local values descend through matching product layouts and reject cyclic, missing and mutable storage" {
+    let id = blood.link.layout_id_content(blood.zero_hash())
+    let layouts = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
+    let refs: Vec<Option<blood.link.LayoutId>> = [.Some(id)]
+    let fields: Vec<compiler.BirField> = [compiler.BirField { name: "xy", ty: 1 }]
+    let types: Vec<compiler.BirTypeNode> = [
+        .Scalar { scalar: .U8 }, .Tuple { items: [0, 0] }, .Struct { def: 0 }, .Enum { def: 0 },
+        .Tuple { items: [4] }, .Mut { elem: 0 }, .Slice { elem: 0 }, .Scalar { scalar: .F32 }
+    ]
+    let fuel = 4096u64
+    assert !contract_value_type(layouts, types, refs, 2, mut fuel, 0)
+    layouts.insert(id, .Struct { id, types: types.clone(), fields: fields.clone(), field_ranges: [.None], defs: [] })
+    assert contract_value_type(layouts, types, refs, 2, mut fuel, 0)
+    assert contract_value_type(layouts, types, refs, 6, mut fuel, 0)
+    for i in [3u32, 4u32, 5u32, 7u32, 8u32] {
+        assert !contract_value_type(layouts, types, refs, i, mut fuel, 0)
+    }
+    layouts.insert(id, .Struct { id, types: types.clone(), fields: fields.clone(), field_ranges: [.None],
+        defs: [], interior_mut: true })
+    assert !contract_value_type(layouts, types, refs, 2, mut fuel, 0)
+    layouts.insert(id, .Enum { id, types: types.clone(), group: [], defs: [], variants: [] })
+    assert !contract_value_type(layouts, types, refs, 3, mut fuel, 0)
+    layouts.insert(id, .Enum { id, types: types.clone(), group: [], defs: [], variants: [
+        compiler.BirVariantDef { name: "Left", fields: fields.clone(), field_ranges: [.None] }
+    ] })
+    assert contract_value_type(layouts, types, refs, 3, mut fuel, 0)
+    fuel = 1
+    assert !contract_value_type(layouts, types, refs, 3, mut fuel, 0)
+}

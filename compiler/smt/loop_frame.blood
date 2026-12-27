@@ -1,0 +1,69 @@
+/// Effects of one arbitrary iteration, including cleanup, nested bodies
+/// and ownership retirements on exit-only paths.
+namespace blood.smt;
+
+@derive(Eq)
+pub struct LoopFrame {
+    pub slots: Vec<bool>
+    pub regs: Vec<bool>
+    pub opaque: bool = false
+}
+
+/// Apply to the verified cut and its own Proc. Every marked slot must be
+/// forgotten at the header. A register defined or consumed inside the loop
+/// cannot carry a previous iteration's symbolic value either.
+pub fn loop_frame(pr: Proc, cut: blood.cfg.LoopCut) -> Option<LoopFrame> {
+    let f = pr.f
+    let n = f.slots.len()
+    let m = f.reg_types.len()
+    let frame = LoopFrame { slots: Vec.filled(n, false), regs: Vec.filled(m, false), opaque: cut.opaque_writes }
+    if !cut.members.contains(cut.head) { return .None }
+    for slot in cut.writes {
+        if slot.to_u64() >= n { return .None }
+        frame.slots[slot.to_u64()] = true
+    }
+    for s in cut.state {
+        if s.to_u64() >= n { return .None }
+        frame.slots[s.to_u64()] = true
+    }
+    for b in cut.members {
+        if b.to_u64() >= f.blocks.len() { return .None }
+        for inst in f.blocks[b.to_u64()].insts {
+            let operands = compiler.local_operands(inst.op)
+            for reg in operands.defs {
+                if reg.to_u64() >= m { return .None }
+                frame.regs[reg.to_u64()] = true
+            }
+            for root in operands.writes {
+                if root.to_u64() >= n { return .None }
+                frame.slots[root.to_u64()] = true
+            }
+            match writes(pr.types, f, inst.op) {
+                .Some(ws) => for slot in ws {
+                    if slot.to_u64() >= n { return .None }
+                    frame.slots[slot.to_u64()] = true
+                }
+                .None => frame.opaque = true
+            }
+            if inst.ownership is .Some(row) {
+                match retired(row) {
+                    .Place { place } => {
+                        if place.root.to_u64() >= n { return .None }
+                        frame.slots[place.root.to_u64()] = true
+                    }
+                    .Scope { slots } => for slot in slots {
+                        if slot.to_u64() >= n { return .None }
+                        frame.slots[slot.to_u64()] = true
+                    }
+                    .Register { reg } => {
+                        if reg.to_u64() >= m { return .None }
+                        frame.regs[reg.to_u64()] = true
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    if frame.opaque { frame.slots = Vec.filled(n, true) }
+    .Some(move frame)
+}

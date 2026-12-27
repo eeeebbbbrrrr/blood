@@ -1,0 +1,74 @@
+/// Local products have no input quantifier. Their values still have to be
+/// initialized along every path before observation. Traverse the exact
+/// validated layout, changing the reference table at each nominal boundary.
+namespace blood.drive;
+
+priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+                            types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.link.LayoutId>>,
+                            ty: u32, mut fuel: u64, depth: u64) -> bool {
+    if depth >= 64 || fuel == 0 || ty.to_u64() >= types.len() { return false }
+    fuel -= 1
+    let t = types[ty.to_u64()]
+    match t {
+        .Unit | .Bool => true
+        .Scalar { scalar } => !compiler.is_float(scalar)
+        .Tuple { items } => {
+            for item in items {
+                if !contract_value_type(layouts, types, refs, item, mut fuel, depth + 1) { return false }
+            }
+            true
+        }
+        .Array { elem, .. } | .Slice { elem } => elem.to_u64() < types.len() &&
+            (types[elem.to_u64()] is .Bool || (types[elem.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))
+        .Struct { def } | .Enum { def } => {
+            if def.to_u64() >= refs.len() { return false }
+            let id = refs[def.to_u64()] ?? return false
+            let layout = layouts.get_view(id) ?? return false
+            match layout {
+                .Struct { fields, types: local, defs, repr: .Default, interior_mut: false, linear: false, field_ranges, .. } if t is .Struct => {
+                    if field_ranges.any(|r| r is .Some) || defs.len() > fuel { return false }
+                    fuel -= defs.len()
+                    let next = [Option<blood.link.LayoutId>.Some(x) for x in defs]
+                    for f in fields {
+                        if !contract_value_type(layouts, local, next, f.ty, mut fuel, depth + 1) { return false }
+                    }
+                    true
+                }
+                .Enum { variants, types: local, defs, repr: .Default, linear: false, .. } if t is .Enum => {
+                    if variants.len() == 0 || defs.len() > fuel { return false }
+                    fuel -= defs.len()
+                    let next = [Option<blood.link.LayoutId>.Some(x) for x in defs]
+                    for v in variants {
+                        if fuel == 0 || v.field_ranges.any(|r| r is .Some) { return false }
+                        fuel -= 1
+                        for f in v.fields {
+                            if !contract_value_type(layouts, local, next, f.ty, mut fuel, depth + 1) { return false }
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Do not broaden the rules for synthetic failure rows, arbitrary inputs,
+/// mutable views, or opaque external types. A bounded work limit can only
+/// leave a type unrecognized.
+priv fn contract_values(prog: blood.query.ClosedBundle, pr: blood.smt.Proc) -> Set<u32> {
+    let out = Set.new<u32>()
+    let refs: Vec<Option<blood.link.LayoutId>> = []
+    for r in pr.refs {
+        if r is .Some(h) { refs.push(.Some(blood.link.layout_id_content(h))) } else { refs.push(.None) }
+    }
+    let fuel = 65536u64
+    for k in 0..pr.types.len() {
+        if !(pr.types[k] is .Struct | .Enum | .Tuple | .Array | .Slice) { continue }
+        if contract_value_type(prog.nominals, pr.types, refs, k.to_u32(), mut fuel, 0) {
+            let _ = out.insert(k.to_u32())
+        }
+    }
+    out
+}

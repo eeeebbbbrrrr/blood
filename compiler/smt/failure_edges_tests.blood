@@ -216,7 +216,7 @@ test "an implicit direct field drop retires only that field and indirect drops c
     let inst = et_inst(.DropSlot { slot: 0 })
     inst.ownership = .Some(.Drop { access: .Root { at: first.clone() }, flag: .None, reuse: .None })
     step(mut q.ex, q.program, 0, mut q.fr, mut q.st, inst, false, [0])
-    assert q.st.uncertain is .None && q.st.slots[0].value is .Rec { fields } && fields[0] is .Lost && fields[1] == remain
+    assert q.st.uncertain is .None && q.st.slots[0].value is .Rec { fields } && fields[0] is .Uninit && fields[1] == remain
     inst.ownership = .Some(.Drop { access: .Through { at: first, loan: 0, path: [] }, flag: .None, reuse: .None })
     step(mut q.ex, q.program, 0, mut q.fr, mut q.st, inst, false, [0])
     assert q.st.uncertain is .Some

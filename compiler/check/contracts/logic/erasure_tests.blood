@@ -1,0 +1,76 @@
+namespace blood.check;
+
+priv fn erasure_checked(t: blood.Surface) -> blood.Checked fails { blood.Rejected, blood.Unsupported } {
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented_at(t, 0, names, "input.blood")?
+    let env = blood.Sigs.empty()
+    let sig = sig_of(p.draft.def, env)?
+    let (checked, _) = check_subject_with_sig(move p.draft, move env, .Some(sig.hash), sig, "f", "input.blood", .None,
+        .None, .None, [], [], .Some(""), [], .Public)?
+    move checked
+}
+
+test "proof declarations, ghost binders and state leave the stripped graph and ordinary contracts intact" {
+    let header = "pub fn f(x: u8) -> u8 requires x > 0 ensures { r => r == x }"
+    let plain = erasure_checked(blood.resolve.parse_for_path("input.blood", "$header { let a = x; a }")?)?
+    let text = """
+        pub spec fn positive(n: u8) -> bool { n > 0 }
+        $header
+        @proof { ghost(y: u8); requires y == x; ensures { r => positive(r) }; }
+        {
+            let a = x;
+            @proof { ghost v = a; snapshot saved; };
+            @proof { set v = y; assert old[saved](v) == x; };
+            a
+        }
+        """
+    let private: Option<blood.Surface> = try blood.resolve.parse_for_path("input.blood", text.replace("pub spec", "priv spec"))
+    assert private is .None
+    let tree = blood.resolve.parse_for_path("input.blood", text)?
+    let annotated = erasure_checked(tree)?
+    assert erasure_inventory(plain.def) is .None && erasure_inventory(annotated.def) is .Some
+    assert plain.cfg.compute_hash() == annotated.cfg.compute_hash()
+    assert plain.closing.len() == annotated.closing.len() && plain.clauses == annotated.clauses
+    assert plain.cfg.locals.rows.len() == annotated.cfg.locals.rows.len()
+    assert plain.cfg.uses.rows.len() == annotated.cfg.uses.rows.len()
+    let .Ok(origins) = blood.cfg.contract_origins(annotated.cfg, annotated.def) else { assert false; return }
+    assert origins.params.len() == 1 && origins.pre.len() == 1 && origins.post.len() == 1
+    assert origins.logical == tree.items[0].logical
+    let full = blood.codec.function_proofs(origins.logical.view_of())?
+    assert full.attachments.len() == 4 && full.attachments[0].nodes[0].code is .Spec
+    assert full.attachments[3].nodes.any(|n| n.code is .Assert)
+}
+
+test "a type-correct ghost slot and operand cannot enter executable dataflow" {
+    let text = "pub fn f(x: u8) -> u8 @proof { ghost(y: u8); requires x == y; } { x }"
+    let checked = erasure_checked(blood.resolve.parse_for_path("input.blood", text)?)?
+    let g = checked.cfg.clone()
+    assert erasure_matches(g, checked.def)
+    let id = g.uses.rows[0].place
+    let place = blood.at(g.places, id)
+    let path = blood.at(g.paths, place.path)
+    let ghost = blood.cfg.CfgLocal { pres_local: .None, ..g.locals.rows[0] }
+    let local = blood.push_id(mut g.locals, move ghost)
+    g.validate()?
+    assert !erasure_matches(g, checked.def)
+    place.root = .Local { local }
+    path.root = place.root
+    blood.put(mut g.paths, place.path, move path)?
+    blood.put(mut g.places, id, move place)?
+    g.validate()?
+    assert !erasure_matches(g, checked.def)
+}
+
+test "typed body substitutions and missing local assertions cannot reuse an erasure seal" {
+    let text = "pub fn f(x: u8) -> u8 @proof { requires true; } { @proof { assert false; }; x }"
+    let t = blood.resolve.parse_for_path("input.blood", text)?
+    let other = blood.resolve.parse_for_path("input.blood", "pub fn f(x: u8) -> u8 { 1u8 }")?
+    other.items[0].logical = t.items[0].logical.clone()
+    let stale: Option<blood.Checked> = try erasure_checked(other)
+    assert stale is .None
+    let removed = blood.codec.function_proofs(t.items[0].logical.view_of())?
+    let _ = removed.attachments.pop()?
+    t.items[0].logical = blood.codec.encode_proofs(removed)?
+    let incomplete: Option<blood.Checked> = try erasure_checked(t)
+    assert incomplete is .None
+}

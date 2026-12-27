@@ -1,0 +1,35 @@
+namespace blood.check;
+
+test "loop hosts admit closed read-only scalar sibling signatures without assuming their implementation" {
+    let caller = """
+        pub fn count(n: u8) -> u8 {
+            let i = n
+            while i > 0u8 @proof { invariant i <= n; decreases(math.nat(i)); } {
+                i = step(i) - 1u8
+            }
+            i
+        }
+        """
+    let helper = "pub fn step(n: u8) -> u8 ensures { r => r == n } { n }"
+    let module = blood.digest("test.loop.peer", [1u8])
+    let checked = check_closed_logic("$caller\n$helper", module)?
+    assert checked.proof.definition.attachments.len() == 1
+    let tree = blood.resolve.parse_for_path("count.blood", "$helper\n$caller")?
+    assert tree.items.len() == 2 && tree.items[0].logical.len() == 0 && tree.items[1].logical.len() != 0
+    let indirect = """
+        fn apply(i: u8, f: |u8| -> u8) -> u8 { f(i) }
+        fn step(i: u8) -> u8 ensures { r => r == i } { apply(i, |x: u8| -> u8 { x }) }
+        """
+    let with_callback = check_closed_logic("$caller\n$indirect", module)?
+    assert checked.proof.definition == with_callback.proof.definition
+    for denied in [
+        caller.clone()
+        "$caller\nfn step(n: u16) -> u8 { 1u8 }"
+        "$caller\nfn step(mut n: u8) -> u8 { n }"
+        "$caller\nfn step(n: u8) -> u8 { unknown(n) }"
+        "$caller\nfn step(n: u8, flag: bool) -> u8 { n }"
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(denied, module)
+        assert refused is .None
+    }
+}

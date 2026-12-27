@@ -513,12 +513,32 @@ priv fn parse_check_src_len(len: u64) fails { Rejected } {
     if len > std.u32.MAX.to_u64() { fail parse_gap(0, "source offsets exceed u32") }
 }
 
+/// Unsuffixed integers can exceed u64 only in a logical term. The proof
+/// checker will require an unbounded expected type. A leading minus belongs
+/// to the term, so match the exact digit token by its end and length.
+priv fn proof_wide_sites(tree: Surface, wide: Vec<TextSpan>) fails { Rejected } {
+    if wide.len() == 0 { return }
+    let lengths = Map.new<u32, u64>()
+    for t in tree.proofs.terms {
+        if t.kind is .Literal { spelling } {
+            let digits = spelling.strip_prefix("-") ?? spelling
+            lengths.insert(t.span.hi, digits.len())
+        }
+    }
+    for span in wide {
+        if lengths.lookup(span.hi) != .Some((span.hi - span.lo).to_u64()) {
+            fail parse_gap(span.lo, "oversized integer outside a proof literal")
+        }
+    }
+}
+
 /// A body parsed on its own, so `parse_scoped_with_scratch` widens every refusal it raises.
 priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScratch, allow_proofs: bool) -> Surface fails { Rejected } {
     parse_check_src_len(src.len)?
     let tree = parse_scratch_take_surface(mut scratch, src.len)
     let tokens = std.mem.take(mut scratch.tokens)
-    try { lex_for_parse_docs_into(src, scratch.keep_doc_text, mut tree.docs, mut tokens)? } catch {
+    let wide: Vec<TextSpan> = []
+    try { lex_stream_into(src, false, true, scratch.keep_doc_text, .Allow, mut tree.docs, mut tokens, allow_proofs, mut wide)? } catch {
         Rejected { diags } => {
             parse_scratch_keep_vec(mut scratch.tokens, move tokens, PARSE_SCRATCH_MAX_TOKENS)
             let old_binds = std.mem.take(mut scratch.binds)
@@ -574,6 +594,7 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
             } catch { Rejected { diags } => fail parse_eof_unclosed(c, diags) }
             continue
         };
+        proof_wide_sites(tree, wide)?
         if tree.docs.len() != 0 { validate_docs(tree, namespace_offset)? }
         mark_local_companions(mut tree)
         Option<Vec<Diag>>.None

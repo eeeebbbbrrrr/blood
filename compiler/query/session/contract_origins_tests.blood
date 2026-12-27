@@ -249,6 +249,48 @@ test "two concrete specializations keep the same proof-only source after a cold 
     }
 }
 
+test "cold and reopened queries reconcile every ghost step against the original unexpanded graph" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn keep(x: u8) -> u8 @proof { ensures { r => r == x }; } {
+                    @proof { ghost y = x; snapshot saved; };
+                    @proof { set y = 0u8; assert old[saved](y) == x; };
+                    x
+                }
+                pub fn replace(x: u8) -> u8 { 0u8 }
+                """
+            let first = real_check(src, cutoff_request())?
+            defer first.close()
+            assert first.is_clean()
+            let keep = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let other = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let .Some(name) = first.binding(keep) else { assert false; return }
+            let .Ok(source) = first.contract_origins(name)? else { assert false; return }
+            let d = blood.codec.function_proofs(source.origins.logical.view_of())?
+            assert source.origins.params.len() == 1 && source.origins.post.len() == 0
+            assert d.attachments.len() == 3 && d.attachments[2].nodes.any(|n| n.code is .Assert)
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, cutoff_request())?
+            defer warm.close()
+            assert warm.is_clean()
+            let .Ok(again) = warm.contract_origins(name)? else { assert false; return }
+            assert again.origins.logical == source.origins.logical
+
+            // A well-formed replacement graph with the original law and
+            // canonical form still fails the independent graph comparison.
+            let .Some(input) = warm.member_at(keep)? else { assert false; return }
+            let .Some(raw) = warm.output_nocache(member_product(keep, .Check), .TypedCore)? else { assert false; return }
+            let .Some(swapped) = warm.output_nocache(member_product(other, .Check), .TypedCore)? else { assert false; return }
+            let core = decode_answer<CheckCore>(raw.view_of())?
+            let replacement = decode_answer<CheckCore>(swapped.view_of())?
+            assert project_contract_source(input, core) is .Ok(_)
+            core.types = move replacement.types
+            assert project_contract_source(input, core) is .Err(.Incompatible)
+        }
+    }
+}
+
 test "the generated function writer retains proof bytes across seal, indexing and hydration" {
     let path = "generated.blood"
     let src = "namespace app; pub fn make(x: u8) -> u8 @proof { ensures { r => r == x }; } { x }"

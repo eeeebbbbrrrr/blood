@@ -1,0 +1,186 @@
+/// Project the builder's lexical boundaries onto the same compacted graph
+/// used by type checking. Source ordinals refer to the pre-seal expressions,
+/// as do Cfg.spans and Block.loop_head. Never infer an owner from block order.
+namespace blood.check;
+
+priv fn loop_block(log: LoopLog, old: blood.cfg.BlockId) -> Option<blood.cfg.BlockId> {
+    let i = blood.Ordinal.index(old)
+    if i >= log.owners.len() { return .None }
+    if log.renamed.len() == 0 { .Some(old) } else { log.renamed[i] }
+}
+
+priv fn loop_form(d: blood.Def, mark: LoopMark) -> Option<(blood.cfg.LoopForm, Option<u32>)> {
+    let at = mark.origin.to_u64()
+    if at >= d.exprs.len() { return .None }
+    match d.exprs[at] {
+        .TailLoop { inits, body } => {
+            if inits.len() != mark.state.len() || body.id >= d.exprs.len() { return .None }
+            if inits.len() == 0 && d.exprs[body.id] is .If { else_branch, .. } &&
+                else_branch.id < d.exprs.len() && d.exprs[else_branch.id] is .Break { value } &&
+                value.id < d.exprs.len() && d.exprs[value.id] is .Lit { lit: .Unit } {
+                return .Some((.Conditional, .Some(else_branch.id.to_u32())))
+            }
+            .Some((.General, .None))
+        }
+        .For { each } => {
+            if mark.exhausted is .None { return .None }
+            if each.source is .Range {
+                if mark.state.len() != 1 { return .None }
+                return .Some((.Range, .None))
+            }
+            .Some((.Sequence, .None))
+        }
+        _ => .None
+    }
+}
+
+/// The checker evaluates every next value before filling any state slot.
+/// Retain those exact temps, including a permutation such as continue(b,a).
+priv fn loop_carried(g: blood.cfg.Cfg, from_block: blood.cfg.BlockId, site: blood.cfg.LoopSite)
+    -> Option<Vec<blood.cfg.TempId>> {
+    let b = g.blocks.rows[blood.Ordinal.index(from_block)]
+    if !(b.term is .Goto { to } && to == site.head) || b.ops.len() < site.state.len() { return .None }
+    let args: Vec<blood.cfg.TempId> = []
+    let start = b.ops.len() - site.state.len()
+    for i in 0..site.state.len() {
+        let .Fill { dst, src } = g.ops.rows[blood.Ordinal.index(b.ops[start + i])] else { return .None }
+        let p = g.places.rows[blood.Ordinal.index(dst)]
+        let .Local { local } = p.root else { return .None }
+        if p.steps.len() != 0 || local != site.state[i] || g.temp_ty(src) != g.local_of(local).ty { return .None }
+        args.push(src)
+    }
+    .Some(move args)
+}
+
+priv fn loop_terminal(t: blood.cfg.Term) -> Option<(blood.cfg.LoopTransfer, Option<blood.cfg.TempId>)> {
+    match t {
+        .Return { value } => .Some((.Return, .Some(value)))
+        .Raise { value, .. } => .Some((.Raise, .Some(value)))
+        .Interrupt => .Some((.Interrupt, .None))
+        .Trap => .Some((.Trap, .None))
+        .Unreachable => .Some((.Unreachable, .None))
+        .Nonlocal { value, .. } => .Some((.Outside, value))
+        _ => .None
+    }
+}
+
+priv fn loop_edges(g: blood.cfg.Cfg, ix: CfgPassIndex, log: LoopLog, mark: LoopMark,
+                   stop: Option<u32>, mut site: blood.cfg.LoopSite) -> bool {
+    let inside = Set.new<blood.cfg.BlockId>()
+    for b in site.members { let _ = inside.insert(b) }
+    if !inside.contains(site.head) || inside.contains(g.entry) { return false }
+    let step = if mark.step is .Some(b) { loop_block(log, b) } else { Option<blood.cfg.BlockId>.None }
+    let exhausted = if mark.exhausted is .Some(b) { loop_block(log, b) } else { Option<blood.cfg.BlockId>.None }
+    site.step = step
+    site.exhausted = exhausted
+    if step is .Some(b) && !inside.contains(b) { return false }
+    if exhausted is .Some(b) && inside.contains(b) { return false }
+    if site.join is .Some(b) && inside.contains(b) { return false }
+    let breaks = Map.new<blood.cfg.BlockId, (u32, blood.cfg.TempId)>()
+    for (before, expr, temp) in mark.breaks {
+        let .Some(bb) = loop_block(log, before) else { continue }
+        // A for's exhaustion expression runs outside the iteration.
+        if !inside.contains(bb) { continue }
+        if breaks.contains(bb) { return false }
+        breaks.insert(bb, (expr, temp))
+    }
+    let found: u64 = 0
+    for bb in site.members {
+        let bi = blood.Ordinal.index(bb)
+        for pred in ix.predecessors[bi] {
+            if inside.contains(pred) { continue }
+            if bb != site.head { return false }
+            let .Some(args) = loop_carried(g, pred, site) else { return false }
+            site.incoming.push(blood.cfg.LoopEdge { from_block: pred, edge: 0, target: .Some(bb),
+                kind: .Enter, expr: g.blocks.rows[blood.Ordinal.index(pred)].term_span, args })
+        }
+        let block = g.blocks.rows[bi]
+        let targets = blood.cfg.term_targets(block.term)
+        if targets.len() == 0 {
+            let .Some((kind, value)) = loop_terminal(block.term) else { return false }
+            site.exits.push(blood.cfg.LoopEdge { from_block: bb, edge: 0, target: .None, kind, expr: block.term_span, value })
+        }
+        for i in 0..targets.len() {
+            let to = targets[i]
+            let edge = blood.cfg.LoopEdge { from_block: bb, edge: i.to_u32(), target: .Some(to),
+                kind: .Outside, expr: block.term_span }
+            if to == site.head {
+                let .Some(args) = loop_carried(g, bb, site) else { return false }
+                edge.kind = .Back
+                edge.args = move args
+                site.back.push(move edge)
+            } else if step == .Some(to) {
+                edge.kind = .Step
+                site.steps.push(move edge)
+            } else if !inside.contains(to) {
+                if exhausted == .Some(to) {
+                    edge.kind = .Exhausted
+                } else if site.join == .Some(to) {
+                    let .Some((expr, value)) = breaks.get_cloned(bb) else { return false }
+                    found += 1
+                    edge.kind = if stop == .Some(expr) { .GuardFalse } else { .Break }
+                    edge.expr = .Some(expr)
+                    edge.value = .Some(value)
+                }
+                site.exits.push(move edge)
+            }
+        }
+    }
+    found == breaks.len() && site.incoming.len() == 1
+}
+
+/// A missing block, inconsistent ownership after a fold, an unexpected side
+/// entrance or a new head synthesized after emission invalidates the trace.
+priv fn loop_inventory(g: blood.cfg.Cfg, d: blood.Def, log: LoopLog) -> Option<blood.cfg.LoopTrace> {
+    let out = blood.cfg.LoopTrace {}
+    let n = g.blocks.rows.len()
+    let heads: u64 = 0
+    for b in g.blocks.rows { if b.loop_head is .Some { heads += 1 } }
+    if heads == 0 && log.heads.len() == 0 { return .Some(move out) }
+    if log.renamed.len() != 0 && log.renamed.len() != log.owners.len() { return .None }
+    let seen = Vec.filled(n, false)
+    let owner = Vec.filled(n, Option<u32>.None)
+    for i in 0..log.owners.len() {
+        let .Some(bb) = loop_block(log, blood.Ordinal.of(i)) else { continue }
+        let b = blood.Ordinal.index(bb)
+        if b >= n || (seen[b] && owner[b] != log.owners[i]) { return .None }
+        seen[b] = true
+        owner[b] = log.owners[i]
+    }
+    let members = Vec.filled(log.heads.len(), Vec.new<blood.cfg.BlockId>())
+    for bi in 0..n {
+        if !seen[bi] { return .None }
+        let cursor = owner[bi]
+        let limit = log.heads.len()
+        while cursor is .Some(index) {
+            let i = index.to_u64()
+            if i >= limit { return .None }
+            members[i].push(blood.Ordinal.of(bi))
+            cursor = log.heads[i].parent
+            limit = i
+        }
+    }
+    let ix = cfg_pass_index(g, .None)
+    for i in 0..log.heads.len() {
+        let mark = log.heads[i]
+        let .Some(head) = loop_block(log, mark.head) else {
+            if members[i].len() != 0 { return .None }
+            out.dropped.push(mark.origin)
+            continue
+        }
+        let h = blood.Ordinal.index(head)
+        if h >= n || owner[h] != .Some(i.to_u32()) || g.blocks.rows[h].loop_head != .Some(mark.origin) { return .None }
+        let (form, stop) = loop_form(d, mark)?
+        let parent: Option<blood.cfg.BlockId> = if mark.parent is .Some(p) {
+            .Some(loop_block(log, log.heads[p.to_u64()].head)?)
+        } else { .None }
+        let join = if mark.join is .Some(b) { loop_block(log, b) } else { Option<blood.cfg.BlockId>.None }
+        let site = blood.cfg.LoopSite { origin: mark.origin, form, head, parent, join, state: mark.state.clone(),
+            members: std.mem.take(mut members[i]) }
+        if !loop_edges(g, ix, log, mark, stop, mut site) { return .None }
+        site.collect_writes(g)
+        out.sites.push(move site)
+    }
+    if out.sites.len() != heads { return .None }
+    .Some(move out)
+}

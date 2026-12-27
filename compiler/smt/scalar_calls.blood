@@ -1,0 +1,34 @@
+/// Identify a caller obligation separately from an executable precondition.
+/// The ordinal is the step in the checked logical header.
+namespace blood.smt;
+
+pub fn logical_call_key(block: u64, inst: u64, index: u64) -> str { "logical-pre/$block/$inst/$index" }
+
+/// Actuals are already evaluated. Each predicate owes definedness and truth
+/// at this call. No predicate changes the machine path or supplies a result.
+priv fn scalar_call_goals(mut ex: Ex, callee: Proc, target: u64, args: Vec<Val>, pc: str, site: Option<u32>) {
+    let nodes = callee.logical
+    if nodes.len() < 2 || !(nodes[1].code is .Requires) { return }
+    let frame = NumericFrame { specs: callee.specs.clone() }
+    let out = Outcome { pc: pc.clone(), value: .Unit, finals: [] }
+    ex.bindings.mathematical = true
+    let reach = pc.clone()
+    for i in 0..nodes[0].arity {
+        if frame.at >= nodes.len() || !(nodes[frame.at].code is .Requires) { break }
+        frame.at += 1
+        let claim = numeric_expr(mut ex, mut frame, nodes, args, out, true)
+        let valid = "false"
+        let reason: Option<str> = .None
+        if claim is .Some(predicate) && predicate.ty is .Bool {
+            valid = both(mut ex, predicate.valid, predicate.value)
+        } else {
+            reason = .Some("unmodeled logical call predicate")
+        }
+        let bad = both(mut ex, reach, negate(valid))
+        push_goal(mut ex, .Requires { callee: callee.name.clone() }, site, .Some((target, .None)), reach, bad, 0, reason)
+        let n = ex.goals.len() - 1
+        ex.goals[n].key = logical_call_key(ex.root_block, ex.root_inst, i + scalar_header_offset(callee.specs))
+        if reason is .Some { break }
+        reach = both(mut ex, reach, valid)
+    }
+}

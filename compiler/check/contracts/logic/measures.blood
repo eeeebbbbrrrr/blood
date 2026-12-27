@@ -1,0 +1,41 @@
+/// A termination tuple is one ordered clause. Each component spans a
+/// single checked natural-valued term and has its own lexical dependencies.
+namespace blood.check;
+
+@derive(Eq)
+pub struct MeasurePart {
+    pub start: u64
+    pub end: u64
+    pub bindings: Vec<LoopBinding> = []
+}
+
+@derive(Eq)
+pub struct LoopMeasure {
+    pub head: blood.cfg.BlockId
+    pub origin: u32
+    pub attachment: u64
+    pub ordinal: u64
+    pub components: Vec<MeasurePart>
+}
+
+@derive(Eq)
+pub struct LoopHeaders {
+    pub invariants: Vec<LoopInvariant> = []
+    pub measures: Vec<LoopMeasure> = []
+}
+
+priv fn measure_parts(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, clause: u64, host: blood.ProofHost)
+    -> Option<Vec<MeasurePart>> {
+    if nodes[clause].arity == 0 { return .None }
+    let parts: Vec<MeasurePart> = []
+    let start = clause + 1
+    for _ in 0..nodes[clause].arity {
+        if start >= ends[clause] || nodes[start].resolved.ty != blood.proof_math_type(true) { return .None }
+        let end = ends[start]
+        let bindings = invariant_bindings(nodes, start, end, host)?
+        parts.push(MeasurePart { start, end, bindings })
+        start = end
+    }
+    if start != ends[clause] { return .None }
+    .Some(move parts)
+}

@@ -1,0 +1,104 @@
+/// Build the induction inventory from resolved identities and call sites.
+/// Its digests identify questions. They convey no evidence that an edge
+/// decreases, an implementation is correct or an imported claim is true.
+namespace blood.check;
+
+@derive(Eq, Copy, std.Hash, bind.Pack)
+pub struct RecursionId {
+    pub module: blood.Hash
+    pub owner: blood.Hash
+    pub instance: blood.Hash
+}
+
+@derive(Eq, Copy, bind.Pack)
+pub enum RecursionKind { Executable, Specification, Lemma }
+
+@derive(Eq, Copy)
+pub struct RecursionEdge {
+    pub block: u64
+    pub at: u64
+    pub target: u64
+}
+
+pub struct RecursionMember {
+    pub id: RecursionId
+    pub kind: RecursionKind
+    pub statement: blood.Hash
+    pub definition: blood.Hash
+    pub width: u64
+    pub calls: Vec<RecursionEdge> = []
+}
+
+/// Partial is available only for ordinary executable cycles that make
+/// no progress claim. A logical definition always needs descent.
+@derive(Eq, Copy)
+pub enum RecursionRule { Acyclic, Partial, Descent { width: u64 }, Blocked }
+
+@derive(Eq)
+pub struct RecursionGroup {
+    pub key: blood.Hash
+    pub rule: RecursionRule
+    pub members: Vec<u64>
+}
+
+priv fn recursion_rule(rows: Vec<RecursionMember>, members: Vec<u64>) -> RecursionRule {
+    let first = members[0]
+    if members.len() == 1 && !rows[first].calls.any(|e| e.target == first) { return .Acyclic }
+    let width = rows[first].width
+    for i in members {
+        if rows[i].width != width || rows[i].kind != rows[first].kind { return .Blocked }
+    }
+    if width != 0 { return .Descent { width } }
+    if rows[first].kind is .Executable { .Partial } else { .Blocked }
+}
+
+/// Preserve the caller's canonical member order within each SCC. Fold the
+/// already computed keys of dependencies into their users. A changed body
+/// invalidates its whole group, even if all statements are unchanged.
+pub fn recursion_groups(rows: Vec<RecursionMember>) -> Option<Vec<RecursionGroup>> {
+    let starts: Vec<u64> = []
+    let edges: Vec<u64> = []
+    let ids = Set.new<RecursionId>()
+    let zero = blood.zero_hash()
+    for row in rows {
+        if row.id.module == zero || row.id.owner == zero || row.id.instance == zero || row.statement == zero ||
+            row.definition == zero || !ids.insert(row.id) { return .None }
+        starts.push(edges.len())
+        let seen = Set.new<(u64, u64)>()
+        for e in row.calls {
+            if e.target >= rows.len() || !seen.insert((e.block, e.at)) { return .None }
+            edges.push(e.target)
+        }
+    }
+    starts.push(edges.len())
+    let scc = compiler.csr_sccs(starts.view_of(), edges.view_of())
+    let groups: Vec<RecursionGroup> = []
+    for _ in 1..scc.at.len() { groups.push(RecursionGroup { key: zero, rule: .Blocked, members: [] }) }
+    for i in 0..rows.len() { groups[scc.comp[i]].members.push(i) }
+    for j in 0..groups.len() {
+        let bytes: Vec<u8> = []
+        let members = groups[j].members
+        bind.Pack.pack(members.len(), mut bytes.items)
+        for i in members {
+            let row = rows[i]
+            bind.Pack.pack(row.id, mut bytes.items)
+            bind.Pack.pack(row.kind, mut bytes.items)
+            bind.Pack.pack(row.statement, mut bytes.items)
+            bind.Pack.pack(row.definition, mut bytes.items)
+            bind.Pack.pack(row.width, mut bytes.items)
+            bind.Pack.pack(row.calls.len(), mut bytes.items)
+            for e in row.calls {
+                bind.Pack.pack(e.block, mut bytes.items)
+                bind.Pack.pack(e.at, mut bytes.items)
+                bind.Pack.pack(rows[e.target].id, mut bytes.items)
+                let c = scc.comp[e.target]
+                let dep = if c == j { zero } else { groups[c].key }
+                bind.Pack.pack(dep, mut bytes.items)
+            }
+        }
+        let rule = recursion_rule(rows, members)
+        groups[j].rule = rule
+        groups[j].key = blood.digest("blood.recursion.group.v1", bytes.view_of())
+    }
+    .Some(move groups)
+}

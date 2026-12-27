@@ -1,0 +1,96 @@
+/// Definite initialization belongs to each projection. A missing field
+/// survives a join even when the other predecessor stored a concrete value.
+/// Invalid observations block proof credit before any Boolean simplification.
+namespace blood.smt;
+
+priv fn complete_value(v: Val, depth: u64 = 0) -> bool {
+    if depth >= 128 { return false }
+    match v {
+        .Uninit => false
+        .Rec { fields } => fields.all(|x| complete_value(x, depth + 1))
+        .Var { alts, .. } => alts.len() > 0 && alts.all(|a| a.fields.all(|x| complete_value(x, depth + 1)))
+        .Upd { sets, .. } => sets.all(|s| complete_value(s.now, depth + 1))
+        _ => true
+    }
+}
+
+priv fn initialized_value(mut ex: Ex, mut st: State, move value: Val) -> Val {
+    if complete_value(value) { return value }
+    uncertain_path(mut ex, mut st, "read of storage without a value on every incoming path")
+    lost("an uninitialized projection")
+}
+
+/// Only declared fields have symbolic coordinates. No byte offset, padding
+/// or nominal display name is a substitute for the selected typed layout.
+priv fn product_width(pr: Proc, ty: u32, i: u64, field_ty: u32) -> Option<u64> {
+    let direct = if node(pr.types, ty) is .View { elem } { elem } else { ty }
+    let count = match node(pr.types, direct) {
+        .Tuple { items } if i < items.len() && items[i] == field_ty => items.len()
+        .Struct => nominal_of(pr, ty)?.fields.len()
+        _ => return .None
+    }
+    if i < count { .Some(count) } else { .None }
+}
+
+/// Materialize only the immediate typed product being written. A deep
+/// store does not manufacture values for any unmentioned fields or bytes.
+priv fn empty_product(mut ex: Ex, pr: Proc, ty: u32, i: u64, field_ty: u32) -> Option<Val> {
+    let count = product_width(pr, ty, i, field_ty)?
+    if count > ex.remaining_fields { return .None }
+    ex.remaining_fields -= count
+    .Some(.Rec { fields: Vec.filled<Val>(count, .Uninit) })
+}
+
+priv fn active_payload(ex: Ex, pr: Proc, st: State, ty: u32, v: Val, variant: u32, i: u64) -> bool {
+    let tag = match v {
+        .Var { tag, alts } => {
+            if !alts.any(|a| a.variant == variant && i < a.fields.len()) { return false }
+            if nominal_of(pr, ty) is .Some(layout) {
+                let j = variant.to_u64()
+                if j >= layout.payloads.len() || layout.payloads.len() != layout.variants.len() ||
+                    alts.any(|a| a.variant == variant && a.fields.len() != layout.payloads[j]) { return false }
+            }
+            tag.clone()
+        }
+        .Obj { id, .. } => {
+            let layout = nominal_of(pr, ty) ?? return false
+            let j = variant.to_u64()
+            if layout.payloads.len() != layout.variants.len() || j >= layout.payloads.len() || i >= layout.payloads[j] {
+                return false
+            }
+            let .Some(.Int { t, bits: 32, signed: false }) = ex.leaves.lookup(.Tag { base: id }) else { return false }
+            t.clone()
+        }
+        _ => return false
+    }
+    if fold_literal(tag) is .Some((value, 32)) { return variant.to_u64() == value }
+    st.active.lookup(tag) == .Some(variant)
+}
+
+priv fn checked_payload(mut ex: Ex, pr: Proc, mut st: State, ty: u32, v: Val, variant: u32, i: u64, field_ty: u32) -> Val {
+    if !active_payload(ex, pr, st, ty, v, variant, i) {
+        uncertain_path(mut ex, mut st, "enum projection without its active payload")
+        return lost("an inactive or unknown enum payload")
+    }
+    payload(mut ex, pr, ty, v, variant, i, field_ty)
+}
+
+/// A projected write preserves every other initialized field. Without
+/// concrete fields, forget the aggregate rather than inventing a payload.
+priv fn stored_payload(mut ex: Ex, pr: Proc, mut st: State, ty: u32, cur: Val, place: compiler.BirPlace,
+                       k: u64, value: Val) -> Val {
+    let .Variant { variant_idx, field_idx, field_ty } = place.projections[k] else { return lost("invalid variant write") }
+    if !active_payload(ex, pr, st, ty, cur, variant_idx, field_idx) {
+        uncertain_path(mut ex, mut st, "write without a known active enum payload")
+        return lost("a write through an unavailable enum payload")
+    }
+    let .Var { tag, alts } = cur else { return lost("a changed opaque enum payload") }
+    let next = alts.clone()
+    for i in 0..next.len() {
+        if next[i].variant != variant_idx { continue }
+        if field_idx >= next[i].fields.len() { return lost("missing enum payload") }
+        let child = stored(mut ex, pr, mut st, field_ty, alts[i].fields[field_idx], place, k + 1, value)
+        next[i].fields[field_idx] = move child
+    }
+    .Var { tag: tag.clone(), alts: move next }
+}

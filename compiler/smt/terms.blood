@@ -31,7 +31,7 @@ priv fn wire_sort(sort: LogicalSort) -> Option<Sort> {
 }
 
 priv fn sort_text(sort: Sort) -> str {
-    match sort { .Bool => "Bool", .Bits { width } => "(_ BitVec $width)" }
+    match sort { .Bool => "Bool", .Integer => "Int", .Bits { width } => "(_ BitVec $width)" }
 }
 
 /// An invalid term is an encoder error even when no goal reads its result.
@@ -61,8 +61,9 @@ priv fn checked_term(mut ex: Ex, expected: LogicalSort, raw: str) -> Option<Type
     if ex.exhausted || ex.term_error is .Some(_) { return .None }
     let at = 0u64
     let needed = 0u64
-    if wire_sort(expected) is .Some(sort) && term_spelling(raw) &&
-        term_sort(raw, mut at, ex.bindings.names, mut needed) == .Some(sort) && at == raw.len() {
+    let wire: Option<Sort> = if ex.bindings.mathematical && expected is .MathInt { .Some(.Integer) } else { wire_sort(expected) }
+    if wire is .Some(sort) && term_spelling(raw) &&
+        term_sort(raw, mut at, ex.bindings.names, mut needed, 0, ex.bindings.mathematical) == .Some(sort) && at == raw.len() {
         .Some(TypedTerm { sort: expected, text: raw.clone() })
     } else {
         term_fault(mut ex, "malformed or ill-typed symbolic term")
@@ -104,5 +105,5 @@ priv fn emit_binding(mut ex: Ex, line: str) -> bool {
 }
 
 priv fn export_terms(ex: Ex) -> Encoding {
-    Encoding { text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone(), term_error: ex.term_error.clone() }
+    Encoding { mathematical: ex.bindings.mathematical, text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone(), term_error: ex.term_error.clone() }
 }

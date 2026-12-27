@@ -1,0 +1,93 @@
+namespace blood.smt;
+
+test "padding and mismatched tuple fields never acquire solver input names" {
+    let q = probe([.Struct { def: 0 }, .Tuple { items: [2, 1] }], [4, 5, 2, 2], [])
+    q.program.procs[0].nominals.insert(0, Nominal { fields: ["byte"] })
+    q.fr.regs[0] = object(mut q.ex, "s", false)
+    q.fr.regs[1] = object(mut q.ex, "t", false)
+    feed(mut q, [
+        .ExtractField { dst: 2, base_ty: 4, field_idx: 1, base: 0 }
+        .ExtractField { dst: 3, base_ty: 5, field_idx: 1, base: 1 }
+    ])
+    assert q.st.uncertain is .Some && q.ex.inputs.len() == 0
+    assert q.fr.regs[2] is .Lost && q.fr.regs[3] is .Lost
+}
+
+priv fn init_pair(index: u64) -> compiler.BirPlace {
+    compiler.BirPlace { root: 2, projections: [
+        .Field { field_idx: 0, field_ty: 4 }, .Field { field_idx: index, field_ty: 2 }
+    ] }
+}
+
+/// Both branches build a nested tuple in a fresh slot. Optionally omit
+/// the second leaf on one edge. Even x == x must not justify that read.
+priv fn init_branch(both: bool, read: u64, whole: bool, record: bool) -> Encoding {
+    let sibling = compiler.BirPlace { root: 2, projections: [.Field { field_idx: 1, field_ty: 2 }] }
+    let other: Vec<compiler.BirOp> = []
+    if both { other.push(.StorePlace { place: init_pair(1), src: 1 }) }
+    let check: Vec<compiler.BirOp> = []
+    if whole { check.push(et_load(4, 2)) }
+    let place = if read == 2 { sibling.clone() } else { init_pair(read) }
+    check.push(.LoadPlace { dst: 5, place })
+    check.push(et_bin(6, 2, .Eq, 5, if read == 1 { 5 } else { 1 }))
+    let f = et_fn(2, 1, 2, [1, 2, 2, 2, 5, 2, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1),
+            .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 44 } }
+            .StorePlace { place: init_pair(0), src: 1 }
+            .StorePlace { place: sibling, src: 1 }
+        ], et_branch(0, 1, 2))
+        et_block(1, [.StorePlace { place: init_pair(1), src: 2 }], .Jump { target: 3 })
+        et_block(2, other, .Jump { target: 3 })
+        et_block(3, check, et_branch(6, 4, 5))
+        et_block(4, [], .Return { value: 5, origin: .None })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    f.slots[0].ty = 1
+    f.params[0].ty = 1
+    f.slots[2].ty = 5
+    let pr = et_proc("init", f, [])
+    pr.types.push(.Tuple { items: [2, 2] })
+    if record {
+        pr.types.push(.Struct { def: 0 })
+        pr.nominals.insert(0, Nominal { fields: ["pair", "sibling"] })
+    } else { pr.types.push(.Tuple { items: [4, 2] }) }
+    encode(Program { procs: [pr] }, 0, et_params(), Feasibility { normal_exit: true, safety: true })
+}
+
+test "nested updates preserve every initialized sibling and never synthesize a missing field" {
+    for record in [false, true] { for both in [false, true] { for whole in [false, true] { for read in 0u64..3 {
+        let enc = init_branch(both, read, whole, record)
+        assert enc.term_error is .None && enc.inputs.len() == 2
+        let valid = both || (!whole && read != 1)
+        let g = for goal in enc.goals { if goal.kind is .Ensures { break goal.clone() } } else { assert false; return }
+        assert (g.blocked is .None) == valid
+        assert (safety_row(enc, "exit").blocked is .None) == valid
+        if !valid { assert initial_verdict(g) is .Unknown; continue }
+        assert g.inexact is .None
+        for choice in [0u64, 1] { for n in 0u64..256 {
+            assert ev_holds(enc, [choice, n], g.reach)
+            assert !ev_holds(enc, [choice, n], g.bad)
+        } }
+    } } } }
+}
+
+test "moving a nested field retains the sibling and requires a new write to complete the product" {
+    let q = probe([.Tuple { items: [2, 2] }], [2, 2, 4, 2], [4])
+    let left = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let right = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 2 }] }
+    q.st.slots[0].value = .Uninit
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 9 } }
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 18 } }
+        .StorePlace { place: left.clone(), src: 0 }
+        .StorePlace { place: right.clone(), src: 1 }
+    ])
+    let move_out = et_inst(.LoadPlace { dst: 3, place: left.clone() })
+    move_out.ownership = .Some(.Take { dst: 3, access: .Root { at: left.clone() } })
+    step(mut q.ex, q.program, 0, mut q.fr, mut q.st, move_out, false, [0])
+    assert !complete_value(q.st.slots[0].value) && q.fr.regs[3] == q.fr.regs[0]
+    feed(mut q, [.LoadPlace { dst: 3, place: right }, .StorePlace { place: left, src: 1 }, et_load(2, 0)])
+    assert q.st.uncertain is .None && q.fr.regs[3] == q.fr.regs[1]
+    assert q.fr.regs[2] is .Rec { fields } && fields == [q.fr.regs[1].clone(), q.fr.regs[1].clone()]
+    assert q.ex.inputs.len() == 0
+}

@@ -1,0 +1,141 @@
+/// A model alias is supplied by the checked environment. Resolution binds
+/// the operation and its full typed specialization into each ordinary proof
+/// call. Even a valid model call still creates a specification obligation.
+namespace blood.check;
+
+priv fn model_type(env: LogicCatalog, key: blood.Hash) -> Option<LogicType> {
+    (try logic_get(env, key, blood.TextSpan { lo: 0, hi: 0 })).ok()
+}
+
+priv fn model_operation(env: LogicCatalog, ty: LogicType, ns: str, name: str) -> Option<LogicCall> {
+    if logic_collection(ty.sort) != .Some(ty) { return .None }
+    let key = match ty.sort {
+        .Sequence { element } | .FiniteSet { element } | .Multiset { element } | .Optional { element } => element
+        .FiniteMap { index, .. } => index
+        _ => return .None
+    }
+    let elem = model_type(env, key)?
+    let natural = logic_math(true)
+    let truth = logic_boolean()
+    let params: Vec<LogicType> = [ty]
+    let result = match name {
+        "equals" => { params.push(ty); truth }
+        "length" if !(ty.sort is .Optional) => natural
+        "contains" if !(ty.sort is .Optional) => { params.push(elem); truth }
+        "at" if ty.sort is .Sequence => { params.push(natural); elem }
+        "slice" if ty.sort is .Sequence => { params.push(natural); params.push(natural); ty }
+        "concat" if ty.sort is .Sequence => { params.push(ty); ty }
+        "store" if ty.sort is .Sequence => { params.push(natural); params.push(elem); ty }
+        "as_set" if ty.sort is .Sequence => logic_collection(.FiniteSet { element: key })?
+        "as_multiset" if ty.sort is .Sequence => logic_collection(.Multiset { element: key })?
+        "include" if ty.sort is .FiniteSet => { params.push(elem); params.push(truth); ty }
+        "count" if ty.sort is .Multiset => { params.push(elem); natural }
+        "with_count" if ty.sort is .Multiset => { params.push(elem); params.push(natural); ty }
+        "lookup" | "put" => {
+            let .FiniteMap { value, .. } = ty.sort else { return .None }
+            params.push(elem)
+            let payload = model_type(env, value)?
+            if name == "put" { params.push(payload); ty } else { payload }
+        }
+        "erase" if ty.sort is .FiniteMap => { params.push(elem); ty }
+        "present" if ty.sort is .Optional => truth
+        "payload" if ty.sort is .Optional => elem
+        _ => return .None
+    }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(ty.key, mut bytes.items)
+    bind.Pack.pack(name, mut bytes.items)
+    let id = blood.digest("blood.model.operation.v1", bytes.view_of())
+    bind.Pack.pack(params.len(), mut bytes.items)
+    for arg in params { bind.Pack.pack(arg.key, mut bytes.items) }
+    bind.Pack.pack(result.key, mut bytes.items)
+    let evidence = blood.digest("blood.model.specialization.v1", bytes.view_of())
+    .Some(LogicCall { name: name.clone(), ns: ns.clone(), id, evidence, type_args: [ty.key], params: move params,
+        result, exported: true, accessible: true, pure: true, lemma: false })
+}
+
+priv fn logic_model_signature(env: LogicCatalog, c: LogicCall) -> bool {
+    let key = env.models.lookup(c.ns) ?? return false
+    let ty = model_type(env, key) ?? return false
+    let known = model_operation(env, ty, c.ns, c.name) ?? return false
+    known == c
+}
+
+priv fn logic_model_target(env: LogicCatalog, c: LogicCall) -> bool {
+    if env.models.contains(c.ns) { return logic_model_signature(env, c) }
+    // An ordinary spec cannot borrow the identity of a selected model.
+    env.models.len() == 0 || !env.calls.any(|other| other.id == c.id && env.models.contains(other.ns))
+}
+
+/// Install only fully resolved specializations. No source spelling creates
+/// a model by itself. Existing names and inconsistent sort identities fail
+/// before any of the catalogue is changed.
+pub fn install_logic_model(mut env: LogicCatalog, name: str, sort: LogicSort) -> Option<LogicType> {
+    if name == "" || name.contains(".") || name == "math" || logic_builtin(name) is .Some ||
+        env.models.contains(name) || env.calls.any(|c| c.ns == name || (c.ns == "" && c.name == name)) { return .None }
+    let ty = logic_collection(sort)?
+    if env.types.lookup(ty.key) is .Some(other) && other != sort { return .None }
+    if sort is .FiniteMap { value, .. } && model_type(env, value) is .None { return .None }
+    let calls: Vec<LogicCall> = []
+    for word in ["equals", "length", "contains", "at", "slice", "concat", "store", "as_set", "as_multiset",
+                 "include", "count", "with_count", "lookup", "put", "erase", "present", "payload"] {
+        if model_operation(env, ty, name, word) is .Some(c) { calls.push(move c) }
+    }
+    if calls.len() == 0 { return .None }
+    env.models.insert(name.clone(), ty.key)
+    env.types.insert(ty.key, sort)
+    for c in move calls { env.calls.push(move c) }
+    .Some(ty)
+}
+
+priv fn model_offset(value: LogicModel) -> Option<u64> {
+    let n = value.integer()?
+    (try n.to_u64_checked()).ok()
+}
+
+priv fn model_apply(name: str, args: Vec<LogicModel>) -> Option<LogicModel> {
+    let x = args[0]
+    match name {
+        "equals" => .Some(LogicModel.truth(x == args[1]))
+        "length" => LogicModel.number(logic_math(true), x.size()?)
+        "contains" => .Some(LogicModel.truth(x.contains(args[1])?))
+        "at" => x.at(model_offset(args[1])?)
+        "slice" => x.slice(model_offset(args[1])?, model_offset(args[2])?)
+        "concat" => x.concat(args[1])
+        "store" => x.store(model_offset(args[1])?, args[2])
+        "as_set" => x.frequencies(false)
+        "as_multiset" => x.frequencies(true)
+        "include" => {
+            let .Truth { value } = args[2].data else { return .None }
+            x.include(args[1], value)
+        }
+        "count" => LogicModel.number(logic_math(true), x.count(args[1])?)
+        "with_count" => x.with_count(args[1], args[2].integer()?)
+        "lookup" => x.lookup(args[1])
+        "put" => x.put(args[1], args[2])
+        "erase" => x.erase(args[1])
+        "present" => .Some(LogicModel.truth(x.active(1)?))
+        "payload" => x.field(.Some(1), 0)
+        _ => .None
+    }
+}
+
+/// Interpret a selected model operation on concrete arguments. A missing
+/// key, inactive payload or failed bound has no value. Neither the inputs
+/// nor the result authenticate an executable observation.
+pub fn logic_model_apply(env: LogicCatalog, target: blood.Hash, evidence: blood.Hash,
+                         args: Vec<LogicModel>) -> Option<LogicModel> {
+    let selected: Option<u64> = .None
+    for i in 0..env.calls.len() {
+        let c = env.calls[i]
+        if c.id != target { continue }
+        if c.evidence != evidence || !logic_model_signature(env, c) { return .None }
+        selected = .Some(i)
+    }
+    let c = env.calls[selected?]
+    if c.params.len() != args.len() { return .None }
+    for i in 0..args.len() { if c.params[i] != args[i].ty { return .None } }
+    let result = model_apply(c.name, args)?
+    if result.ty != c.result { return .None }
+    .Some(move result)
+}

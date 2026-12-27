@@ -280,3 +280,36 @@ test "width-sized counts trap on checked shifts and invalidate in-range claims b
         }
     }
 }
+
+/// These are the same failures as scalar_traps_tests. Require the exact
+/// interpreter trap kind and a violated SMT guard that cuts off the path.
+test "the interpreter and SMT guard reject each native arithmetic trap at the same boundary" {
+    for word in [2u32, 4, 6, 8] {
+        let signed = word + 1
+        let bits = scalar_width(word)
+        let sign = 1u64 << (bits - 1)
+        let mask = max_word(bits)
+        let cases: Vec<(u32, compiler.BirBinOp, u64, u64, compiler.BirTrapKind)> = [
+            (word, .IntAddChecked, mask, 1, .IntegerOverflow)
+            (word, .IntSubChecked, 0, 1, .IntegerOverflow)
+            (signed, .IntAddChecked, sign - 1, 1, .IntegerOverflow)
+            (signed, .IntSubChecked, sign, 1, .IntegerOverflow)
+            (signed, .IntDivChecked, sign, mask, .IntegerOverflow)
+            (signed, .IntRemChecked, sign, mask, .IntegerOverflow)
+            (word, .IntDivChecked, 1, 0, .DivisionByZero)
+            (word, .IntRemChecked, 1, 0, .DivisionByZero)
+            (word, .ShlChecked, 1, bits, .ShiftOutOfBounds)
+            (signed, .ShrChecked, sign, bits, .ShiftOutOfBounds)
+            (signed, .ShrChecked, sign, mask, .ShiftOutOfBounds)
+        ]
+        for (id, op, a, b, kind) in cases {
+            assert blood.eval.scalar_test_trap(scalar_type(id), blood.eval.scalar_test_bin(op), a, b)? == kind
+            let e = scalar_instruction(id, id, et_bin(2, id, op, 0, 1))
+            assert terms_agree(mut e, .N { n: a, bits }, .N { n: b, bits }, .Trap, bits)
+        }
+        let neg = blood.eval.scalar_test_un(.IntNegChecked)
+        assert blood.eval.scalar_test_trap(scalar_type(signed), neg, sign, 0)? is .IntegerOverflow
+        let e = scalar_instruction(signed, signed, .Unary { dst: 2, ty: signed, op: .IntNegChecked, src: 0 })
+        assert terms_agree(mut e, .N { n: sign, bits }, byte_bits(0), .Trap, bits)
+    }
+}

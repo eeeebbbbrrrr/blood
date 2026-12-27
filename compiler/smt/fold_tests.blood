@@ -19,11 +19,25 @@ priv fn ft_same(a: Sv, b: Sv) -> bool {
     }
 }
 
-/// Whether folding `t` keeps its value for every `i0` and `i1`.
-priv fn ft_keeps(t: str) -> bool {
-    let f = fold(t)
+priv fn ft_equivalent(t: str, f: str) -> bool {
     for x in 0u64..8 { for y in 0u64..8 { if !ft_same(ft_value(t, x, y), ft_value(f, x, y)) { return false } } }
     true
+}
+
+/// Whether folding `t` keeps its value for every `i0` and `i1`.
+priv fn ft_keeps(t: str) -> bool { ft_equivalent(t, fold(t)) }
+
+test "nested simplification preserves the incoming path and the violation on every three-bit input" {
+    for order in ["bvult", "bvslt"] {
+        let guard = "($order (bvadd i0 (_ bv0 3)) (bvmul (_ bv1 3) i1))"
+        let path = "(ite $guard true (and (not $guard) false))"
+        let bad = "(and $path (not (= (bvsub i0 (_ bv0 3)) (_ bv0 3))))"
+        assert fold(path) == "($order i0 i1)"
+        assert ft_keeps(path) && ft_keeps(bad)
+        // Losing the guard or comparing in the opposite order must be observable.
+        assert !ft_equivalent(bad, "(not (= i0 (_ bv0 3)))")
+        assert !ft_equivalent(path, "($order i1 i0)")
+    }
 }
 
 test "folding never changes what a bit-vector term is worth" {

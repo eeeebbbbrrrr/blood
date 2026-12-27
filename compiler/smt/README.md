@@ -282,9 +282,10 @@ trust the compiler and its query store.
   uncached. A finished report also depends on the sources, library, settings, target, selected
   exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
   everything again.
-- **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
-  value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
-  with the reason, never as `refuted`. An op the encoder has no rule for may write every local.
+- **Unknown values and effects have different consequences.** A lost scalar (`Val.Lost`) can
+  take any value. A counterexample that depends on it is `unknown`. An opaque operation can
+  invalidate every local. Unknown effects, traps or control flow leave affected checks and
+  the enclosing postconditions unresolved. An earlier independent check can still fail.
 - **A universal claim needs a clean `unsat` for its violation.** Match each solver reply to the exact ordered questions and
   closing marker of its script before joining a follow-up. Check the process outcome and validate
   every requested model value against its symbol and width. The expected missing-model error after
@@ -296,8 +297,10 @@ trust the compiler and its query store.
   `requires` would otherwise prove anything. One question asks for an input that reaches all of a
   function's checks, which settles each of them. When there is none, each is asked about alone.
 - **Rewrites keep every value.** `fold.blood` may only replace a term with one that is equal for every
-  input, and `fold_tests.blood` tries each rule on every value of a small width. Slicing a script
-  drops definitions no question uses, and never an `assert`.
+  input, and `fold_tests.blood` tries each rule on every value of a small width. Checked expressions
+  can share a definition. Each guard keeps its original index when queried separately. Slicing
+  drops unused definitions and retains every `assert`. If the projected request exceeds the
+  encoder budget, its goals remain unresolved. The driver enforces additional batch limits.
 - **Inventory before encoding.** Walk the selected link before looking for contract clauses. A body
   without a clause stays in the inventory. An unavailable body needs an explicit reason.
 

@@ -350,6 +350,8 @@ test "code after a call whose body is unreadable is still reachable" {
         let p = Program { procs: [et_proc("f", f.clone(), [target]), et_proc("h", et_fn(0, 0, 2, [], []), [])] }
         let enc = encode(p, 0, et_params())
         assert enc.goals.len() == 1
+        assert enc.goals[0].blocked is .Some(why) && why.contains("unavailable")
+        assert verdicts(enc)[0] is .Unknown
         assert ev_holds(enc, [1, 2], enc.goals[0].bad) && !ev_holds(enc, [2, 2], enc.goals[0].bad)
     }
 }

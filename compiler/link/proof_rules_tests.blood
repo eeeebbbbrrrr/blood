@@ -1,0 +1,158 @@
+namespace blood.link;
+
+/// The decoder supplies the domain. Unsupported is a decision, missing is not.
+/// One tag may occur more than once with different operand shapes.
+priv fn rule_coverage(count: u64, rows: Vec<(u64, Option<ProofRule>)>) -> bool {
+    let seen: Set<u64> = []
+    for (tag, rule) in rows {
+        if tag >= count || rule is .None { return false }
+        let _ = seen.insert(tag)
+    }
+    count > 0 && seen.len() == count
+}
+
+priv fn rule_types() -> Vec<compiler.BirTypeNode> {
+    [.Scalar { scalar: .U8 }, .Bool, .Scalar { scalar: .I64 }, .Scalar { scalar: .U32 },
+     .Scalar { scalar: .U64 }, .Scalar { scalar: .I8 }, .Scalar { scalar: .F64 }]
+}
+
+test "every decoded op has a proof decision, including alternate fields and rejected operations" {
+    let f = osk_fn([], 0, [0, 0], 0, [])
+    let types = rule_types()
+    let count = compiler.bir_op_count()
+    let rows: Vec<(u64, Option<ProofRule>)> = []
+    for op in all_bir_op_fixtures() {
+        let rule = proof_op(f, types, op)
+        rows.push((compiler.bir_op_tag(op).to_u64(), .Some(rule)))
+        match op {
+            .Copy => assert rule is .Modeled
+            .Call => assert rule == .Evidence { need: .Call }
+            .CheckBounds | .RtTrap => assert rule == .Evidence { need: .Guard }
+            .LoadConstDef => assert rule == .Evidence { need: .Constant }
+            .BufLen { source: .Place, .. } => assert rule is .Modeled
+            .BufLen { source: .Const, .. } | .LaneBinary | .AtomicRmw | .HostIo
+            | .BufPushWithinCap | .TypeSize | .CCall | .CallFn => assert rule is .Unsupported
+            _ => ()
+        }
+    }
+    assert rule_coverage(count, rows)
+    assert !rule_coverage(count + 1, rows)
+    rows.push((count, .None))
+    assert !rule_coverage(count + 1, rows)
+    rows[rows.len() - 1] = (count, .Some(.Unsupported))
+    assert !rule_coverage(count, rows)
+    assert rule_coverage(count + 1, rows)
+}
+
+test "only well-formed integer casts are eligible including exact-width reinterpretations" {
+    let f = osk_fn([], 0, [0, 1], 0, [])
+    let types = rule_types()
+    let cases: Vec<(compiler.BirCastKind, u32, u32, bool)> = [
+        (.IntExtendSigned, 5, 2, true), (.IntExtendSigned, 0, 2, false),
+        (.IntExtendUnsigned, 0, 2, true), (.IntExtendUnsigned, 5, 2, false),
+        (.IntTrunc, 2, 5, true), (.IntTrunc, 0, 2, false), (.IntTrunc, 2, 7, false),
+        (.Bitcast, 2, 4, true), (.Bitcast, 0, 4, false), (.Bitcast, 6, 2, false),
+        (.IntToFloatSigned, 2, 6, false), (.IntToFloatUnsigned, 4, 6, false),
+        (.FloatToIntSatSigned, 6, 2, false), (.FloatToIntSatUnsigned, 6, 4, false),
+        (.FloatExtend, 0, 4, false), (.FloatTrunc, 4, 0, false), (.Bitcast, 1, 1, false)
+    ]
+    for (kind, src_ty, dst_ty, eligible) in cases {
+        let op = compiler.BirOp.Cast { dst: 1, src_ty, dst_ty, kind, src: 0 }
+        assert proof_op(f, types, op) == (if eligible { ProofRule.Modeled } else { ProofRule.Unsupported })
+    }
+}
+
+test "changing a suboperation or type changes its proof requirements" {
+    let f = osk_fn([], 0, [0, 1, 6], 0, [])
+    let types = rule_types()
+    let arithmetic: Vec<(compiler.BirBinOp, u32, ProofRule)> = [
+        (.IntAddChecked, 3, .Evidence { need: .Guard }), (.IntAddNoWrap, 3, .Evidence { need: .Guard }),
+        (.IntAddWrap, 3, .Modeled), (.ShlWrap, 0, .Modeled), (.ShlInRange, 0, .Evidence { need: .Guard }),
+        (.IntRemNonZero, 3, .Evidence { need: .Guard }), (.IntDivChecked, 2, .Evidence { need: .Guard }),
+        (.Eq, 1, .Modeled), (.Eq, 6, .Unsupported), (.Lt, 1, .Unsupported), (.Eq, 99, .Unsupported),
+        (.IntMulHigh, 3, .Unsupported), (.RotateLeft, 3, .Unsupported), (.Clmul, 4, .Unsupported)
+    ]
+    for (op, operand_ty, rule) in arithmetic {
+        assert proof_op(f, types, .Binary { dst: 0, operand_ty, op, lhs: 1, rhs: 2 }) == rule
+    }
+    let unary: Vec<(compiler.BirUnaryOp, u32, ProofRule)> = [
+        (.BoolNot, 1, .Modeled), (.BoolNot, 3, .Unsupported), (.BitNot, 1, .Unsupported),
+        (.IntNegChecked, 2, .Evidence { need: .Guard }), (.IntNegNoWrap, 2, .Evidence { need: .Guard }),
+        (.IntNegWrap, 2, .Modeled), (.FloatNeg, 6, .Unsupported), (.PopCount, 3, .Unsupported)
+    ]
+    for (op, ty, rule) in unary {
+        assert proof_op(f, types, .Unary { dst: 0, ty, op, src: 1 }) == rule
+    }
+    assert proof_op(f, types, .LoadConstDef { dst: 1, def_hash: 0 }) == .Evidence { need: .Constant }
+    assert proof_op(f, types, .LoadConstDef { dst: 2, def_hash: 0 }) is .Unsupported
+    assert proof_op(f, types, .LoadConstDef { dst: 3, def_hash: 0 }) is .Unsupported
+}
+
+test "contract, safety, resource and host traps have different proof obligations" {
+    assert proof_term(.Return { value: 0, origin: .None }) is .Modeled
+    assert proof_term(.Jump { target: 0 }) is .Modeled
+    assert proof_term(.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }) is .Modeled
+    assert proof_term(.Switch { discr: 0, discr_ty: .U32, cases: [], default_bb: 0 }) is .Modeled
+    assert proof_term(.Switch { discr: 0, discr_ty: .F32, cases: [], default_bb: 0 }) is .Unsupported
+    assert proof_term(.Interrupt { origin: .None }) is .Unsupported
+    for row in compiler.TRAPS {
+        let .Some(kind) = row.kind else { continue }
+        let rule = proof_term(.Trap { kind, origin: .None })
+        match kind {
+            .RequiresViolation => assert rule == .Evidence { need: .Entry }
+            .EnsuresViolation => assert rule == .Evidence { need: .Post }
+            .BoundsCheck | .IntegerOverflow | .ShiftOutOfBounds | .DivisionByZero
+            | .Utf8Boundary | .AssertionFailed => assert rule == .Evidence { need: .Guard }
+            _ => assert rule is .Unsupported
+        }
+    }
+}
+
+test "intrinsic decisions cover the registry and reject changed semantics and malformed signatures" {
+    let ids: Vec<blood.intrinsics.IntrinsicId> = std.Variants.values()
+    assert ids.len() == blood.intrinsics.ROWS.len
+    for i in 0..ids.len() {
+        let row = blood.intrinsics.ROWS[i]
+        assert row.id == ids[i]
+        let want: ProofRule = match ids[i] {
+            .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
+            .SliceSub | .BufSlice | .BufSliceMut | .RtTrap => .Evidence { need: .Guard }
+            _ => .Unsupported
+        }
+        assert proof_intrinsic(row) == want && proof_builtin(ids[i]) == want
+        if want is .Unsupported { continue }
+        assert proof_intrinsic(blood.intrinsics.Row { deterministic: false, ..row.clone() }) is .Unsupported
+        assert proof_intrinsic(blood.intrinsics.Row { total: !row.total, ..row.clone() }) is .Unsupported
+        assert proof_intrinsic(blood.intrinsics.Row { caps: 1, ..row.clone() }) is .Unsupported
+        assert proof_intrinsic(blood.intrinsics.Row { views_first: !row.views_first, ..row.clone() }) is .Unsupported
+        assert proof_intrinsic(blood.intrinsics.Row { args: [], ..row.clone() }) is .Unsupported
+        let changed = row.clone()
+        changed.types[0] = .Bool
+        assert proof_intrinsic(changed) is .Unsupported
+    }
+}
+
+test "each projection keeps its own guard and excludes unsupported aliases" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Bool, .Array { elem: 0, len: 4 }, .View { elem: 1 }, .Mut { elem: 1 },
+        .Tuple { items: [1] }, .Enum { def: 0 }, .Slice { elem: 0 }, .Buf { elem: 0 }
+    ]
+    let view = compiler.BirProj.Deref { mutable: false, elem_ty: 1 }
+    assert proof_projection(types, 2, view, false) is .Modeled
+    assert proof_projection(types, 3, view, false) is .Unsupported
+    assert proof_projection(types, 2, .Deref { mutable: true, elem_ty: 1 }, true) is .Unsupported
+    let variant = compiler.BirProj.Variant { variant_idx: 1, field_idx: 0, field_ty: 1 }
+    assert proof_projection(types, 5, variant, false) is .Modeled
+    assert proof_projection(types, 5, variant, true) is .Unsupported
+    assert proof_projection(types, 4, .Field { field_idx: 0, field_ty: 1 }, true) is .Modeled
+    assert proof_projection(types, 4, .UnionField { field_idx: 0, field_ty: 1 }, false) is .Unsupported
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 2 }, .Proved]
+    for bounds in modes {
+        let hop = compiler.BirProj.Index { index: 1, elem_ty: 0, bounds }
+        for base in [1u32, 2u32, 6u32, 7u32] {
+            assert proof_projection(types, base, hop, false) == .Evidence { need: .Guard }
+        }
+        assert proof_projection(types, 1, hop, true) == .Evidence { need: .Guard }
+        assert proof_projection(types, 99, hop, false) is .Unsupported
+    }
+}

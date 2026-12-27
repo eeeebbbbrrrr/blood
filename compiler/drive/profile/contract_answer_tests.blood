@@ -15,6 +15,18 @@ priv fn answer_fixture() -> ContractReport {
     rep
 }
 
+test "indexed operands cannot supply an instruction's missing guard" {
+    let d = ContractDef { id: "f", name: "app.f", file: "", goals: [] }
+    let p = ContractPoint { file: "", line: 0, col: 0, located: false }
+    let op = compiler.BirOp.Unary { op: .IntNegChecked, ty: 0, src: 0, dst: 1 }
+    contract_expect(mut d, p, "op/0/1/index/0/0", .Safety, "Index", "checked")
+    contract_expect(mut d, p, "op/0/0/neg", .Safety, "int_neg", "checked")
+    assert !contract_guarded(d, 0, "op/0/1", op)
+    contract_expect(mut d, p, "op/0/1/neg", .Safety, "int_neg", "checked")
+    assert contract_guarded(d, 0, "op/0/1", op)
+    assert !contract_guarded(d, 3, "op/0/1", op)
+}
+
 priv fn answer_job(keys: Vec<str>) -> ContractJob {
     let goals: Vec<blood.smt.Goal> = []
     for key in keys {
@@ -56,11 +68,11 @@ test "vector operations cannot inherit the support status of scalar instructions
         name: "app.complement", f: contract_missing_body(), refs: [], callees: [],
         types: [.Bool, .Scalar { scalar: .U8 }, .Simd { lane: .U8, width: 16 }, .Array { elem: 0, len: 16 }],
     }
-    assert contract_modeled(pr, .Unary { op: .BoolNot, ty: 0, src: 0, dst: 1 })
-    assert contract_modeled(pr, .Unary { op: .BitNot, ty: 1, src: 0, dst: 1 })
-    assert !contract_modeled(pr, .Unary { op: .BitNot, ty: 2, src: 0, dst: 1 })
-    assert !contract_modeled(pr, .Unary { op: .BoolNot, ty: 3, src: 0, dst: 1 })
-    assert !contract_modeled(pr, .Unary { op: .BitNot, ty: 4, src: 0, dst: 1 })
+    assert blood.link.proof_op(pr.f, pr.types, .Unary { op: .BoolNot, ty: 0, src: 0, dst: 1 }) is .Modeled
+    assert blood.link.proof_op(pr.f, pr.types, .Unary { op: .BitNot, ty: 1, src: 0, dst: 1 }) is .Modeled
+    assert blood.link.proof_op(pr.f, pr.types, .Unary { op: .BitNot, ty: 2, src: 0, dst: 1 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .Unary { op: .BoolNot, ty: 3, src: 0, dst: 1 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .Unary { op: .BitNot, ty: 4, src: 0, dst: 1 }) is .Unsupported
 }
 
 test "unavailable scope members count as skipped even when the manifest is rebuilt" {
@@ -83,9 +95,9 @@ test "static bits do not establish support for a floating point constant" {
         name: "app.value", f, refs: [], callees: [],
         types: [.Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }, .Bool],
     }
-    assert !contract_modeled(pr, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 0 })
-    assert !contract_modeled(pr, .LoadConstDef { dst: 0, def_hash: 0 })
-    assert contract_modeled(pr, .LoadConstDef { dst: 1, def_hash: 0 })
-    assert contract_modeled(pr, .LoadConstDef { dst: 2, def_hash: 0 })
-    assert !contract_modeled(pr, .LoadConstDef { dst: 3, def_hash: 0 })
+    assert blood.link.proof_op(pr.f, pr.types, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 0 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 0, def_hash: 0 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 1, def_hash: 0 }) is .Evidence { need: .Constant }
+    assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 2, def_hash: 0 }) is .Evidence { need: .Constant }
+    assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 3, def_hash: 0 }) is .Unsupported
 }

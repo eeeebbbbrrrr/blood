@@ -1,0 +1,68 @@
+/// An eligible intrinsic still requires a supported concrete BIR operation.
+/// Check the relevant registry metadata too. A name alone says nothing about
+/// capabilities, mutation, hidden state or the shape of its operands.
+namespace blood.link;
+
+priv fn proof_builtin(id: blood.intrinsics.IntrinsicId) -> ProofRule {
+    let row = blood.intrinsics.row_at(id)
+    if row.id != id { return .Unsupported }
+    proof_intrinsic(row)
+}
+
+pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
+    if !r.deterministic || r.caps != 0 || r.worker_sync || r.target_abi || r.writes_elements ||
+        r.short is .Some(_) || r.element_of is .Some(_) || r.args.len() != r.types.len() { return .Unsupported }
+    let n = r.args.len()
+    let shape = match r.id {
+        .BlackBox => n == 1 && r.args[0] is .AnyView && r.types[0] is .Scalar && r.ret is .Scalar
+        .Cast => n == 1 && r.args[0] is .AnyView && r.types[0] is .Num && r.ret is .Num
+        .WrappingAdd | .WrappingSub | .WrappingMul =>
+            n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Int && r.types[1] is .Int && r.ret is .Int
+        .BufLen => n == 1 && r.args[0] is .BufRead && r.types[0] is .Buf && r.ret is .Index
+        .SliceLen => n == 1 && r.args[0] is .SliceRead && r.types[0] is .Slice && r.ret is .Index
+        .StrLen => n == 1 && r.args[0] is .Text && r.types[0] is .Text && r.ret is .Index
+        .BufSlice | .BufSliceMut =>
+            n == 3 && (if r.id is .BufSliceMut { r.args[0] is .AnyMut } else { r.args[0] is .AnyView }) &&
+            r.args[1] is .AnyView && r.args[2] is .AnyView &&
+            r.types[0] is .Buf && r.types[1] is .Index && r.types[2] is .Index && r.ret is .Slice
+        .SliceSub => n == 3 && r.args[0] is .Slice && r.args[1] is .Index && r.args[2] is .Index &&
+            r.types[0] is .Slice && r.types[1] is .Index && r.types[2] is .Index && r.ret is .Slice
+        .RtTrap => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Word { bits: 8 } && r.types[1] is .Index && r.ret is .Unit
+        .SizeOf | .AlignOf | .AtomicAddr | .AtomicCompareExchange | .AtomicCompareExchangeAt
+        | .AtomicFence | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd | .AtomicFetchAndAt
+        | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicIntoInner
+        | .AtomicLoad | .AtomicLoadAt | .AtomicStore | .AtomicStoreAt | .AtomicSwap | .AtomicSwapAt
+        | .Bitcast | .BufCopyBytes | .BufFilled | .BufGet | .BufGrowU8 | .BufIntoStrUnchecked
+        | .BufNew | .BufPop | .BufPush | .BufSet | .BufStrView | .BufSwap | .BufTruncate
+        | .CellLoadAt | .CellStoreAt | .F32Abs | .F32Sqrt | .F64Abs | .F64Sqrt | .HeapAllocs
+        | .LeadingZeros | .Lend | .LoadU32Le | .LoadU64Le | .MonotonicNs | .MulHi | .NowNs
+        | .ParkU32 | .Popcount | .RegionSliceNew | .RotateLeft | .RotateRight | .RtAlloc
+        | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtFree | .RtLoadU64 | .RtLoadU8
+        | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStoreU64 | .RtStoreU8
+        | .RtStrFromParts | .RtStrParts | .SimdFromArray | .SimdLane | .SimdSplat | .SimdToArray
+        | .SliceSwap | .StoreU16Le | .StoreU32Le | .StoreU64Le | .StrByte | .StrConcat | .StrFromChar
+        | .StrFromUtf8Unchecked | .StrPush | .StrSlice | .StrSliceCopy | .SwapBytes | .TargetLinux
+        | .TestCheck | .TrailingZeros | .WakeAllU32 | .WakeOneU32 | .WallNs | .SiteHere | .BufTake
+        | .BufDropFrom | .HeapBytes | .BufferCopies | .Steps | .VolatileZeroBytes | .RtSliceFromParts
+        | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdMovemask | .SimdSelect | .SimdSwizzle
+        | .SimdAlignr | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount
+        | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .SimdStoreSlice | .RtRootAddr
+        | .RtTlsAddr | .CurrentTid | .TargetOs | .TypeIdLo | .TypeIdHi | .StateAbiLo | .StateAbiHi
+        | .RtSlicePtr | .RtSliceMutAt | .TargetOsEnum | .SimdUdot | .SimdSdot | .SimdMadd
+        | .SimdWidenU8 | .SimdWidenI8 | .ClmulU64 | .Crc32IeeeUpdate | .TryCryptoAesCtrXor
+        | .TryCryptoGhashBlocks | .TryCryptoSha512Blocks | .RtFreeGuarded | .CellDropAt
+        | .TryCryptoSha1Blocks | .F32Floor | .F32Ceil | .F32Trunc | .F64Floor | .F64Ceil | .F64Trunc
+        | .RtBindBorrow | .CarryingAdd | .BorrowingSub | .VolatileZeroSlice | .SimdUsdot
+        | .SimdCompress | .UnwindBegin | .UnwindEnd | .CpuHas | .InterruptTake | .BufPushWithinCap
+        | .SliceSplitAtMut => return .Unsupported
+    }
+    let length = r.id is .BufLen | .SliceLen | .StrLen
+    let slice = r.id is .BufSlice | .BufSliceMut | .SliceSub
+    let guarded = slice || r.id is .RtTrap
+    let result = if length { r.result is .Index } else if r.id is .SliceSub { r.result is .Slice } else { r.result is .Absent }
+    if !shape || !result || r.transient != length || r.views_first != slice ||
+        r.total != (!guarded && !(r.id is .Cast)) { return .Unsupported }
+    if guarded { .Evidence { need: .Guard } } else { .Modeled }
+}

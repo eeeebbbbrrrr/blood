@@ -3,7 +3,7 @@ namespace blood.emit;
 priv fn division_rows(move unit: compiler.UnitInput, evidence: Vec<u8>) -> str fails { compiler.BodyGap, std.Malformed } {
     let verified = emit_direct_verify_unit(move unit)?
     let glue: Set<str> = []
-    let final_unit = blood.prove.replay_division(move verified, evidence)
+    let final_unit = replay_division(move verified, evidence)
     compiler.rows_text(emit_verified_direct_unit(move final_unit, 0, mut glue)?.rows)
 }
 
@@ -41,4 +41,16 @@ test "a stale witness cannot repair an independently invalid body" {
         std.Malformed { .. } => false
     }
     assert rejected
+}
+
+test "a reachable back edge keeps progress attributes off after guard replay" {
+    let loop_unit = blood.prove.guard_loop_unit()?
+    let w = blood.prove.guard_evidence(loop_unit, 0, 2).get()?
+    let baseline = division_rows(loop_unit.clone(), [])?
+    let changed = division_rows(move loop_unit, w)?
+    assert baseline.contains("dz_trap_") && !changed.contains("dz_trap_")
+    for body in [baseline, changed] {
+        assert !body.contains("willreturn")
+        assert !body.contains("mustprogress")
+    }
 }

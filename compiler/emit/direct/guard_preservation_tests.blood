@@ -1,13 +1,13 @@
-namespace blood.prove;
+namespace blood.emit;
 
-priv fn division_rewrite(move unit: compiler.UnitInput, evidence: Vec<u8>) -> compiler.UnitInput fails { BirFault } {
-    let original = verify_direct_unit(move unit)?
+priv fn division_rewrite(move unit: compiler.UnitInput, evidence: Vec<u8>) -> compiler.UnitInput fails { blood.prove.BirFault } {
+    let original = blood.prove.verify_direct_unit(move unit)?
     replay_division(move original, evidence).into_input()
 }
 
 test "the only permitted change is one local nonzero opcode after all checks" {
-    let unit = guard_replay_unit()?
-    let .Some(w) = guard_evidence(unit, 0, 2) else { assert false; return }
+    let unit = blood.prove.guard_replay_unit()?
+    let .Some(w) = blood.prove.guard_evidence(unit, 0, 2) else { assert false; return }
     let checked = division_rewrite(unit.clone(), [])?
     let edited = division_rewrite(unit.clone(), w)?
     assert edited.function.blocks[0].insts[2].op is .Binary { op: .IntDivNonZero, .. }
@@ -17,14 +17,14 @@ test "the only permitted change is one local nonzero opcode after all checks" {
 }
 
 test "post-specialization evidence must be regenerated from the actual final unit" {
-    let unit = guard_replay_unit()?
-    let .Some(w) = guard_evidence(unit, 0, 2) else { assert false; return }
+    let unit = blood.prove.guard_replay_unit()?
+    let .Some(w) = blood.prove.guard_evidence(unit, 0, 2) else { assert false; return }
     for changed in [
         compiler.UnitInput { internal_call_sites: 2, ..unit.clone() }
         compiler.UnitInput { internal_call_sites: 0, ..unit.clone() }
         compiler.UnitInput { target: "x86_64-unknown-linux-gnu", ..unit.clone() }
-        guard_replay_unit(7)?
-        guard_replay_unit(0)?
+        blood.prove.guard_replay_unit(7)?
+        blood.prove.guard_replay_unit(0)?
     ] {
         let original = division_rewrite(changed.clone(), w)?
         assert blood_core.packed(changed) == blood_core.packed(original)
@@ -32,8 +32,8 @@ test "post-specialization evidence must be regenerated from the actual final uni
     }
 }
 
-priv fn division_preserves(unit: compiler.UnitInput, step: u32) fails { BirFault, std.NotFound } {
-    let w = guard_evidence(unit, 0, step).get()?
+priv fn division_preserves(unit: compiler.UnitInput, step: u32) fails { blood.prove.BirFault, std.NotFound } {
+    let w = blood.prove.guard_evidence(unit, 0, step).get()?
     let checked = division_rewrite(unit.clone(), [])?
     let changed = division_rewrite(unit.clone(), w)?
     let i = step.to_u64()
@@ -47,13 +47,9 @@ priv fn division_preserves(unit: compiler.UnitInput, step: u32) fails { BirFault
 }
 
 test "a proved divide cannot consume an earlier trap, a scalar write or a divergent continuation" {
-    let trap = guard_after(guard_replay_unit(std.u32.MAX)?, .IntAddChecked)?
+    let trap = blood.prove.guard_after(blood.prove.guard_replay_unit(std.u32.MAX)?, .IntAddChecked)?
     division_preserves(trap, 3)?
-    let write = guard_storing(guard_replay_unit()?, 0)
+    let write = blood.prove.guard_storing(blood.prove.guard_replay_unit()?, 0)
     division_preserves(write, 3)?
-    let loop_unit = guard_replay_unit()?
-    loop_unit.function.blocks[0].term = .Jump { target: 1 }
-    loop_unit.function.blocks.push(vt_blk(1, [], .Jump { target: 1 }))
-    loop_unit.function = vt_const_counted(loop_unit.function.clone())
-    division_preserves(loop_unit, 2)?
+    division_preserves(blood.prove.guard_loop_unit()?, 2)?
 }

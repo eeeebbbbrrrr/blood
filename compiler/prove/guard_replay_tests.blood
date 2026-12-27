@@ -126,7 +126,7 @@ test "guard replay requires the right checked operation, register, width and sol
     guard_refused(missing)
 }
 
-priv fn guard_after(move u: compiler.UnitInput, op: compiler.BirBinOp) -> compiler.UnitInput fails { compiler.BodyGap } {
+pub fn guard_after(move u: compiler.UnitInput, op: compiler.BirBinOp) -> compiler.UnitInput fails { compiler.BodyGap } {
     u.function.reg_types.push(1)
     u.function.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 1, op, lhs: 0, rhs: 1 }
     u.function.blocks[0].insts.push(vt_inst(.Binary { dst: 3, operand_ty: 1, op: .IntDivChecked, lhs: 2, rhs: 1 }))
@@ -175,7 +175,7 @@ test "guard replay binds control flow and never moves a later block's evidence i
     assert replay_guard(later, ticket) is .None
 }
 
-priv fn guard_storing(move u: compiler.UnitInput, src: u32) -> compiler.UnitInput {
+pub fn guard_storing(move u: compiler.UnitInput, src: u32) -> compiler.UnitInput {
     let entry = u.function.blocks[0].clone()
     u.function.slots = [vt_slot(0, 1)]
     u.function.blocks[0].insts = [
@@ -264,4 +264,12 @@ test "guard replay refuses untrusted boundaries, alternate modes and incomplete 
     other = u.clone()
     other.function.blocks[0].insts[0].op = .BlackBox { dst: 0, ty: 1, src: 1 }
     guard_refused(other)
+}
+
+pub fn guard_loop_unit() -> compiler.UnitInput fails { compiler.BodyGap } {
+    let loop_unit = guard_replay_unit()?
+    loop_unit.function.blocks[0].term = .Jump { target: 1 }
+    loop_unit.function.blocks.push(vt_blk(1, [], .Jump { target: 1 }))
+    loop_unit.function = vt_const_counted(loop_unit.function.clone())
+    move loop_unit
 }

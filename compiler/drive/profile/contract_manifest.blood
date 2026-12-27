@@ -14,10 +14,22 @@ priv fn contract_point(file: str, origin: Option<u32>, ctx: Option<blood.diag.St
     ContractPoint { file: path, line, col, located }
 }
 
-priv fn contract_expect(mut d: ContractDef, point: ContractPoint, key: str, kind: str, op: str, mode: str = "") {
+@derive(Copy)
+priv enum ContractClause { Requires, RequiresSafety, Ensures, Safety, Domain, Exit, Unsupported }
+
+priv fn contract_expect(mut d: ContractDef, point: ContractPoint, key: str, kind: ContractClause, op: str, mode: str = "") {
+    let clause = match kind {
+        .Requires => "requires"
+        .RequiresSafety => "requires-safety"
+        .Ensures => "ensures"
+        .Safety => "safety"
+        .Domain => "domain"
+        .Exit => "exit"
+        .Unsupported => "unsupported"
+    }
     d.goals.push(ContractGoal {
         id: "${d.id}/$key", file: point.file.clone(), line: point.line, col: point.col, located: point.located,
-        clause: kind.clone(), operation: op.clone(), mode: mode.clone(), verdict: "unchecked",
+        clause, operation: op.clone(), mode: mode.clone(), verdict: "unchecked",
     })
 }
 
@@ -53,7 +65,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
     if op is .DropSlot && inst.ownership is .Some(.Drop { access, .. }) {
         let place = compiler.access_place(access)
         if place.projections.len() != 0 {
-            contract_expect(mut d, p, "$key/drop", "unsupported", "projected drop")
+            contract_expect(mut d, p, "$key/drop", .Unsupported, "projected drop")
             operands.places = [move place]
         }
     }
@@ -61,7 +73,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
     for pi in 0..places.len() {
         let slot = places[pi].root
         if slot.to_u64() >= pr.f.slots.len() {
-            contract_expect(mut d, p, "$key/place/$pi", "unsupported", "invalid place root")
+            contract_expect(mut d, p, "$key/place/$pi", .Unsupported, "invalid place root")
             continue
         }
         let ty = pr.f.slots[slot.to_u64()].ty
@@ -69,7 +81,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
             let hop = places[pi].projections[j]
             let gap = match hop {
                 .Index { bounds, .. } => {
-                    contract_expect(mut d, p, "$key/index/$pi/$j", "safety", "Index", contract_bounds(bounds))
+                    contract_expect(mut d, p, "$key/index/$pi/$j", .Safety, "Index", contract_bounds(bounds))
                     ""
                 }
                 .UnionField => "union field"
@@ -77,25 +89,25 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
                 .Variant if operands.writes.contains(slot) => "variant update"
                 _ => ""
             }
-            if gap != "" { contract_expect(mut d, p, "$key/gap/$pi/$j", "unsupported", gap) }
+            if gap != "" { contract_expect(mut d, p, "$key/gap/$pi/$j", .Unsupported, gap) }
             ty = compiler.proj_ty(hop)
         }
     }
     if contract_memory_bounds(op) is .Some(bounds) {
-        contract_expect(mut d, p, "$key/bounds", "safety", compiler.bir_op_name(op), contract_bounds(bounds))
+        contract_expect(mut d, p, "$key/bounds", .Safety, compiler.bir_op_name(op), contract_bounds(bounds))
     }
     match op {
         .Unary { op: unary, .. } if unary is .IntNegChecked | .IntNegNoWrap => {
-            contract_expect(mut d, p, "$key/neg", "safety", "int_neg", if unary is .IntNegChecked { "checked" } else { "BIR proved" })
+            contract_expect(mut d, p, "$key/neg", .Safety, "int_neg", if unary is .IntNegChecked { "checked" } else { "BIR proved" })
         }
         .Binary { op: binary, .. } | .LaneBinary { op: binary, .. } => {
             if prove_binary_site(binary) is .Some((what, proved)) {
-                contract_expect(mut d, p, "$key/binary", "safety", what, if proved { "BIR proved" } else { "checked" })
+                contract_expect(mut d, p, "$key/binary", .Safety, what, if proved { "BIR proved" } else { "checked" })
             }
         }
         // Both endpoints must be character boundaries even for a proved byte range.
-        .StrSlice => contract_expect(mut d, p, "$key/utf8", "safety", compiler.trap_name(.Utf8Boundary), "checked")
-        .RtTrap => contract_expect(mut d, p, "$key/trap", "safety", "runtime trap")
+        .StrSlice => contract_expect(mut d, p, "$key/utf8", .Safety, compiler.trap_name(.Utf8Boundary), "checked")
+        .RtTrap => contract_expect(mut d, p, "$key/trap", .Safety, "runtime trap")
         _ => ()
     }
 }
@@ -144,24 +156,38 @@ priv fn contract_call_checks(
     target: blood.smt.Proc, member: ContractMember, ctx: Option<blood.diag.StoreSpanContext>,
 ) {
     if member.reason != "" || target.f.blocks.len() == 0 {
-        contract_expect(mut d, point, "missing/$b/$i", "unsupported", "missing body of ${member.name}")
+        contract_expect(mut d, point, "missing/$b/$i", .Unsupported, "missing body of ${member.name}")
         return
     }
     let start = d.goals.len()
     for t in 0..target.f.blocks.len() {
         if target.f.blocks[t].term is .Trap { kind: .RequiresViolation, origin } {
             let at = d.goals.len()
-            contract_expect(mut d, point, blood.smt.requires_key(b, i, t), "requires", "precondition")
+            contract_expect(mut d, point, blood.smt.requires_key(b, i, t), .Requires, "precondition")
             let declared = contract_point(member.file, origin, ctx)
             if declared.located { d.goals[at].declared = "${declared.file}:${declared.line}:${declared.col}" }
         }
     }
     if d.goals.len() == start { return }
-    contract_expect(mut d, point, blood.smt.evaluation_key(b, i), "requires-safety", "precondition evaluation")
+    contract_expect(mut d, point, blood.smt.evaluation_key(b, i), .RequiresSafety, "precondition evaluation")
     for j in start..d.goals.len() {
         d.goals[j].callee_id = member.id.clone()
         d.goals[j].callee = target.name.clone()
     }
+}
+
+priv fn contract_scalar(pr: blood.smt.Proc, ty: u32) -> bool {
+    let i = ty.to_u64()
+    i < pr.types.len() && (pr.types[i] is .Unit | .Bool || (pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)))
+}
+
+/// An empty parameter-rule vector cannot distinguish a nullary function from a
+/// missing signature. Check the actual declaration and its entry-clause marker.
+priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFunction) -> bool {
+    let .Some(i) = row else { return false }
+    if i.to_u64() >= sigs.sig_count() { return false }
+    let .Fn { has_requires, params, .. } = sigs.sig_view(i.to_u64()).node else { return false }
+    params.len() == f.params.len() && has_requires == f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. })
 }
 
 /// Discover checks before encoding. No path conditions, SMT simplifications or verdicts
@@ -178,14 +204,24 @@ priv fn contract_discover(
     let d = ContractDef { id: member.id.clone(), name: member.name.clone(), file: member.file.clone(), goals: [] }
     let ctx = sites.context(u.def)
     let body = contract_point(d.file, .None, ctx)
-    if f.fails is .Some(_) { contract_expect(mut d, body, "failure", "unsupported", "typed failure policy") }
-    if f.needs.len() != 0 { contract_expect(mut d, body, "services", "unsupported", "service effects") }
-    if f.budget is .Some(_) { contract_expect(mut d, body, "budget", "unsupported", "resource budget") }
+    if f.fails is .Some(_) { contract_expect(mut d, body, "failure", .Unsupported, "typed failure policy") }
+    if f.needs.len() != 0 { contract_expect(mut d, body, "services", .Unsupported, "service effects") }
+    if f.budget is .Some(_) { contract_expect(mut d, body, "budget", .Unsupported, "resource budget") }
     if member.root && prog.const_trap is .Trapped { trap } {
-        contract_expect(mut d, body, "entry", "safety", compiler.trap_name(trap.kind), "entry constant")
+        contract_expect(mut d, body, "entry", .Safety, compiler.trap_name(trap.kind), "entry constant")
     }
     let assumptions: Vec<str> = []
-    if f.wired.len() != 0 { contract_expect(mut d, body, "wired", "unsupported", "wired service bindings") }
+    let limitation = member.limitation.clone()
+    // Empty input types and abstract representations need independent inhabitation
+    // evidence. In particular, a function that never reads an input can still be vacuous.
+    if !contract_scalar(pr, f.return_type) || f.reg_types.any(|t| !contract_scalar(pr, t)) ||
+        f.slots.any(|s| !contract_scalar(pr, s.ty)) { limitation = "body outside the scalar model" }
+    for param in f.params {
+        if !contract_scalar(pr, param.ty) || param.convention is .Inout { limitation = "input outside the scalar model" }
+    }
+    if f.call_caps.len() != 0 || f.uses_arena { limitation = "service or arena dependency" }
+    if f.export_name is .Some(_) || f.target_features != 0 { limitation = "native entry or target features" }
+    if f.wired.len() != 0 { contract_expect(mut d, body, "wired", .Unsupported, "wired service bindings") }
     if f.call_caps.len() != 0 { assumptions.push("Call capabilities and service bindings are supplied by the typed link") }
     if f.counted is .Some(_) { assumptions.push("Ownership and cleanup frames are supplied by the compiler") }
     if f.overflow is .Some(mode) {
@@ -195,16 +231,19 @@ priv fn contract_discover(
     let domain = false
     if member.kind == "closure" {
         assumptions.push("Closure arguments and captures have no known relationship")
+        limitation = "unverified closure environment"
     } else {
         let rules = bodies.rules[at]
         for k in 0..rules.len() {
             match rules[k] {
                 .Any => ()
                 .Span { lo, hi, exact } => {
+                    if !exact { limitation = "inexact input refinement" }
                     assumptions.push("Parameter $k has inclusive range bits [$lo, $hi], exact=$exact")
                     domain = true
                 }
                 .Vague => {
+                    limitation = "unknown input refinement"
                     assumptions.push("Parameter $k has an unread refinement or signature")
                     domain = true
                 }
@@ -220,18 +259,25 @@ priv fn contract_discover(
             let key = "op/$b/$i"
             contract_guards(mut d, p, key, pr, inst)
             match inst.op {
-                .Call { callee, .. } => {
+                .Call { callee, args, .. } => {
+                    // call_muts is a summary table. A row exists even for calls
+                    // whose actual arguments are all passed by value or read.
+                    for arg in args {
+                        if arg is .ByValue { convention: .Inout, .. } | .ByPlace { convention: .Inout, .. } {
+                            limitation = "mutable call argument"
+                        }
+                    }
                     let n = callee.to_u64()
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
-                        if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", "unsupported", "recursive call") }
+                        if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", .Unsupported, "recursive call") }
                         contract_call_checks(mut d, p, b, i, bodies.program.procs[t], rep.scope[units[t].member], sites.context(units[t].def))
-                    } else { contract_expect(mut d, p, key, "unsupported", "unresolved call") }
+                    } else { contract_expect(mut d, p, key, .Unsupported, "unresolved call") }
                 }
                 .LoadConstDef { def_hash, .. } => {
                     let known = def_hash.to_u64() < pr.refs.len() && pr.refs[def_hash.to_u64()] is .Some(h) && bodies.program.scalars.contains(h)
-                    if !known || !contract_modeled(pr, inst.op) { contract_expect(mut d, p, key, "unsupported", "constant value") }
+                    if !known || !contract_modeled(pr, inst.op) { contract_expect(mut d, p, key, .Unsupported, "constant value") }
                 }
-                op => if !contract_modeled(pr, op) { contract_expect(mut d, p, key, "unsupported", compiler.bir_op_name(op)) }
+                op => if !contract_modeled(pr, op) { contract_expect(mut d, p, key, .Unsupported, compiler.bir_op_name(op)) }
             }
         }
         match block.term {
@@ -242,17 +288,24 @@ priv fn contract_discover(
                         domain = true
                         assumptions.push("Entry requires clause in block $b at ${p.file}:${p.line}:${p.col}")
                     }
-                    .EnsuresViolation => contract_expect(mut d, p, blood.smt.ensures_key(b), "ensures", "postcondition")
-                    _ => contract_expect(mut d, p, "trap/$b", "safety", compiler.trap_name(kind), "explicit")
+                    .EnsuresViolation => contract_expect(mut d, p, blood.smt.ensures_key(b), .Ensures, "postcondition")
+                    _ => contract_expect(mut d, p, "trap/$b", .Safety, compiler.trap_name(kind), "explicit")
                 }
             }
-            .Interrupt => contract_expect(mut d, body, "interrupt/$b", "unsupported", "interruption")
+            .Interrupt => contract_expect(mut d, body, "interrupt/$b", .Unsupported, "interruption")
             _ => ()
         }
     }
-    if domain { contract_expect(mut d, body, "domain", "domain", "inhabited input domain") }
+    if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
+    if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires") {
+        contract_expect(mut d, body, "exit", .Exit, "possible successful return")
+    }
     contract_control_flow(mut d, f, body)
     if ownership { assumptions.push("Instruction ownership and cleanup annotations are trusted") }
+    if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
+        limitation = "missing or mismatched function signature or entry clause"
+    }
+    rep.scope[u.member].limitation = move limitation
     for s in assumptions { rep.scope[u.member].premises.push(s.clone()) }
     let n = d.goals.len()
     rep.scope[u.member].coverage = if n == 0 { "trivial" }
@@ -314,11 +367,12 @@ priv fn contract_freeze(mut rep: ContractReport) {
     ]
     rep.manifest = contract_fingerprint(rep)
     rep.unchecked = rep.expected
+    rep.ok = contract_success(rep)
 }
 
 priv fn contract_reconciled(rep: ContractReport) -> bool {
     if rep.manifest == "" || rep.manifest != contract_fingerprint(rep) { return false }
-    if rep.ok != (rep.refuted == 0) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }
+    if rep.ok != contract_success(rep) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }
     let members = Map.new<str, u64>()
     let pending = 0u64
     let skipped = 0u64
@@ -343,14 +397,12 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
         for goal in d.goals {
             if !goal.id.starts_with("${d.id}/") || !seen.insert(goal.id.clone()) { return false }
             if goal.callee_id != "" && !members.contains(goal.callee_id) { return false }
-            if goal.clause != "requires" && goal.clause != "ensures" {
-                if goal.verdict != "unknown" && goal.verdict != "unchecked" && !(goal.clause == "requires-safety" && goal.verdict == "refuted") { return false }
-            }
-            if !(goal.verdict == "unchecked" || goal.verdict == "proved" || goal.verdict == "refuted" || goal.verdict == "unknown" || goal.verdict == "unreachable") { return false }
+            if !contract_terminal(goal) { return false }
         }
         found += n
         contract_tally(mut totals, d)
     }
     found == rep.expected && totals.proved == rep.proved && totals.unknown == rep.unknown &&
-        totals.unchecked == rep.unchecked && totals.refuted == rep.refuted && totals.unreachable == rep.unreachable
+        totals.unchecked == rep.unchecked && totals.refuted == rep.refuted && totals.unreachable == rep.unreachable &&
+        totals.empty_domains == rep.empty_domains && totals.no_exits == rep.no_exits
 }

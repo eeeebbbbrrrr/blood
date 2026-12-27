@@ -21,6 +21,11 @@ pub enum ParamRule {
 /// A parameter of the function being proved, as its source declares it.
 pub struct Param { name: str, rule: ParamRule }
 
+/// Additional questions about which executions exist. Normal exits include
+/// separate reachability checks at calls with preconditions.
+@derive(Copy)
+pub struct Feasibility { pub domain: bool = false, pub normal_exit: bool = false }
+
 /// A closed function body and the tables its ids index.
 pub struct Proc {
     name: str
@@ -77,6 +82,12 @@ pub enum GoalKind {
     Requires { callee: str }
     /// Evaluating a `requires` clause of `callee` itself traps, for example by overflowing.
     RequiresTrap { callee: str }
+    /// At least one input passes every entry clause.
+    Domain
+    /// At least one admitted execution returns successfully.
+    NormalExit
+    /// Whether the caller can start evaluating the callee's preconditions.
+    CallEntry { callee: str }
 }
 
 /// BIR coordinates within one concrete procedure. A call can check several clauses at
@@ -85,8 +96,8 @@ pub fn ensures_key(block: u64) -> str { "post/$block" }
 pub fn requires_key(block: u64, inst: u64, clause_block: u64) -> str { "pre/$block/$inst/$clause_block" }
 pub fn evaluation_key(block: u64, inst: u64) -> str { "eval/$block/$inst" }
 
-/// One contract violation to rule out. `bad` holds exactly when an input reaches the violation, and
-/// `reach` when an input reaches the check at all.
+/// A violation to rule out, or a feasibility probe. For probes `bad` is false and `reach`
+/// is the condition to witness. Proved means inhabited, Unreachable means empty.
 pub struct Goal {
     kind: GoalKind
     key: str = ""

@@ -335,11 +335,18 @@ priv fn prof_k2_report_facts(owner: blood.store_v2.Session, request: blood.query
 priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
     if req.mode is .Contracts { .. } && qv2_unknown_target_refusal(qv2_target_triple(inv.cmd)) is .Some(why) {
-        return qv2_b2b_refusal("proof", "invalid_target", why, fmt)
+        return contract_error("invalid_target", why, fmt)
     }
     let targets = profile_prove_targets(req)
     if targets.len() == 0u64 {
+        if req.mode is .Contracts { .. } { return contract_error("invalid_scope", "no target specified", fmt) }
         return prof_k2_error("not_found", "prove: no target specified", fmt)
+    }
+    if req.mode is .Contracts { options, .. } {
+        if options.list && options.strict { return contract_error("bad_operand", "--strict and --list cannot be combined", fmt) }
+        if !options.list && options.solver != "" && solver_find(options.solver) is .Err(why) {
+            return contract_error("solver_unavailable", why, fmt)
+        }
     }
     let profdata_path: Option<str> = match req.mode {
         ProfileMode.Prove { profdata, .. } => profdata.clone()
@@ -391,16 +398,22 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let contracts: Option<ContractOptions> = if req.mode is ProfileMode.Contracts { options, .. } { .Some(options.clone()) } else { .None }
     let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), targets.view_of(), contracts is .Some(_)) {
         .Ok(value) => value
-        .Err(miss) if contracts is .Some(_) && miss.starts_with("ambiguous:") => return qv2_b2b_refusal("proof", "ambiguous_target", "ambiguous proof target ${miss[10..miss.len()]}, qualify it with its package", fmt)
-        .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { qv2_b2b_refusal("proof", "not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
+        .Err(miss) if contracts is .Some(_) && miss.starts_with("ambiguous:") => return contract_error("ambiguous_target", "ambiguous proof target ${miss[10..miss.len()]}, qualify it with its package", fmt)
+        .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { contract_error("not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
     }
     let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
         .Ok(v) => v
-        .Err(e) => return e
+        .Err(e) => {
+            if contracts is .Some(_) { e.code = 2 }
+            return e
+        }
     }
-    let kept = proof_cache(inv.db, inv.frozen, identity.image)
+    // Strict acceptance always needs a fresh inventory and fresh solver answers.
+    let strict = contracts is .Some(o) && o.strict
+    let listed = contracts is .Some(o) && o.list
+    let kept = proof_cache(if strict { "" } else { inv.db.clone() }, inv.frozen, identity.image)
     let contract_rep = ContractReport {
-        ok: true, targets: targets.clone(), target: triple,
+        ok: true, strict, listed, targets: targets.clone(), target: triple,
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
     }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
@@ -463,7 +476,13 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             cold += 1; continue
         }
         let blood.DefKind.Fn { func } = def.kind else {
-            if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "declaration", "non-function declaration") }
+            if contracts is .Some(_) {
+                if contract_declaration(def.kind) {
+                    contract_exclude(mut contract_rep, n, .Some(id), sites, "declaration", "declaration without a body")
+                } else {
+                    contract_exclude(mut contract_rep, n, .Some(id), sites, "unsupported", "unverified ${def.kind.name()} body")
+                }
+            }
             cold += 1; continue
         }
         if func.intrinsic is .Some(_) || func.type_params.len() != 0u64 {
@@ -553,7 +572,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             proof_report_key(kept, opts, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
         } else { .None }
         if contracts is .Some(opts) && report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
-            && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
+            && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
             && rep.instance == opts.instance && rep.targets == targets
             && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
             return render_contract_report(rep, fmt)
@@ -589,14 +608,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let prog = try { cs.closed(link)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             let units = match contract_scope(inputs, prog, sites, mut contract_rep) {
                 .Ok(found) => found.clone()
-                .Err(why) => return qv2_b2b_refusal("proof", "invalid_scope", why, fmt)
+                .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
             let needed: Set<blood_core.DefName> = []
             for u in units { let _ = needed.insert(u.def.clone()) }
             if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, needed, mut sites, fmt) is .Some(error) { return error }
             let bodies = match contract_bodies(prog, units, sites, mut contract_rep) {
                 .Ok(value) => value
-                .Err(why) => return qv2_b2b_refusal("proof", "invalid_scope", why, fmt)
+                .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
             contract_manifest(prog, units, bodies, sites, mut contract_rep)
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
@@ -645,7 +664,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         }
     }
     if contracts is .Some(_) {
-        if contract_rep.instance != "" { return qv2_b2b_refusal("proof", "invalid_scope", "no concrete instance in the selected scope", fmt) }
+        if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
         return render_contract_report(contract_rep, fmt)

@@ -35,7 +35,7 @@ priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body:
         compiler.term_push_succs(f.blocks[b].term, mut successors)
         for target in successors.view_of() {
             if target.to_u64() >= n {
-                contract_expect(mut d, body, "invalid-edge/$b", "unsupported", "invalid control-flow target")
+                contract_expect(mut d, body, "invalid-edge/$b", .Unsupported, "invalid control-flow target")
                 return
             }
             edges.push(target.to_u64())
@@ -58,7 +58,7 @@ priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body:
                 else if returns[next] { returns[c] = true }
             }
         }
-        if cyclic { contract_expect(mut d, body, "loop/$first", "unsupported", "control-flow loop") }
+        if cyclic { contract_expect(mut d, body, "loop/$first", .Unsupported, "control-flow loop") }
     }
-    if !returns[scc.comp[0]] { contract_expect(mut d, body, "no-return", "unsupported", "no normal return") }
+    if !returns[scc.comp[0]] { contract_expect(mut d, body, "no-return", .Unsupported, "no normal return") }
 }

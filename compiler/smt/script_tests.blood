@@ -26,6 +26,23 @@ test "only a clean unsat proves a goal" {
     assert st_one(.None, "(error \"line 4: unknown constant t0\")\n@bad 0\nunsat\n@reach 0\nsat\n@end\n") is .Open
 }
 
+test "a checked reply distinguishes unknown from malformed and never trusts a candidate model" {
+    let enc = st_enc([st_goal(.None)])
+    for response in ["", "(error \"model is not available\")\n", "((i0 #x80) (i1 #x00000001))\n"] {
+        let answer = "@bad 0\nunknown\n${response}@all\nsat\n@end\n"
+        assert reply_matches(script(enc, []), answer)
+        assert checked_verdicts(enc, answer) is .Some(v) && v == [.Open]
+    }
+    for body in ["unknown\n(error \"bad assertion\")", "unknown\n((i0 #x80))", "sat", "bogus"] {
+        let answer = "@bad 0\n$body\n@all\nsat\n@end\n"
+        assert reply_matches(script(enc, []), answer)
+        assert checked_verdicts(enc, answer) is .None
+    }
+    let hidden = st_goal(.None)
+    hidden.known = 0
+    assert checked_verdicts(st_enc([hidden]), "@bad 0\nunknown\n(error \"model is not available\")\n@all\nsat\n@end\n") is .None
+}
+
 test "only the one error a missing model causes is excused" {
     // Yices words it differently, and cvc5 quotes what it echoes.
     assert st_one(.None, "@bad 0\nunsat\n(error \"the context is unsatisfiable\")\n@reach 0\nsat\n@end\n") is .Proved

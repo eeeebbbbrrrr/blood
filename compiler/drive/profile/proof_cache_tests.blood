@@ -33,21 +33,21 @@ test "a settled question is asked once, and again when anything it depends on ch
     }
 }
 
-test "a question nobody answered in time is asked again" {
+test "a valid unknown is asked again without changing the solver identity" {
     if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache-open")?)?
         defer { std.os.remove_all(dir) ?? () }
         let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
-        // Silent until `$dir/ready` exists, so the solver itself stays the same.
-        let late = sv_solver(dir, "late", "if [ -e \"$dir/ready\" ]; then $SV_PROVED; fi")
+        let late = sv_solver(dir, "late", "if [ -e \"$dir/ready\" ]; then $SV_PROVED; else $SV_UNKNOWN; fi")
         assert proof_answers(cache, [late.clone()], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Open
+        assert proof_cache_rows(cache).len() == 0
         b2b_put(dir, "ready", "")
         assert proof_answers(cache, [late], dir, [sv_enc()], 2) is .Ok(again) && again[0][0] is .Proved
     }
 }
 
-test "a truncated solver answer stays open until a complete retry can be cached" {
+test "a truncated solver answer fails until a complete retry can be cached" {
     if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache-truncated")?)?
@@ -57,7 +57,7 @@ test "a truncated solver answer stays open until a complete retry can be cached"
         enc.goals[0].bad = "(not true)"
         // Both answers arrive, but the end marker is cut short until the same solver sees ready.
         let solver = sv_solver(dir, "partial", "echo '@bad 0'; echo unsat; echo '@all'; echo sat; if [ -e \"$dir/ready\" ]; then echo '@end'; else printf '@en'; fi")
-        assert proof_answers(cache, [solver.clone()], dir, [enc.clone()], 2) is .Ok(all) && all[0][0] is .Open
+        assert proof_answers(cache, [solver.clone()], dir, [enc.clone()], 2) is .Err(why) && why.contains("incomplete")
         assert proof_cache_rows(cache).len() == 0
         let starts = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len()
         b2b_put(dir, "ready", "")

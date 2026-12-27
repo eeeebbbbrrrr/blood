@@ -2063,6 +2063,55 @@ test "cli_parse: proof preserves package, instance and target selectors" {
     }
 }
 
+test "proof strict mode is opt-in and preserves the selected scope and solvers" {
+    let ordinary = pa(["proof"])?
+    assert ordinary.cmd is .Profile { req } && req.mode is .Contracts { options, .. } && !options.strict && !options.list
+    let current = pa(["proof", "--strict"])?
+    assert current.cmd is .Profile { req } && req.mode is .Contracts { targets, options }
+        && options.strict && !options.list && targets == ["."] && options.solver == ""
+    let listed = pa(["proof", "--list", "--solver", "z3"])?
+    assert listed.cmd is .Profile { req } && req.mode is .Contracts { options, .. } && !options.strict && options.list
+    let strict = pa(["proof", "lib:app.run", "--strict", "--solver=z3, /opt/cvc5", "--instance", "abc", "--target=wasm32"])?
+    assert strict.cmd is .Profile { req } && req.target == "wasm32" && req.mode is .Contracts { targets, options }
+        && targets == ["lib:app.run"] && options.strict && !options.list && options.instance == "abc" && options.solver == "z3, /opt/cvc5"
+    let help = verb_help("proof")
+    assert help.contains("[--list|--strict]") && help.contains("--strict requires") && help.contains("--solver")
+    assert help.contains("status 1") && help.contains("status 2")
+    assert cli_help_all().contains("[--list|--strict]") && cli_usage().contains("--strict")
+    for verb in ["check", "build", "test", "profile"] {
+        assert try { let _ = pa([verb.clone(), "--strict"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--strict" } }
+    }
+    assert try { let _ = pa(["proof", "--strict=true"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--strict=true" } }
+}
+
+test "proof strict and list switches conflict in both orders" {
+    for (a, b) in [("--strict", "--list"), ("--list", "--strict")] {
+        assert try { let _ = pa(["proof", a.clone(), "app", b.clone()])?; false } catch {
+            e => e is CliError.BadOperand { verb: "proof", arg: "--strict", .. }
+                && cli_error_code(e) == "bad_operand" && cli_error_message(e).contains("--strict cannot combine with --list")
+        }
+    }
+}
+
+test "proof solver lists reject each empty name in either flag spelling" {
+    for names in ["", " ", ",", ",z3", "z3,", "z3,,cvc5", "z3, \t ,cvc5", "  ,cvc5", "z3,  "] {
+        let cases: Vec<Vec<str>> = [
+            ["proof", "--solver", names.clone()]
+            ["proof", "--list", "--solver=$names"]
+            ["--json", "proof", "--strict", "--solver=$names"]
+        ]
+        for argv in cases {
+            assert try { let _ = pa(argv)?; false } catch {
+                e => e is CliError.BadOperand { verb: "proof", arg: "--solver", .. }
+                    && cli_error_json(e, "proof").contains("\"bad_operand\"") && cli_error_message(e).contains("empty")
+            }
+        }
+    }
+    assert try { let _ = pa(["proof", "--solver", "--strict"])?; false } catch {
+        e => e is CliError.MissingValue { flag: "--solver" }
+    }
+}
+
 test "cli_parse: build, run, profile and proof refuse a blank --target instead of reading it as the host" {
     for verb in ["build", "run", "profile", "proof"] {
         for blank in ["", "  ", "\t"] {

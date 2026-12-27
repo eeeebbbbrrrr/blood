@@ -1,6 +1,6 @@
 # Verification claims and evidence
 
-> Status: normative — current advice and requirements for a future strict verifier.
+> Status: normative — current linked BIR policy and requirements for wider guarantees.
 
 ## What the current report means
 
@@ -11,9 +11,11 @@ function's own postconditions and selected direct calls' preconditions, includin
 evaluating those preconditions. It follows bodies to a limit. It assumes no callee postconditions.
 Other traps can end a path before a goal, including a trap inside a postcondition.
 
-For a completed [report](../drive/profile/contracts.blood), a refutation gives exit 1. Without one,
-even unknown, unreachable, skipped or unchecked work permits exit 0. Listing runs no solver.
-Neither result authorizes removing checks. The [deterministic BIR prover](../prove/README.md)
+For a completed [report](../drive/profile/contracts.blood), a refutation gives exit 1.
+The [strict policy](README.md#choosing-an-exit-policy) also rejects unresolved coverage,
+additional premises, empty domains and functions without a successful exit. A verified local
+dead branch is permissible. Invalid requests and unrecovered tool errors give exit 2. Listing
+runs no solver. None of these results authorizes removing checks. The [deterministic BIR prover](../prove/README.md)
 has its own rules and never consumes SMT verdicts. **The remaining sections specify future behavior.**
 
 ## What must be proved

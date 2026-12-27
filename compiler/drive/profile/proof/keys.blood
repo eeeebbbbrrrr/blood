@@ -11,9 +11,9 @@ priv struct ProofPolicy {
     strict: bool = false
     search_bound: bool = false
     modular: bool = false
-    verifier: u32 = 1
-    theory: u32 = 7
-    model: u32 = 3
+    verifier: u32 = 2
+    theory: u32 = 8
+    model: u32 = 4
     axioms: Vec<blood_core.ContentDigest> = []
 }
 

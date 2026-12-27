@@ -22,6 +22,16 @@ priv fn proof_integer(types: Vec<compiler.BirTypeNode>, id: u32) -> Option<compi
     }
 }
 
+/// The only compound result required by scalar carry and borrow operations.
+/// Match both fields before admitting local registers or slots of this type.
+pub fn proof_carry_word(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<compiler.BirScalar> {
+    if ty.to_u64() >= types.len() { return .None }
+    let .Tuple { items } = types[ty.to_u64()] else { return .None }
+    if items.len() != 2 || items[1].to_u64() >= types.len() || !(types[items[1].to_u64()] is .Bool) { return .None }
+    let word = proof_integer(types, items[0]) ?? return .None
+    if compiler.is_signed_int(word) { .None } else { .Some(word) }
+}
+
 priv fn proof_cast(types: Vec<compiler.BirTypeNode>, a: u32, b: u32, kind: compiler.BirCastKind) -> ProofRule {
     let from = proof_integer(types, a) ?? return .Unsupported
     let to = proof_integer(types, b) ?? return .Unsupported
@@ -40,7 +50,11 @@ priv fn proof_unary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.BirU
         .BoolNot => proof_when(types[ty.to_u64()] is .Bool)
         .IntNegChecked | .IntNegNoWrap => if integer { .Evidence { need: .Guard } } else { .Unsupported }
         .BitNot | .IntNegWrap => proof_when(integer)
-        .FloatNeg | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes => .Unsupported
+        .TrailingZeros => if integer { proof_builtin(.TrailingZeros) } else { .Unsupported }
+        .LeadingZeros => if integer { proof_builtin(.LeadingZeros) } else { .Unsupported }
+        .PopCount => if integer { proof_builtin(.Popcount) } else { .Unsupported }
+        .SwapBytes => if integer { proof_builtin(.SwapBytes) } else { .Unsupported }
+        .FloatNeg => .Unsupported
     }
 }
 
@@ -59,8 +73,9 @@ priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.Bir
         .ShlWrap | .ShrWrap | .BitAnd | .BitOr | .BitXor | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .Modeled
         .RotateRight => if integer { proof_builtin(.RotateRight) } else { .Unsupported }
         .RotateLeft => if integer { proof_builtin(.RotateLeft) } else { .Unsupported }
-        .IntMulHigh | .Clmul
-        | .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => .Unsupported
+        .IntMulHigh => proof_builtin(.MulHi)
+        .Clmul => proof_builtin(.ClmulU64)
+        .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => .Unsupported
     }
 }
 
@@ -102,7 +117,11 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         // obligation models the predicate, not the runner's reporting effects.
         .TestCheck => .Evidence { need: .Guard }
         .MathUnary { op: m, .. } => match m { .Sqrt | .Abs | .Floor | .Ceil | .Trunc => .Unsupported }
-        .CarryArith { op: carry, .. } => match carry { .Add | .Sub => .Unsupported }
+        .CarryArith { op: carry, scalar, dst, .. } => {
+            if dst.to_u64() >= f.reg_types.len() ||
+                proof_carry_word(types, f.reg_types[dst.to_u64()]) != .Some(scalar) { return .Unsupported }
+            match carry { .Add => proof_builtin(.CarryingAdd), .Sub => proof_builtin(.BorrowingSub) }
+        }
         .TraceFail { step } => match step { .Raise | .Propagate => .Unsupported }
         .PerfCounter { counter, .. } => match counter {
             .HeapAllocs | .NowNs | .HeapBytes | .BufferCopies | .Steps => .Unsupported

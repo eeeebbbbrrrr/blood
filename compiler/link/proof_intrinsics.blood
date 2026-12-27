@@ -16,6 +16,15 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
     let shape = match r.id {
         .BlackBox => n == 1 && r.args[0] is .AnyView && r.types[0] is .Scalar && r.ret is .Scalar
         .Cast => n == 1 && r.args[0] is .AnyView && r.types[0] is .Num && r.ret is .Num
+        .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes =>
+            n == 1 && r.args[0] is .AnyView && r.types[0] is .Int && r.ret is .Int
+        .MulHi => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Uint && r.types[1] is .Uint && r.ret is .Uint
+        .ClmulU64 => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
+            r.types[0] is .Word { bits: 64 } && r.types[1] is .Word { bits: 64 } && r.ret is .Word { bits: 64 }
+        .CarryingAdd | .BorrowingSub =>
+            n == 3 && r.args[0] is .AnyView && r.args[1] is .AnyView && r.args[2] is .AnyView &&
+            r.types[0] is .Uint && r.types[1] is .Uint && r.types[2] is .Bool && r.ret is .AtomFlag
         .RotateLeft | .RotateRight => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
             r.types[0] is .Lanes && r.types[1] is .Int && r.ret is .Lanes
         .WrappingAdd | .WrappingSub | .WrappingMul =>
@@ -39,24 +48,24 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .Bitcast | .BufCopyBytes | .BufFilled | .BufGet | .BufGrowU8 | .BufIntoStrUnchecked
         | .BufNew | .BufPop | .BufPush | .BufSet | .BufStrView | .BufSwap | .BufTruncate
         | .CellLoadAt | .CellStoreAt | .F32Abs | .F32Sqrt | .F64Abs | .F64Sqrt | .HeapAllocs
-        | .LeadingZeros | .Lend | .LoadU32Le | .LoadU64Le | .MonotonicNs | .MulHi | .NowNs
-        | .ParkU32 | .Popcount | .RegionSliceNew | .RtAlloc
+        | .Lend | .LoadU32Le | .LoadU64Le | .MonotonicNs | .NowNs
+        | .ParkU32 | .RegionSliceNew | .RtAlloc
         | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtFree | .RtLoadU64 | .RtLoadU8
         | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStoreU64 | .RtStoreU8
         | .RtStrFromParts | .RtStrParts | .SimdFromArray | .SimdLane | .SimdSplat | .SimdToArray
         | .SliceSwap | .StoreU16Le | .StoreU32Le | .StoreU64Le | .StrByte | .StrConcat | .StrFromChar
-        | .StrFromUtf8Unchecked | .StrPush | .StrSlice | .StrSliceCopy | .SwapBytes | .TargetLinux
-        | .TestCheck | .TrailingZeros | .WakeAllU32 | .WakeOneU32 | .WallNs | .SiteHere | .BufTake
+        | .StrFromUtf8Unchecked | .StrPush | .StrSlice | .StrSliceCopy | .TargetLinux
+        | .TestCheck | .WakeAllU32 | .WakeOneU32 | .WallNs | .SiteHere | .BufTake
         | .BufDropFrom | .HeapBytes | .BufferCopies | .Steps | .VolatileZeroBytes | .RtSliceFromParts
         | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdMovemask | .SimdSelect | .SimdSwizzle
         | .SimdAlignr | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount
         | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .SimdStoreSlice | .RtRootAddr
         | .RtTlsAddr | .CurrentTid | .TargetOs | .TypeIdLo | .TypeIdHi | .StateAbiLo | .StateAbiHi
         | .RtSlicePtr | .RtSliceMutAt | .TargetOsEnum | .SimdUdot | .SimdSdot | .SimdMadd
-        | .SimdWidenU8 | .SimdWidenI8 | .ClmulU64 | .Crc32IeeeUpdate | .TryCryptoAesCtrXor
+        | .SimdWidenU8 | .SimdWidenI8 | .Crc32IeeeUpdate | .TryCryptoAesCtrXor
         | .TryCryptoGhashBlocks | .TryCryptoSha512Blocks | .RtFreeGuarded | .CellDropAt
         | .TryCryptoSha1Blocks | .F32Floor | .F32Ceil | .F32Trunc | .F64Floor | .F64Ceil | .F64Trunc
-        | .RtBindBorrow | .CarryingAdd | .BorrowingSub | .VolatileZeroSlice | .SimdUsdot
+        | .RtBindBorrow | .VolatileZeroSlice | .SimdUsdot
         | .SimdCompress | .UnwindBegin | .UnwindEnd | .CpuHas | .InterruptTake | .BufPushWithinCap
         | .SliceSplitAtMut => return .Unsupported
     }

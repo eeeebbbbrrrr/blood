@@ -152,6 +152,12 @@ priv fn contract_scalar(pr: blood.smt.Proc, ty: u32) -> bool {
     i < pr.types.len() && (pr.types[i] is .Unit | .Bool || (pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)))
 }
 
+/// A carry pair is a possible intermediate or return value. Accepting an
+/// arbitrary pair as an input would require a structured input witness.
+priv fn contract_local(pr: blood.smt.Proc, ty: u32) -> bool {
+    contract_scalar(pr, ty) || blood.link.proof_carry_word(pr.types, ty) is .Some(_)
+}
+
 /// An empty parameter-rule vector cannot distinguish a nullary function from a
 /// missing signature. Check the actual declaration and its entry-clause marker.
 priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFunction) -> bool {
@@ -185,8 +191,8 @@ priv fn contract_discover(
     let limitation = member.limitation.clone()
     // Empty input types and abstract representations need independent inhabitation
     // evidence. In particular, a function that never reads an input can still be vacuous.
-    if !contract_scalar(pr, f.return_type) || f.reg_types.any(|t| !contract_scalar(pr, t)) ||
-        f.slots.any(|s| !contract_scalar(pr, s.ty)) { limitation = "body outside the scalar model" }
+    if !contract_local(pr, f.return_type) || f.reg_types.any(|t| !contract_local(pr, t)) ||
+        f.slots.any(|s| !contract_local(pr, s.ty)) { limitation = "body outside the scalar model" }
     for param in f.params {
         if !contract_scalar(pr, param.ty) || param.convention is .Inout { limitation = "input outside the scalar model" }
     }

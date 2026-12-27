@@ -249,28 +249,6 @@ test "literal operands preserve arithmetic and guards after constant folding" {
     }
 }
 
-test "unsupported scalar integer operations taint equality with a known operand" {
-    let unary: Vec<compiler.BirUnaryOp> = [.TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes]
-    let binary: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul]
-    let count = 0u64
-    for id in 2u32..10 {
-        let ops = [compiler.BirOp.Unary { dst: 3, ty: id, op, src: 0 } for op in unary]
-        for op in binary {
-            if compiler.bir_binary_accepts(op, .Scalar { scalar: scalar_type(id) }) {
-                ops.push(et_bin(3, id, op, 0, 1))
-            }
-        }
-        for inst in ops {
-            let q = scalar_probe(id, id, 1)
-            feed(mut q, [inst.clone(), et_bin(2, id, .Eq, 3, 0)])
-            assert q.fr.regs[3] is .Lost && q.st.pc == "true"
-            assert q.fr.regs[2] is .Bool { t } && taint_of(q.ex, t) is .Some(_)
-            count += 1
-        }
-    }
-    assert count == 8 * 4 + 4 + 1
-}
-
 test "width-sized counts trap on checked shifts and invalidate in-range claims but rotate or wrap by zero" {
     let ops: Vec<compiler.BirBinOp> = [
         .ShlChecked, .ShrChecked, .ShlInRange, .ShrInRange, .ShlWrap, .ShrWrap, .RotateLeft, .RotateRight

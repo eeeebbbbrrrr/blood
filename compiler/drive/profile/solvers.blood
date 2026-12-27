@@ -62,7 +62,17 @@ priv fn solver_command(s: Solver, script: str, limit_ms: u64) -> std.sys.Command
 }
 
 /// One open question and the solvers still working on it.
-priv struct SolverRace { job: u64, goal: u64, lanes: Vec<std.sys.IoChild> }
+priv struct SolverRace { job: u64, goal: u64, script: str, lanes: Vec<std.sys.IoChild> }
+
+/// Check each process before joining any follow-up answer. An interrupted solver can have
+/// printed a complete-looking prefix. Z3 exits 1 on a missing model after unsat. The SMT
+/// reader checks that the only errors are replies to those actual model requests.
+priv fn solver_reply(script: str, got: std.sys.Output) -> str {
+    if got.timed_out || got.stderr.trim() != "" { return "" }
+    if !(got.status is .Code { code: 0 }) && !(got.status is .Code { code: 1 } && got.stdout.contains("(error ")) { return "" }
+    if !blood.smt.reply_matches(script, got.stdout) { return "" }
+    got.stdout.clone()
+}
 
 /// Runs `s` on `scripts`, each for up to `limit_ms`, and returns what it printed for each.
 priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, limit_ms: u64, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
@@ -73,7 +83,8 @@ priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, limit_ms
         cmds.push(solver_command(s, path, limit_ms))
     }
     let outs = try { std.sys.run_batch(cmds, width)? } catch { std.sys.IoError { .. } => return .Err("cannot run solver `${s.path}`") }
-    .Ok([o.stdout.clone() for o in outs])
+    if outs.len() != scripts.len() { return .Err("incomplete solver batch") }
+    .Ok([solver_reply(scripts[i], outs[i]) for i in 0..outs.len()])
 }
 
 /// The verdicts for every goal of every encoding in `encs`, with at most `width` solvers running.
@@ -121,18 +132,19 @@ priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encodin
     let races: Vec<SolverRace> = []
     let failed: Option<str> = .None
     // A group of its own, so ending a solver also ends whatever it started.
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     while failed is .None && (next < left.len() || races.len() != 0) {
         // Start a race only when all its solvers fit, or when nothing else is running.
         while failed is .None && next < left.len() && (running == 0 || running + solvers.len() <= width) {
             let (job, goal) = left[next]
             next += 1
             let path = blood.drive_core.path_join_sep(dir, "goal$job-$goal.smt2")
-            if !(try { std.sys.Fs.write(path, std.bytes.of_str(blood.smt.script(encs[job], [goal])))?; true } catch { std.sys.IoError { .. } => false }) {
+            let script = blood.smt.script(encs[job], [goal])
+            if !(try { std.sys.Fs.write(path, std.bytes.of_str(script))?; true } catch { std.sys.IoError { .. } => false }) {
                 failed = .Some("cannot write `$path`")
                 break
             }
-            let race = SolverRace { job, goal, lanes: [] }
+            let race = SolverRace { job, goal, script: move script, lanes: [] }
             for s in solvers {
                 // One that does not start is out of the race; none starting is an error below.
                 if (try std.sys.spawn_io(solver_command(s, path, SOLVER_RACE_MS), options)).ok() is .Some(lane) { race.lanes.push(move lane) }
@@ -144,7 +156,7 @@ priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encodin
         let still: Vec<SolverRace> = []
         running = 0
         for race in move races {
-            let SolverRace { job, goal, lanes } = move race
+            let SolverRace { job, goal, script, lanes } = move race
             let open: Vec<std.sys.IoChild> = []
             let won = false
             for lane in move lanes {
@@ -159,7 +171,7 @@ priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encodin
                     .Some(true) => {
                         // Output that can't be read is no answer.
                         let answer: blood.smt.Verdict = match try (move lane).close() {
-                            .Ok(got) => blood.smt.verdicts(encs[job], got.stdout)[goal].clone()
+                            .Ok(got) => blood.smt.verdicts(encs[job], solver_reply(script, got))[goal].clone()
                             .Err(_) => .Open
                         }
                         if !(answer is .Open) { out[job][goal] = move answer; won = true }
@@ -169,7 +181,7 @@ priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encodin
             // A settled or abandoned question goes with whatever lanes it still holds.
             let live = open.len()
             if won || live == 0 { for lane in move open { (move lane).abort() } }
-            else { running += live; still.push(SolverRace { job, goal, lanes: move open }) }
+            else { running += live; still.push(SolverRace { job, goal, script: move script, lanes: move open }) }
         }
         races = move still
     }

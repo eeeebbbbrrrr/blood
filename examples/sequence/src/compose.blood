@@ -1,0 +1,79 @@
+namespace app;
+
+/// Split one index and then reassemble it through the public contracts.
+pub fn round_trip(n: u64, cut: u64, i: u64) -> u64
+    requires cut <= n && i < n
+    ensures { original => original == i }
+{
+    let local = split_index(n, cut, i)
+    join_index(cut, n - cut, i >= cut, local)
+}
+
+/// One more contribution on the left commutes with one on the right.
+/// The probe may equal both values and must then be counted twice.
+pub fn count_swap(a: u64, b: u64, probe: u64, n: u64) -> bool
+    requires n <= 18446744073709551613u64
+    ensures { preserved => preserved }
+{
+    let left = count_step(a, probe, n)
+    let right = count_step(b, probe, n)
+    let forward = count_step(b, probe, left)
+    let reverse = count_step(a, probe, right)
+    forward == reverse
+}
+
+/// A single output key is emitted for the equal heads. The smaller
+/// intersection owes at most one occurrence of an arbitrary probe.
+pub fn emit_equal(head: u64, k: u64, left: bool, right: bool) -> u64
+    requires (!left || head < k) && (!right || head < k)
+    ensures { count => count <= 1 }
+    ensures { count => (count == 1) == ((k == head || left) && (k == head || right)) }
+{
+    let rest = if left && right { 1u64 } else { 0u64 }
+    count_step(head, k, rest)
+}
+
+/// Case analysis for the lower bound. Here i is an arbitrary position
+/// in the discarded range. The conditional contract chooses the same
+/// range as the search and carries the order relation for x at i.
+pub fn partition_step(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64) -> u64
+    requires lo <= p && p < hi && lo <= i && i < hi
+    requires (y < key && i <= p && x <= y) || (y >= key && i >= p && x >= y)
+    ensures { cut => (y >= key || (i < cut && x < key)) && (y < key || (i >= cut && x >= key)) }
+{
+    if y < key {
+        assert extend_order(x, y, key)
+        lower_left(lo, hi, p, i, x, y, key)
+    }
+    else { lower_right(lo, hi, p, i, x, y, key) }
+}
+
+/// Use one branch per comparison. A tail flag means that k occurs in
+/// that strictly increasing tail. No assumption is made about k itself.
+pub fn merge_step(a: u64, b: u64, k: u64, left: bool, right: bool) -> bool
+    requires (!left || a < k) && (!right || b < k)
+    ensures { present => present == ((a == k || left) && (b == k || right)) }
+{
+    if a < b { merge_left(a, b, k, left, b == k || right) }
+    else if b < a { merge_right(a, b, k, a == k || left, right) }
+    else { merge_equal(a, b, k, left, right) }
+}
+
+test "half-open endpoints, first duplicates and disjoint membership" {
+    assert round_trip(4, 0, 0) == 0
+    assert round_trip(4, 4, 3) == 3
+    assert round_trip(18446744073709551615, 1, 18446744073709551614) == 18446744073709551614
+    assert !lower_done(0, 0, 0, 0, 0, 7)
+    assert !lower_done(3, 3, 2, 6, 0, 7)
+    assert lower_done(1, 3, 2, 7, 7, 7)
+    assert partition_step(0, 4, 2, 1, 5, 5, 6) == 3
+    assert partition_step(0, 4, 2, 3, 6, 6, 6) == 2
+    assert partition_unique(0, 0, 0, 0, 0, 0)
+    assert disjoint(1, 2, 0, 0) && same_index(2, 1, 1, 3, 4, 4)
+    assert extend_order(3, 3, 4)
+    assert merge_step(4, 4, 4, false, false)
+    assert !merge_step(3, 4, 3, false, false)
+    assert merge_step(5, 2, 5, false, true)
+    assert emit_equal(5, 5, false, false) == 1
+    assert count_swap(7, 7, 7, 0)
+}

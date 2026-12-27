@@ -1,0 +1,28 @@
+namespace app;
+
+/// The inverse and the result range pin every upper bit of the widened value.
+pub fn widen(x: u32) -> u64
+    ensures { r => r <= 4294967295u64 && r.to_u32() == x }
+{ x.to_u64() }
+
+pub fn signed_widen(x: i32) -> i64
+    ensures { r => -2147483648i64 <= r && r <= 2147483647i64 && r.to_i32() == x }
+{ x.to_i64() }
+
+/// Keep the actual casts in the ordinary method-resolution environment.
+pub fn narrow(x: u64) -> u32
+    requires x <= 4294967295u64
+    ensures { r => r.to_u64() == x }
+{ x.to_u32() }
+
+pub fn signed_narrow(x: i64) -> i32
+    requires -2147483648i64 <= x && x <= 2147483647i64
+    ensures { r => r.to_i64() == x }
+{ x.to_i32() }
+
+test "the widening and narrowing round trips include both signed extrema" {
+    assert narrow(widen(0)) == 0
+    assert narrow(widen(4294967295)) == 4294967295
+    assert signed_narrow(signed_widen(-2147483648i32)) == -2147483648i32
+    assert signed_narrow(signed_widen(2147483647)) == 2147483647
+}

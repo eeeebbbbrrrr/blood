@@ -1,0 +1,108 @@
+namespace app;
+
+/// A split maps every valid source index into exactly one local range.
+/// A cut at either endpoint has an empty side.
+pub fn split_index(n: u64, cut: u64, i: u64) -> u64
+    requires cut <= n && i < n
+    ensures { j => i >= cut || (j == i && j < cut) }
+    ensures { j => i < cut || (j < n - cut && cut + j == i) }
+{ if i < cut { i } else { i - cut } }
+
+/// The inverse map includes the overflow premise on the concatenation.
+pub fn join_index(a: u64, b: u64, right: bool, j: u64) -> u64
+    requires a <= 18446744073709551615u64 - b
+    requires (right && j < b) || (!right && j < a)
+    ensures { i => i < a + b && ((i >= a) == right) }
+    ensures { i => !right || i - a == j }
+    ensures { i => right || i == j }
+{ if right { a + j } else { j } }
+
+/// Different sides of the cut name different source indices.
+pub fn disjoint(cut: u64, n: u64, left: u64, right: u64) -> bool
+    requires cut <= n && left < cut && right < n - cut
+    ensures { distinct => distinct && left < cut + right && cut + right < n }
+{ left != cut + right }
+
+/// Extensionality at an arbitrary index. The equal-length premise comes
+/// from the caller. It must check both sides, including an empty side.
+pub fn same_index(n: u64, cut: u64, i: u64, left: u64, right: u64, value: u64) -> bool
+    requires cut <= n && i < n
+    requires (i >= cut || value == left) && (i < cut || value == right)
+    ensures { equal => equal }
+{ value == (if i < cut { left } else { right }) }
+
+/// Let x be the value at arbitrary index i and y the pivot value.
+/// Nondecreasing order gives x <= y on the discarded left range.
+pub fn lower_left(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64) -> u64
+    requires lo <= p && p < hi && lo <= i && i <= p
+    requires x <= y && y < key
+    ensures { start => lo < start && start <= hi }
+    ensures { start => start == p + 1 && i < start && x < key }
+    @proof { ensures { start => !(lo < start && start <= hi) || hi - start < hi - lo }; }
+{ p + 1 }
+
+/// Equality goes to the right range to retain the first duplicate.
+pub fn lower_right(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64) -> u64
+    requires lo <= p && p < hi && p <= i && i < hi
+    requires key <= y && y <= x
+    ensures { end => lo <= end && end < hi }
+    ensures { end => end == p && end <= i && key <= x }
+    @proof { ensures { end => !(lo <= end && end < hi) || end - lo < hi - lo }; }
+{ p }
+
+/// At the cut, head denotes the first remaining element when one exists.
+/// A missing head or arbitrary missing witness has no value premise.
+pub fn lower_done(cut: u64, n: u64, i: u64, x: u64, head: u64, key: u64) -> bool
+    requires cut <= n && (cut == n || key <= head)
+    requires i >= n || (i < cut && x < key) || (cut <= i && head <= x)
+    ensures { found => found == (cut < n && head == key) }
+    ensures { found => i >= n || x != key || (found && cut <= i) }
+{ cut < n && head == key }
+
+/// If two candidate cuts differ, the lower one is a valid witness.
+/// The two partitions would disagree on the same value at that index.
+pub fn partition_unique(n: u64, a: u64, b: u64, i: u64, x: u64, key: u64) -> bool
+    requires a <= n && b <= n && ((i == a && a <= b) || (i == b && b <= a))
+    requires i >= n || (((i < a) == (x < key)) && ((i < b) == (x < key)))
+    ensures { same => same }
+{ a == b }
+
+/// One strict link is enough for a strict chain. Search uses the second
+/// link and merge uses the first.
+pub fn extend_order(a: u64, b: u64, c: u64) -> bool
+    requires (a <= b && b < c) || (a < b && b <= c)
+    ensures { ordered => ordered && a < c && a != c }
+{ a < c }
+
+/// For any probe k, deleting the smaller head cannot lose a match.
+/// Right membership implies the right head is no greater than k.
+pub fn merge_left(a: u64, b: u64, k: u64, tail_left: bool, right: bool) -> bool
+    requires a < b && (!right || b <= k)
+    ensures { present => present == ((k == a || tail_left) && right) }
+{
+    if right { assert extend_order(a, b, k) }
+    tail_left && right
+}
+
+pub fn merge_right(a: u64, b: u64, k: u64, left: bool, tail_right: bool) -> bool
+    requires b < a && (!left || a <= k)
+    ensures { present => present == (left && (k == b || tail_right)) }
+{
+    if left { assert extend_order(b, a, k) }
+    left && tail_right
+}
+
+/// Equal heads contribute exactly once. Neither strict tail can repeat it.
+pub fn merge_equal(a: u64, b: u64, k: u64, tail_left: bool, tail_right: bool) -> bool
+    requires a == b && (!tail_left || a < k) && (!tail_right || b < k)
+    ensures { present => present == ((k == a || tail_left) && (k == b || tail_right)) }
+    ensures { present => !present || k >= a }
+    ensures { present => !present || k != a || (!tail_left && !tail_right) }
+{ k == a || (tail_left && tail_right) }
+
+/// Counts refer to an arbitrary probe. These two cases include duplicates.
+pub fn count_step(x: u64, probe: u64, count: u64) -> u64
+    requires count < 18446744073709551615u64
+    ensures { r => x != probe || r == count + 1 }
+    ensures { r => x == probe || r == count }
+{ if x == probe { count + 1 } else { count } }

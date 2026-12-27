@@ -9,6 +9,14 @@ test "proof parses its targets, solver and list switch" {
     assert try { let _ = pa(["proof", "--solver", " ", "app.f"])?; false } catch { CliError.BadOperand { arg, .. } => arg == "--solver", _ => ? }
 }
 
+test "only proof selects SMT contract checks" {
+    assert try { let _ = pa(["prove", "app.f"])?; false } catch { e => e is CliError.UnknownCommand { verb: "prove" } }
+    let profile = pa(["profile", "--prove", "app.f"])?
+    assert profile.cmd is Command.Profile { req } && req.mode is .Prove { targets, .. } && targets == ["app.f"]
+    let proof = pa(["proof", "app.f"])?
+    assert proof.cmd is Command.Profile { req } && req.mode is .Contracts { targets, .. } && targets == ["app.f"]
+}
+
 test "the contract report names the clause, the input and the reason" {
     let at = ContractGoal { file: "a.blood", line: 3, col: 9, located: true, clause: "requires", callee: "app.take", declared: "a.blood:1:40", verdict: "refuted", inputs: [ContractInput { name: "n", value: "7" }, ContractInput { name: "b", value: "2" }] }
     let own = ContractGoal { file: "a.blood", line: 5, col: 2, located: true, clause: "ensures", verdict: "unknown", note: "it depends on a loop" }

@@ -191,6 +191,9 @@ pub struct Goal {
     blocked: Option<str> = .None
     /// Why a satisfying input may not be a real one. An unsatisfiable goal is proved regardless.
     inexact: Option<str> = .None
+    /// A separate exact violation before the first recursive edge. A
+    /// witness can refute this goal. Absence of one proves nothing.
+    pub base_bad: Option<str> = .None
 }
 
 /// Everything one function needs from a solver run.

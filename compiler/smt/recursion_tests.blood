@@ -48,5 +48,13 @@ test "a recursive body cannot witness its own successful return" {
     p.procs[0].f.blocks[0].term = .Jump { target: 1 }
     let e = encode(p, 0, et_params(), Feasibility { domain: true, normal_exit: true, modular: true, safety: true })
     let exit = safety_row(e, "exit")
-    assert exit.reach == "false" && (exit.inexact is .Some || exit.blocked is .Some)
+    // The raw prefix conjoins its empty exit with the logical entry domain.
+    // The named result must retain the false operand and be existence-only.
+    let .Some(start) = e.witness_start else { assert false; return }
+    let domain = safety_row(e, "domain")
+    assert validate(e) is .Ok && exit.blocked is .None && exit.inexact is .Some
+    assert e.text[start..e.text.len()].contains("(define-fun ${exit.reach} () Bool (and false ${domain.reach}))")
+    let row = QueryEvidence { bad: .Some(.Unsat), verdict: .Open }
+    settle_reach(mut row, .Unsat, exit)
+    assert row.verdict is .Unknown
 }

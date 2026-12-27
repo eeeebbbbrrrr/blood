@@ -10,7 +10,11 @@ test "ghost arguments distinguish function entry, call entry and a prior logical
     let tree = blood.parse_proof_source(src)?
     let host = logical_fixture(tree)
     let owner = host.seat.owner
-    let .Arguments { call, .. } = tree.proofs.sections[3] else { assert false; return }
+    // The parser records the call before its enclosing block and header.
+    // Only lowered attachments are guaranteed to be in source order.
+    let call = for section in tree.proofs.sections {
+        if section is .Arguments { call: site, .. } { break site }
+    } else { assert false; return }
     let env = LogicCatalog {}
     let byte = logic_builtin("u8").get()?
     env.ghost_args.insert(blood.Ordinal.index(call).to_u32(), [byte, byte, byte, byte])
@@ -101,7 +105,9 @@ test "a ghost actual after a move must use an earlier saved observation" {
         let src = "fn f(move x: u8) -> u8 { @proof { snapshot prior; }; g(move x) @proof($actual) }"
         let tree = blood.parse_proof_source(src)?
         let host = logical_fixture(tree)
-        let .Arguments { call, .. } = tree.proofs.sections[1] else { assert false; return }
+        let call = for section in tree.proofs.sections {
+            if section is .Arguments { call: site, .. } { break site }
+        } else { assert false; return }
         let env = LogicCatalog {}
         env.ghost_args.insert(blood.Ordinal.index(call).to_u32(), [logic_builtin("u8").get()?])
         let result: Result<LogicalUnit, LogicFault> = try check_logical_module(tree, host.seat.module, [host.clone()], env)

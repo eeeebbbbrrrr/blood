@@ -33,7 +33,13 @@ test "the loop manifest distinguishes initialization, both latches and ordered d
             for key in ["0/entry", "0/back/0", "0/back/1", "1/entry", "1/head", "1/back/0", "1/back/1"] {
                 assert goals.any(|g| g.id.ends_with("/logical/$key") && g.located && g.origin != "" && g.clause == "ensures")
             }
-            assert goals.any(|g| g.mode == DESCENT_WRAP && g.operation == "int_sub")
+            // Range inference can turn the wrapping operation into
+            // IntSubNoWrap. It must still have an independent check.
+            let guards = [g.clone() for g in report.scope[0].guards if g.before == "wrapping"]
+            assert guards.len() == 1
+            let expected = if guards[0].after == "proved" { "BIR proved" } else { DESCENT_WRAP }
+            assert goals.any(|g| g.mode == expected && g.operation == "int_sub" && g.clause == "safety" &&
+                g.id == guards[0].goal && g.origin == guards[0].origin && g.origin != "")
             assert report.no_wrap.len() == 0 && contract_wrap_complete(report)
             if run != 0 { assert saved == report.manifest }
             saved = report.manifest.clone()

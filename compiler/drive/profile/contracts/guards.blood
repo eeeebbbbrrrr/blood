@@ -115,7 +115,7 @@ priv fn guard_goal_id(id: str, f: blood.link.GuardFact) -> str {
         .Runtime => "$op/trap"
         .TestCheck => "$op/test"
         .Index { place, hop } => "$op/index/$place/$hop"
-        .Repeat => op
+        .Repeat => "$op/bounds"
         .Trap => ""
     }
 }
@@ -276,6 +276,19 @@ priv fn guard_reconcile(
         if matched[i] { continue }
         let row = ContractGuard {}
         if i < before.len() {
+            // Lowering adds a trap for the unmatched enum arm and the
+            // equality test on a repeat count. It has no source ordinal.
+            // Keep the exact typed unit and concrete coordinate in a
+            // separate identity domain. Never repair a missing source row.
+            let fact = final[i]
+            if member.source is .Some && fact == before[i] && fact.inst is .None && fact.mode is .Explicit &&
+                fact.role is .Trap { kind: .AssertionFailed | .BoundsCheck } {
+                let material = blood_core.packed(owner)
+                bind.Pack.pack(proof.unit, mut material.items)
+                bind.Pack.pack(proof.inventory, mut material.items)
+                bind.Pack.pack(fact, mut material.items)
+                row.origin = blood.digest("blood.proof.generated-trap.v1", material.view_of()).hex()
+            }
             guard_attach(mut d, point, ids, mut row, before[i], final[i])
         } else { guard_gap(mut d, point, mut row, "missing pre-inference guard") }
         out.push(move row)

@@ -2,7 +2,7 @@
 /// of the implementation-specific path that witnesses return or call entry.
 namespace blood.drive;
 
-priv struct ProofSplit { witness: u64, concrete: Vec<bool> }
+priv struct ProofSplit { witness: u64, concrete: Vec<bool>, bases: Vec<u64> }
 
 /// Validate the complete unsplit input before any projection. The concrete
 /// suffix may contain only fresh definitions. Moving an assertion, input,
@@ -22,10 +22,19 @@ priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, Pr
         let concrete: Vec<bool> = []
         let claims: Vec<blood.smt.Goal> = []
         let probes: Vec<blood.smt.Goal> = []
+        let bases: Vec<u64> = []
         for goal in encs[i].goals {
             let probe = goal.kind is .NormalExit | .CallEntry
             concrete.push(probe)
-            if !probe { claims.push(goal.clone()); continue }
+            if !probe {
+                let claim = goal.clone()
+                if goal.base_bad is .Some {
+                    bases.push(concrete.len() - 1)
+                    claim.base_bad = .None
+                }
+                claims.push(move claim)
+                continue
+            }
             let q = goal.clone()
             if goal.prior is .Some {
                 // The full input already checked this diagnostic reference.
@@ -37,6 +46,12 @@ priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, Pr
             }
             probes.push(move q)
         }
+        for n in bases {
+            let goal = encs[i].goals[n]
+            let .Some(bad) = goal.base_bad else { return .Err("missing base-case violation") }
+            probes.push(blood.smt.Goal { kind: .Ensures, key: "base/${goal.key}", known: goal.known,
+                site: goal.site, reach: "true", bad: bad.clone() })
+        }
         if claims.len() == 0 || probes.len() == 0 { continue }
         let conditional = blood.smt.Encoding { mathematical: encs[i].mathematical, text: text[0..at].clone(), inputs: encs[i].inputs.clone(),
             goals: move claims, replacements: encs[i].replacements, difference: encs[i].difference.clone() }
@@ -44,7 +59,7 @@ priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, Pr
         if !blood.smt.request_fits(conditional) || !blood.smt.request_fits(witness) {
             return .Err("invalid conditional or concrete SMT projection")
         }
-        parts.insert(i, ProofSplit { witness: encs.len(), concrete: move concrete })
+        parts.insert(i, ProofSplit { witness: encs.len(), concrete: move concrete, bases: move bases })
         encs[i] = move conditional
         encs.push(move witness)
     }
@@ -55,7 +70,7 @@ priv fn proof_partition(mut encs: Vec<blood.smt.Encoding>) -> Result<Map<u64, Pr
 /// rewrite audit applies to the entire result, including witness probes.
 priv fn proof_rejoin(conditional: Vec<blood.smt.Verdict>, witness: Vec<blood.smt.Verdict>,
                      plan: ProofSplit) -> Option<Vec<blood.smt.Verdict>> {
-    if plan.concrete.len() != conditional.len() + witness.len() { return .None }
+    if plan.concrete.len() + plan.bases.len() != conditional.len() + witness.len() { return .None }
     let claims = 0u64
     let probes = 0u64
     let out: Vec<blood.smt.Verdict> = []
@@ -69,6 +84,20 @@ priv fn proof_rejoin(conditional: Vec<blood.smt.Verdict>, witness: Vec<blood.smt
             out.push(conditional[claims].clone())
             claims += 1
         }
+    }
+    if claims != conditional.len() || probes + plan.bases.len() != witness.len() { return .None }
+    // A concrete violation can settle an abstract counterexample only
+    // in the negative direction. Never accept a universal claim on the
+    // strength of an unsatisfiable prefix or hide solver disagreement.
+    let next = 0u64
+    for n in plan.bases {
+        if n < next || n >= out.len() || plan.concrete[n] { return .None }
+        next = n + 1
+        if witness[probes] is .Refuted {
+            if out[n] is .Proved | .Unreachable { return .None }
+            if out[n] is .Unknown { out[n] = witness[probes].clone() }
+        }
+        probes += 1
     }
     .Some(move out)
 }

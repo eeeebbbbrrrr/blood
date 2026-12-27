@@ -113,6 +113,7 @@ priv struct Way { state: State, from: str }
 
 priv struct Frame {
     priv tags: Map<u32, TagSource> = Map.new()
+    priv observed: Vec<bool> = []
     regs: Vec<Val>
     blame: Option<Blame>
     /// Only the root frame owns guard positions in this member's manifest.
@@ -1237,6 +1238,19 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .MakeArrayRepeat { dst, len, elem, .. } => {
             let ty = pr.f.reg_types[dst.to_u64()]
+            // The count check emitted before construction remains a
+            // separate trap. Here the repeated value must fit the actual
+            // fixed destination and the target byte span.
+            if fr.safety {
+                let admissible = if item_size(pr.types, ty, ex.probes.ptr_width) is .Some(stride) &&
+                    node(pr.types, ty) is .Array { len: n, .. } {
+                    n == len && len.to_u64() <= sequence_limit(ex.probes.ptr_width, stride)
+                } else {
+                    uncertain_path(mut ex, mut st, "unavailable repeat layout")
+                    false
+                }
+                assume(mut ex, fr, mut st, if admissible { "true" } else { "false" }, .Span)
+            }
             let items: Vec<Val> = [fr.regs[elem.to_u64()].clone()]
             fr.regs[dst.to_u64()] = array_window(mut ex, pr, mut st, ty, len.to_u64(), move items)
         }
@@ -1326,7 +1340,7 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                         let (n, domain) = sequence_extent(mut ex, mut st, pr, compiler.place_ty(pr.f, place), v)
                         check_index(mut ex, fr, mut st, index, n, .Bounds, domain)
                     }
-                    if !take && st.pc != "false" && (v is .Obj | .Window) {
+                    if !take && st.pc != "false" && (v is .Obj | .Window) && observes_element(mut fr, pr.f, dst) {
                         let i = index_bits(mut ex, fr.regs[index.to_u64()])
                         item = sequence_item(mut ex, pr, v, pr.f.reg_types[dst.to_u64()], i)
                     }

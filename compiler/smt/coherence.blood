@@ -19,6 +19,30 @@ priv struct Selection {
     priv value: Val
 }
 
+/// A checked access always evaluates its place and bounds. Only a consumer
+/// of its result needs a symbolic element. Collect reads once per frame,
+/// including ownership transfers and results used only by a terminator.
+/// Single-instruction probes have no enclosing body to establish deadness.
+priv fn observes_element(mut fr: Frame, f: compiler.BirFunction, dst: u32) -> bool {
+    if f.blocks.len() == 0 || dst.to_u64() >= f.reg_types.len() { return true }
+    if fr.observed.len() == 0 {
+        fr.observed = Vec.filled<bool>(f.reg_types.len(), false)
+        let reads: Vec<u32> = []
+        for block in f.blocks {
+            reads.clear()
+            compiler.BirIds.push_reads(block.term, mut reads)
+            for reg in reads { if reg.to_u64() < fr.observed.len() { fr.observed[reg.to_u64()] = true } }
+            for inst in block.insts {
+                reads.clear()
+                compiler.op_push_reads(inst.op, mut reads)
+                compiler.BirIds.push_reads(inst.ownership, mut reads)
+                for reg in reads { if reg.to_u64() < fr.observed.len() { fr.observed[reg.to_u64()] = true } }
+            }
+        }
+    }
+    fr.observed[dst.to_u64()]
+}
+
 /// Input observations form a finite function. Distinct index expressions
 /// need not denote distinct elements. Do not constrain unrelated sources.
 priv fn selected_element(mut ex: Ex, types: Vec<compiler.BirTypeNode>, elem: u32, id: ValueId, key: str, index: str) -> Val {

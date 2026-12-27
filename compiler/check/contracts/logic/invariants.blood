@@ -25,18 +25,17 @@ pub struct LoopInvariant {
 /// The checked host was bound before the logical bytes entered its stem.
 /// Restore them, recompute the same closed body identity and compare the
 /// entire typed graph. In particular, no renumbering can move a local.
-priv fn invariant_graph(move checked: blood.Checked, cfg: blood.cfg.Cfg, raw: Vec<u8>) -> bool {
+priv fn invariant_graph(move checked: blood.Checked, cfg: blood.cfg.Cfg, raw: Vec<u8>, sigs: blood.Sigs) -> bool {
     let .Fn { func } = checked.def.kind else { return false }
-    if func.logical.len() != 0 || checked.def.slots.len() != 0 || checked.def.group is .Some { return false }
+    if func.logical.len() != 0 || checked.def.slots.len() != sigs.slot.len() || checked.def.group is .Some { return false }
     checked.def.kind = .Fn { func: blood.DefFn { logical: raw.clone(), ..func.clone() } }
     let encoded: Option<Vec<u8>> = try blood.codec.encode(checked.def)
     let .Some(bytes) = encoded else { return false }
     let decoded: Option<blood.Def> = try blood.codec.decode(bytes.view_of())
     let .Some(d) = decoded else { return false }
-    let sigs = blood.Sigs.empty()
     let signature: Option<blood.Sig> = try sig_of(d, sigs)
     let .Some(sig) = signature else { return false }
-    let .Ok(hash) = (try stage_hash_slots(d, sigs, [], sig, OpenSet {}, .None)) else { return false }
+    let .Ok(hash) = (try stage_hash_slots(d, sigs, sigs.slot, sig, OpenSet {}, .None)) else { return false }
     if hash != cfg.header.hash { return false }
     checked.cfg.header.hash = hash
     let a: Vec<u8> = []
@@ -105,21 +104,23 @@ priv fn loop_header_rows(d: blood.codec.ProofDefinition, inventory: blood.ProofI
     .Some(move out)
 }
 
-/// A single self-contained annotated function, using the same namespace as
-/// ingestion. Unsupported binders or a mismatch with the selected graph,
+/// A single annotated function, using the same namespace as ingestion
+/// and the ordered signatures of its direct, read-only scalar calls.
+/// Unsupported binders or a mismatch with the selected graph,
 /// loop trace or checked logical bytes leave the whole inventory unavailable.
 pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,
-                    inherited: str = "") -> Option<LoopHeaders> {
+                    inherited: str = "", slots: Vec<LoopPeer> = []) -> Option<LoopHeaders> {
     let tree = (try blood.parse_proof_source(item_text, inherited)).ok()?
     if tree.items.len() != 1 || tree.proofs.items.len() != 0 || tree.proofs.sections.len() == 0 { return .None }
     let d = (try blood.codec.function_proofs(logical.view_of())).ok()?
     let module = d.attachments[0].seat.module
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
     let catalog = LogicCatalog {}
-    let (host, checked, p) = (try logic_host_evidence(tree, 0, module, names, true, mut catalog)).ok()?
+    let (peers, sigs) = loop_replay_peers(tree, module, slots, mut names)?
+    let (host, checked, p) = (try logic_host_evidence(tree, 0, module, names, true, mut catalog, peers)).ok()?
     let .Some(seen) = checked.loop_trace else { return .None }
     if seen != trace { return .None }
-    if !invariant_graph(move checked, cfg, logical) { return .None }
+    if !invariant_graph(move checked, cfg, logical, sigs) { return .None }
     let seat = host.seat
     let owners: Vec<blood.ProofHostOwner> = [move host]
     let inventory = blood.proof_inventory(tree, owners, []).ok()?

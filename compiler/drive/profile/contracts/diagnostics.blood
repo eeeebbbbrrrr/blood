@@ -183,7 +183,16 @@ priv fn contract_diagnostic_valid(g: ContractGoal, owner: str, members: Map<str,
     if g.failure.len() == 0 { return true }
     if g.failure[0].member != owner { return false }
     if g.clause == "safety" && (g.failure.len() != 1 || g.failure[0].guard_id != x.key) { return false }
-    if g.callee_id != "" && (g.failure.len() < 2 || g.failure[1].member != g.callee_id) { return false }
+    if g.callee_id != "" {
+        // Erased predicates are evaluated on the caller's actuals. There
+        // is no executable callee trap to append to this diagnostic.
+        if g.clause == "requires" && g.operation == "logical precondition and definedness" {
+            let step = g.failure[0]
+            let .Some(i) = step.inst else { return false }
+            if g.failure.len() != 1 || step.operation != "Call" || step.guard_id != "" ||
+                step.condition != "" || !g.id.starts_with("$owner/logical-pre/${step.block}/$i/") { return false }
+        } else if g.failure.len() < 2 || g.failure[1].member != g.callee_id { return false }
+    }
     for i in 0..g.failure.len() {
         let step = g.failure[i]
         let j = members.lookup(step.member) ?? return false

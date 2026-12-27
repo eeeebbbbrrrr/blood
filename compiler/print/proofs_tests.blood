@@ -35,3 +35,12 @@ test "a source-free print cannot silently erase a checked proof" {
     assert p.draft.def.kind is .Fn { func } && func.logical.len() != 0
     assert (try print(p.draft.def, p.presentation)).ok() is .None
 }
+
+test "a formatter cannot retarget, erase or weaken a checked observation" {
+    let src = "fn same(x: u8) -> u8 @proof { requires x > 0; } { @proof { assert x > 0; }; x }"
+    assert proof_layout_preserved(src, "\n$src")
+    assert !proof_layout_preserved(src, src.replace("fn same", "fn other"))
+    assert !proof_layout_preserved(src, src.replace("assert x > 0", "assert true"))
+    assert !proof_layout_preserved(src, src.replace("@proof { assert x > 0; };", ""))
+    assert !proof_layout_preserved(src, src.replace("requires x", "requires missing"))
+}

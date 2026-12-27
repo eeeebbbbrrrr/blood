@@ -101,5 +101,22 @@ pub fn format_proof_source(text: str) -> str fails { blood.Rejected } {
         for i in lo..at { if text.byte(i) == '\n' { start = i + 1 } }
     }
     out.push(text[at..text.len()])
+    if out != text && !proof_layout_preserved(text, out) {
+        fail blood.parse_gap_span(tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }, .Syntax, "formatting changed a checked proof")
+    }
     out
+}
+
+/// The editor can format syntax that still needs imports. Whenever the
+/// original document has a closed proof, check the replacement against
+/// the same owner, bindings and obligations before offering the edit.
+priv fn proof_layout_preserved(before: str, after: str) -> bool {
+    let module = blood.digest("blood.proof.format.v1", std.bytes.of_str(before))
+    let initial: Option<blood.check.LogicalUnit> = try blood.check.check_closed_logic(before, module)
+    let .Some(first) = initial else { return true }
+    let original = blood.check.logical_history("document", before, first) ?? return false
+    let edited: Option<blood.check.LogicalUnit> = try blood.check.check_closed_logic(after, module)
+    let .Some(next) = edited else { return false }
+    let producer = blood.digest("blood.proof.format.edit.v1", std.bytes.of_str(after))
+    (try blood.check.retain_logical_origin(mut original, .Format, producer, [], "document", after, next)) is .Ok
 }

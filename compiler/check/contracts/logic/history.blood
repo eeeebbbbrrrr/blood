@@ -4,7 +4,7 @@
 namespace blood.check;
 
 @derive(Eq, Copy)
-pub enum LogicalChange { Written, Macro, Derive, Specialize }
+pub enum LogicalChange { Written, Macro, Derive, Specialize, Format }
 
 /// Each version names a concrete file, a checked definition and the operation
 /// that produced it. Each location addresses one node of that definition.
@@ -103,6 +103,9 @@ pub fn retain_logical_origin(mut history: LogicalHistory, kind: LogicalChange, p
         fail logic_fault(at, "invalid proof expansion history")
     }
     let origin = logical_locations(path, text, unit, kind, producer, arguments)?
+    if kind is .Format && history.definition != unit.proof.definition {
+        fail logic_fault(at, "formatting changed a checked proof")
+    }
     logical_transfer(history.definition, unit.proof.definition, at)?
     if unit.obligations != history.obligations { fail logic_fault(at, "missing or altered generated obligation") }
     history.definition = unit.proof.definition.clone()

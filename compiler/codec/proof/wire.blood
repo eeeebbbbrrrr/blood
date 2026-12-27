@@ -173,7 +173,8 @@ pub fn decode_proofs(bytes: [u8], expected: blood.Hash) -> Option<ProofDefinitio
 /// from a different revision, including a missing or reordered attachment.
 pub fn restore_proofs(bytes: [u8], tree: blood.Surface, bindings: blood.ProofBindings) -> Option<LocatedProof> {
     let current = lower_proofs(tree, bindings) ?? return .None
-    let stored = (try proof_read(bytes)).ok() ?? return .None
+    let expected = proof_definition_key(current.definition) ?? return .None
+    let stored = decode_proofs(bytes, expected)?
     if current.definition != stored { return .None }
     .Some(move current)
 }

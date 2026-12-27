@@ -58,7 +58,7 @@ priv fn term_spelling(text: str) -> bool {
 }
 
 priv fn checked_term(mut ex: Ex, expected: LogicalSort, raw: str) -> Option<TypedTerm> {
-    if ex.term_error is .Some(_) { return .None }
+    if ex.exhausted || ex.term_error is .Some(_) { return .None }
     let at = 0u64
     let needed = 0u64
     if wire_sort(expected) is .Some(sort) && term_spelling(raw) &&
@@ -89,7 +89,8 @@ priv fn term_value(mut ex: Ex, v: Val, expected: LogicalSort) -> Option<str> {
 /// Reuse the independent wire checker for registration. No name enters scope
 /// before the declaration or the complete folded definition validates.
 priv fn emit_binding(mut ex: Ex, line: str) -> bool {
-    if ex.term_error is .Some(_) { return false }
+    if ex.exhausted || ex.term_error is .Some(_) { return false }
+    if line.len() >= REQUEST_LIMIT - ex.text.len() { ex.exhausted = true; return false }
     if !term_spelling(line) {
         term_fault(mut ex, "malformed or oversized symbolic binding")
         return false

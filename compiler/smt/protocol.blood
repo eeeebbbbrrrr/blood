@@ -39,6 +39,10 @@ priv fn initial_verdict(g: Goal) -> Verdict {
 /// Bound not just the sliced SMT but also metadata and repeated model
 /// projections before packing, allocating or iterating over any input prefix.
 pub fn request_fits(enc: Encoding, only: Vec<u64> = []) -> bool {
+    within_budget(enc, only) && validate(enc) is .Ok(_)
+}
+
+priv fn within_budget(enc: Encoding, only: Vec<u64>) -> bool {
     if enc.goals.len() > QUESTION_LIMIT || enc.inputs.len() > QUESTION_LIMIT ||
         enc.text.len() > REQUEST_LIMIT || only.len() > enc.goals.len() { return false }
     let selected = Set.new<u64>()
@@ -62,7 +66,7 @@ pub fn request_fits(enc: Encoding, only: Vec<u64> = []) -> bool {
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.known > enc.inputs.len() { return false }
-        bytes += g.bad.len() + g.reach.len() + g.key.len() + 192
+        bytes += g.bad.len() + g.reach.len() + g.key.len() + 256
         if g.prior is .Some(key) { bytes += key.len() }
         if g.blocked is .Some(why) { bytes += why.len() }
         if g.inexact is .Some(why) { bytes += why.len() }
@@ -75,7 +79,25 @@ pub fn request_fits(enc: Encoding, only: Vec<u64> = []) -> bool {
         }
         if bytes + projections > REQUEST_LIMIT { return false }
     }
-    validate(enc) is .Ok(_)
+    true
+}
+
+/// Each guard has its own bad/reach pair and can be selected by its index.
+/// A full batch must still fit with every model projection. If the encoder
+/// exhausted that budget, retain every identity and predecessor link as an
+/// unresolved goal. Never offer a prefix or a partial binding table as proof.
+priv fn bounded_goals(move enc: Encoding, exhausted: bool) -> Encoding {
+    if enc.term_error is .Some(_) || (!exhausted && within_budget(enc, [])) { return enc }
+    enc.text = ""
+    enc.inputs = []
+    for g in mut enc.goals {
+        if g.blocked is .None { g.blocked = .Some("symbolic request budget exceeded") }
+        g.bad = "false"
+        g.reach = "false"
+        g.known = 0
+        g.inexact = .None
+    }
+    enc
 }
 
 /// Read one nonblank line at a time. The guard on the full reply precedes

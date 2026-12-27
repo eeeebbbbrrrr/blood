@@ -28,8 +28,12 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
   value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
   with the reason, never as `refuted`. An op the encoder has no rule for may write every local.
-- **Only a clean `unsat` proves.** Any unexpected solver error, a timeout or a cut-off answer is
-  `unknown`. The exception is a violation whose condition folds to `false`, which no solver is asked about.
+- **Only a clean `unsat` proves.** Match each solver reply to the exact ordered questions and
+  closing marker of its script before joining a follow-up. Check the process outcome and validate
+  every requested model value against its symbol and width. The expected missing-model error after
+  `unsat` is allowed only when we requested a model. A timeout, unexpected error or malformed reply
+  leaves work open for retry. If no solver settles it, report `unknown` and leave it out of the cache.
+  A violation that folds to `false` still needs a reachability answer.
 - **A proof must be reached.** A check no input reaches is `unreachable`, because a contradictory
   `requires` would otherwise prove anything. One question asks for an input that reaches all of a
   function's checks, which settles each of them. When there is none, each is asked about alone.

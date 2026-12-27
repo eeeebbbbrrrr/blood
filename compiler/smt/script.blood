@@ -61,20 +61,38 @@ pub fn reaches(enc: Encoding, goals: Vec<u64>) -> str {
     asking(enc, out)
 }
 
-/// The unsigned value of `#x..`, `#b..`, `true` or `false`.
-priv fn literal(s: str) -> Option<u64> {
-    if s == "true" { return .Some(1) }
-    if s == "false" { return .Some(0) }
-    if s.len() < 3 || s.len() > 66 { return .None }
-    let base: u64 = if s.starts_with("#x") { 16 } else if s.starts_with("#b") { 2 } else { return .None }
-    if base == 16 && s.len() > 18 { return .None }
-    let n: u64 = 0
-    for i in 2..s.len() {
-        let c = s.byte(i)
-        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { return .None }
-        if d >= base { return .None }
-        n = n.wrapping_mul(base) + d
+/// One parenthesis or atom of a scalar `get-value` reply, or the empty string at EOF.
+priv fn model_token(text: str, mut at: u64) -> str {
+    while at < text.len() && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+    if at == text.len() { return "" }
+    let start = at
+    at += 1
+    if text.byte(start) != '(' && text.byte(start) != ')' {
+        while at < text.len() && text.byte(at) != '(' && text.byte(at) != ')' && !std.text.is_ascii_space(text.byte(at)) { at += 1 }
     }
+    text[start..at].clone()
+}
+
+/// A Boolean or a bit vector of exactly the requested width. Check the width and range
+/// before interpreting the high bit of a signed input.
+priv fn model_value(text: str, mut at: u64, bits: u64) -> Option<u64> {
+    let t = model_token(text, mut at)
+    if bits == 0 { return match t { "true" => .Some(1), "false" => .Some(0), _ => .None } }
+    if bits > 64 { return .None }
+    if t == "(" {
+        if model_token(text, mut at) != "_" { return .None }
+        let raw = model_token(text, mut at)
+        let digits = raw.strip_prefix("bv") ?? return .None
+        let n = std.num.parse_u64(digits) ?? return .None
+        if digits != "$n" || (bits < 64 && n >= (1u64 << bits)) { return .None }
+        if model_token(text, mut at) != "$bits" || model_token(text, mut at) != ")" { return .None }
+        return .Some(n)
+    }
+    let radix: u8 = if t.starts_with("#x") && bits % 4 == 0 && t.len() == 2 + bits / 4 { 16 }
+        else if t.starts_with("#b") && t.len() == 2 + bits { 2 }
+        else { return .None }
+    if t.byte(2) == '+' { return .None }
+    let n = std.num.parse_u64_radix(t[2..t.len()], radix) ?? return .None
     .Some(n)
 }
 
@@ -86,19 +104,30 @@ priv fn show_value(v: Input, n: u64) -> str {
     "$n"
 }
 
-/// The values a `get-value` answer gives, in the order of `inputs`. `None` when one is missing.
+/// Read exactly one pair per requested symbol. Solvers can reorder the pairs, but diagnostics
+/// follow the order of the inputs.
 priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
+    let at: u64 = 0
+    if model_token(text, mut at) != "(" { return .None }
+    let pending: Map<str, u64> = Map.with_capacity(inputs.len())
+    for i in 0..inputs.len() { pending.insert(inputs[i].sym.clone(), i) }
+    let values: Vec<u64> = [0 for _ in 0..inputs.len()]
+    for _ in 0..inputs.len() {
+        if model_token(text, mut at) != "(" { return .None }
+        let sym = model_token(text, mut at)
+        let i = pending.remove(sym) ?? return .None
+        values[i] = model_value(text, mut at, inputs[i].bits) ?? return .None
+        if model_token(text, mut at) != ")" { return .None }
+    }
+    if model_token(text, mut at) != ")" || model_token(text, mut at) != "" { return .None }
     let out: Vec<(str, str)> = []
     // Payloads of the variants an enum input does not hold.
     let absent: Vec<str> = []
-    for v in inputs {
-        let mark = "(${v.sym} "
-        let at = (try std.text.find(text, mark)).ok() ?? return .None
-        let start = at + mark.len()
-        let end = start
-        while end < text.len() && text.byte(end) != ')' { end += 1 }
-        let n = literal(text[start..end]) ?? return .None
-        if n < v.names.len() {
+    for i in 0..inputs.len() {
+        let v = inputs[i]
+        let n = values[i]
+        if v.names.len() != 0 {
+            if n >= v.names.len() || !v.key.ends_with(TAG_SUFFIX) { return .None }
             let owner = v.key[0..v.key.len() - TAG_SUFFIX.len()]
             for k in 0..v.names.len() { if k != n { absent.push("$owner.${v.names[k]}.") } }
         }
@@ -114,59 +143,126 @@ priv fn bare(line: str) -> str {
     if l.len() > 1 && l.starts_with("\"") && l.ends_with("\"") { l[1..l.len() - 1].clone() } else { l.clone() }
 }
 
-/// The first solver error, other than the one a well-formed script causes: asking for the input
-/// after `unsat`, when there is none. Solvers word that differently, so it is known by its place,
-/// and only one is allowed there: a second would be a failed `pop`, which could fake a proof.
-priv fn complaint(answer: str) -> Option<str> {
-    let asking = false
-    let excused = false
+/// Match one generated script to one reply before joining any follow-up. Only the driver
+/// knows which subset it requested. Solvers may preserve the quotes on echoed markers.
+pub fn reply_matches(script: str, answer: str) -> bool {
+    let expected: Vec<str> = []
+    for line in script.lines() {
+        let rest = line.strip_prefix("(echo \"") ?? continue
+        if !rest.starts_with("@") || !rest.ends_with("\")") { return false }
+        expected.push(rest[0..rest.len() - 2].clone())
+    }
+    let count = expected.len()
+    if count == 0 || expected[count - 1] != "@end" { return false }
+    let next: u64 = 0
     for line in answer.lines() {
-        let l = bare(line)
-        if l.starts_with("@") { asking = l.starts_with("@bad "); excused = false; continue }
-        if asking && l == "unsat" { excused = true; continue }
-        if l.contains("(error") {
-            if !excused { return .Some(l) }
-            excused = false
+        let mark = bare(line)
+        if mark == "" { continue }
+        if next == count { return false }
+        if !mark.starts_with("@") { continue }
+        if mark != expected[next] { return false }
+        next += 1
+    }
+    next == count
+}
+
+priv fn missing_model(line: str) -> bool {
+    if line == "(error \"the context is unsatisfiable\")" || line == "(error \"model is not available\")" { return true }
+    // Accept a Z3 location, never arbitrary text or a second error on the same line.
+    let rest = line.strip_prefix("(error \"line ") ?? return false
+    let location = std.text.strip_suffix(rest, ": model is not available\")") ?? return false
+    let parts = std.text.split(location, " column ")
+    if parts.len() != 1 && parts.len() != 2 { return false }
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return false
+        if part != "$n" { return false }
+    }
+    true
+}
+
+priv struct GoalAnswer { bad: str = "", reach: str = "", inputs: Vec<(str, str)> = [] }
+
+/// Read complete replies before trusting any one section. A batch ends in @all and may be
+/// followed by a second, separately terminated reply to [[reaches]]. A subset instead has
+/// individual @reach questions in the first reply.
+priv fn read_answers(enc: Encoding, answer: str) -> Option<Vec<GoalAnswer>> {
+    let rows: Vec<GoalAnswer> = [GoalAnswer {} for _ in 0..enc.goals.len()]
+    let lines: Vec<str> = [line.trim() for line in answer.lines() if line.trim() != ""]
+    let pos: u64 = 0
+    let all = ""
+    let ended = false
+    let followup = false
+    while pos < lines.len() {
+        let mark = bare(lines[pos])
+        pos += 1
+        if mark == "@end" {
+            if ended { return .None }
+            ended = true
+            continue
+        }
+        if ended {
+            if followup || all == "" || all == "sat" { return .None }
+            followup = true
+            ended = false
+        }
+        if (all != "" && !followup) || pos == lines.len() { return .None }
+        let status = lines[pos]
+        pos += 1
+        if status != "sat" && status != "unsat" && status != "unknown" { return .None }
+        if mark == "@all" && !followup {
+            for row in rows { if row.reach != "" { return .None } }
+            all = status.clone()
+            continue
+        }
+        let bad = mark.starts_with("@bad ")
+        if !bad && !mark.starts_with("@reach ") { return .None }
+        let start: u64 = if bad { 5 } else { 7 }
+        let i = std.num.parse_u64(mark[start..mark.len()]) ?? return .None
+        if i >= rows.len() || enc.goals[i].blocked is .Some(_) { return .None }
+        if !bad {
+            if mark != "@reach $i" || rows[i].reach != "" { return .None }
+            rows[i].reach = status.clone()
+            continue
+        }
+        if followup || mark != "@bad $i" || rows[i].bad != "" || rows[i].reach != "" || enc.goals[i].bad == "false" { return .None }
+        rows[i].bad = status.clone()
+        // Only get-value after unsat can legitimately report a missing model. With no
+        // visible inputs the script never asks for one, so even the first error is fatal.
+        let inputs = shown(enc, enc.goals[i])
+        if inputs.len() == 0 { continue }
+        if status == "unsat" && pos < lines.len() && missing_model(lines[pos]) {
+            pos += 1
+        } else if status == "sat" {
+            let text = ""
+            while pos < lines.len() && !bare(lines[pos]).starts_with("@") {
+                text.push(lines[pos])
+                text.push("\n")
+                pos += 1
+            }
+            rows[i].inputs = model(inputs, text) ?? return .None
         }
     }
-    .None
-}
-
-/// The lines the solver printed after the line `mark`, up to the next marker.
-priv fn section(answer: str, mark: str) -> Option<str> {
-    let inside = false
-    let out = ""
-    for line in answer.lines() {
-        let l = bare(line)
-        if l.starts_with("@") {
-            if inside { return .Some(out) }
-            inside = l == mark
-        } else if inside { out.push(l); out.push("\n") }
+    if !ended { return .None }
+    let asked: u64 = 0
+    let reached = false
+    for i in 0..rows.len() {
+        if enc.goals[i].blocked is .Some(_) { continue }
+        asked += 1
+        if enc.goals[i].bad == "false" { rows[i].bad = "unsat" }
+        if all != "" && rows[i].bad == "" { return .None }
+        if all == "sat" { rows[i].reach = "sat" }
+        if rows[i].bad == "sat" && rows[i].reach == "unsat" { return .None }
+        if rows[i].bad == "sat" || rows[i].reach == "sat" { reached = true }
     }
-    .None
-}
-
-priv fn first_line(s: str) -> str {
-    for l in s.lines() { return l.clone() }
-    ""
-}
-
-/// What `answer` says about violating goal `i`: `sat`, `unsat`, or anything else for no answer.
-priv fn bad_answer(enc: Encoding, i: u64, answer: str) -> str {
-    if enc.goals[i].bad == "false" { "unsat" } else { first_line(section(answer, "@bad $i") ?? "") }
-}
-
-/// What `answer` says about reaching goal `i`. One input that reaches every check reaches this one,
-/// but the lack of one says nothing about it.
-priv fn reach_answer(i: u64, answer: str) -> str {
-    let own = first_line(section(answer, "@reach $i") ?? "")
-    if own == "" && first_line(section(answer, "@all") ?? "") == "sat" { "sat" } else { own }
+    // For a single check the joint question is identical to its own reachability.
+    if asked == 1 && reached && all == "unsat" { return .None }
+    .Some(rows)
 }
 
 /// The goals `answer` shows can't be violated without saying whether they are reached.
 pub fn unreached(enc: Encoding, answer: str) -> Vec<u64> {
-    if complaint(answer) is .Some(_) { return [] }
-    [i for i in 0..enc.goals.len() if enc.goals[i].blocked is .None && bad_answer(enc, i, answer) == "unsat" && reach_answer(i, answer) == ""]
+    let .Some(rows) = read_answers(enc, answer) else { return [] }
+    [i for i in 0..rows.len() if rows[i].bad == "unsat" && rows[i].reach == ""]
 }
 
 /// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the
@@ -187,26 +283,21 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
 /// The verdict on every goal, [[Verdict.Open]] where the answer says nothing definite. An
 /// unexpected solver error voids the whole answer, so a malformed script never proves anything.
 pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
-    let broken = complaint(answer) is .Some(_)
+    let rows = read_answers(enc, answer) ?? []
     let out: Vec<Verdict> = []
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.blocked is .Some(why) { out.push(.Unknown { why: why.clone() }); continue }
-        if broken { out.push(.Open); continue }
-        out.push(match bad_answer(enc, i, answer) {
-            "unsat" => match reach_answer(i, answer) {
+        if rows.len() == 0 { out.push(.Open); continue }
+        out.push(match rows[i].bad {
+            "unsat" => match rows[i].reach {
                 "unsat" => Verdict.Unreachable
                 "sat" => .Proved
                 _ => .Open
             }
             "sat" => {
                 if g.inexact is .Some(why) { .Unknown { why: "it depends on ${why}" } }
-                else {
-                    match model(shown(enc, g), section(answer, "@bad $i") ?? "") {
-                        .Some(inputs) => .Refuted { inputs }
-                        .None => .Open
-                    }
-                }
+                else { .Refuted { inputs: rows[i].inputs.clone() } }
             }
             _ => .Open
         })

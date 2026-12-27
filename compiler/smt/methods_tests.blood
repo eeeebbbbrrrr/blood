@@ -1,0 +1,48 @@
+namespace blood.smt;
+
+priv fn method_fixture(op: compiler.BirBinOp, signed: bool) -> Proc {
+    let ty = if signed { 3u32 } else { 2u32 }
+    let f = et_fn(2, 0, ty, [ty, ty, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_bin(2, ty, op, 0, 1)], .Return { value: 2, origin: .Some(9) })
+    ])
+    f.return_type = 1
+    let pr = et_proc("less", move f, [])
+    let law = blood.check.ScalarLaw { relation: .Less, bits: 8, signed }
+    pr.method = .Some(MethodContract { law, stamp: blood.digest("method", []) })
+    move pr
+}
+
+test "pointwise order checks every input and distinguishes equal endpoints on both machine orders" {
+    for signed in [true, false] {
+        for equal in [true, false] {
+            let pr = method_fixture(if equal { .Le } else { .Lt }, signed)
+            let .Some(m) = pr.method else { assert false; return }
+            assert method_contract(pr, m) is .Some
+            let ps: Vec<Param> = [Param { name: "x", rule: .Any }, Param { name: "y", rule: .Any }]
+            let enc = encode(Program { procs: [move pr] }, 0, ps, Feasibility { safety: true, rewrites: .Raw })
+            assert enc.goals.len() == 1
+            let goal = enc.goals[0]
+            assert goal.key == m.point(0).key() && goal.blocked is .None && goal.inexact is .None
+            for x in [0u64, 1u64, 127u64, 128u64, 255u64] {
+                for y in 0u64..256 { assert ev_holds(enc, [x, y], goal.bad) == (equal && x == y) }
+            }
+        }
+    }
+}
+
+test "trait law does not admit mismatched signs, hidden writes, host effects or partial bodies" {
+    let p = method_fixture(.Lt, false)
+    let .Some(m) = p.method else { assert false; return }
+    assert method_contract(p, m) is .Some
+    m.law.signed = true
+    assert method_contract(p, m) is .None
+    m.law.signed = false
+    p.f.params[0].convention = .Inout
+    assert method_contract(p, m) is .None
+    p.f.params[0].convention = .Read
+    p.f.blocks[0].insts[1].op = .WallNs { dst: 1 }
+    assert method_contract(p, m) is .None
+    p.f.blocks[0].insts[1].op = et_load(1, 1)
+    p.f.blocks[0].term = .Trap { kind: .RequiresViolation, origin: .None }
+    assert method_contract(p, m) is .None
+}

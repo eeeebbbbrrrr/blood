@@ -27,7 +27,7 @@ pub struct ProgressPlan {
 }
 
 priv fn progress_plan(pr: blood.smt.Proc) -> ProgressPlan {
-    let plan = ProgressPlan { required: pr.promises is .Some(p) && (p.success is .Some || p.only_errors) }
+    let plan = ProgressPlan { required: pr.method is .Some || (pr.promises is .Some(p) && (p.success is .Some || p.only_errors)) }
     for id in pr.f.needs { plan.premises.push(ProgressSite { reason: "service", site: "needs/$id" }) }
     for w in pr.f.wired { plan.premises.push(ProgressSite { reason: "service", site: "wired/${w.key}" }) }
     for c in pr.f.call_caps { plan.premises.push(ProgressSite { reason: "service", site: "capability/${c.site}" }) }

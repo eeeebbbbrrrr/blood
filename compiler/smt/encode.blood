@@ -139,7 +139,6 @@ priv struct Frame {
     safety: bool = false
     site: Option<u32> = .None
     place: u32 = 0
-    literals: Map<u32, str> = Map.new()
 }
 
 priv struct Outcome {
@@ -914,9 +913,13 @@ priv fn load_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, src: u32, inde
     check_span(mut ex, fr, mut st, index, n, span, domain)
 }
 
-priv fn store_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, index: u32, span: str, bounds: compiler.Bounds) {
+priv fn store_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, index: u32, span: str,
+                   bounds: compiler.Bounds, bytes: Vec<Val> = []) {
     let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
     if check_bounds(ex, bounds) { check_span(mut ex, fr, mut st, index, n, span, domain) }
+    if st.pc == "false" && ex.probes.safety { return }
+    if span == bv(bytes.len(), 64) && record_octets(mut ex, pr, fr, st, place, index, bytes) { return }
+    if ex.probes.safety { uncertain_path(mut ex, mut st, "byte store outside a tracked destination") }
     ex.elements_retired = true
     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
 }
@@ -1268,6 +1271,8 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
                 else { .Int { t: bv(if w == 64 { bits } else { bits & ((1u64 << w) - 1) }, w), bits: w, signed: compiler.is_signed_int(scalar) } }
             }
         }
+        .TargetLinux { dst } if pr.platform is .Some =>
+            fr.regs[dst.to_u64()] = .Bool { t: if pr.platform is .Some(fact) && fact.is_linux() { "true" } else { "false" } }
         .Copy { dst, src } | .BlackBox { dst, src, .. } => {
             if ex.buffers.len() != 0 && owned_backing(fr.regs[src.to_u64()]) is .Some {
                 uncertain_path(mut ex, mut st, "unmodeled deep copy of a buffer owner")
@@ -1466,14 +1471,17 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             }
         }
         .LoadLe { dst, src, index, is_u64, bounds } => {
+            let count = if is_u64 { 8u64 } else { 4u64 }
             if check_bounds(ex, bounds) {
-                load_span(mut ex, pr, fr, mut st, src, index, bv(if is_u64 { 8 } else { 4 }, 64))
+                load_span(mut ex, pr, fr, mut st, src, index, bv(count, 64))
             }
-            fr.regs[dst.to_u64()] = lost("the contents of a word")
+            let word = load_le(mut ex, pr, fr, src, index, count)
+            fr.regs[dst.to_u64()] = word
         }
-        .StoreLe { place, index, width, bounds, .. } => {
-            let span = bv(compiler.bit_width(compiler.word_scalar(width)) / 8, 64)
-            store_span(mut ex, pr, fr, mut st, place, index, span, bounds)
+        .StoreLe { place, index, width, value, bounds } => {
+            let count = compiler.bit_width(compiler.word_scalar(width)) / 8
+            let bytes = store_le_bytes(mut ex, fr.regs[value.to_u64()], count)
+            store_span(mut ex, pr, fr, mut st, place, index, bv(count, 64), bounds, bytes)
         }
         .LaneGet { dst, ty, index, bounds, .. } => {
             if check_bounds(ex, bounds) {
@@ -1506,13 +1514,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = lost("the contents of a vector operation")
         }
         .StrConst { dst, value } => {
-            if ex.probes.safety { fr.literals.insert(dst, value.clone()) }
-            fr.regs[dst.to_u64()] = .Seq { len: bv(value.len(), 64) }
+            fr.regs[dst.to_u64()] = text_literal(mut ex, mut st, value)
         }
         .StrByte { dst, src, index, .. } if ex.probes.safety => {
             let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()])
             check_index(mut ex, fr, mut st, index, n)
-            fr.regs[dst.to_u64()] = lost("the byte of a string")
+            let at = index_bits(mut ex, fr.regs[index.to_u64()])
+            fr.regs[dst.to_u64()] = text_byte(mut ex, fr.regs[src.to_u64()], at)
         }
         .StrLen { dst, src } => {
             let t = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
@@ -1531,14 +1539,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             if check_bounds(ex, bounds) {
                 let n = range_guard(mut ex, pr, fr, mut st, ty, v, a, b)
                 if inst.op is .StrSlice {
-                    let text = fr.literals.get_cloned(src)
-                    let left = char_boundary(mut ex, text, a, n)
-                    let right = char_boundary(mut ex, text, b, n)
+                    let left = char_boundary(mut ex, v, a, n)
+                    let right = char_boundary(mut ex, v, b, n)
                     let valid = both(mut ex, left, right)
                     assume(mut ex, fr, mut st, valid, .Utf8, .Utf8)
                 }
             }
-            let view = sub_window(mut ex, pr, ty, v, a, b, st.pc != "false" && inst.op is .SliceSub)
+            let view = sub_window(mut ex, pr, ty, v, a, b, st.pc != "false")
             fr.regs[dst.to_u64()] = view
         }
         .LoadConstDef { dst, def_hash } => {
@@ -1669,7 +1676,11 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
         .ReadRecTag { place, .. } => place.projections.all(|p| p is .Field | .Variant) &&
             exact_product(st.slots[place.root.to_u64()].value)
         .UnwindBegin | .UnwindEnd | .TraceFail => return
-        .TestCheck | .StrConst | .StrSlice | .StrLen => ex.probes.safety
+        .TargetLinux { dst } => fr.regs[dst.to_u64()] is .Bool
+        .TestCheck | .StrConst | .StrSlice | .StrLen | .StrByte => ex.probes.safety
+        .LoadLe { src, .. } => ex.probes.safety && readable_window(ex, fr.regs[src.to_u64()])
+        .StoreLe { place, .. } => ex.probes.safety && !ex.elements_retired && place.projections.len() == 0 &&
+            concrete_window(st.slots[place.root.to_u64()].value)
         .Binary { op: b, .. } => ex.probes.safety || !(b is .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange)
         .Unary { op: u, .. } => ex.probes.safety || !(u is .IntNegNoWrap)
         .Const | .Copy | .BlackBox | .Cast | .CarryArith | .LoadConstDef | .TakeSlot | .DropSlot
@@ -1841,6 +1852,9 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                         error_frame_exit(mut ex, pr, st, b, fr.regs[value.to_u64()])
                     }
                     refined_return(mut ex, st, pr, b, origin, args, fr.regs[value.to_u64()])
+                    if pr.method is .Some(method) {
+                        method_return(mut ex, st, method, b, origin, args, fr.regs[value.to_u64()])
+                    }
                     if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
                 }
                 // A caller needs the tagged result and every write on either

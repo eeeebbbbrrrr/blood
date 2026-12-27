@@ -176,7 +176,9 @@ priv fn call_row(mut ex: Ex, pr: Proc, spec: CallSpec, args: Vec<Val>, pc: str,
         set_slot(mut ex, mut state, slot, finals[i].clone())
     }
     let value: Val = if row == 0 {
-        let result = if pr.laws.predicate is .Span { lo, hi, exact: true } {
+        let result = if pr.method is .Some(method) {
+            method_result(mut ex, method.law, args)?
+        } else if pr.laws.predicate is .Span { lo, hi, exact: true } {
             if !(spec.result is .Bool) || args.len() != 1 { return .None }
             let .Int { t, bits, signed } = args[0] else { return .None }
             Val.Bool { t: define_bool(mut ex, span_test(t, bits, signed, lo, hi)) }

@@ -1,0 +1,55 @@
+/// These are opt-in proof obligations on resolved, pure scalar methods.
+/// Equality, ascending order and the zero-extended integer key are stronger
+/// contracts than the algebraic laws they imply. No trait bound is an axiom.
+namespace blood.check;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ScalarRelation { Less, Equal, Hash }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct ScalarLaw {
+    pub relation: ScalarRelation
+    pub bits: u8
+    pub signed: bool
+}
+
+pub fn ScalarLaw.name(law: ScalarLaw) -> str {
+    match law.relation {
+        .Less => "natural strict order"
+        .Equal => "integer equality"
+        .Hash => "unsigned integer key"
+    }
+}
+
+pub fn ScalarLaw.domain(law: ScalarLaw) -> str {
+    if law.signed { "i${law.bits}" } else { "u${law.bits}" }
+}
+
+/// Derive a candidate only from a matching declaration. Proof must still
+/// establish this pointwise equality for all arguments on every return.
+pub fn scalar_method(sig: blood.Sig, op: u32, receiver: blood.TyNode) -> Option<ScalarLaw> {
+    let .Trait { ops, .. } = sig.node else { return .None }
+    let .Int { bits, signed } = receiver else { return .None }
+    if op.to_u64() >= ops.len() || sig.generics.len() != 0 ||
+        (bits != 8 && bits != 16 && bits != 32 && bits != 64) { return .None }
+    let f = ops[op.to_u64()]
+    let relation: ScalarRelation = match f.name {
+        "lt" | "less" => .Less
+        "eq" => .Equal
+        "hash" if !signed => .Hash
+        _ => return .None
+    }
+    let n = if relation is .Hash { 1u64 } else { 2u64 }
+    if f.params.len() != n || f.fails.len() != 0 || f.symbol is .Some || f.variadic_from is .Some ||
+        f.ptr_params != 0 || f.from.len() != 0 || f.defaults.any(|v| v is .Some) { return .None }
+    for p in f.params {
+        if !(p.binder is .View) { return .None }
+        let .Some(.Named { slot, args }) = sig.types.nodes.get_cloned(blood.Ordinal.index(p.ty)) else { return .None }
+        if !is_self_slot(slot) || args.len() != 0 { return .None }
+    }
+    let result = sig.types.nodes.get_cloned(blood.Ordinal.index(f.ret))?
+    if relation is .Hash {
+        if !(result is .Int { bits: 64, signed: false }) { return .None }
+    } else if !(result is .Bool) { return .None }
+    .Some(ScalarLaw { relation, bits, signed })
+}

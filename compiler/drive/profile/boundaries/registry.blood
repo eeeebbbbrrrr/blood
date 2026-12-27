@@ -1,0 +1,124 @@
+/// Resolve only operations selected by the typed BIR checker. An opaque
+/// external symbol cannot opt into a builtin's law by sharing its spelling.
+namespace blood.drive;
+
+priv fn platform_law(fact: blood.smt.PlatformFact) -> str {
+    if fact.is_linux() { "target_linux() = true" } else { "target_linux() = false" }
+}
+
+priv fn boundary_intrinsic(op: compiler.BirOp) -> Option<str> {
+    match op {
+        .TargetLinux => .Some("target_linux")
+        .Unary { op: u, .. } => match u {
+            .TrailingZeros => .Some("trailing_zeros")
+            .LeadingZeros => .Some("leading_zeros")
+            .PopCount => .Some("popcount")
+            .SwapBytes => .Some("swap_bytes")
+            _ => .None
+        }
+        .Binary { op: bin, .. } => match bin {
+            .IntAddWrap => .Some("wrapping_add")
+            .IntSubWrap => .Some("wrapping_sub")
+            .IntMulWrap => .Some("wrapping_mul")
+            .RotateRight => .Some("rotate_right")
+            .RotateLeft => .Some("rotate_left")
+            .IntMulHigh => .Some("mul_hi")
+            .Clmul => .Some("clmul_u64")
+            _ => .None
+        }
+        .CarryArith { op: carry, .. } => .Some(if carry is .Add { "carrying_add" } else { "borrowing_sub" })
+        .BufSlice { writable, .. } => .Some(if writable { "buf_slice_mut" } else { "buf_slice" })
+        .Cast | .BlackBox | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
+        | .BufGrowU8 | .BufCopyBytes | .BufLen | .StrLen | .StrByte | .StrSlice | .LoadLe | .StoreLe
+        | .SliceLen | .SliceSub | .RtTrap | .TestCheck =>
+            .Some(compiler.bir_op_name(op))
+        _ => .None
+    }
+}
+
+priv fn boundary_opaque(kind: str, symbol: str, target: str) -> BoundaryModel {
+    BoundaryModel { kind: kind.clone(), symbol: symbol.clone(), target: target.clone(), authority: "unsupported",
+        pointers: "unknown", mutation: "unknown", aliasing: "unknown", ownership: "unknown",
+        reentry: "unknown", effects: "unknown" }
+}
+
+priv fn boundary_foreign(sig: compiler.CSignature, target: str) -> BoundaryModel {
+    let row = boundary_opaque("ffi", if sig.symbol == "" { "indirect" } else { sig.symbol }, target)
+    row.dependencies.push(blood.digest("blood.proof.abi.v1", blood_core.packed(sig)).hex())
+    if sig.params.any(|p| !(p is .Int | .Float | .TargetInt | .StructVal)) {
+        row.pointers = "unvalidated foreign lifetime and address"
+    }
+    if sig.params.any(|p| p is .ScalarPtr | .HandlePtr | .TargetIntPtr | .Slice { writable: true } |
+        .SlicePtr { writable: true, .. } | .StructPtr { writable: true, .. }) {
+        row.mutation = "unbounded foreign writes"
+    }
+    if sig.callbacks.len() != 0 || sig.params.any(|p| p is .Callback | .Block) {
+        row.reentry = "unresolved callback lifetime and reentry"
+    }
+    row
+}
+
+/// Type-driven glue is linked separately from an instruction's direct
+/// helpers. A fixed array alone needs no buffer implementation.
+priv fn boundary_glue(types: Vec<compiler.BirTypeNode>) -> u64 {
+    let bits = 0u64
+    for ty in types {
+        if ty is .Buf | .Str { bits = bits | blood.link.rt_linked_type_bits(ty) }
+    }
+    bits
+}
+
+priv fn boundary_bits(op: compiler.BirOp, glue: u64) -> u64 {
+    let bits = blood.link.rt_op_bits(op)
+    match op {
+        .StrLen | .StrByte | .StrSlice => bits | (glue & blood.link.rt_str_flush_bits())
+        // A little-endian load may take either a string or a byte window.
+        .LoadLe => bits | (glue & (blood.link.rt_str_flush_bits() | blood.link.rt_buf_flush_bits()))
+        .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
+        | .BufGrowU8 | .BufCopyBytes | .BufLen | .BufSlice | .StoreLe => bits | (glue & blood.link.rt_buf_flush_bits())
+        _ => bits
+    }
+}
+
+priv fn boundary_runtime(prog: blood.query.ClosedBundle, bits: u64, mut row: BoundaryModel) -> bool {
+    if bits == 0 { return true }
+    for name in blood.link.rt_missing_for_bits(Set.new<str>(), bits) {
+        let id = prog.rt_by_name.lookup(name) ?? return false
+        let slot = prog.unit_by_id.lookup(id) ?? return false
+        if slot >= prog.units.len() { return false }
+        let u = prog.units[slot]
+        if u.id != id { return false }
+        let digest = if u.content_digest == blood.zero_hash() {
+            blood.query.raw_unit_content_digest(u.unit.unit)
+        } else { u.content_digest }
+        row.dependencies.push("$name ${digest.hex()}")
+    }
+    true
+}
+
+priv fn boundary_storage(op: compiler.BirOp, mut row: BoundaryModel) {
+    match op {
+        .BufNew | .BufFilled => {
+            row.ownership = "fresh buffer owner"
+            row.effects = "allocation succeeds and initializes the requested length"
+        }
+        .BufSlice | .SliceSub | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate |
+        .BufGrowU8 | .BufCopyBytes | .BufLen | .StrLen | .SliceLen | .StrByte | .StrSlice | .LoadLe | .StoreLe => {
+            row.pointers = "live storage with checked initialized ranges"
+            row.ownership = "borrowed from live owner"
+            row.aliasing = "checked loans and backing allocation offsets"
+            if op is .BufSet | .BufPush | .BufPop | .BufTruncate | .BufGrowU8 | .BufCopyBytes | .StoreLe {
+                row.mutation = "exclusive destination"
+            }
+            if op is .StrSlice { row.effects = "checked UTF-8 boundaries and exact substring" }
+            if op is .LoadLe | .StoreLe { row.effects = "unaligned little-endian byte access" }
+            if op is .BufSlice { writable: true, .. } { row.mutation = "exclusive subview" }
+            if op is .BufPush | .BufGrowU8 {
+                row.effects = "growth succeeds and preserves the initialized prefix"
+            }
+        }
+        .RtTrap => row.effects = "trap"
+        .TestCheck => row.effects = "assertion failure stops this execution"
+        _ => ()
+    }
+}

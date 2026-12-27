@@ -1,0 +1,131 @@
+/// Resolve one concrete operation at the same checked fence as its linked body.
+/// Dense operation slots are local to the chosen provider. They are not the
+/// ordinal advertised by the trait or the order of the method source text.
+namespace blood.query;
+
+pub struct ContractMethod {
+    pub declaration: ContractDeclaration
+    pub law: blood.check.ScalarLaw
+    pub operation: u32
+    pub provider: str
+    pub trait_id: blood_core.DefId
+    pub implementation: blood_core.DefId
+    pub stamp: blood.Hash
+}
+
+priv fn method_shell(mut cs: QuerySession, id: blood_core.DefId)
+    -> Option<FrontSigRow> needs { std.sys.Fs } fails { QueryFault }
+{
+    if cs.member_refused(id) { return .None }
+    let bytes = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return .None
+    let shell = signature_row_bytes(id, bytes.view_of()) ?? return .None
+    if shell.row.lin != as_lineage(id) { return .None }
+    .Some(move shell.row)
+}
+
+priv fn method_op(order: Vec<u32>, dense: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    for op in order {
+        if blood.impl_dense_op(order, op) != .Some(dense) { continue }
+        if found is .Some { return .None }
+        found = .Some(op)
+    }
+    found
+}
+
+/// An inherited body carries the concrete Self dictionary as its final
+/// bound. Refuse a shadowed default or a request naming a different impl.
+priv fn method_impl(k: blood.link.CanonInstKey, id: blood_core.DefId) -> Option<blood_core.DefId> {
+    if k.args.len() == 0 { return .Some(id) }
+    if k.args.len() != 1 || k.bounds.len() != 1 || k.bounds[0].len() != 1 ||
+        k.bounds[0][0] != 0 || k.impls.len() != 1 || k.defs.len() != 1 ||
+        k.impls[0].inner.len() != 0 || k.impls[0].args.len() != 0 { return .None }
+    let .Definition { hi, lo } = k.defs[0] else { return .None }
+    .Some(blood_core.DefId { hi, lo })
+}
+
+priv fn method_function(d: blood.Def, op: u32, name: str, inherited: bool) -> Option<blood.DefFn> {
+    match d.kind {
+        .Impl { ops, .. } if !inherited => {
+            let found: Option<blood.DefFn> = .None
+            for item in ops {
+                if item.name != name { continue }
+                if found is .Some { return .None }
+                found = .Some(item.func.clone())
+            }
+            found
+        }
+        .Trait { ops, defaults: .Some(body), .. } if inherited => {
+            let i = op.to_u64()
+            if i >= ops.len() || ops[i].name != name || ops[i].generics.len() != 0 { return .None }
+            .Some(blood.service_method(ops[i], body.body(i)?).func)
+        }
+        _ => .None
+    }
+}
+
+pub fn QuerySession.contract_method(mut cs: QuerySession, k: blood.link.CanonInstKey)
+    -> Option<ContractMethod> needs { std.sys.Fs } fails { QueryFault }
+{
+    if cs.released is .Some { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let request = proof_specialization(k) ?? return .None
+    let id = request.id
+    let slot = k.op ?? return .None
+    let implementation = method_impl(k, id) ?? return .None
+    let imp = method_shell(mut cs, implementation)? ?? return .None
+    let .Impl { target, args, self_ty, ops: written, op_needs, .. } = imp.sig.node else { return .None }
+    if args.len() != 0 || imp.sig.generics.len() != 0 { return .None }
+    let receiver = imp.sig.types.nodes.get_cloned(blood.Ordinal.index(self_ty)) ?? return .None
+    let trait_id = proof_target(imp, target) ?? return .None
+    let tr = method_shell(mut cs, trait_id)? ?? return .None
+    let .Trait { ops: declared, defaults, .. } = tr.sig.node else { return .None }
+    let inherited = k.args.len() == 1
+    if inherited && (trait_id != id || k.sigs[0] != imp.sig.hash ||
+        k.types.nodes[blood.Ordinal.index(k.args[0])] != receiver) { return .None }
+    let typed = cs.output_nocache(member_product(id, .Check), .TypedCore)? ?? return .None
+    let core = decode_answer<CheckCore>(typed.view_of()) ?? return .None
+    let .Checked { body_kind, ops, impl_written_ops, .. } = core.types else { return .None }
+    let (operation, dense, provider) = if inherited {
+        if !(body_kind is .Trait) || impl_written_ops is .Some || defaults.len() != ops.len() { return .None }
+        let ordinal = defaults.get_cloned(slot.to_u64()) ?? return .None
+        if written.contains(ordinal) { return .None }
+        (ordinal, slot, "default")
+    } else {
+        if !(body_kind is .Impl) || id != implementation { return .None }
+        if impl_written_ops is .Some(actual) {
+            let index = blood.impl_dense_op(actual, slot) ?? return .None
+            if actual.len() != ops.len() || !written.contains(slot) { return .None }
+            (slot, index, "generated")
+        } else {
+            if ops.len() != written.len() { return .None }
+            (method_op(written, slot) ?? return .None, slot, "implementation")
+        }
+    }
+    if blood.impl_op_needs(op_needs, operation).len() != 0 || dense.to_u64() >= ops.len() { return .None }
+    let law = blood.check.scalar_method(tr.sig, operation, receiver) ?? return .None
+    let g = ops[dense.to_u64()]
+    let body = core.law ?? return .None
+    let d = try { blood.ingest.hydrate_slot_def(body.form, body.targets)? } catch {
+        blood.drive_core.Corrupt { .. } => return .None
+        blood.Unsupported { .. } => return .None
+    }
+    let func = method_function(d, operation, declared[operation.to_u64()].name, inherited) ?? return .None
+    if !qt_law_pure(g) || func.pre.len() != 0 || func.post.len() != 0 || func.logical.len() != 0 ||
+        func.errors.len() != 0 || func.services.len() != 0 || func.type_params.len() != 0 ||
+        func.intrinsic is .Some || func.budget is .Some || func.todo is .Some { return .None }
+    d.kind = .Fn { func: move func }
+    let .Ok(origins) = blood.cfg.contract_origins(g, d) else { return .None }
+    if origins.calls.len() != 0 || origins.failures.len() != 0 || origins.cleanups.len() != 0 { return .None }
+    let raw = blood_core.packed(k)
+    bind.Pack.pack(trait_id, mut raw.items)
+    bind.Pack.pack(tr.sig.hash, mut raw.items)
+    bind.Pack.pack(implementation, mut raw.items)
+    bind.Pack.pack(imp.sig.hash, mut raw.items)
+    bind.Pack.pack(operation, mut raw.items)
+    bind.Pack.pack(law, mut raw.items)
+    let stamp = blood.digest("blood.proof.method.v1", raw)
+    let declaration = ContractDeclaration { id, expansion: .None, origins }
+    live_fence(cs)?
+    .Some(ContractMethod { declaration, law, operation, provider, trait_id, implementation, stamp })
+}

@@ -1,0 +1,87 @@
+/// The caller can use a scalar law only as a premise about this method.
+/// The method owes pointwise equality on each return, plus the ordinary
+/// path safety, feasibility and progress checks.
+namespace blood.smt;
+
+@derive(Copy)
+pub struct MethodContract {
+    pub law: blood.check.ScalarLaw
+    pub stamp: blood.Hash
+}
+
+pub fn MethodContract.point(m: MethodContract, block: u32) -> SafetyPoint {
+    SafetyPoint { block, inst: .None, role: .Method { stamp: m.stamp } }
+}
+
+priv fn method_input(law: blood.check.ScalarLaw) -> LogicalSort {
+    .Machine { bits: law.bits.to_u64(), signed: law.signed }
+}
+
+priv fn method_output(law: blood.check.ScalarLaw) -> LogicalSort {
+    if law.relation is .Hash { .Machine { bits: 64, signed: false } } else { .Bool }
+}
+
+/// No mutable receiver, indirect dependency, callback, trapping terminator
+/// or service can satisfy the empty frame. Arithmetic still owes its guards.
+pub fn method_contract(pr: Proc, method: MethodContract) -> Option<CallSpec> {
+    let f = pr.f
+    let law = method.law
+    let input = method_input(law)
+    let result = method_output(law)
+    let arity = if law.relation is .Hash { 1u64 } else { 2u64 }
+    if method.stamp == blood.zero_hash() || wire_sort(input) is .None ||
+        (law.signed && law.relation is .Hash) || f.fails is .Some || f.needs.len() != 0 ||
+        f.call_caps.len() != 0 || f.wired.len() != 0 || f.params.len() != arity ||
+        spec_sort(pr, f.return_type)? != result || pr.promises is .Some { return .None }
+    for p in f.params {
+        if !(p.convention is .Read) || spec_sort(pr, p.ty)? != input { return .None }
+    }
+    let returns = false
+    for block in f.blocks {
+        if block.loop_origin is .Some || block.term is .Interrupt | .Trap { return .None }
+        if block.term is .Return { returns = true }
+        for inst in block.insts {
+            match inst.op {
+                .Const | .LoadConstDef | .Copy | .Unary | .Binary | .Cast |
+                .LoadPlace | .StorePlace | .TakeSlot | .DropSlot => ()
+                _ => return .None
+            }
+        }
+    }
+    if !returns { return .None }
+    .Some(CallSpec { params: [input for _ in f.params], result })
+}
+
+/// Use the same total reference function for a call and an obligation.
+/// Equality on every pair implies reflexivity, symmetry and transitivity.
+/// The bounded machine order is strict and total on unequal inputs. Equal
+/// unsigned keys have identical hashes even across a widening conversion.
+priv fn method_result(mut ex: Ex, law: blood.check.ScalarLaw, args: Vec<Val>) -> Option<Val> {
+    let input = method_input(law)
+    if args.len() != (if law.relation is .Hash { 1u64 } else { 2u64 }) || wire_sort(input) is .None { return .None }
+    let a = term_value(mut ex, args[0], input)?
+    if law.relation is .Hash {
+        if law.signed { return .None }
+        let n = 64u64 - law.bits.to_u64()
+        let t = if n == 0 { a.clone() } else { define_bv(mut ex, 64, "((_ zero_extend $n) $a)") }
+        return .Some(.Int { t, bits: 64, signed: false })
+    }
+    let b = term_value(mut ex, args[1], input)?
+    let op = if law.relation is .Less { compiler.BirBinOp.Lt } else { compiler.BirBinOp.Eq }
+    .Some(compare(mut ex, op, a, b, law.signed))
+}
+
+priv fn method_return(mut ex: Ex, st: State, method: MethodContract, b: u64,
+    site: Option<u32>, args: Vec<Val>, value: Val) {
+    let point = method.point(b.to_u32())
+    let result = method_output(method.law)
+    let why = st.uncertain.clone()
+    let bad = "false"
+    if method_result(mut ex, method.law, args) is .Some(want) &&
+        term_value(mut ex, want, result) is .Some(expected) &&
+        term_value(mut ex, value, result) is .Some(actual) {
+        let ok = define_bool(mut ex, "(= $actual $expected)")
+        bad = both(mut ex, st.pc, negate(ok))
+    } else { why = .Some("unresolved trait method result") }
+    push_goal(mut ex, .Safety { point }, site, .None, st.pc, bad, 0, why, st.prior, .Some((point.role, .Method)))
+}

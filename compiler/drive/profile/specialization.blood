@@ -5,6 +5,7 @@ namespace blood.drive;
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractSpecialization {
+    pub method: Option<ContractMethodClaim> = .None
     pub request: str
     pub template: str
     pub arguments: Vec<str>
@@ -141,12 +142,21 @@ priv fn specialization(prog: blood.query.ClosedBundle, u: ContractUnit, member: 
         evidence.push("def-$hi-$lo@${key.sigs[index].hex()}")
     }
     let constants = specialization_constants(pr.refs, scalars)
+    let identity = specialization_identity(prog, u, member, constants, laws, .None)?
+    .Some((ContractSpecialization { request, template, arguments, evidence, constants, identity }, move laws))
+}
+
+priv fn specialization_identity(prog: blood.query.ClosedBundle, u: ContractUnit, member: ContractMember,
+    constants: str, laws: blood.smt.Refinements, method: Option<blood.Hash>) -> Option<str>
+{
+    let cu = prog.units[u.ui]
+    let .Instance { key } = cu.unit.origin else { return .None }
     let raw = blood_core.packed(key)
     bind.Pack.pack(cu.unit.inst_digest?, mut raw.items)
     bind.Pack.pack(member.signature, mut raw.items)
     bind.Pack.pack(prog.target, mut raw.items)
     bind.Pack.pack(constants, mut raw.items)
     bind.Pack.pack(laws, mut raw.items)
-    let identity = blood.digest("blood.proof.specialization.v1", raw).hex()
-    .Some((ContractSpecialization { request, template, arguments, evidence, constants, identity }, move laws))
+    if method is .Some(stamp) { bind.Pack.pack(stamp, mut raw.items) }
+    .Some(blood.digest("blood.proof.specialization.v1", raw).hex())
 }

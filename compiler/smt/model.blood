@@ -47,6 +47,10 @@ pub struct Feasibility {
 
 /// A closed function body and the tables its ids index.
 pub struct Proc {
+    pub method: Option<MethodContract> = .None
+    /// Populated only for a target-bound policy review. A missing fact
+    /// never supplies a default operating system to the symbolic walk.
+    pub platform: Option<PlatformFact> = .None
     /// None is an unknown footprint, including for unspecialized signatures.
     pub loan: Option<blood.ProofLoan> = .None
     pub ghosts: Vec<blood.codec.ProofAttachment> = []
@@ -158,6 +162,7 @@ pub enum GuardCondition {
     Utf8
     TestCheck
     Refinement
+    Method
     Exit
     Trap
 }

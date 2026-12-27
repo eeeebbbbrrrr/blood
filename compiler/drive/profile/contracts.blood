@@ -110,6 +110,7 @@ pub struct ContractReport {
     targets: Vec<str>
     target: str = ""
     pub interface_set: str = ""
+    pub model_review: str = ""
     pub discharge: Vec<ContractDischarge> = []
     exit_digest: str = ""
     snapshot: str = ""
@@ -189,7 +190,10 @@ priv fn contract_bodies(
         rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
         // A lifted closure has no independent caller signature. Its parameters stay vague.
         if rep.scope[u.member].kind == "specialization" {
-            if specialization(prog, u, rep.scope[u.member], body, bodies.program.scalars) is .Some((claim, laws)) {
+            if prog.units[u.ui].unit.origin is .Instance { key } && key.op is .Some {
+                // The method's operation and typed body are checked together at this fence.
+                body.laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Vague for _ in body.f.params] }
+            } else if specialization(prog, u, rep.scope[u.member], body, bodies.program.scalars) is .Some((claim, laws)) {
                 body.laws = move laws
                 rep.scope[u.member].specialization = .Some(move claim)
             } else {
@@ -519,6 +523,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat,
         text.push("\n")
         if item.limitation != "" { text.push("    strict verification unavailable  ${item.limitation}\n") }
         if pos < rep.discharge.len() && item.kind != "declaration" { progress_text(mut text, rep.discharge[pos]) }
+        boundary_text(mut text, item, rep.discharge, pos)
         for p in item.premises { text.push("    premise  $p\n") }
     }
     for d in rep.defs {

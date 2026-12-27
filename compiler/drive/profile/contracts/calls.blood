@@ -170,6 +170,18 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
         let m = rep.scope[u.member]
         let cu = prog.units[u.ui]
         if !contract_function(m) || m.reason != "" { continue }
+        if bodies.program.procs[i].method is .Some(method) {
+            if !targets.contains(i) { continue }
+            let .Some(claim) = m.specialization else { continue }
+            if !(claim.method is .Some(slot) && slot.id == method.stamp.hex()) { continue }
+            let spec = blood.smt.method_contract(bodies.program.procs[i], method) ?? continue
+            bodies.program.procs[i].contract = .Some(move spec)
+            bind.Pack.pack(m.id, mut evidence.items)
+            bind.Pack.pack(method.stamp, mut evidence.items)
+            bind.Pack.pack("declared", mut evidence.items)
+            members.insert(u.member, ContractCallBinding { digest: method.stamp, status: "declared" })
+            continue
+        }
         if m.specialization is .None && !(cu.unit.origin is .Plain) { continue }
         let row = contract_signature_row(prog, u) ?? return .Err("missing callee signature")
         let id = contract_call_id(prog.sigs, row) ?? return .Err("missing callee identity")

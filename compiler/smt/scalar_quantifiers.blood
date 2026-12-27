@@ -74,7 +74,10 @@ priv fn scalar_quant_work(nodes: Vec<blood.codec.ProofNode>, definitions: Map<bl
         let n = nodes[i]
         if n.arity > cost.len() { return .Err("invalid quantified clause") }
         let work: u64 = 1
-        if n.code is .Call {
+        // The finite lemma consumer charges its own declaration. Walk all
+        // its actuals here, including any quantified expressions.
+        let apply = nodes[0].code is .Local && i > 0 && nodes[i - 1].code is .Apply && n.resolved.referent is .Lemma
+        if n.code is .Call && !apply {
             let .Spec { id } = n.resolved.referent else { return .Err("unsupported quantified call") }
             let count = definitions.lookup(id) ?? return .Err("missing scalar specification dependency")
             if count >= QUANT_WORK { return .Err(limit) }

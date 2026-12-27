@@ -115,7 +115,8 @@ pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTra
     let d = (try blood.codec.function_proofs(logical.view_of())).ok()?
     let module = d.attachments[0].seat.module
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
-    let (host, checked, p) = (try logic_host_evidence(tree, 0, module, names, true)).ok()?
+    let catalog = LogicCatalog {}
+    let (host, checked, p) = (try logic_host_evidence(tree, 0, module, names, true, mut catalog)).ok()?
     let .Some(seen) = checked.loop_trace else { return .None }
     if seen != trace { return .None }
     if !invariant_graph(move checked, cfg, logical) { return .None }
@@ -123,7 +124,7 @@ pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTra
     let owners: Vec<blood.ProofHostOwner> = [move host]
     let inventory = blood.proof_inventory(tree, owners, []).ok()?
     let links = loop_attachments(tree, p, seat, inventory.bindings, trace)?
-    let unit = (try check_logical_module(tree, module, owners, LogicCatalog {}, .None)).ok()?
+    let unit = (try check_logical_module(tree, module, owners, move catalog, .None)).ok()?
     let expected = (try seal_erasure(unit.proof.definition.clone())).ok()?
     if expected != logical { return .None }
     loop_header_rows(unit.proof.definition, inventory, links)

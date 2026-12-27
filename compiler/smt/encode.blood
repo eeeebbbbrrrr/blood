@@ -56,7 +56,10 @@ priv struct Ex {
     next_value: u64 = 0
     /// Fixed literals live once per construction, including array repeats.
     priv arrays: Map<ValueId, Vec<Val>> = Map.new()
-    /// Until mutable views have separate versions any write can alias.
+    priv edits: Vec<SequenceEdit> = []
+    priv selected: Vec<Selection> = []
+    priv viewed: Set<ValueId> = Set.new()
+    /// Unmodelled aliases and writes retire observations conservatively.
     priv elements_retired: bool = false
     leaves: Map<LeafSource, Val> = Map.new()
     inputs: Vec<Input> = []
@@ -804,8 +807,8 @@ priv fn replace_place(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPl
 }
 
 priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
-    // The update forgets all elements at the first index. Reach the last checked
-    // index first, without creating an input for the element about to be overwritten.
+    // Reach the last checked index before storing. Do not create an
+    // input for an element about to be overwritten.
     let k = place.projections.len()
     while k > 0 {
         k -= 1
@@ -814,7 +817,17 @@ priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compi
             let ty = if k == 0 { slot_ty(pr.f, place.root) } else { compiler.proj_ty(place.projections[k - 1]) }
             let (n, domain) = sequence_extent(mut ex, mut st, pr, ty, base)
             check_index(mut ex, fr, mut st, index, n, .Index { place: fr.place, hop: k.to_u32() }, domain)
+            if k == 0 && place.projections.len() == 1 && record_element(mut ex, pr, fr, st, ty, base, index, v) { return }
             break
+        }
+    }
+    if ex.probes.safety && place.projections.len() == 0 {
+        let ty = slot_ty(pr.f, place.root)
+        if node(pr.types, ty) is .Array {
+            if sequence_escaped(ex, st.slots[place.root.to_u64()].value) { ex.elements_retired = true }
+            let copy = placed_array(mut ex, pr, ty, v)
+            replace_place(mut ex, pr, mut st, place, copy)
+            return
         }
     }
     replace_place(mut ex, pr, mut st, place, v)
@@ -1252,7 +1265,10 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .LoadPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
-            fr.regs[dst.to_u64()] = v
+            let ty = pr.f.reg_types[dst.to_u64()]
+            fr.regs[dst.to_u64()] = if ex.probes.safety && node(pr.types, ty) is .Array {
+                frozen_array(ex, pr, ty, v, ex.edits.len())
+            } else { move v }
         }
         .LendPlace { dst, place } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
@@ -1323,12 +1339,15 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = item
             if take { forget(mut ex, mut fr, mut st, pr, inst.op) }
         }
-        .BufSet { place, index, bounds, .. } => {
+        .BufSet { place, index, bounds, elem, taken } => {
             // Check and retain the same length, even when a resize made it unknown.
             let (n, domain) = place_extent(mut ex, pr, fr, mut st, place)
             if check_bounds(ex, bounds) { check_index(mut ex, fr, mut st, index, n, .Bounds, domain) }
-            ex.elements_retired = true
-            replace_place(mut ex, pr, mut st, place, .Seq { len: n })
+            let ty = compiler.place_ty(pr.f, place)
+            if taken || place.projections.len() != 0 || !record_element(mut ex, pr, fr, st, ty, st.slots[place.root.to_u64()].value, index, fr.regs[elem.to_u64()]) {
+                ex.elements_retired = true
+                replace_place(mut ex, pr, mut st, place, .Seq { len: n })
+            }
         }
         .LoadLe { dst, src, index, is_u64, bounds } => {
             if check_bounds(ex, bounds) {
@@ -1426,12 +1445,12 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             if writable || check_bounds(ex, bounds) {
                 let n = if check_bounds(ex, bounds) { range_guard(mut ex, pr, fr, mut st, ty, v, a, b) }
                     else { len_of(mut ex, pr.types, ty, v) }
-                if writable {
+                if writable && !writable_source(ex, pr, ty, v, place) {
                     ex.elements_retired = true
                     replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
             }
-            fr.regs[dst.to_u64()] = sub_window(mut ex, pr, ty, v, a, b, !writable && st.pc != "false")
+            fr.regs[dst.to_u64()] = sub_window(mut ex, pr, ty, v, a, b, st.pc != "false", writable)
         }
         .TestCheck { ok, .. } if ex.probes.safety => {
             let pass = as_bool(mut ex, fr.regs[ok.to_u64()])
@@ -1496,11 +1515,13 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
                 concrete_window(st.slots[place.root.to_u64()].value) && exact_product(fr.regs[dst.to_u64()])) ||
             (place.projections.all(|p| p is .Field | .Variant) && exact_product(fr.regs[dst.to_u64()]))
         .StorePlace { place, .. } => place.projections.len() == 0 ||
+            (ex.probes.safety && place.projections.len() == 1 && place.projections[0] is .Index &&
+                !ex.elements_retired && concrete_window(st.slots[place.root.to_u64()].value)) ||
             (place.projections.all(|p| p is .Field | .Variant) && exact_product(st.slots[place.root.to_u64()].value, true))
         .ExtractField { base, .. } => exact_product(fr.regs[base.to_u64()])
         .MakeStruct { dst, .. } | .MakeTuple { dst, .. } | .MakeEnum { dst, .. } | .MakeArrayRepeat { dst, .. } =>
             exact_product(fr.regs[dst.to_u64()]) || concrete_window(fr.regs[dst.to_u64()])
-        .BufSlice { dst, place, writable, .. } => ex.probes.safety && !writable && place.projections.len() == 0 &&
+        .BufSlice { dst, place, .. } => ex.probes.safety && place.projections.len() == 0 &&
             concrete_window(fr.regs[dst.to_u64()])
         .SliceSub { dst, .. } => ex.probes.safety && concrete_window(fr.regs[dst.to_u64()])
         .SliceLen { place, .. } | .CheckBounds { place, .. } => ex.probes.safety && place.projections.len() == 0 &&
@@ -1767,7 +1788,8 @@ priv fn finish_exits(mut ex: Ex, f: compiler.BirFunction, move exits: Vec<(State
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`
 /// clauses of the functions it calls directly. Optional feasibility goals share that walk.
 /// The normal exit probe asks for one successful execution and enables call entry probes.
-pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}, no_wrap: Vec<(u64, u64)> = []) -> Encoding {
+pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}, no_wrap: Vec<(u64, u64)> = [],
+              lemmas: Option<blood.check.LemmaBook> = .None) -> Encoding {
     let ex = Ex { probes }
     for pair in no_wrap { let _ = ex.no_wrap.insert(pair) }
     let pr = p.procs[at]
@@ -1782,7 +1804,11 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
         for j in 0..i { if j < params.len() && params[j].name == name { name = "$name (parameter ${i + 1})"; break } }
         let vague = rule is .Vague || rule is .Span { exact: false, .. }
         let v = leaf(mut ex, pr.types, q.ty, name, vague, .Parameter { index: i })
-        if vague || q.ty.to_u64() >= pr.types.len() || !(v is .Unit | .Int | .Bool) ||
+        if rule is .Any && probes.safety && probes.normal_exit && probes.domain && q.convention is .Read &&
+            fixed_model_input(pr, q.ty) {
+            v = fixed_input(mut ex, pr, q.ty, v)
+        }
+        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool) && !concrete_window(v)) ||
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }
@@ -1813,13 +1839,13 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     let exit = result.pc.clone()
     let logical_gap = pr.logical_gap.clone()
     if pr.logical.len() > 0 && logical_gap is .None {
-        if scalar_goals(mut ex, pr.logical, logical, result, pr.specs) is .Some(reach) {
+        if scalar_goals(mut ex, pr, pr.logical, logical, result) is .Some(reach) {
             exit = move reach
         } else {
             logical_gap = .Some("unmodeled logical header")
         }
     }
-    if pr.ghosts.len() > 0 && logical_gap is .None && ghost_goals(mut ex, pr, logical) is .None {
+    if pr.ghosts.len() > 0 && logical_gap is .None && ghost_goals(mut ex, pr, logical, lemmas) is .None {
         logical_gap = .Some("unmodeled ghost value, unavailable snapshot or exhausted proof budget")
     }
     if logical_gap is .Some(why) {

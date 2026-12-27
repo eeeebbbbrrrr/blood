@@ -2,6 +2,8 @@
 /// outcome. An executable clause never consumes a lemma verdict.
 namespace blood.drive;
 
+priv const APPLY_LEMMA: str = "lemma arguments and preconditions"
+
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractLemmaSite {
     pub attachment: u64
@@ -51,6 +53,7 @@ priv fn contract_lemmas(mut d: ContractDef, m: ContractMember, results: Vec<bloo
         if d.goals[j].clause == "lemma" { goals.insert(d.goals[j].id.clone(), j) }
     }
     if goals.len() != results.len() { return false }
+    let proved = Map.new<str, str>()
     let at = 0u64
     for i in 0..source.logical.len() {
         let .Some(site) = source.logical[i].lemma else { continue }
@@ -65,6 +68,7 @@ priv fn contract_lemmas(mut d: ContractDef, m: ContractMember, results: Vec<bloo
         g.verdict = match row.status { .Established => "proved", .Refuted => "refuted", .Open => "unknown" }
         g.gap = if row.status is .Open { "inconclusive" } else { "" }
         g.note = row.reason.clone()
+        if row.evidence is .Some(key) { proved.insert(site.owner.clone(), key.hex()) }
         g.lemma = .Some(ContractLemmaEvidence {
             site: site.clone(), admitted: row.admitted, total: row.total, node: row.node, failed_rank: row.failed_rank,
             dependencies: [dep.hex() for dep in row.dependencies],
@@ -73,6 +77,9 @@ priv fn contract_lemmas(mut d: ContractDef, m: ContractMember, results: Vec<bloo
         d.goals[j] = move g
         at += 1
     }
+    for g in mut d.goals {
+        if g.operation == APPLY_LEMMA { g.applied_key = proved.get_cloned(g.mode) ?? "" }
+    }
     at == results.len()
 }
 
@@ -80,9 +87,16 @@ priv fn contract_lemmas(mut d: ContractDef, m: ContractMember, results: Vec<bloo
 /// dependency, a missing case or an SMT answer cannot close a lemma.
 priv fn contract_lemma_inventory(d: ContractDef, m: ContractMember, listed: bool) -> bool {
     let goals = Map.new<str, u64>()
+    let applications = Map.new<str, u64>()
+    let unmodeled = Set.new<str>()
     let proved = Map.new<str, str>()
     for j in 0..d.goals.len() {
         let g = d.goals[j]
+        if g.operation == APPLY_LEMMA {
+            if g.clause != "ensures" || g.mode == "" || (listed && g.applied_key != "") { return false }
+            applications.insert(g.id.clone(), j)
+        } else if g.applied_key != "" { return false }
+        if g.clause == "unsupported" && g.id.contains("/logical/") { let _ = unmodeled.insert(g.id.clone()) }
         if g.clause != "lemma" {
             if g.lemma is .Some { return false }
             continue
@@ -95,9 +109,21 @@ priv fn contract_lemma_inventory(d: ContractDef, m: ContractMember, listed: bool
             proved.insert(r.site.owner.clone(), r.key.clone())
         }
     }
-    let .Some(source) = m.source else { return goals.len() == 0 }
+    let .Some(source) = m.source else { return goals.len() == 0 && applications.len() == 0 }
     let matched = 0u64
+    let uses = 0u64
     for i in 0..source.logical.len() {
+        if source.logical[i].role == "apply" {
+            let id = "${d.id}/logical/$i"
+            if unmodeled.contains(id) { continue }
+            let k = applications.lookup(id) ?? return false
+            let g = d.goals[k]
+            if source.logical[i].apply_owner != g.mode ||
+                g.origin != contract_origin(source.key, "logical", "", .Some(i)) { return false }
+            if g.applied_key != (proved.get_cloned(g.mode) ?? "") { return false }
+            if g.applied_key == "" && g.verdict != "unchecked" && g.verdict != "unknown" { return false }
+            uses += 1
+        }
         let .Some(site) = source.logical[i].lemma else { continue }
         let j = goals.lookup("${d.id}/logical/$i") ?? return false
         let g = d.goals[j]
@@ -125,5 +151,5 @@ priv fn contract_lemma_inventory(d: ContractDef, m: ContractMember, listed: bool
                 row.key != blood.check.lemma_evidence(body, deps, row.total, row.admitted).hex() { return false }
         }
     }
-    matched == goals.len()
+    matched == goals.len() && uses == applications.len()
 }

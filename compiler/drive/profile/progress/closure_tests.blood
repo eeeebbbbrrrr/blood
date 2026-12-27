@@ -1,0 +1,76 @@
+namespace blood.drive;
+
+/// Test the report boundary independently of the front end. Real loop
+/// calls must still pass frame and lexical checks before they get a cut.
+priv fn progress_fixture() -> ContractReport fails { std.NotFound } {
+    let rep = discharge_fixture()
+    let source = rep.scope[0].source.clone().get()?
+    source.logical = [ContractLogic { role: "decreases", width: 1 }]
+    let point = ContractPoint { file: "a.blood", line: 2, col: 1, located: true }
+    for phase in ["entry", "head", "back/0", "back/1"] {
+        let i = rep.defs[0].goals.len()
+        contract_expect(mut rep.defs[0], point, "logical/0/$phase", .Ensures, "loop progress")
+        rep.defs[0].goals[i].origin = contract_origin(source.key, "logical/$phase", "", .Some(0))
+        rep.defs[0].goals[i].verdict = "proved"
+        rep.scope[0].expected += 1
+    }
+    rep.scope[0].source = .Some(move source)
+    rep.scope[0].progress = .Some(ProgressPlan { direct: 1,
+        loops: [ProgressLoop { head: 2, measure: .Some(0), continuations: 2 }] })
+    rep.scope[1].progress = .Some(ProgressPlan {})
+    move rep
+}
+
+test "a measured caller needs a verified returning provider even when partial correctness closed" {
+    let rep = progress_fixture()?
+    assert discharge_calls(rep).all(|row| row.progress == "proved")
+    let provider = ProgressPlan {}
+    progress_instruction(mut provider, .CallFn { dst: 1, callee: 0, args: [] }, "op/2/0")
+    rep.scope[1].progress = .Some(move provider)
+    let waiting = discharge_calls(rep)
+    assert waiting.all(|row| row.closed && row.progress == "conditional")
+    assert waiting[0].progress_blockers == [ProgressSite {
+        reason: "callee termination unproved", site: "op/0/1", target: "helper" }]
+    assert waiting[1].progress_blockers[0].reason == "callback"
+    rep.scope[1].progress = .None
+    let stub = discharge_calls(rep)
+    assert stub[0].closed && stub[0].progress == "conditional" && stub[1].progress == "incomplete"
+    rep.scope[1].progress = .Some(ProgressPlan {})
+    assert discharge_calls(rep).all(|row| row.progress == "proved")
+    rep.scope[0].calls[0].witness_body = "stale"
+    assert discharge_calls(rep)[0].progress == "conditional"
+}
+
+test "both search branches owe progress independently of return correctness" {
+    let good = progress_fixture()?
+    for i in 3..7 {
+        let rep = good.clone()
+        rep.defs[0].goals[i].verdict = if i == 6 { "unknown" } else { "refuted" }
+        let rows = discharge_calls(rep)
+        let row = rows[0]
+        assert row.feasible && row.progress == "potential-divergence" && row.progress_blockers.len() == 1
+        if i >= 5 { assert row.progress_blockers[0].reason == "loop descent unproved" }
+        rep.defs[0].goals[i].verdict = "proved"
+        rep.defs[0].goals[i].origin = "stale"
+        assert discharge_calls(rep)[0].progress != "proved"
+    }
+    good.defs[0].goals[1].verdict = "refuted"
+    let rows = discharge_calls(good)
+    let wrong = rows[0]
+    assert wrong.progress == "incomplete" && wrong.progress_blockers.len() == 0
+}
+
+test "one vacuous or stalled peer blocks recursive progress across the whole component" {
+    let rep = recursive_discharge()?
+    for m in mut rep.scope { m.progress = .Some(ProgressPlan { direct: 1 }) }
+    assert discharge_calls(rep).all(|r| r.progress == "proved")
+    rep.defs[1].goals[2].verdict = "no-exit"
+    assert discharge_calls(rep).all(|r| !r.closed && r.progress != "proved")
+    rep.defs[1].goals[2].verdict = "proved"
+    rep.defs[1].goals[4].verdict = "refuted"
+    let refused = discharge_calls(rep)
+    assert refused[0].progress == "conditional" && refused[1].progress == "potential-divergence"
+    rep.defs[1].goals[4].verdict = "proved"
+    rep.scope[1].progress = .None
+    assert discharge_calls(rep).all(|r| r.closed && r.progress != "proved")
+}

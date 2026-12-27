@@ -124,6 +124,17 @@ priv fn review_member(mut rows: Vec<ReviewFact>, m: ContractMember) {
     }
     for i in 0..m.failure_rows.len() { review_fact(mut rows, id, "failure-row", "$i", std.json.encode(m.failure_rows[i])) }
     for i in 0..m.premises.len() { review_fact(mut rows, id, "premise", "linked/$i", m.premises[i]) }
+    if m.progress is .Some(plan) {
+        for i in 0..plan.premises.len() {
+            review_fact(mut rows, id, "premise", "progress/$i", std.json.encode(plan.premises[i]))
+        }
+        for i in 0..plan.loops.len() {
+            let cut = plan.loops[i]
+            if cut.continuations != 0 && cut.measure is .None {
+                review_fact(mut rows, id, "premise", "loop/$i", "termination unverified")
+            }
+        }
+    }
     for i in 0..m.dependencies.len() { review_fact(mut rows, id, "dependency", "linked/$i", m.dependencies[i]) }
     for i in 0..m.calls.len() {
         let c = m.calls[i]

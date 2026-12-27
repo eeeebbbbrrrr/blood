@@ -6,6 +6,7 @@ pub struct ScalarSpecs {
     priv definitions: Map<blood.Hash, Vec<blood.codec.ProofNode>> = Map.new()
     priv covered: Set<u64> = Set.new()
     priv before: u64 = 0
+    priv inventory: blood.Hash = blood.zero_hash()
 }
 
 /// Index in the source inventory, which flattens the host header but

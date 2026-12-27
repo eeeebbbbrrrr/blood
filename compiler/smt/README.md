@@ -544,6 +544,13 @@ of a ghost value. A snapshot keeps the preceding versions available to
 defined and true. No assertion restricts later executable paths. Blocks that
 need another observation point stay open until that point can be matched.
 
+A local [`apply`](lemma_apply.blood) checks the actuals and each precondition
+in a fresh instance of the lemma header. The [finite checker](../check/contracts/logic/lemmas.blood)
+must establish the declaration and its dependencies for this exact source
+inventory. Only later proof steps can use its conclusions, guarded by those
+premises. A missing proof leaves the application open. The inventory records
+the target owner, and the proof report links it to the declaration evidence.
+
 ## Checking a loop
 
 ```blood

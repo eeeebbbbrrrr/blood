@@ -4,12 +4,16 @@ namespace blood.drive;
 
 priv fn contract_induction(mut pr: blood.smt.Proc, ctx: Option<blood.diag.StoreSpanContext>, ns: str,
                            loops: blood.query.ProofLoops, raw: Vec<u8>, solved: blood.Hash) -> Option<bool> {
+    pr.logical_gap = .Some("missing or invalid loop source context")
     let source = ctx?
     let start = source.smap.prefix_bytes.to_u64()
     if start > source.item_text.len() || !std.text.is_char_boundary(source.item_text, start) { return .None }
     let text = source.item_text[start..source.item_text.len()]
+    pr.logical_gap = .Some("loop edges do not match the selected scalar body")
     let cuts = blood.query.proof_loop_cuts(loops, pr.f, solved)?
+    pr.logical_gap = .Some("cannot bind loop clauses to the selected typed graph")
     let headers = blood.check.loop_headers(text, loops.cfg, loops.trace, raw, ns)?
+    pr.logical_gap = .Some("unmodeled loop frame, control flow or logical header")
     blood.smt.load_induction(mut pr, raw.view_of(), move cuts, move headers)
 }
 

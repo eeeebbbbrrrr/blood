@@ -1,0 +1,54 @@
+/// Only the finite checker constructs a book. The caller cannot supply
+/// claims, dependency keys or arbitrary postconditions to its consumers.
+namespace blood.check;
+
+pub struct LemmaBook {
+    priv inventory: blood.Hash
+    priv proved: Map<blood.Hash, LemmaHeader>
+    priv reports: Vec<LemmaReport>
+}
+
+pub struct LemmaHeader {
+    pub formals: Vec<blood.ProofUse>
+    pub clauses: Vec<blood.codec.ProofNode>
+}
+
+pub fn LemmaBook.report_rows(book: LemmaBook) -> Vec<LemmaReport> { book.reports.clone() }
+
+pub fn LemmaBook.header(book: LemmaBook, inventory: blood.Hash, owner: blood.Hash, fuel: u64) -> Option<LemmaHeader> {
+    if book.inventory != inventory { return .None }
+    let row = book.proved.get_view(owner)?
+    if row.clauses.len() + row.formals.len() > fuel { return .None }
+    book.proved.get_cloned(owner)
+}
+
+/// A local step can use a private lemma only through its already resolved
+/// lexical reference in this exact function. Keep declaration-local formals
+/// and clauses, never the lemma's internal assertions or ghost slots.
+priv fn lemma_book(unit: LogicalUnit, inventory: blood.Hash, move reports: Vec<LemmaReport>) -> LemmaBook {
+    let d = unit.proof.definition
+    let requested = Set.new<(blood.Hash, blood.Hash)>()
+    for a in d.attachments {
+        if !(a.nodes[0].code is .Local) { continue }
+        for n in a.nodes {
+            if n.code is .Call && n.resolved.referent is .Lemma { id } && n.evidence == blood.proof_no_evidence() {
+                let _ = requested.insert((a.seat.module, id))
+            }
+        }
+    }
+    let proved = Map.new<blood.Hash, LemmaHeader>()
+    for row in reports {
+        if !(row.status is .Established) || row.evidence is .None || row.admitted == 0 { continue }
+        let a = d.attachments[row.attachment]
+        if !requested.contains((a.seat.module, row.owner)) { continue }
+        let nodes = a.nodes
+        let header = 2 + nodes[1].arity
+        let end = for i in header..nodes.len() {
+            if nodes[i].code is .Steps { break i }
+        } else { continue }
+        let formals = [nodes[i].resolved for i in 2..header]
+        let clauses = [nodes[i].clone() for i in header..end]
+        proved.insert(row.owner, LemmaHeader { formals, clauses })
+    }
+    LemmaBook { inventory, proved: move proved, reports: move reports }
+}

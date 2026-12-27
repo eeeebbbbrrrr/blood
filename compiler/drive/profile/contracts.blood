@@ -40,6 +40,8 @@ pub struct ContractInput { name: str, value: str }
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractGoal {
     pub lemma: Option<ContractLemmaEvidence> = .None
+    /// Checked declaration evidence for a local application, absent in inventories.
+    pub applied_key: str = ""
     /// Snapshot-local key used by the BIR encoder.
     id: str = ""
     /// Durable source key for typed clauses and feasibility probes.
@@ -219,6 +221,7 @@ priv struct ContractJob {
 
 /// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
 priv struct ContractPlan {
+    priv lemmas: Option<blood.check.LemmaBook> = .None
     member: u64
     at: u64
     params: Vec<blood.smt.Param>
@@ -267,6 +270,10 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
         let .Some(domain) = wanted.lookup(rep.scope[u.member].id) else { continue }
         let plan = contract_plan(at, u.member, bodies.program.procs[at].laws.params, contract_context(sites, u.def, rep.scope[u.member]))
         plan.domain = domain
+        if !rep.listed && bodies.lemma_bytes.get_view(u.member) is .Some(raw) {
+            let checked: Option<blood.check.LemmaBook> = try blood.check.check_function_lemmas(raw.view_of())
+            plan.lemmas = move checked
+        }
         for row in rep.scope[u.member].guards {
             if row.can_check_wrap && row.goal != "" && row.bir_block is .Some(b) && row.bir_inst is .Some(i) {
                 plan.no_wrap.push((b.to_u64(), i.to_u64()))
@@ -280,7 +287,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let modular = rep.interface_set != ""
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites, observe_edges, modular }, p.no_wrap)
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites, observe_edges, modular }, p.no_wrap, p.lemmas)
         })
     }
     let out: Vec<ContractJob> = []
@@ -297,10 +304,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
         for g in encoded[i].goals {
             routes.push(contract_route(g.route, program, units, sites, rep, mut trace))
         }
-        let lemmas: Vec<blood.check.LemmaReport> = if goal == "" && bodies.lemma_bytes.get_view(plans[i].member) is .Some(raw) {
-            let checked: Option<Vec<blood.check.LemmaReport>> = try blood.check.check_function_lemmas(raw.view_of())
-            checked ?? []
-        } else { [] }
+        let lemmas: Vec<blood.check.LemmaReport> = if plans[i].lemmas is .Some(book) { book.report_rows() } else { [] }
         out.push(ContractJob { member: plans[i].member, enc: encoded[i].clone(), routes: move routes, lemmas: move lemmas })
     }
     out
@@ -415,6 +419,7 @@ priv fn contract_resolve(mut rep: ContractReport, jobs: Vec<ContractJob>, answer
             g.failure = []
             g.after_guard = .None
             g.lemma = .None
+            g.applied_key = ""
             g.note = match g.clause {
                 "requires-safety" => "coverage of precondition evaluation is incomplete"
                 "safety" => "no independent safety verdict for this guard"
@@ -496,7 +501,8 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat,
     if rep.target != "" { text.push("target ${rep.target}\n") }
     if rep.listed && rep.expected > 0 { text.push("manifest  ${rep.manifest}\nuse --explain MANIFEST/ID with a goal ID below\n") }
     for premise in rep.premises { text.push("premise  $premise\n") }
-    for item in rep.scope {
+    for pos in 0..rep.scope.len() {
+        let item = rep.scope[pos]
         let role = if item.root { "root" } else { "dependency" }
         text.push("$role ${item.kind} ${item.package}:${item.name} [${item.id}]")
         text.push("  ${item.coverage} (${item.expected})")
@@ -504,6 +510,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat,
         if item.coverage == "trivial" { text.push("  no contract or guard in linked BIR") }
         text.push("\n")
         if item.limitation != "" { text.push("    strict verification unavailable  ${item.limitation}\n") }
+        if pos < rep.discharge.len() && item.kind != "declaration" { progress_text(mut text, rep.discharge[pos]) }
         for p in item.premises { text.push("    premise  $p\n") }
     }
     for d in rep.defs {

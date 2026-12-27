@@ -1,0 +1,128 @@
+/// Lift finite read, store, slice and equality operations to the scalar
+/// fragment. Every observation is guarded by a separate validity term.
+/// Entries beyond the current length can never influence equality.
+namespace blood.smt;
+
+priv fn sequence_choice(mut ex: Ex, t: blood.check.LogicType, choose: str, a: str, b: str) -> str {
+    let sort: LogicalSort = if t.sort is .Bool { .Bool } else { .MathInt }
+    define(mut ex, sort, "(ite $choose $a $b)")
+}
+
+priv fn finite_at(mut ex: Ex, seq: FiniteSequence, pos: str) -> str {
+    let result = if seq.elem.sort is .Bool { "false" } else { "0" }
+    for i in 0..seq.items.len() {
+        let here = define_bool(mut ex, "(= $pos $i)")
+        result = sequence_choice(mut ex, seq.elem, here, seq.items[i], result)
+    }
+    result
+}
+
+priv fn finite_bound(mut ex: Ex, seq: FiniteSequence, index: NumericTerm) -> str {
+    let defined = both(mut ex, seq.valid, index.valid)
+    let inside = define_bool(mut ex, "(and (<= 0 ${index.value}) (< ${index.value} ${seq.length}))")
+    both(mut ex, defined, inside)
+}
+
+/// Equal lengths and agreement at every live position. Both upper bounds
+/// are complete finite expansions, so no sampling fact enters the solver.
+priv fn finite_equal(mut ex: Ex, a: FiniteSequence, b: FiniteSequence) -> Option<NumericTerm> {
+    if a.ty != b.ty || a.elem != b.elem { return .None }
+    let same = define_bool(mut ex, "(= ${a.length} ${b.length})")
+    for k in 0..std.num.min(a.items.len(), b.items.len()) {
+        let item = define_bool(mut ex, "(or (>= $k ${a.length}) (= ${a.items[k]} ${b.items[k]}))")
+        same = both(mut ex, same, item)
+    }
+    let valid = both(mut ex, a.valid, b.valid)
+    .Some(NumericTerm { ty: .Bool, value: move same, valid })
+}
+
+priv fn sequence_expr(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>,
+                      args: Vec<Val>, out: Outcome, entry: bool, depth: u64) -> Option<FiniteSequence> {
+    if depth >= 128 || frame.at >= nodes.len() || frame.fuel == 0 || ex.exhausted { return .None }
+    frame.fuel -= 1
+    let at = frame.at
+    let n = nodes[at]
+    frame.at += 1
+    if n.code is .Old && n.arity == 1 && !entry {
+        let before = sequence_expr(mut ex, mut frame, nodes, args, out, true, depth + 1)?
+        if before.ty != n.resolved.ty { return .None }
+        return .Some(move before)
+    }
+    if n.code is .Name {
+        let .Binding { role, scope: 0, index } = n.resolved.referent else { return .None }
+        if role is .Result && (entry || frame.result != .Some(n.resolved)) { return .None }
+        for binding in frame.sequences {
+            if binding.role != role || binding.entry != entry || (role is .Parameter && index != binding.index) { continue }
+            if binding.value.ty != n.resolved.ty || binding.value.items.len() > frame.fuel { return .None }
+            frame.fuel -= binding.value.items.len()
+            return .Some(binding.value.clone())
+        }
+        return .None
+    }
+    let op = sequence_operation_at(nodes, at)?
+    if op != "store" && op != "slice" { return .None }
+    frame.at += 1
+    let seq = sequence_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    if seq.ty != n.resolved.ty { return .None }
+    let pos = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    let arg = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    if !(pos.ty is .Natural) { return .None }
+    if op == "store" {
+        if arg.ty != seq.elem.sort { return .None }
+        let ok = finite_bound(mut ex, seq, pos)
+        seq.valid = both(mut ex, ok, arg.valid)
+        for i in 0..seq.items.len() {
+            let same = define_bool(mut ex, "(= ${pos.value} $i)")
+            let item = sequence_choice(mut ex, seq.elem, same, arg.value, seq.items[i])
+            seq.items[i] = move item
+        }
+        return .Some(move seq)
+    }
+    if !(arg.ty is .Natural) { return .None }
+    let defined = both(mut ex, pos.valid, arg.valid)
+    let endpoints = define_bool(mut ex, "(and (<= ${pos.value} ${arg.value}) (<= ${arg.value} ${seq.length}))")
+    let range = both(mut ex, endpoints, defined)
+    let valid = both(mut ex, seq.valid, range)
+    let length = integer_value(mut ex, "(- ${arg.value} ${pos.value})")
+    let cost = seq.items.len() * seq.items.len()
+    if cost > frame.fuel { return .None }
+    frame.fuel -= cost
+    let items: Vec<str> = []
+    for i in 0..seq.items.len() {
+        let translated = integer_value(mut ex, "(+ ${pos.value} $i)")
+        items.push(finite_at(mut ex, seq, translated))
+    }
+    .Some(FiniteSequence { ty: seq.ty, elem: seq.elem, length, valid, items: move items })
+}
+
+priv fn sequence_observation(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>,
+                             out: Outcome, entry: bool, depth: u64, node: blood.codec.ProofNode) -> Option<NumericTerm> {
+    let at = frame.at
+    let op = match node.code {
+        .Len => "length"
+        .Index => "at"
+        .Call => {
+            let name = sequence_operation_at(nodes, frame.at - 1)?
+            frame.at += 1
+            move name
+        }
+        _ => return .None
+    }
+    let seq = sequence_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+    if node.code is .Call && nodes[at].resolved.ty != seq.ty { return .None }
+    let ty = frame.types.lookup(node.resolved.ty)?.sort
+    if op == "length" && ty is .Natural {
+        return .Some(NumericTerm { ty, value: move seq.length, valid: move seq.valid })
+    }
+    if op == "at" && ty == seq.elem.sort {
+        let pos = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+        if !(pos.ty is .Natural || (node.code is .Index && pos.ty is .Machine { signed: false, .. })) { return .None }
+        let valid = finite_bound(mut ex, seq, pos)
+        return .Some(NumericTerm { ty, value: finite_at(mut ex, seq, pos.value), valid })
+    }
+    if op == "equals" && ty is .Bool {
+        let other = sequence_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+        return finite_equal(mut ex, seq, other)
+    }
+    .None
+}

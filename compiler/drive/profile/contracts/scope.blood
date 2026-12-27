@@ -22,6 +22,8 @@ pub struct ContractMember {
     body: str = ""
     /// Direct executable calls are a subset of link and layout dependencies.
     pub calls: Vec<ContractCall> = []
+    /// None denotes an unavailable body. A scalar leaf has an empty plan.
+    pub progress: Option<ProgressPlan> = .None
     pub interface_digest: str = ""
     pub interface_status: str = ""
     dependencies: Vec<str> = []

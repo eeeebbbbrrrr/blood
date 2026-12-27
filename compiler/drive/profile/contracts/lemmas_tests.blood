@@ -5,13 +5,14 @@ test "checked lemma rows retain source order and never close an executable attac
     let tree = blood.resolve.parse_for_path("claims.blood", src)?
     let raw = tree.items[0].logical
     let steps = contract_logic(raw)
-    let rows = blood.check.check_function_lemmas(raw.view_of())?
+    let book = blood.check.check_function_lemmas(raw.view_of())?
+    let rows = book.report_rows()
     assert steps.len() == 4 && steps[0].lemma is .None && steps[2].lemma is .None
     assert rows.len() == 2 && rows[0].attachment == 1 && rows[1].attachment == 3
     assert rows[0].status is .Established && rows[0].evidence is .Some
     assert rows[1].status is .Refuted && rows[1].reason != "" && rows[1].evidence is .None
     assert rows[1].failed_rank == .Some(0) && rows[1].total == 1
-    let truncated: Option<Vec<blood.check.LemmaReport>> = try blood.check.check_function_lemmas(raw[0..raw.len() - 1])
+    let truncated: Option<blood.check.LemmaBook> = try blood.check.check_function_lemmas(raw[0..raw.len() - 1])
     assert truncated is .None
 }
 
@@ -91,5 +92,49 @@ test "finite proofs retain their prerequisites, ghost checks and independent exe
         let unsupported = std.json.decode<ContractReport>(extra.text.trim())?
         assert extra.code == 1 && !unsupported.ok && unsupported.proved == 9 && unsupported.unknown == 1
         assert unsupported.defs[0].goals.any(|g| g.clause == "unsupported" && g.operation.contains("specification"))
+    }
+}
+
+test "an application identifies its exact proved dependency across list and strict runs" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "applied-lemma")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 298)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "app" }"#)
+        let src = """
+            namespace app;
+            pub fn id(x: u8) -> u8 { @proof { apply local_fact(true); assert true; }; x }
+            priv lemma fn local_fact(x: bool) @proof { requires x; ensures x; } {}
+            """
+        b2b_put(ws, "src/lib.blood", src)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "--solver", "$dir/missing", "app.id"])?
+        let inventory = std.json.decode<ContractReport>(listed.text.trim())?
+        assert listed.code == 0 && inventory.unchecked == 5 && contract_reconciled(inventory)
+        assert inventory.defs[0].goals[0].operation == APPLY_LEMMA && inventory.defs[0].goals[0].applied_key == ""
+        let solver = sv_solver(dir, "ok", RECEIPT_PROVED)
+        let flags: Vec<str> = ["proof", "--strict", "--solver", solver.path.clone(), "app.id"]
+        let cli = contract_inventory_run(dir, id, flags)?
+        let rep = std.json.decode<ContractReport>(cli.text.trim())?
+        assert cli.code == 0 && rep.ok && rep.proved == 5 && rep.manifest == inventory.manifest && contract_reconciled(rep)
+        let .Some(row) = rep.defs[0].goals[2].lemma else { assert false; return }
+        let g = rep.defs[0].goals[0]
+        assert g.mode == row.site.owner && g.applied_key == row.key && row.key != ""
+        let changed = rep.clone()
+        changed.defs[0].goals[0].applied_key = ""
+        assert !contract_reconciled(changed)
+        changed.defs[0].goals[0].applied_key = row.key.clone()
+        changed.defs[0].goals[1].applied_key = row.key.clone()
+        assert !contract_reconciled(changed)
+        b2b_put(ws, "src/lib.blood", src.replace("ensures x", "ensures !x"))
+        let broken = contract_inventory_run(dir, id, flags)?
+        let bad = std.json.decode<ContractReport>(broken.text.trim())?
+        assert broken.code == 1 && !bad.ok && contract_reconciled(bad)
+        assert bad.refuted == 1 && bad.unknown == 1 && bad.proved == 3
+        let blocked = bad.defs[0].goals[0]
+        assert blocked.verdict == "unknown" && blocked.applied_key == "" && blocked.note.contains("lemma")
     }
 }

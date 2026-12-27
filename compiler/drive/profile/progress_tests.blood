@@ -1,0 +1,46 @@
+namespace blood.drive;
+
+test "blocking premises distinguish service, callback, foreign, host and scheduler dependencies" {
+    let pr = blood.smt.Proc { name: "caller", f: contract_missing_body(), types: [], refs: [], callees: [] }
+    pr.f.needs.push(17)
+    let plan = progress_plan(pr)
+    assert plan.premises == [ProgressSite { reason: "service", site: "needs/17" }]
+    progress_instruction(mut plan, .MakeFn { dst: 2, code: 0, captures: [] }, "op/0/0")
+    progress_instruction(mut plan, .Call { dst: 4, callee: 0, args: [] }, "op/0/1")
+    assert plan.direct == 1 && plan.premises.len() == 1
+    progress_instruction(mut plan, .CallFn { dst: 1, callee: 2, args: [] }, "op/0/2")
+    let sig = compiler.CSignature { symbol: "wait", kind: .Plain, params: [], ret: .Void,
+                                     errno: false, variadic_from: .None, callbacks: [] }
+    progress_instruction(mut plan, .CCall { dst: 0, errno: .None, sig, args: [] }, "op/1/0")
+    progress_instruction(mut plan, .HostIo { dst: 0, op: .ProcessRun, args: [], io_err_variant: 1,
+                                              malformed_variant: .None }, "op/1/1")
+    progress_instruction(mut plan, .Park { op: .Wait, addr: 0, expected: .Some(1) }, "op/2/0")
+    progress_terminator(mut plan, .Interrupt { origin: .None }, 2)
+    progress_terminator(mut plan, .Trap { kind: .Deadlock, origin: .None }, 3)
+    let reasons: Vec<str> = [s.reason.clone() for s in plan.premises]
+    assert reasons == ["service", "callback", "foreign call", "host operation", "blocking wait", "interruption", "deadlock"]
+    assert plan.premises[1].site == "op/0/2" && plan.premises[7].site == "term/3"
+}
+
+test "strict success requires progress in addition to the existence of one good branch" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    rep.interface_set = blood.digest("progress-test", []).hex()
+    let plan = ProgressPlan { required: true }
+    rep.scope[0].progress = .Some(plan.clone())
+    rep.discharge = discharge_calls(rep)
+    assert contract_success(rep) && rep.discharge[0].progress == "proved"
+    plan.loops.push(ProgressLoop { head: 1, continuations: 1 })
+    rep.scope[0].progress = .Some(plan.clone())
+    rep.discharge = discharge_calls(rep)
+    assert rep.discharge[0].closed && rep.discharge[0].feasible && !contract_success(rep)
+    assert rep.discharge[0].progress == "potential-divergence"
+    plan.required = false
+    rep.scope[0].progress = .Some(move plan)
+    rep.discharge = discharge_calls(rep)
+    rep.manifest = contract_fingerprint(rep)
+    assert contract_success(rep) && contract_reconciled(rep)
+    let text = render_contract_report(rep, .Compact).text
+    assert text.contains("potential divergence") && text.contains("missing loop measure")
+    rep.discharge[0].progress = "proved"
+    assert !contract_reconciled(rep)
+}

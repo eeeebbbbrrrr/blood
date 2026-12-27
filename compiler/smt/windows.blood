@@ -1,5 +1,5 @@
-/// A half-open interval in an immutable source. Witness labels describe
-/// the source, while only the value identity determines shared storage.
+/// A half-open interval in an immutable source. A by-value copy can share
+/// that source without sharing the writes to its destination storage.
 /// A missing key selects a concrete array in the encoder's private table.
 namespace blood.smt;
 
@@ -10,6 +10,9 @@ pub struct SequenceWindow {
     priv start: str
     priv len: str
     priv stride: u64
+    priv storage: Option<ValueId> = .None
+    priv frozen: Option<u64> = .None
+    priv writable: bool = false
 }
 
 /// Greatest allowed element count, including an empty endpoint there.
@@ -62,15 +65,19 @@ priv fn range_guard(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, v: 
 
 /// Bounds come from the preceding guard or from the checked BIR proof.
 /// A proved read-only range does not need a fresh source-length input.
-priv fn sub_window(mut ex: Ex, pr: Proc, ty: u32, v: Val, a: str, b: str, readable: bool) -> Val {
+priv fn sub_window(mut ex: Ex, pr: Proc, ty: u32, v: Val, a: str, b: str, readable: bool, writable: bool = false) -> Val {
     let len = define_bv(mut ex, 64, "(bvsub $b $a)")
     if !readable || ex.elements_retired { return .Seq { len } }
     let stride = item_size(pr.types, ty, ex.probes.ptr_width) ?? return .Seq { len }
+    if v is .Obj { id, .. } { let _ = ex.viewed.insert(id) }
+    if v is .Window { data } { let _ = ex.viewed.insert(data.storage ?? data.id) }
     match v {
-        .Obj { id, key, .. } => .Window { data: SequenceWindow { id, key: .Some(key.clone()), start: a.clone(), len, stride } }
+        .Obj { id, key, .. } => .Window { data: SequenceWindow { id, key: .Some(key.clone()), start: a.clone(), len, stride, writable } }
         .Window { data } if data.stride == stride => {
             let start = define_bv(mut ex, 64, "(bvadd ${data.start} $a)")
-            .Window { data: SequenceWindow { id: data.id, key: data.key.clone(), start, len, stride } }
+            let editable = writable || (node(pr.types, ty) is .Slice && data.writable)
+            .Window { data: SequenceWindow { id: data.id, key: data.key.clone(), start, len, stride,
+                storage: data.storage, frozen: data.frozen, writable: editable } }
         }
         _ => .Seq { len }
     }
@@ -78,9 +85,11 @@ priv fn sub_window(mut ex: Ex, pr: Proc, ty: u32, v: Val, a: str, b: str, readab
 
 priv fn join_windows(mut ex: Ex, cond: str, a: SequenceWindow, b: SequenceWindow) -> Val {
     let len = define_bv(mut ex, 64, "(ite $cond ${a.len} ${b.len})")
-    if ex.elements_retired || a.id != b.id || a.stride != b.stride || a.key != b.key { return .Seq { len } }
+    if ex.elements_retired || a.id != b.id || a.stride != b.stride || a.key != b.key ||
+        a.storage != b.storage || a.frozen != b.frozen { return .Seq { len } }
     let start = define_bv(mut ex, 64, "(ite $cond ${a.start} ${b.start})")
-    .Window { data: SequenceWindow { id: a.id, key: a.key.clone(), start, len, stride: a.stride } }
+    .Window { data: SequenceWindow { id: a.id, key: a.key.clone(), start, len, stride: a.stride,
+        storage: a.storage, frozen: a.frozen, writable: a.writable && b.writable } }
 }
 
 /// Both array literals and repeats get an identity. Repeats store only one
@@ -138,18 +147,21 @@ priv fn array_item(mut ex: Ex, id: ValueId, index: str) -> Val {
     v
 }
 
-/// Equal translated terms observe one input. Unequal terms can still be
-/// equal at run time, so observations are not independently replayable.
+/// Select a value from the same backing at the translated absolute index.
 priv fn sequence_item(mut ex: Ex, pr: Proc, v: Val, elem: u32, i: str) -> Val {
     if ex.elements_retired { return lost("a potentially overwritten sequence element") }
     match v {
-        .Obj { id, key, .. } => leaf(mut ex, pr.types, elem, "$key[$i]", true, .Element { base: id, index: i.clone() })
+        .Obj { id, key, .. } => {
+            let initial = selected_element(mut ex, pr.types, elem, id, key, i)
+            let stop = ex.edits.len()
+            sequence_version(mut ex, id, stop, i, initial)
+        }
         .Window { data } => {
             let absolute = define_bv(mut ex, 64, "(bvadd ${data.start} $i)")
-            if data.key is .Some(key) {
-                return leaf(mut ex, pr.types, elem, "$key[$absolute]", true, .Element { base: data.id, index: absolute })
-            }
-            array_item(mut ex, data.id, absolute)
+            let initial = if data.key is .Some(key) { selected_element(mut ex, pr.types, elem, data.id, key, absolute) }
+                else { array_item(mut ex, data.id, absolute) }
+            let stop = data.frozen ?? ex.edits.len()
+            sequence_version(mut ex, data.storage ?? data.id, stop, absolute, initial)
         }
         _ => lost("an element of a sequence")
     }

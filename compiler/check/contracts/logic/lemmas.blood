@@ -126,7 +126,7 @@ pub fn check_lemmas(unit: LogicalUnit, imports: Vec<LogicalUnit> = [], witnesses
 /// its original executable graph. Rebuild guarded demands and ghost reads
 /// from canonical terms. No source offset or serialized verdict is trusted.
 /// Keep the temporary unit private. Results identify attachment and node.
-pub fn check_function_lemmas(raw: [u8]) -> Vec<LemmaReport> fails { LogicFault } {
+pub fn check_function_lemmas(raw: [u8]) -> LemmaBook fails { LogicFault } {
     let root = blood.TextSpan { lo: 0, hi: 0 }
     let definition = blood.codec.function_proofs(raw) ?? fail logic_fault(root, "invalid function proof inventory")
     let unit = LogicalUnit { proof: blood.codec.LocatedProof { definition: move definition } }
@@ -139,5 +139,6 @@ pub fn check_function_lemmas(raw: [u8]) -> Vec<LemmaReport> fails { LogicFault }
     unit.obligations = move scan.recovered
     unit.numeric_key = check_logic_numbers(unit)?
     unit.observations = ghost_plan(unit)?
-    check_lemmas(unit)?
+    let reports = check_lemmas(unit)?
+    lemma_book(unit, proof_inventory_digest(raw), move reports)
 }

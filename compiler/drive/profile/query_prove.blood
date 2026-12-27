@@ -735,9 +735,12 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             }
             kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: bodies.ptr_width, strict,
                 modular: contract_rep.interface_set != "" }
-            // The answer receipt covers SMT jobs only. Recheck finite cases
-            // on every attempt, retaining reusable independent solver answers.
-            if !opts.list && bodies.lemma_bytes.len() != 0 { kept.reports = .None }
+            // Current receipts cover acyclic solver dependencies. Recheck
+            // finite cases and close recursive groups on every attempt.
+            if !opts.list && (bodies.lemma_bytes.len() != 0 ||
+                bodies.program.procs.any(|pr| blood.smt.recurrence_group(pr) is .Some)) {
+                kept.reports = .None
+            }
             if kept.reports is .Some {
                 let .Some(obligations) = proof_scope_keys(kept, prog, units, bodies, contract_rep, evidence, components) else {
                     return qv2_b2b_host_fault("proof: incomplete implementation dependencies", fmt)

@@ -231,6 +231,7 @@ priv fn contract_explain(mut text: str, g: ContractGoal, listed: bool = false) {
     else { text.push("    goal ${x.key}  ${x.property}\n") }
     if x.original is .Some(s) { text.push("    original expression at ${contract_location(s)}\n") }
     if g.gap != "" { text.push("    evidence ${g.gap}\n") }
+    if g.applied_key != "" { text.push("    lemma dependency ${g.applied_key}\n") }
     if g.lemma is .Some(row) {
         if row.key != "" {
             text.push("    admitted ${row.admitted} of ${row.total} assignments  evidence ${row.key}\n")

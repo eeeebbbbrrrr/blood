@@ -10,7 +10,7 @@ test "every local move on six words agrees with the vector and slice implementat
     for at in 0..7 {
         for from in 0..7 {
             for n in 0..7 {
-                let result = entry.copy_within(at, from, n)
+                let result = model_move_within(entry, at, from, n)
                 if n > 6 - at || n > 6 - from {
                     assert result is .None
                     continue
@@ -28,9 +28,9 @@ test "every local move on six words agrees with the vector and slice implementat
             }
         }
     }
-    assert entry.copy_within(7, 0, 0) is .None
-    assert entry.copy_within(0, 7, 0) is .None
-    assert entry.copy_within(1, 1, std.u64.MAX) is .None
+    assert model_move_within(entry, 7, 0, 0) is .None
+    assert model_move_within(entry, 0, 7, 0) is .None
+    assert model_move_within(entry, 1, 1, std.u64.MAX) is .None
     assert entry.contents() == copy_words(base.view_of())?.contents()
 }
 
@@ -40,7 +40,7 @@ test "buffer append extends only the initialized prefix while vector copies stay
     let entry = copy_words(a.view_of())?
     let dst = entry.contents().get()?
     let src = copy_words(b.view_of(), 2)?.contents().get()?
-    let appended = dst.copy_from_slice(5, 3, src, 0, 2).get()?
+    let appended = model_buffer_copy(dst, 5, 3, src, 0, 2).get()?
     let bulk = a.clone()
     bulk.reserve(2)
     bulk.items.copy_from_slice(3, b.view_of(), 0, 2)
@@ -48,17 +48,17 @@ test "buffer append extends only the initialized prefix while vector copies stay
     a.append_copy(b)
     assert appended == copy_words(a.view_of())?.contents().get()?
     assert src == copy_words(b.view_of())?.contents().get()?
-    assert dst.copy_from_slice(5, 2, dst, 0, 3).get()? == copy_words([1, 2, 1, 2, 3])?.contents().get()?
-    assert entry.copy_within(2, 0, 3) is .None
-    assert dst.copy_from_slice(4, 3, src, 0, 2) is .None
-    assert dst.copy_from_slice(5, 4, src, 0, 1) is .None
-    assert dst.copy_from_slice(5, 3, dst, 2, 2) is .None
-    assert dst.copy_from_slice(5, 3, src, 2, 0) == .Some(dst.clone())
-    assert dst.copy_from_slice(2, 0, src, 0, 0) is .None
-    assert dst.copy_from_slice(compiler.CAP_LIMIT, 3, src, 0, 2) is .None
-    assert dst.copy_from_slice(5, 3, model_octets([4, 5])?, 0, 2) is .None
+    assert model_buffer_copy(dst, 5, 2, dst, 0, 3).get()? == copy_words([1, 2, 1, 2, 3])?.contents().get()?
+    assert model_move_within(entry, 2, 0, 3) is .None
+    assert model_buffer_copy(dst, 4, 3, src, 0, 2) is .None
+    assert model_buffer_copy(dst, 5, 4, src, 0, 1) is .None
+    assert model_buffer_copy(dst, 5, 3, dst, 2, 2) is .None
+    assert model_buffer_copy(dst, 5, 3, src, 2, 0) == .Some(dst.clone())
+    assert model_buffer_copy(dst, 2, 0, src, 0, 0) is .None
+    assert model_buffer_copy(dst, compiler.CAP_LIMIT, 3, src, 0, 2) is .None
+    assert model_buffer_copy(dst, 5, 3, model_octets([4, 5])?, 0, 2) is .None
     let integers = LogicModel.sequence(logic_math(false).key, []).get()?
-    assert integers.copy_from_slice(0, 0, integers, 0, 0) is .None
+    assert model_buffer_copy(integers, 0, 0, integers, 0, 0) is .None
 }
 
 test "slice copies compare both entire windows and preserve storage outside them" {
@@ -66,11 +66,11 @@ test "slice copies compare both entire windows and preserve storage outside them
     let incoming: Vec<u64> = [8, 10, 11, 12, 13, 14]
     let entry = copy_words(base.view_of())?
     let dst = entry.slice(1, 6).get()?
-    assert dst.copy_within(4, 0, 2) is .None
-    assert dst.copy_within(0, 4, 2) is .None
+    assert model_move_within(dst, 4, 0, 2) is .None
+    assert model_move_within(dst, 0, 4, 2) is .None
     for end in 0..7 {
         let src = copy_words(incoming.view_of(), 2)?.slice(0, end).get()?
-        let (expected, n) = dst.copy_from(src).get()?
+        let (expected, n) = model_view_copy(dst, src).get()?
         let actual = base.clone()
         {
             let slice = actual.slice_mut(1, 6)
@@ -79,25 +79,25 @@ test "slice copies compare both entire windows and preserve storage outside them
         assert expected.initialized == copy_words(actual.view_of())?.initialized
     }
     let tail = entry.slice(6, 8).get()?
-    let (copied, count) = dst.copy_from(tail).get()?
+    let (copied, count) = model_view_copy(dst, tail).get()?
     assert count == 2 && copied.initialized == copy_words([0, 6, 7, 3, 4, 5, 6, 7])?.initialized
-    assert copied.copy_from(tail) is .None
-    assert dst.copy_from(entry.slice(5, 6).get()?) is .None
-    assert dst.copy_from(entry.slice(3, 3).get()?) is .Some
+    assert model_view_copy(copied, tail) is .None
+    assert model_view_copy(dst, entry.slice(5, 6).get()?) is .None
+    assert model_view_copy(dst, entry.slice(3, 3).get()?) is .Some
 }
 
 test "compaction freezes both committed prefixes and detects a late source image" {
     let entry = copy_words([0, 1, 2, 3, 4, 5, 6, 7])?
     let first = entry.cursor().advance(1, entry).get()?
-    let moved = entry.copy_within(1, 2, 3).get()?
+    let moved = model_move_within(entry, 1, 2, 3).get()?
     let second = first.advance(4, moved).get()?
-    let after = moved.copy_within(4, 6, 2).get()?
+    let after = model_move_within(moved, 4, 6, 2).get()?
     let final = second.advance(6, after).get()?
     assert final.processed() == copy_words([0, 2, 3, 4, 6, 7])?.contents()
     assert final.remaining() == copy_words([6, 7])?.contents()
-    assert second.advance(6, moved.copy_within(3, 6, 2).get()?) is .None
-    let right = entry.copy_within(1, 0, 3).get()?
-    let wrong = entry.copy_within(1, 0, 1).get()?.copy_within(2, 1, 2).get()?
+    assert second.advance(6, model_move_within(moved, 3, 6, 2).get()?) is .None
+    let right = model_move_within(entry, 1, 0, 3).get()?
+    let wrong = model_move_within(model_move_within(entry, 1, 0, 1).get()?, 2, 1, 2).get()?
     assert right.contents() != wrong.contents()
     assert right.contents() == copy_words([0, 0, 1, 2, 4, 5, 6, 7])?.contents()
 }

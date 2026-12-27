@@ -13,6 +13,13 @@ blood proof --strict app.lose_repeat
 blood proof --strict app.skip_equal
 ```
 
+The [fixed array example](src/exchange.blood) also exercises the compiler's
+finite sequence model. Run `blood proof --strict app.exchange` to prove
+that swapping two middle positions preserves the disjoint prefix and
+suffix and the count of an arbitrary key. Run
+`blood proof --strict app.discard_repeat` to see a counterexample where
+an overwritten key still occurs, but its count changes.
+
 ## Applying a law
 
 The [contracts](src/laws.blood) quantify over arbitrary unsigned 64-bit

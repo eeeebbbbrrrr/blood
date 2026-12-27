@@ -111,6 +111,66 @@ priv fn model_token(text: str, mut at: u64) -> str {
     text[start..at].clone()
 }
 
+/// Syntactic work in the selected, sliced script. In particular, a
+/// product by a constant counts as a product but not a symbolic product.
+@derive(Copy, std.Json)
+pub struct ReplayArithmetic {
+    pub definitions: u64 = 0
+    pub word_products: u64 = 0
+    pub integer_products: u64 = 0
+    pub symbolic_products: u64 = 0
+}
+
+@derive(Copy)
+priv struct ProductUse {
+    priv operands: u64 = 0
+    priv product: bool = false
+}
+
+/// Observe compiler-generated commands only. Propagate dependence on a
+/// declared symbol through earlier definitions. An operation with two
+/// dependent operands can need nonlinear reasoning even if a rewrite might
+/// simplify it. This diagnostic never interprets or authorizes an answer.
+pub fn replay_arithmetic(script: str) -> ReplayArithmetic {
+    let result = ReplayArithmetic {}
+    let dependent = Set.new<str>()
+    let stack: Vec<ProductUse> = []
+    for line in script.lines() {
+        if line.starts_with("(declare-const ") {
+            let at = 15u64
+            let _ = dependent.insert(model_token(line, mut at))
+            continue
+        }
+        let definition = line.starts_with("(define-fun ")
+        if !definition && !line.starts_with("(assert ") { continue }
+        let at = if definition { 12u64 } else { 8u64 }
+        let name = if definition { model_token(line, mut at) } else { "" }
+        if definition { result.definitions += 1 }
+        stack.clear()
+        stack.push(ProductUse {})
+        while at < line.len() && stack.len() > 0 {
+            let token = model_token(line, mut at)
+            let top = stack.len() - 1
+            if token == "(" {
+                stack.push(ProductUse {})
+            } else if token == ")" {
+                let term = stack.pop() ?? break
+                if term.product && term.operands == 2 { result.symbolic_products += 1 }
+                if term.operands != 0 {
+                    if top != 0 { stack[top - 1].operands += 1 }
+                    else if definition { let _ = dependent.insert(name.clone()) }
+                }
+            } else if token == "*" || token == "bvmul" {
+                stack[top].product = true
+                if token == "*" { result.integer_products += 1 } else { result.word_products += 1 }
+            } else if dependent.contains(token) {
+                stack[top].operands += 1
+            }
+        }
+    }
+    result
+}
+
 /// A Boolean or a bit vector of exactly the requested width. Check the width and range
 /// before interpreting the high bit of a signed input.
 priv fn model_value(text: str, mut at: u64, bits: u64) -> Option<u64> {

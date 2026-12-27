@@ -1,0 +1,19 @@
+namespace app;
+
+/// Each sample repeats the same eight joins. Reset the sum so calibration
+/// cannot change the final checksum.
+pub fn measure(mut b: std.perf.Bencher) -> u64 {
+    let corpus: [[u8; 4]; 8] = [
+        [1, 9, 1, 9], [1, 255, 2, 255], [2, 3, 1, 2], [1, 2, 2, 3],
+        [1, 2, 3, 4], [128, 254, 1, 2], [1, 128, 1, 255], [1, 254, 254, 255],
+    ]
+    let sum = 0u64
+    while b.step() {
+        sum = 0u64
+        for row in corpus {
+            let k = last_common(row[0].black_box(), row[1].black_box(), row[2].black_box(), row[3].black_box())
+            sum += k.to_u64()
+        }
+    }
+    sum
+}

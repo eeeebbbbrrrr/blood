@@ -105,5 +105,6 @@ priv fn emit_binding(mut ex: Ex, line: str) -> bool {
 }
 
 priv fn export_terms(ex: Ex) -> Encoding {
-    Encoding { mathematical: ex.bindings.mathematical, text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone(), term_error: ex.term_error.clone() }
+    Encoding { mathematical: ex.bindings.mathematical, expansion: ex.expansion,
+        text: ex.text.clone(), inputs: ex.inputs.clone(), goals: ex.goals.clone(), term_error: ex.term_error.clone() }
 }

@@ -31,3 +31,63 @@ test "a replay selector cannot be combined with listing or strict acceptance" {
     let cmd = parse_args(args, "/db", .Json)?.cmd
     assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.replay == "$hash/caller/post/1"
 }
+
+test "a deadline belongs to replay and cannot silently change a regular proof" {
+    let id = "${blood.zero_hash().hex()}/caller/post/1"
+    for bound in ["1", "30000"] {
+        let expected = std.num.parse_u64(bound)?
+        let parsed = parse_args(["proof", "--replay", id.clone(), "--timeout-ms", bound.clone(), "app"], "/db", .Json)?
+        assert parsed.cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+            options.replay == id && options.replay_ms == expected
+    }
+    for bound in ["", "0", "-1", "+4", "2ms", "30001", "18446744073709551616"] {
+        assert (try parse_args(["proof", "--replay", id.clone(), "--timeout-ms", bound.clone(), "app"], "/db", .Json)) is .Err
+    }
+    let invalid: Vec<Vec<str>> = [["--strict"], ["--list"], ["--minimize", id.clone()], ["app"]]
+    for flags in invalid {
+        let args: Vec<str> = ["proof", "--timeout-ms", "20"]
+        for flag in flags { args.push(flag.clone()) }
+        assert (try parse_args(args, "/db", .Json)) is .Err
+    }
+}
+
+test "a replay timeout changes coverage and guidance without changing the question" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-replay-time")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let rep = ContractReport { ok: true, targets: ["app"] }
+        let solver = sv_solver(dir, "slow", "sleep 10")
+        let good = sv_solver(dir, "fast", SV_PROVED)
+        let .Ok(slow) = replay_run("example", rep, [solver], [sv_enc(), sv_enc()], blood.zero_hash(), 25) else { assert false; return }
+        let .Ok(done) = replay_run("example", rep, [good], [sv_enc(), sv_enc()], blood.zero_hash(), SOLVER_RETRY_MS) else { assert false; return }
+        assert slow.deadline_ms == 25 && !slow.agrees && done.agrees
+        assert slow.comparison == "inconclusive-timeout" && done.comparison == "agreement"
+        let probe = done.queries.clone()
+        probe[1].verdict = "unknown"
+        assert replay_comparison(probe) == "variable-coverage"
+        probe[1].verdict = "refuted"
+        assert replay_comparison(probe) == "suspended"
+        probe[0].verdict = "refuted"
+        assert replay_comparison(probe) == "matching-counterexample"
+        probe.push(ReplayQuery { variant: "equivalence", ..done.queries[0].clone() })
+        probe[2].verdict = "refuted"
+        assert replay_comparison(probe) == "suspended"
+        probe[2].variant = "folded-base"
+        probe[0].verdict = "unknown"
+        probe[1].verdict = "unknown"
+        assert replay_comparison(probe) == "base-counterexample"
+        probe[0].verdict = "unreachable"
+        assert replay_comparison(probe) == "suspended"
+        probe[1].verdict = "unreachable"
+        assert replay_comparison(probe) == "suspended"
+        for i in 0..2 {
+            let q = slow.queries[i]
+            let p = done.queries[i]
+            assert q.timing.timeouts == 1 && q.timing.attempts == 1 && q.timing.elapsed_ns > 0
+            assert q.verdict == "unknown" && q.guidance.any(|s| s.contains("--timeout-ms"))
+            assert p.timing.timeouts == 0 && p.verdict == "proved"
+            assert q.request == p.request && q.script == p.script && q.request_bytes == p.script.len()
+        }
+    }
+}

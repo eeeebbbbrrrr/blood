@@ -33,6 +33,8 @@ the JSON `status`. An inventory or advisory result never authorizes a strict
 success. For an advisory policy, select `--review advisory`, then omit
 `--strict` on the comparison.
 
+For an implementation-only trial, follow the [scalar candidate workflow](../../tools/proof-candidate/README.md).
+
 ## Inspecting imported behavior
 
 Each member lists its `models`. A modeled intrinsic uses the compiler's typed

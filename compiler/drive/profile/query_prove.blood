@@ -773,7 +773,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 }
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
-                let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)
+                let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image, opts.replay_ms)
                 if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }

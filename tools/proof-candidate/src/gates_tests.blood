@@ -1,0 +1,77 @@
+namespace proof_candidate;
+
+test "a proposal has one body and cannot add fields or narrow the domain" {
+    let s = "pub fn f(x: u8) -> u8 requires x > 0\n{\n    x\n}\n"
+    assert permitted_body(s, s)
+    assert permitted_body(s, s.replace("    x", "    if x == 1 { 1u8 } else { x }"))
+    for x in ["x\n}\npub fn f() -> u8 {\n0", "x // }", "@proof { }", "x\n} /*", "{", "}"] {
+        assert !permitted_body(s, s.replace("    x", x))
+    }
+    assert !permitted_body(s, s.replace("x > 0", "x > 1"))
+}
+
+test "list-only empty incomplete and advisory runs cannot authorize measurement" {
+    let receipt = Context {
+        version: 1, compiler_id: "driver", target: "host", options: "flags", model: "theory",
+        resources: "limits", solvers: [Solver { name: "z3", flags: [], digest: "exe" }],
+        policy: "approved", policy_file: "file",
+    }
+    let p = Proof { receipt, targets: ["app.last_common"], guarantee: "strict",
+        ok: true, status: "verified", strict: true, listed: false, expected: 4, proved: 3, unreachable: 1, skipped: 0, unchecked: 0 }
+    let pinned = verified(std.json.encode(p), "approved")
+    assert pinned is .Some
+    assert verified(std.json.encode(p), "substituted") is .None
+    p.receipt.solvers[0].digest = "changed"
+    assert verified(std.json.encode(p), "approved") != pinned
+    p.strict = false
+    assert verified(std.json.encode(p), "approved") is .None
+    p.strict = true
+    p.listed = true
+    assert verified(std.json.encode(p), "approved") is .None
+    p.listed = false
+    p.unchecked = 1
+    assert verified(std.json.encode(p), "approved") is .None
+    p.unchecked = 0
+    p.status = "unresolved"
+    assert verified(std.json.encode(p), "approved") is .None
+    p.status = "verified"
+    p.expected = 0
+    p.proved = 0
+    p.unreachable = 0
+    assert verified(std.json.encode(p), "approved") is .None
+    assert verified(r#"{"ok":true}"#, "approved") is .None
+    assert measured(r#"{"ok":true,"benchmarks":[]}"#) is .None
+}
+
+test "only an executed uncached oracle counts" {
+    let t = Tests { ok: true, listing: false, picked: 1, executed: 1, passed: 1, cached: 0, failed: 0, refused: 0, skipped: 0, omitted: 0 }
+    assert exercised(std.json.encode(t))
+    t.cached = 1
+    t.executed = 0
+    assert !exercised(std.json.encode(t))
+    t.cached = 0
+    t.refused = 1
+    assert !exercised(std.json.encode(t))
+}
+
+test "each protected file is checked against the in-memory challenge" {
+    provide { std.sys.MemFs } {
+        let c = Challenge {
+            version: 1, compiler: "/blood", solver: "/z3", std_store: "/std",
+            manifest: "package", reference: "reviewed", oracle: "tests", corpus: "inputs", policy: "claims",
+        }
+        stage(c, "/trial", c.reference)?
+        check_inputs(c, "/trial", c.reference)?
+        for name in ["package.blood", "src/kernel.blood", "src/oracle_tests.blood", "src/measure.blood", "reviewed.json"] {
+            let path = "/trial/$name"
+            let text = std.sys.Fs.read_text(path)?
+            std.sys.write_text(path, "edited")?
+            let changed = try { check_inputs(c, "/trial", c.reference)?; false } catch {
+                Rejected { .. } => true
+                std.sys.IoError { .. } => false
+            }
+            assert changed
+            std.sys.write_text(path, text)?
+        }
+    }
+}

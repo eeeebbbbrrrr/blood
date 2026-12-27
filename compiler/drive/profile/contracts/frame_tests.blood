@@ -1,0 +1,64 @@
+namespace blood.drive;
+
+test "the linked frame inventory keeps mutable fields, callback gaps and partial failures distinct" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "frame-inventory")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 387)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let source = """
+            namespace app;
+            priv fn exchange(mut left: u8, mut right: u8, fresh: u8)
+                ensures { ignored => left == fresh }
+            {
+                right = left
+                left = fresh
+            }
+            pub fn fields(x: u8, y: u8) -> u8 ensures { result => result == y } {
+                let pair = (x, y)
+                exchange(mut pair.0, mut pair.1, y)
+                pair.0
+            }
+            pub fn callback(mut value: u8, action: |mut u8| -> ()) -> u8 ensures { result => result == 0u8 } {
+                value = 0u8
+                action(mut value)
+                value
+            }
+            pub fn hidden(input: u8) -> u8 {
+                let local = input
+                callback(mut local, |mut n: u8| -> () { n = 9u8 })
+            }
+            pub struct Bad { code: u8 }
+            pub fn partial(mode: u8, mut log: u8, mut progress: u8) -> u8 fails { Bad }
+                @proof {
+                    modifies(log, progress);
+                    fails { Bad as err when (mode != 1u8) => log == 3u8 && progress == old(progress) modifies(log) };
+                }
+            {
+                if mode == 1u8 { progress = 9u8; return 7u8 }
+                errdefer { log = 3u8 }
+                if mode == 0u8 { fail Bad { code: 4u8 } }
+                fail Bad { code: 8u8 }
+            }
+            """
+        let previous = ""
+        for text in [source.clone(), source.replace("if mode == 0u8 { fail", "if mode == 0u8 { progress = 8u8; fail")] {
+            b2b_put("$dir/ws", "src/frames.blood", text)
+            let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.fields", "app.hidden", "app.partial"])?
+            if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+            let rep = std.json.decode<ContractReport>(listed.text.trim())?
+            assert contract_reconciled(rep) && rep.manifest != previous
+            previous = rep.manifest.clone()
+            assert rep.scope.any(|m| m.name == "app.fields" && m.limitation == "" && m.dependencies.len() == 1)
+            assert rep.scope.any(|m| m.name == "app.callback" && (m.limitation != "" || m.coverage == "unsupported"))
+            let failure = for d in rep.defs { if d.name == "app.partial" { break d.clone() } } else { assert false; return }
+            assert !failure.goals.any(|g| g.clause == "unsupported")
+            for k in [0u64, 1] {
+                assert failure.goals.any(|g| g.clause == "ensures" && g.located && g.id.ends_with("/logical/$k"))
+            }
+            assert rep.scope.any(|m| m.name == "app.partial" && m.failure_rows.len() == 1)
+        }
+    }
+}

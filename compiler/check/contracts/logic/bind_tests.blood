@@ -31,8 +31,8 @@ priv fn logical_sections(src: str, writable: bool, inherit: bool) -> bool fails 
     let header: Option<u32> = .None
     for i in 0..tree.proofs.sections.len() {
         let site = tree.proofs.sections[i]
-        let host = blood.ProofHost { result: x.binding.ty, visible: [blood.ProofVisible { name: "x", binding: x.binding,
-            available: true, entry: true, mode: if writable { .Mut } else { .View } }] }
+        let binder: blood.Binder = if writable { .Mut } else { .View }
+        let host = blood.ProofHost { result: x.binding.ty, visible: [blood.ProofVisible.parameter("x", x.binding, binder, true)] }
         if site is .Header { header = .Some(i.to_u32()) }
         else if inherit { host.prior = before.clone(); before.push(i.to_u32()) }
         inventory.hosts.push(move host)

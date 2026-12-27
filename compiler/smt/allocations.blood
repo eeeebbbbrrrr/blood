@@ -1,0 +1,136 @@
+/// A storage key names the edit history. A generation names a physical
+/// allocation. An epoch names the current exclusive right to use its live
+/// prefix. Reusing a numeric address cannot restore either capability.
+namespace blood.smt;
+
+@derive(Eq)
+priv struct BufferLease {
+    priv source: ValueId
+    priv storage: ValueId
+    priv generation: ValueId
+    priv epoch: ValueId
+    priv owner: Option<ValueId>
+    priv capacity: str
+    priv initialized: str
+    priv stride: u64
+}
+
+priv fn buffer_limit(ptr: compiler.PtrWidth, stride: u64) -> u64 {
+    if stride == 0 { return compiler.CAP_LIMIT - 1 }
+    let payload = compiler.max_type_bytes(ptr) - compiler.RT_BUF_GUARD_BYTES
+    std.num.min(compiler.CAP_LIMIT - 1, payload / stride)
+}
+
+/// Reserve the guard bytes as well as the payload. Even an empty allocated
+/// buffer can request one element. Check before forming a byte product.
+priv fn buffer_capacity(mut ex: Ex, capacity: str, stride: u64) -> str {
+    let limit = buffer_limit(ex.probes.ptr_width, stride)
+    if limit == 0 { return "false" }
+    define_bool(mut ex, "(bvule $capacity ${bv(limit, 64)})")
+}
+
+priv fn buffer_live(ex: Ex, data: SequenceWindow) -> bool {
+    let storage = data.storage ?? data.id
+    let .Some(lease) = data.lease else { return !ex.buffers.contains(storage) }
+    let .Some(current) = ex.buffers.get_view(storage) else { return false }
+    if current.owner is .None || lease.storage != storage || lease.source != data.id ||
+        lease.stride != data.stride || lease.epoch != current.epoch ||
+        lease.generation != current.generation || lease.source != current.source ||
+        lease.stride != current.stride || lease.initialized != current.initialized ||
+        lease.capacity != current.capacity || data.frozen is .Some { return false }
+    lease.owner is .None || (lease.owner == current.owner && data.start == bv(0, 64) && data.len == lease.initialized)
+}
+
+priv fn buffer_domain(mut ex: Ex, data: SequenceWindow) -> str {
+    if !buffer_live(ex, data) { return "false" }
+    let .Some(lease) = data.lease else { return "true" }
+    let cap = buffer_capacity(mut ex, lease.capacity, data.stride)
+    let live = lease.initialized
+    let start = data.start
+    let span = define_bool(mut ex, "(and (bvule $live ${lease.capacity}) (and (bvule $start $live) (bvule ${data.len} (bvsub $live $start))))")
+    both(mut ex, cap, span)
+}
+
+priv fn buffer_view(data: SequenceWindow) -> Option<BufferLease> {
+    let view = data.lease.clone()?
+    view.owner = .None
+    .Some(move view)
+}
+
+/// The caller owes a checked size predicate for symbolic extents. Reject
+/// invalid constants immediately, including a mixed-width representation.
+priv fn buffer_extents(ex: Ex, length: str, capacity: str, stride: u64) -> bool {
+    let limit = buffer_limit(ex.probes.ptr_width, stride)
+    if length == "" || capacity == "" || limit == 0 { return false }
+    let bound = limit
+    if fold_literal(capacity) is .Some((n, width)) {
+        if width != 64 || n > limit { return false }
+        bound = n
+    }
+    if fold_literal(length) is .Some((n, width)) { return width == 64 && n <= bound }
+    true
+}
+
+/// Register the successful allocation edge only. A runtime refusal traps
+/// before registration. A retired key remains reserved to reject stale
+/// values stripped of metadata. The budget bounds retained tombstones.
+priv fn buffer_create(mut ex: Ex, mut data: SequenceWindow, capacity: str) -> bool {
+    let storage = data.storage ?? data.id
+    if ex.buffers.len() >= EDIT_BOUND || ex.buffers.contains(storage) || ex.viewed.contains(storage) ||
+        ex.ended.contains(storage) || data.frozen is .Some || data.lease is .Some || data.start != bv(0, 64) ||
+        !buffer_extents(ex, data.len, capacity, data.stride) { return false }
+    let generation = value_id(mut ex)
+    let epoch = value_id(mut ex)
+    let lease = BufferLease { storage, source: data.id, generation, epoch, owner: .Some(epoch),
+        initialized: data.len.clone(), capacity: capacity.clone(), stride: data.stride }
+    ex.buffers.insert(storage, lease.clone())
+    data.lease = .Some(move lease)
+    true
+}
+
+priv enum BufferChange { Transfer, Free, Resize { length: str }, Relocate { capacity: str } }
+
+/// Reject a stale owner before updating anything. Resize follows successful
+/// initialization or cleanup. Relocation copies only the live prefix and
+/// preserves the logical edit history, even for an in-place allocator.
+priv fn buffer_change(mut ex: Ex, mut data: SequenceWindow, change: BufferChange) -> bool {
+    if !buffer_live(ex, data) { return false }
+    let .Some(next) = data.lease.clone() else { return false }
+    if next.owner is .None { return false }
+    match change {
+        .Relocate { capacity } => {
+            if !buffer_extents(ex, data.len, capacity, data.stride) { return false }
+            next.capacity = capacity.clone()
+            next.generation = value_id(mut ex)
+        }
+        .Resize { length } => {
+            if !buffer_extents(ex, length, next.capacity, data.stride) { return false }
+            next.initialized = length.clone()
+            data.len = length.clone()
+        }
+        .Transfer | .Free => ()
+    }
+    end_region(mut ex, next.storage)
+    next.epoch = value_id(mut ex)
+    next.owner = if change is .Free { .None } else { .Some(next.epoch) }
+    ex.buffers.insert(next.storage, next.clone())
+    if !(change is .Free) { data.lease = .Some(move next) }
+    true
+}
+
+priv fn buffer_relocate(mut ex: Ex, mut data: SequenceWindow, capacity: str) -> bool {
+    buffer_change(mut ex, mut data, .Relocate { capacity: capacity.clone() })
+}
+
+priv fn buffer_resize(mut ex: Ex, mut data: SequenceWindow, length: str) -> bool {
+    buffer_change(mut ex, mut data, .Resize { length: length.clone() })
+}
+
+priv fn buffer_move(mut ex: Ex, mut data: SequenceWindow) -> bool {
+    buffer_change(mut ex, mut data, .Transfer)
+}
+
+priv fn buffer_drop(mut ex: Ex, data: SequenceWindow) -> bool {
+    let owner = data.clone()
+    buffer_change(mut ex, mut owner, .Free)
+}

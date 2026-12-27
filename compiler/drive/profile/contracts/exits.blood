@@ -25,6 +25,17 @@ priv fn contract_read_exits(root: str, path: str) -> Result<ContractExits, str> 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractFailureRow { pub variant: u32, pub owner: str, pub fields: Vec<str> }
 
+/// Only use the signature key for a row whose declaration, ABI, layout
+/// and resolved owner all passed the ordinary exit-payload comparison.
+priv fn frame_error_key(prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc) -> Option<blood.Hash> {
+    let _ = exit_payload(prog, content, pr, 1)?
+    let owner = prog.def_rows.lookup(content)?
+    let .Fn { fails: rows, .. } = prog.sigs.sig_view(owner.to_u64()).node else { return .None }
+    if rows.len() != 1 { return .None }
+    let row = blood.row_from(prog.sigs, owner, rows[0])?
+    .Some(prog.sigs.sig_view(row.to_u64()).hash)
+}
+
 priv fn exit_payload(prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc, variant: u32) -> Option<(ContractFailureRow, Vec<blood.smt.ExitField>)> {
     let .Some(decl) = pr.f.fails else { return .None }
     let i = variant.to_u64()

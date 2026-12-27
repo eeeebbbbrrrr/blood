@@ -1,0 +1,82 @@
+/// The checked cut spans the test, body, updates and exiting cleanup.
+/// A frame never supplies a loop hypothesis. It bounds the writes on all
+/// those paths, even when no continuation is taken.
+namespace blood.smt;
+
+priv struct IterationPermission {
+    priv index: u64
+    priv pc: str
+    priv allowed: Vec<WritePermission>
+}
+
+priv fn iteration_permission(mut ex: Ex, pr: Proc, plan: Induction, row: InductionRow, args: Vec<Val>,
+                            st: State, mut walk: InductiveState) -> Option<str> {
+    if !ex.trace.enabled || row.row >= plan.headers.permissions.len() { return .None }
+    let site = plan.headers.permissions[row.row]
+    let nodes = plan.defs.attachments[site.attachment].nodes
+    if site.start >= site.end || site.end > nodes.len() || !(nodes[site.start].code is .Frame) ||
+        st.slots.len() > ex.trace.remaining { return .None }
+    ex.trace.remaining -= st.slots.len()
+    let frame = NumericFrame { at: site.start + 1 }
+    for b in site.bindings {
+        let slot = blood.Ordinal.index(b.local)
+        if slot >= st.slots.len() || st.slots[slot].escaped is .Some { return .None }
+        match b.binding.referent {
+            .Binding { role: .Parameter, scope: 0, index } if slot == index.to_u64() &&
+                slot < args.len() && slot < pr.f.params.len() && pr.f.params[slot].slot.to_u64() == slot => ()
+            .Binding { role: .Local, .. } if slot >= pr.f.params.len() =>
+                frame.locals.push((b.binding, st.slots[slot].value.clone()))
+            _ => return .None
+        }
+    }
+    frame.sequences = iteration_sequences(mut ex, pr, site.bindings, args, st)?
+    let out = Outcome { pc: st.pc.clone(), value: .Unit, finals: [s.value.clone() for s in st.slots] }
+    let allowed: Vec<WritePermission> = []
+    let valid = "true"
+    for _ in 0..nodes[site.start].arity {
+        if frame.at >= site.end { return .None }
+        let n = nodes[frame.at]
+        if n.code is .Name && n.resolved.referent is .Binding { role: .Local, .. } {
+            // A plain local has no externally visible storage. A view may
+            // instead name a mutable parameter, so refuse other shapes.
+            if n.arity != 0 || !frame.locals.any(|pair| pair.0 == n.resolved && pair.1 is .Unit | .Int | .Bool) {
+                return .None
+            }
+            frame.at += 1
+            continue
+        }
+        let p = write_permission(mut ex, pr, mut frame, nodes, args, out, false)?
+        valid = both(mut ex, valid, p.valid)
+        allowed.push(move p)
+    }
+    if frame.at != site.end { return .None }
+    walk.permissions.push(IterationPermission { index: row.index, pc: st.pc.clone(), allowed })
+    .Some(move valid)
+}
+
+/// Evaluate the history only after the walk, including stores in arms
+/// which return, break, fail, or trap without reaching any back edge.
+priv fn iteration_writes(mut ex: Ex, plan: Induction, walk: InductiveState) {
+    for row in plan.rows {
+        if !(row.kind is .Frame) { continue }
+        let blocks = Set.new<u64>()
+        for b in plan.cuts[row.cut].members { let _ = blocks.insert(b.to_u64()) }
+        let blocked = if ex.trace.gap is .Some { ex.trace.gap.clone() } else { ex.gap.clone() }
+        let at = for k in 0..walk.permissions.len() {
+            if walk.permissions[k].index == row.index { break k }
+        } else {
+            blocked = .Some("missing loop frame at entry")
+            walk.permissions.len()
+        }
+        let pc = "true"
+        let ok = "false"
+        if at < walk.permissions.len() {
+            let p = walk.permissions[at]
+            pc = p.pc.clone()
+            if check_write_history(mut ex, p.allowed, .Some(move blocks)) is .Some(term) { ok = move term }
+            else { blocked = .Some("loop frame exceeds the model budget") }
+        }
+        let st = State { pc, slots: [], uncertain: blocked }
+        iteration_goal(mut ex, row.index, "writes", st, ok)
+    }
+}

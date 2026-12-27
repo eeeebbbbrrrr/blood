@@ -1,0 +1,41 @@
+/// The formal-coordinate part of a settled ownership signature used by
+/// symbolic execution. The query receipt already pins the complete bytes.
+namespace blood;
+
+@derive(Eq, bind.Pack)
+pub struct ProofLoan {
+    pub reads: Vec<Vec<ParamPath>>
+    pub changes: Vec<Vec<ParamPath>>
+    pub result_origins: Vec<Vec<ResultOrigin>>
+    pub escapes: Vec<EscapeRow>
+}
+
+/// Validate coordinates again at the linked call. The outer rows exist even
+/// for an unused argument or an exit that cannot return a reference.
+pub fn ProofLoan.covers(s: ProofLoan, params: u64, exits: u64) -> bool {
+    if s.reads.len() != params || s.changes.len() != params ||
+        exits == 0 || s.result_origins.len() != exits { return false }
+    for i in 0..params {
+        if s.reads[i].any(|p| p.input.to_u64() != i) ||
+            s.changes[i].any(|p| p.input.to_u64() != i) { return false }
+    }
+    for rows in s.result_origins {
+        for row in rows { if !proof_sources(row.sources, params) { return false } }
+    }
+    for row in s.escapes {
+        if row.into_param.to_u64() >= params || !proof_sources(row.sources, params) { return false }
+    }
+    true
+}
+
+priv fn proof_sources(sources: Vec<OriginSource>, params: u64) -> bool {
+    if sources.len() == 0 { return false }
+    for src in sources {
+        match src {
+            .Storage { input, .. } | .Held { input, .. } | .CallableEnv { input, .. } =>
+                if input.to_u64() >= params { return false }
+            .TypeSlot | .ScopedService => return false
+        }
+    }
+    true
+}

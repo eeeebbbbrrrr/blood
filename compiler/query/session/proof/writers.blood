@@ -1,0 +1,51 @@
+/// A scalar writer can affect any of its mutable arguments. The loan
+/// rows exclude other channels. An empty changes row never excuses us
+/// from forgetting a mutable slot at the next arbitrary loop header.
+namespace blood.query;
+
+priv fn loop_writer_signature(sig: blood.Sig, loan: blood.FactsSig) -> bool {
+    let .Fn { params, .. } = sig.node else { return false }
+    if loan.escapes.len() != 0 || loan.result_origins.len() != 1 || loan.result_origins[0].len() != 0 ||
+        loan.reads.len() != params.len() || loan.changes.len() != params.len() { return false }
+    for i in 0..params.len() {
+        if !(params[i].binder is .Mut) && loan.changes[i].len() != 0 { return false }
+        if loan.reads[i].any(|p| p.input.to_u64() != i || p.steps.len() != 0) ||
+            loan.changes[i].any(|p| p.input.to_u64() != i || p.steps.len() != 0) { return false }
+    }
+    true
+}
+
+/// Validate the emitted argument order against the same settled signature.
+/// A writable cell must be independent of every other borrowed argument
+/// and present in every enclosing cut, including its enclosing loops.
+priv fn loop_actuals(f: compiler.BirFunction, sig: blood.Sig, args: Vec<compiler.BirCallArg>,
+                     block: u32, cuts: Vec<blood.cfg.LoopCut>, framed: Set<u32>) -> bool {
+    let .Fn { params, .. } = sig.node else { return false }
+    if params.len() != args.len() { return false }
+    let writers = Set.new<u32>()
+    let reads = Set.new<u32>()
+    for i in 0..args.len() {
+        let mode = blood.binder_convention(params[i].binder)
+        match args[i] {
+            .ByValue { convention: .Read, .. } if mode is .Read => ()
+            .ByPlace { convention: .Read, place } if mode is .Read => {
+                if writers.contains(place.root) { return false }
+                let _ = reads.insert(place.root)
+            }
+            .ByPlace { convention: .Inout, place } if mode is .Inout => {
+                if place.projections.len() != 0 || place.root.to_u64() >= f.slots.len() ||
+                    reads.contains(place.root) || !writers.insert(place.root) { return false }
+            }
+            _ => return false
+        }
+    }
+    if writers.len() == 0 { return true }
+    let found = false
+    for cut in cuts {
+        if !cut.members.contains(block) { continue }
+        if !framed.contains(cut.origin) || cut.opaque_writes { return false }
+        for slot in writers.items_view() { if !cut.writes.contains(slot) { return false } }
+        found = true
+    }
+    found
+}

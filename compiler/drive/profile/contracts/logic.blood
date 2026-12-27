@@ -131,6 +131,10 @@ priv fn contract_logical_goals(mut d: ContractDef, m: ContractMember, ctx: Optio
             contract_expect(mut d, point, "logical/$i", .Lemma, "finite lemma ${site.owner}")
         } else if pr.ghosts.len() > 0 && step.role == "apply" && step.apply_owner != "" {
             contract_expect(mut d, point, "logical/$i", .Ensures, APPLY_LEMMA, step.apply_owner)
+        } else if pr.logical.len() > 0 && step.role == "modifies" {
+            contract_expect(mut d, point, "logical/$i", .Ensures, "modifies permission for every write and exit")
+        } else if pr.logical.len() > 0 && step.role == "fails" {
+            contract_expect(mut d, point, "logical/$i", .Ensures, "failure permission, final state and modifies through cleanup")
         } else if pr.logical.len() > 0 && (step.role == "requires" || step.role == "ensures") {
             let op = if step.role == "requires" { "logical entry definedness" } else { "logical result and definedness" }
             contract_expect(mut d, point, "logical/$i", .Ensures, op)

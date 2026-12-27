@@ -34,6 +34,8 @@ test "proof validation uses the selected order and excludes stale units and summ
             assert forward.members[0] == hash.members[1] && forward.members[1] == hash.members[0]
             assert forward.members[0] != forward.members[1]
             let leaf = if prog.units[0].content == close_identity(main) { 1u64 } else { 0u64 }
+            assert forward.bindings[leaf].loan is .None
+            assert forward.bindings[1 - leaf].loan is .Some(summary) && summary.covers(0, 1)
             let .Ok((only, _)) = cs.validate_proof_units(inputs, prog, [leaf])? else { assert false; return }
             assert only.members == [forward.members[leaf]] && only.report != forward.report
             let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?

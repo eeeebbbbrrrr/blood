@@ -47,6 +47,8 @@ pub struct Feasibility {
 
 /// A closed function body and the tables its ids index.
 pub struct Proc {
+    /// None is an unknown footprint, including for unspecialized signatures.
+    pub loan: Option<blood.ProofLoan> = .None
     pub ghosts: Vec<blood.codec.ProofAttachment> = []
     pub recurrence: Option<Recurrence> = .None
     pub specs: ScalarSpecs = ScalarSpecs {}
@@ -87,6 +89,9 @@ pub enum Val {
     Seq { len: str }
     /// A typed range of immutable elements. Its offset is in elements.
     Window { data: SequenceWindow }
+    /// Shared reference into the current encoding's loan table. Copying a
+    /// reference copies the ticket, never a new owner or a fresh lifetime.
+    Borrow { ticket: u64 }
     /// A struct or tuple, by field.
     Rec { fields: Vec<Val> }
     /// An enum: the live variant's index, and the payload of each variant some path built.

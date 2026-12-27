@@ -1,0 +1,139 @@
+/// BIR operations on newly allocated buffers of primitive copyable values.
+/// Capacity is a guaranteed lower bound. Allocator rounding and spare bytes
+/// never supply an observable value. All allocation edges assume success.
+namespace blood.smt;
+
+priv fn buffer_origin(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, dst: u32,
+                      elem: u32, filled: Option<(u32, u32)>) -> Option<Val> {
+    let ty = pr.f.reg_types[dst.to_u64()]
+    if !(node(pr.types, ty) is .Buf { elem: item } && item == elem) || ex.elements_retired { return .None }
+    let info = primitive_element(pr.types, elem)?
+    let stride = item_size(pr.types, ty, ex.probes.ptr_width)?
+    let n = bv(0, 64)
+    // The total backing function needs a default even for an empty owner.
+    // No element can be read until its own edit and length update commit.
+    let initial: Val = match info.sort {
+        .Machine { bits, signed } => .Int { t: bv(0, bits.to_u64()), bits: bits.to_u64(), signed }
+        .Bool => .Bool { t: "false" }
+        _ => return .None
+    }
+    if filled is .Some((count, reg)) {
+        n = index_bits(mut ex, fr.regs[count.to_u64()])
+        initial = fr.regs[reg.to_u64()].clone()
+        if !sequence_scalar(pr, elem, initial) { return .None }
+        let ok = buffer_capacity(mut ex, n, stride)
+        assume(mut ex, fr, mut st, ok, .Span)
+    }
+    if st.pc == "false" { return .Some(.Uninit) }
+    let id = value_id(mut ex)
+    let data = SequenceWindow { id, key: .None, start: bv(0, 64), len: n.clone(), stride }
+    if !buffer_create(mut ex, mut data, n) { return .None }
+    ex.arrays.insert(id, [move initial])
+    .Some(.Window { data: move data })
+}
+
+/// A direct buffer or the backing field of an initialized Vec or Box.
+/// Dereferences and arbitrary nested projections need separate alias rules.
+priv fn buffer_location(place: compiler.BirPlace) -> bool {
+    place.projections.len() == 0 || (place.projections.len() == 1 && place.projections[0] is .Field { field_idx: 0 })
+}
+
+priv fn buffer_owner(ex: Ex, v: Val) -> Option<SequenceWindow> {
+    let .Window { data } = v else { return .None }
+    if !live_borrows(ex, v) || data.key is .Some || !(data.lease is .Some(lease) && lease.owner is .Some) { return .None }
+    .Some(data.clone())
+}
+
+/// Changing an allocation is not overwriting its owning slot. Refresh the
+/// lease, including the storage generation on relocation, before publishing
+/// the new size. A view of an earlier generation stays stale forever.
+priv fn commit_buffer(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, move data: SequenceWindow) {
+    let root = place.root.to_u64()
+    let cur = st.slots[root].value.clone()
+    let next = stored(mut ex, pr, mut st, pr.f.slots[root].ty, cur, place, 0, .Window { data: move data })
+    set_slot(mut ex, mut st, root, move next, place.projections)
+}
+
+priv fn buffer_max(mut ex: Ex, a: str, b: str) -> str {
+    define_bv(mut ex, 64, "(ite (bvule $a $b) $b $a)")
+}
+
+/// The only supported byte grow is reserve's grow/trim pair. A byte grow
+/// copies a used prefix and exposes the requested extent. No intermediate
+/// consumer may treat those newly exposed bytes as initialized elements.
+priv fn reserve_buffer(mut ex: Ex, pr: Proc, mut fr: Frame, mut st: State, elem: u32,
+                       mut data: SequenceWindow, used: u32, requested: u32, domain: str) -> bool {
+    let prefix = index_bits(mut ex, fr.regs[used.to_u64()])
+    let cap = index_bits(mut ex, fr.regs[requested.to_u64()])
+    let target = buffer_max(mut ex, data.len, cap)
+    let available = buffer_capacity(mut ex, target, data.stride)
+    let kept = define_bool(mut ex, "(bvule $prefix ${data.len})")
+    let permitted = both(mut ex, available, kept)
+    let ok = both(mut ex, domain, permitted)
+    assume(mut ex, fr, mut st, ok, .Span)
+    if st.pc == "false" { return true }
+    if node(pr.types, elem) is .Scalar { scalar: .U8 } {
+        if data.len != prefix { return false }
+        fr.trim = .Some((data.storage ?? data.id, move prefix))
+    }
+    buffer_relocate(mut ex, mut data, target)
+}
+
+priv fn edit_buffer(mut ex: Ex, pr: Proc, mut fr: Frame, mut st: State, place: compiler.BirPlace, op: compiler.BirOp) -> bool {
+    let v = read_place(mut ex, pr, fr, mut st, place)
+    let ty = compiler.place_ty(pr.f, place)
+    let .Buf { elem } = node(pr.types, ty) else { return false }
+    let data = buffer_owner(ex, v) ?? return false
+    let lease = data.lease.clone() ?? return false
+    if !buffer_location(place) || ex.elements_retired || item_size(pr.types, ty, ex.probes.ptr_width) != .Some(data.stride) { return false }
+    let domain = buffer_domain(mut ex, data)
+    let n = data.len.clone()
+    match op {
+        .BufCopyBytes => {
+            if !buffer_copy(mut ex, pr, fr, mut st, ty, elem, mut data, domain, op) { return false }
+        }
+        .BufGrowU8 { used, new_cap, .. } => {
+            if !reserve_buffer(mut ex, pr, mut fr, mut st, elem, mut data, used, new_cap, domain) { return false }
+        }
+        .BufTruncate { len, .. } => {
+            let stop = index_bits(mut ex, fr.regs[len.to_u64()])
+            if fr.trim is .Some((id, prefix)) {
+                if id != lease.storage || prefix != stop { return false }
+                fr.trim = .None
+            }
+            assume(mut ex, fr, mut st, domain, .Span)
+            if st.pc == "false" { return true }
+            let live = define_bv(mut ex, 64, "(ite (bvule $stop $n) $stop $n)")
+            if !buffer_resize(mut ex, mut data, live) { return false }
+        }
+        .BufPop { dst, .. } => {
+            let nonempty = define_bool(mut ex, "(bvult (_ bv0 64) $n)")
+            let ok = both(mut ex, domain, nonempty)
+            assume(mut ex, fr, mut st, ok, .Index)
+            if st.pc == "false" { return true }
+            let end = define_bv(mut ex, 64, "(bvsub $n (_ bv1 64))")
+            let last = sequence_item(mut ex, pr, v, elem, end)
+            if !sequence_scalar(pr, elem, last) || !buffer_resize(mut ex, mut data, end) { return false }
+            fr.regs[dst.to_u64()] = move last
+        }
+        .BufPush { elem: reg, .. } => {
+            let end = define_bv(mut ex, 64, "(bvadd $n (_ bv1 64))")
+            let cap = buffer_max(mut ex, lease.capacity, end)
+            let available = buffer_capacity(mut ex, cap, data.stride)
+            let ok = both(mut ex, domain, available)
+            assume(mut ex, fr, mut st, ok, .Span)
+            if st.pc == "false" { return true }
+            if !record_offset(mut ex, pr, st, ty, v, n, fr.regs[reg.to_u64()]) ||
+                !buffer_relocate(mut ex, mut data, cap) || !buffer_resize(mut ex, mut data, end) { return false }
+        }
+        .BufSet { index, elem: reg, taken: false, .. } => {
+            check_index(mut ex, fr, mut st, index, n, .Bounds, domain)
+            if st.pc == "false" { return true }
+            if !record_element(mut ex, pr, fr, st, ty, v, index, fr.regs[reg.to_u64()]) ||
+                !buffer_move(mut ex, mut data) { return false }
+        }
+        _ => return false
+    }
+    if st.pc != "false" { commit_buffer(mut ex, pr, mut st, place, move data) }
+    true
+}

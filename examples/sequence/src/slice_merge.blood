@@ -1,0 +1,94 @@
+namespace app;
+
+/// Project the merge onto one arbitrary output position and one candidate
+/// pair of matching input positions. No output buffer is assumed. The
+/// selected positions identify the exact reads that would feed a store.
+/// The final three cells identify any encountered violation of strict
+/// order. See reference.md for the result layout and missing sentinels.
+pub fn slice_merge(xs: [u8], n: u64, ys: [u8], m: u64, left: u64, right: u64, at: u64) -> [u64; 8]
+    requires n == xs.len && m == ys.len
+    @proof {
+        ensures { r => seq_u64.at(r, 0) <= n && seq_u64.at(r, 0) <= m };
+        ensures { r => seq_u64.at(r, 5) == n || (seq_u64.at(r, 5) < left && left < n &&
+            seq_u8.at(xs, math.nat(seq_u64.at(r, 5))) >= seq_u8.at(xs, math.nat(left))) };
+        ensures { r => seq_u64.at(r, 6) == m || (seq_u64.at(r, 6) < right && right < m &&
+            seq_u8.at(ys, math.nat(seq_u64.at(r, 6))) >= seq_u8.at(ys, math.nat(right))) };
+        ensures { r => seq_u64.at(r, 7) == n || (seq_u64.at(r, 3) < seq_u64.at(r, 7) && seq_u64.at(r, 7) < n &&
+            seq_u8.at(xs, math.nat(seq_u64.at(r, 3))) >= seq_u8.at(xs, math.nat(seq_u64.at(r, 7)))) };
+        ensures { r => at >= seq_u64.at(r, 0) || (seq_u64.at(r, 1) < n && seq_u64.at(r, 2) < m &&
+            seq_u8.at(xs, math.nat(seq_u64.at(r, 1))) == seq_u8.at(ys, math.nat(seq_u64.at(r, 2)))) };
+        ensures { r => at == 0u64 || at >= seq_u64.at(r, 0) ||
+            (seq_u64.at(r, 3) < seq_u64.at(r, 1) &&
+             seq_u8.at(xs, math.nat(seq_u64.at(r, 3))) < seq_u8.at(xs, math.nat(seq_u64.at(r, 1)))) };
+        ensures { r => seq_u64.at(r, 5) != n || seq_u64.at(r, 6) != m || seq_u64.at(r, 7) != n ||
+            left >= n || right >= m || seq_u8.at(xs, math.nat(left)) != seq_u8.at(ys, math.nat(right)) ||
+            (seq_u64.at(r, 4) < seq_u64.at(r, 0) &&
+             (at != seq_u64.at(r, 4) || (seq_u64.at(r, 1) == left && seq_u64.at(r, 2) == right))) };
+    }
+{
+    let candidate = if left < n { xs[left] } else { 0u8 }
+    let paired = left < n && right < m && candidate == ys[right]
+    let i = 0u64
+    let j = 0u64
+    let used = 0u64
+    let x = n
+    let y = m
+    let previous = n
+    let position = n
+    let bad_left = n
+    let bad_right = m
+    let bad_order = n
+    while i < n && j < m @proof {
+        invariant used <= i && i <= n && used <= j && j <= m;
+        invariant bad_left == n && bad_right == m && bad_order == n;
+        invariant at >= used || (x < i && y < j && seq_u8.at(xs, math.nat(x)) == seq_u8.at(ys, math.nat(y)));
+        invariant at == 0u64 || at > used || previous < i;
+        invariant at == 0u64 || at >= used || (previous < x && seq_u8.at(xs, math.nat(previous)) < seq_u8.at(xs, math.nat(x)));
+        invariant !paired || (i <= left && j <= right) || position < used;
+        invariant position == n || (paired && position < used && left < i && right < j);
+        invariant position == n || position != at || (x == left && y == right);
+        decreases(math.nat(n) - math.nat(i), math.nat(m) - math.nat(j));
+    } {
+        let a = xs[i]
+        let b = ys[j]
+        if paired && i < left && a >= candidate { bad_left = i; break }
+        if paired && j < right && b >= candidate { bad_right = j; break }
+        if a == b {
+            if used == at {
+                if at > 0u64 && xs[previous] >= a { bad_order = i; break }
+                x = i
+                y = j
+            }
+            if used + 1u64 == at { previous = i }
+            if i == left && j == right { position = used }
+            used = used + 1u64
+        }
+        if a <= b { i = i + 1u64 }
+        if b <= a { j = j + 1u64 }
+    }
+    let result: [u64; 8] = [n, n, n, n, n, n, n, n]
+    result[0] = used
+    result[1] = x
+    result[2] = y
+    result[3] = previous
+    result[4] = position
+    result[5] = bad_left
+    result[6] = bad_right
+    result[7] = bad_order
+    result
+}
+
+test "projected positions agree with common values and reveal out-of-order input" {
+    let xs: Vec<u8> = [0, 1, 5, 7, 8]
+    let ys: Vec<u8> = [1, 3, 5, 6, 7, 9]
+    let xs_at: Vec<u64> = [1, 2, 3]
+    let ys_at: Vec<u64> = [0, 2, 4]
+    for k in 0..3 {
+        let r = slice_merge(xs.view_of(), 5, ys.view_of(), 6, xs_at[k], ys_at[k], k)
+        assert r[0] == 3 && r[1] == xs_at[k] && r[2] == ys_at[k] && r[4] == k
+        assert k == 0 || r[3] == xs_at[k - 1]
+        assert r[5] == 5 && r[6] == 6 && r[7] == 5
+    }
+    let invalid: Vec<u8> = [2, 1]
+    assert slice_merge(invalid.view_of(), 2, ys.view_of(), 6, 1, 0, 0)[5] == 0
+}

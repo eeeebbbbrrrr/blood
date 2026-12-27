@@ -1,0 +1,77 @@
+namespace blood.smt;
+
+priv fn word_walk(mode: Rewrites) -> Ex {
+    let q = probe([.Slice { elem: 2 }], [], [4])
+    q.ex.bindings.mathematical = true
+    q.ex.probes.rewrites = mode
+    let source = object(mut q.ex, "xs", false)
+    let _ = slice_input(mut q.ex, q.program.procs[0], 4, source)
+    move q.ex
+}
+
+test "only a lifted u64 is its original address and raw mode bypasses the rewrite" {
+    for mode in [Rewrites.Raw, .Fold, .Audit] {
+        let ex = word_walk(mode)
+        let x = oracle_symbol(mut ex, "x")
+        let u = slice_lift(mut ex, x, 64)
+        let i = slice_index(mut ex, u)
+        assert (x == i) == !(mode is .Raw)
+        assert (ex.differences.len() > 0) == (mode is .Audit)
+        let _ = slice_nonnegative(mut ex, u)
+        if mode is .Audit {
+            assert ex.text.contains("((_ extract 63 0) ((_ zero_extend 1)")
+            assert ex.text.contains("(bvsge ((_ zero_extend 1)")
+        }
+        if mode is .Raw {
+            assert ex.words.len() == 0 && ex.text.contains("((_ int_to_bv 64)") && ex.text.contains("(>= $u 0)")
+        }
+        let y = oracle_symbol(mut ex, "y", 8)
+        let byte = slice_lift(mut ex, y, 8)
+        assert slice_index(mut ex, byte) != y
+        let signed = integer_value(mut ex, "(sbv_to_int $x)")
+        assert slice_index(mut ex, signed) != x
+        assert ex.text.contains("int_to_bv 64") && ex.term_error is .None
+        assert validate(export_terms(ex)) is .Ok
+    }
+}
+
+test "a negative mathematical difference keeps the borrow even at the u64 boundary" {
+    let ex = word_walk(.Fold)
+    let zero = slice_lift(mut ex, bv(0, 64), 64)
+    let one = slice_lift(mut ex, bv(1, 64), 64)
+    let max = slice_lift(mut ex, bv(std.u64.MAX, 64), 64)
+    let minus = integer_value(mut ex, "(- $zero $one)")
+    let lower = integer_value(mut ex, "(- $zero $max)")
+    slice_difference(mut ex, minus, zero, one)
+    slice_difference(mut ex, lower, zero, max)
+    assert slice_nonnegative(mut ex, minus) == "false"
+    assert slice_nonnegative(mut ex, lower) == "false"
+    assert slice_nonnegative(mut ex, max) == "true"
+    assert slice_index(mut ex, minus) == bv(std.u64.MAX, 64)
+    assert slice_compare(mut ex, "=", minus, max) == "false"
+    assert slice_compare(mut ex, "<", lower, minus) == "true"
+    assert slice_compare(mut ex, "<", minus, zero) == "true"
+    assert slice_compare(mut ex, ">", zero, minus) == "true"
+    let unbounded = integer_value(mut ex, "(- $lower $one)")
+    slice_difference(mut ex, unbounded, lower, one)
+    assert !ex.words.contains(unbounded)
+    assert ex.term_error is .None && validate(export_terms(ex)) is .Ok
+}
+
+test "a selected result field retains its exact index but its live bound is checked separately" {
+    let ex = word_walk(.Fold)
+    let x = oracle_symbol(mut ex, "x")
+    let u = slice_lift(mut ex, x, 64)
+    let seq = FiniteSequence { ty: blood.zero_hash(), elem: blood.check.logic_numeric_types().lookup(blood.proof_builtin_type("u64")).get()?,
+        length: "0", items: [u.clone()] }
+    assert finite_at(mut ex, seq, "0") == u
+    let bound = finite_bound(mut ex, seq, NumericTerm { ty: .Natural, value: "0" })
+    assert bound != "true" && !ex.text.contains("(ite ")
+    let another = oracle_symbol(mut ex, "y")
+    let v = slice_lift(mut ex, another, 64)
+    let prev = MeasureValue { valid: "true", values: [u.clone()] }
+    let next = MeasureValue { valid: "true", values: [v.clone()] }
+    assert measure_descends(mut ex, prev, next) is .Some
+    assert ex.text.contains("(bvult $another $x)") && ex.term_error is .None
+    assert validate(export_terms(ex)) is .Ok
+}

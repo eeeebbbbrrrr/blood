@@ -87,9 +87,14 @@ priv fn returned_views(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, args: Vec
 priv fn returned_value(mut ex: Ex, pr: Proc, target: Proc, fr: Frame, mut st: State,
     args: Vec<compiler.BirCallArg>, homes: Vec<ValueId>, move v: Val) -> Val {
     if st.pc == "false" || ex.lenders.len() == 0 || !holds_borrow(v) { return v }
-    if target.f.fails is .None && call_loan(target, args) && target.loan is .Some(loan) &&
-        loan.escapes.len() == 0 && returned_views(mut ex, pr, fr, mut st, args, homes,
-            loan.result_origins[0], [], v) is .Some(value) { return move value }
+    if target.f.fails is .None && call_loan(target, args) {
+        if target.loan is .Some(loan) {
+            if loan.escapes.len() == 0 {
+                let result = returned_views(mut ex, pr, fr, mut st, args, homes, loan.result_origins[0], [], v)
+                if result is .Some(value) { return move value }
+            }
+        }
+    }
     uncertain_path(mut ex, mut st, "unresolved returned borrow")
     lost("a reference with no matching final origin")
 }

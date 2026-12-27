@@ -890,7 +890,9 @@ priv fn canon_ok_impl(k: CanonInstKey, id: u32, depth: u32, mut nd: u64, mut nt:
     for c in e.inner { if c >= id || !self(k, c, depth + 1, mut nd, mut nt, mut ni) { return false } }
     if id.to_u64() != ni { return false }; for j in 0..ni { if k.impls[j].eq(e) { return false } }; ni = ni + 1; true
 }
-priv fn is_canonical_key(k: CanonInstKey) -> bool {
+/// Fast bounded check. A larger key can still be canonical, but needs the
+/// full closing walk in canonical_key to establish it.
+pub fn is_canonical_key(k: CanonInstKey) -> bool {
     if k.defs.len() != k.sigs.len() || !blood.slot_rows_ok(k.defs.len()) || k.types.nodes.len() > 32 || k.impls.len() > 32 || k.defs.len() > 32 { return false }
     let nd: u64 = 0; let nt: u64 = 0; let ni: u64 = 0
     for a in k.args { if !canon_ok_ty(k, a, 0, mut nd, mut nt) { return false } }

@@ -1,0 +1,103 @@
+namespace blood.drive;
+
+test "the proof request retains type shape, selected dictionary and dictionary signature" {
+    let def = blood.DefSubject.Definition { hi: 2, lo: 3 }
+    let k = blood.link.key_blank(def, .None)
+    assert blood.query.proof_specialization(k) is .None
+    k.types.nodes = [.Int { bits: 8, signed: false }]
+    k.args = [blood.TY_ZERO]
+    k.bounds = [[]]
+    let first = blood.query.proof_specialization(k)
+    assert first is .Some
+    k.types.nodes[0] = .Int { bits: 8, signed: true }
+    assert blood.query.proof_specialization(k) is .Some && blood.query.proof_specialization(k) != first
+    k.types.nodes[0] = .Param { index: 0 }
+    assert blood.query.proof_specialization(k) is .None
+    k.types.nodes[0] = .Int { bits: 8, signed: false }
+    k.defs = [.Definition { hi: 2, lo: 7 }]
+    k.sigs = [def.id()]
+    k.impls = [blood.link.ClosedImpl { def: 0, args: [], inner: [] }]
+    k.bounds = [[0]]
+    let dictionary = blood.query.proof_specialization(k)
+    assert dictionary is .Some && dictionary != first
+    let lineage = blood.link.inst_hash_canonical(k)
+    k.sigs = [k.defs[0].id()]
+    assert blood.link.inst_hash_canonical(k) == lineage
+    assert blood.query.proof_specialization(k) is .Some && blood.query.proof_specialization(k) != dictionary
+    k.sigs = [def.id()]
+    k.defs = [.Definition { hi: 2, lo: 8 }]
+    assert blood.query.proof_specialization(k) is .Some && blood.query.proof_specialization(k) != dictionary
+    k.impls[0].inner = [0]
+    assert blood.query.proof_specialization(k) is .None
+}
+
+test "no amount of concrete evidence establishes a generic declaration" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let m = rep.scope[0].clone()
+    let h = blood.digest("case", [])
+    m.kind = "specialization"
+    m.id = "inst-${h.hex()}"
+    assert !contract_function(m)
+    let scalars = Map.new<blood.Hash, u64>()
+    scalars.insert(h, 3)
+    let refs: Vec<Option<blood.Hash>> = [.Some(h)]
+    let constants = specialization_constants(refs, scalars)
+    let claim = ContractSpecialization { request: m.id.clone(), template: "f", arguments: ["u8"],
+        evidence: [], constants: constants.clone(), identity: h.hex() }
+    m.specialization = .Some(claim.clone())
+    assert contract_function(m)
+    let original = pk_keys(pk_cache(), m)
+    scalars.insert(blood.zero_hash(), 5)
+    assert specialization_constants(refs, scalars) == constants
+    scalars.insert(h, 4)
+    claim.constants = specialization_constants(refs, scalars)
+    m.specialization = .Some(claim.clone())
+    assert original != pk_keys(pk_cache(), m)
+    claim.request = "inst-other"
+    m.specialization = .Some(claim)
+    assert !contract_function(m)
+    m.kind = "template"
+    rep.scope[0] = move m
+    assert !contract_success(rep)
+}
+
+test "each selected generic header binds its own checked contract and only that specialization discharges" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-instance")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 189)?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub fn choose<T>(x: u8, tag: T) -> u8 requires x > 0 ensures { r => r == x } { x }
+            pub fn first(x: u8) -> u8 { choose(x, true) }
+            pub fn second(x: u8) -> u8 { choose(x, 1u16) }
+            pub fn echo<T>(move x: T) -> T { x }
+            pub fn tag(x: u8) -> u8 { echo(x) }
+            """)
+        let out = contract_inventory_run(dir, id, ["proof", "--list", "app.first", "app.second", "app.tag"])?
+        if out.code != 0 { let _ = dbg(out.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(out.text.trim())?
+        let cases = [m.clone() for m in rep.scope if m.name == "app.choose"]
+        assert cases.len() == 2
+        for m in cases {
+            if !contract_function(m) || m.limitation != "" || m.interface_status != "declared" {
+                let _ = dbg(m.clone()); assert false; return
+            }
+            assert rep.scope.any(|parent| parent.calls.any(|c| c.target == m.id && c.promise == m.interface_digest))
+        }
+        assert cases[0].id != cases[1].id && cases[0].interface_digest != cases[1].interface_digest
+        assert pk_keys(pk_cache(), cases[0]) != pk_keys(pk_cache(), cases[1])
+        let echo = [m.id.clone() for m in rep.scope if m.name == "app.echo"]
+        assert echo.len() == 1
+        let picked = contract_inventory_run(dir, id, ["proof", "--strict", "--instance", echo[0].clone(), "app.tag"])?
+        if picked.code != 0 { let _ = dbg(picked.text.clone()); assert false; return }
+        let result = std.json.decode<ContractReport>(picked.text.trim())?
+        assert result.scope.len() == 1 && result.scope[0].id == echo[0]
+        assert result.discharge.len() == 1 && result.discharge[0].closed
+        let abstract = contract_inventory_run(dir, id, ["proof", "--strict", "app.echo"])?
+        assert abstract.code == 1 && abstract.text.contains("requires a concrete specialization")
+    }
+}

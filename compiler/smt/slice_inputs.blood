@@ -43,7 +43,7 @@ priv fn slice_sequence(mut ex: Ex, pr: Proc, elem: u32, v: Val) -> Option<Finite
     let element = primitive_element(pr.types, elem)?
     if ex.slices.get_view(data.id)?.element != element { return .None }
     let seq = blood.check.logic_collection(.Sequence { element: element.key })?
-    let length = integer_value(mut ex, "(ubv_to_int ${data.len})")
+    let length = slice_lift(mut ex, data.len, 64)
     .Some(FiniteSequence { ty: seq.key, elem: element, length, items: [], source: .Some(data.id) })
 }
 

@@ -1,0 +1,44 @@
+/// Local primitive ownership. Each check inspects both the live length and
+/// a payload, or moves the payload back out of a one-element owner.
+namespace app;
+
+pub fn reserved_push(x: u16, y: u16) -> bool
+    ensures { r => r }
+{
+    let v = Vec.with_capacity<u16>(4)
+    let empty = v.len() == 0u64
+    v.push(x)
+    v.push(y)
+    empty && v.len() == 2u64 && v[0] == x && v[1] == y
+}
+
+pub fn filled_trim(x: u16, y: u16) -> bool
+    ensures { r => r }
+{
+    let v = Vec.filled(4u64, x)
+    v[1] = y
+    std.buf.truncate(mut v.items, 2)
+    v.len() == 2u64 && v[0] == x && v[1] == y
+}
+
+pub fn appended_prefix(x: u16, y: u16) -> bool
+    ensures { r => r }
+{
+    let v = Vec.with_capacity<u16>(4)
+    let pair: [u16; 2] = [x, y]
+    v.push(y)
+    v.items.copy_from_slice(1u64, pair, 0u64, 2u64)
+    v.len() == 3u64 && v[0] == y && v[1] == x && v[2] == y
+}
+
+pub fn slot_round_trip(x: u16, y: u16) -> bool
+    ensures { r => r }
+{
+    let cell = std.buf.new<u16>()
+    std.buf.push(mut cell, x)
+    let first = std.buf.pop(mut cell)
+    std.buf.push(mut cell, y)
+    let second = std.buf.pop(mut cell)
+    let empty = std.buf.len(cell) == 0u64
+    first == x && second == y && empty
+}

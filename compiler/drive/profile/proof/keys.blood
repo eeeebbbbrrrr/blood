@@ -68,6 +68,7 @@ priv fn proof_obligations(cache: ProofCache, m: ContractMember, checked: blood_c
     bind.Pack.pack(cache.policy, mut raw.items)
     bind.Pack.pack(m.id, mut raw.items)
     bind.Pack.pack(m.kind, mut raw.items)
+    bind.Pack.pack(m.specialization, mut raw.items)
     bind.Pack.pack(m.body, mut raw.items)
     bind.Pack.pack(m.signature, mut raw.items)
     bind.Pack.pack(checked, mut raw.items)
@@ -126,6 +127,7 @@ priv fn proof_exit_stamp(pr: blood.smt.Proc) -> Option<blood.Hash> {
 /// laws and optional proof-only error and write policy of that callee.
 priv fn proof_relation(m: ContractMember, pr: blood.smt.Proc) -> blood_core.ContentDigest {
     let raw = blood_core.packed(m.interface_status)
+    bind.Pack.pack(m.specialization, mut raw.items)
     bind.Pack.pack(m.interface_digest, mut raw.items)
     bind.Pack.pack(m.signature, mut raw.items)
     bind.Pack.pack(m.failure_rows, mut raw.items)

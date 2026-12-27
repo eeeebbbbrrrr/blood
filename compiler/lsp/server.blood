@@ -401,6 +401,17 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
             },
         }
     }
+    if method == "textDocument/completion" {
+        let params = std.json.decode<TextDocumentPositionParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "invalid completion params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ?? return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        let off = doc.index.position_to_offset(doc.text, params.position, s.encoding)
+        return send_event(encode_rpc_response(rpc_ok(id, std.json.encode(proof_completions(doc.text, off)))))
+    }
+    if method == "textDocument/formatting" {
+        let params = std.json.decode<DocumentSymbolParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "invalid formatting params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ?? return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        return send_event(encode_rpc_response(rpc_ok(id, std.json.encode(proof_edits(doc, s.encoding)))))
+    }
     if method == "textDocument/foldingRange" {
         let params: FoldingRangeParams = try {
             std.json.decode<FoldingRangeParams>(params_json)?

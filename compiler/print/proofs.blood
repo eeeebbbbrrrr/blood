@@ -1,0 +1,105 @@
+/// Layout for proof-only source. The canonical wire form omits names and
+/// comments, so all emitted terms come from the parsed, unmodified source.
+namespace blood.print;
+
+/// Exclusive byte bound of one written proof header. A local assertion or
+/// a callee's ghost argument must never turn into part of a signature.
+pub fn proof_signature_end(text: str) -> Option<u64> {
+    let t = blood.parse_proof_source(text) ?? return .None
+    if t.items.len() == 1 && t.proofs.items.len() == 0 {
+        let .Fn { body, .. } = t.items[0].kind else { return .None }
+        for s in t.proofs.sections {
+            if s is .Header { body: host, header } && host == body { return .Some(header.span.hi.to_u64()) }
+        }
+    } else if t.items.len() == 0 && t.proofs.items.len() == 1 {
+        match t.proofs.items[0].kind {
+            .Spec { header: .Some(h), .. } | .Lemma { header: h, .. } => return .Some(h.span.hi.to_u64())
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv struct ProofBlock {
+    priv lo: u32
+    priv hi: u32
+    priv members: Vec<blood.TextSpan>
+    priv arguments: bool = false
+}
+
+priv fn proof_layout_header(h: blood.ProofHeader) -> ProofBlock {
+    ProofBlock { lo: h.marker.hi, hi: h.span.hi, members: [clause.span for clause in h.clauses] }
+}
+
+/// Rewrite only trivia between members. A gap containing a comment or
+/// anything else besides its expected delimiter travels verbatim.
+priv fn proof_layout_block(mut out: str, text: str, block: ProofBlock, indent: str, nl: str) {
+    let at = block.lo.to_u64()
+    let line = "$nl$indent    "
+    for i in 0..block.members.len() {
+        let member = block.members[i]
+        let gap = text[at..member.lo.to_u64()]
+        let before = if block.arguments { if i == 0 { "(" } else { "," } } else if i == 0 { "{" } else { "" }
+        if gap.trim() != before {
+            out.push(gap)
+        } else if block.arguments {
+            out.push(if i == 0 { "(" } else { ", " })
+        } else {
+            if i == 0 { out.push(" {") }
+            out.push(line)
+        }
+        out.push(text[member.lo.to_u64()..member.hi.to_u64()])
+        at = member.hi.to_u64()
+    }
+    let tail = text[at..block.hi.to_u64()]
+    if block.members.len() == 0 || tail.trim() != (if block.arguments { ")" } else { "}" }) {
+        out.push(tail)
+    } else if block.arguments {
+        out.push(")")
+    } else {
+        out.push("$nl$indent}")
+    }
+}
+
+/// Format only written proof sections. Fail before producing edits on
+/// invalid syntax, preserve executable bytes and the file's newline style.
+pub fn format_proof_source(text: str) -> str fails { blood.Rejected } {
+    let tree = blood.parse_proof_source(text)?
+    let blocks: Vec<ProofBlock> = []
+    for item in tree.proofs.items {
+        match item.kind {
+            .Spec { header, .. } => if header is .Some(h) { blocks.push(proof_layout_header(h)) }
+            .Lemma { header, body } => {
+                blocks.push(proof_layout_header(header))
+                blocks.push(ProofBlock { lo: header.span.hi, hi: item.span.hi, members: [s.span for s in body] })
+            }
+        }
+    }
+    for section in tree.proofs.sections {
+        match section {
+            .Header { header, .. } | .Loop { header, .. } => blocks.push(proof_layout_header(header))
+            .Local { marker, span, steps, .. } =>
+                blocks.push(ProofBlock { lo: marker.hi, hi: span.hi, members: [s.span for s in steps] })
+            .Arguments { marker, span, args, .. } =>
+                blocks.push(ProofBlock { lo: marker.hi, hi: span.hi, arguments: true,
+                    members: [tree.proofs.terms[blood.Ordinal.index(id)].span for id in args] })
+        }
+    }
+    blocks.sort_by_key(|b: ProofBlock| -> u32 { b.lo })
+    let out = std.text.with_capacity(text.len())
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let at = 0u64
+    let start = 0u64
+    for block in blocks {
+        let lo = block.lo.to_u64()
+        for i in at..lo { if text.byte(i) == '\n' { start = i + 1 } }
+        let end = start
+        while end < lo && (text.byte(end) == ' ' || text.byte(end) == '\t') { end += 1 }
+        out.push(text[at..lo])
+        proof_layout_block(mut out, text, block, text[start..end], nl)
+        at = block.hi.to_u64()
+        for i in lo..at { if text.byte(i) == '\n' { start = i + 1 } }
+    }
+    out.push(text[at..text.len()])
+    out
+}

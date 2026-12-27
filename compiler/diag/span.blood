@@ -207,7 +207,7 @@ priv fn match_surface_item_index(surf: blood.Surface, path: str, item_name: str)
 
 priv fn parse_surface_for_path(path: str, source: str, default_ns: str = "") -> Option<blood.Surface> {
     try { .Some(blood.resolve.parse_for_path(path, source, default_ns)?) } catch {
-        blood.Rejected { .. } => try { .Some(blood.parse(source)?) } catch { blood.Rejected { .. } => .None }
+        blood.Rejected { .. } => try { .Some(blood.parse_proof_source(source)?) } catch { blood.Rejected { .. } => .None }
     }
 }
 
@@ -243,7 +243,7 @@ priv fn resolve_site_in_sourcemap(path: str, item_text: str, smap: blood.ingest.
             (es.rel_lo.to_u64(), es.rel_lo.to_u64() + es.len.to_u64())
         }
         blood.Site.Decl(part) => {
-            let parsed: Option<blood.Surface> = try { Option<blood.Surface>.Some(blood.parse(item_text[body_lo..item_text.len])?) } catch { blood.Rejected { .. } => Option<blood.Surface>.None }
+            let parsed: Option<blood.Surface> = try { Option<blood.Surface>.Some(blood.parse_proof_source(item_text[body_lo..item_text.len])?) } catch { blood.Rejected { .. } => Option<blood.Surface>.None }
             match parsed {
                 Option.Some(surf) if surf.items.len() > 0 => resolve_decl_span_in_surface(surf, 0, part)
                 _ => first_line_bounds(item_text[body_lo..item_text.len])

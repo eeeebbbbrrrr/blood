@@ -52,6 +52,7 @@ pub struct Surface {
     pub exprs: Vec<SurfaceExpr>
     pub types: Vec<SurfaceType>
     pub pats: Vec<SurfacePat>
+    pub proofs: SurfaceProofs = SurfaceProofs {}
 }
 
 /// A declaration's written visibility marker. Dual-Accept keeps `Bare` effectively public
@@ -64,6 +65,8 @@ pub enum Vis { Bare, Public, Private }
 /// attrs and contracts are written before and after the signature; members of a trait,
 /// service, layer or impl are items of their own, in `Surface.members` (not in `items`).
 pub struct SurfaceItem {
+    /// Canonical, resolved proof data for this host. Never executable.
+    pub logical: Vec<u8> = []
     /// `fn f(..) -> T = @intrinsic("name")`: the intrinsic it binds; the kind is then a Sig.
     pub intrinsic: Option<str> = Option<str>.None
     /// A C symbol exists only on an `extern service` operation.

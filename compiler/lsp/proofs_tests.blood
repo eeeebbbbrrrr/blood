@@ -1,0 +1,41 @@
+namespace blood.lsp;
+
+test "proof completion stays inside real markers and distinguishes hosts while typing" {
+    for (prefix, want) in [
+        ("fn f() @pr", "proof"),
+        ("fn f() @proof { re", "requires"),
+        ("fn f() { while true @proof { inv", "invariant"),
+        ("fn f() { @proof { sn", "snapshot"),
+        ("fn f() @proof { requires fo", "forall"),
+        ("fn f() @proof { requires math.nar", "narrow"),
+        ("lemma fn p() @proof { ensures true; } { app", "apply"),
+        ("pub spe", "spec")
+    ] {
+        let items = proof_completions(prefix, prefix.len())
+        assert items.len() == 1 && items[0].label == want
+    }
+    for prefix in ["fn f() { ghost", "// @proof { re", "fn f() { \"@proof { re",
+                   "fn f() @proof { // re", "fn f() @proof { inv", "fn f() @proof { requires true; } { app"] {
+        assert proof_completions(prefix, prefix.len()).len() == 0
+    }
+}
+
+test "live proof completion and formatting are version-local source requests" {
+    let s = Server.new("proof")
+    let host = lsp_test_host()
+    let init = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init[0].contains("\"completionProvider\"") && init[0].contains("\"documentFormattingProvider\":true")
+    let doc = "file:///w/logic.blood"
+    let prefix = "fn f() @proof{re"
+    s.docs.open(doc.clone(), "blood", 1, prefix.clone())
+    let completion = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$doc\"},\"position\":{\"line\":0,\"character\":16}}}"
+    let format = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"$doc\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
+    let reply = lsp_test_step(mut s, mut host, completion)
+    assert reply[0].contains("\"label\":\"requires\"")
+    assert lsp_test_step(mut s, mut host, format)[0].contains("\"result\":[]")
+    let text = "fn f() @proof{requires true;} {}"
+    s.docs.open(doc.clone(), "blood", 2, text.clone())
+    let edits = lsp_test_step(mut s, mut host, format)
+    assert edits[0].contains("\"newText\":\"fn f() @proof {\\n    requires true;\\n} {}\"")
+    assert s.docs.get_text_cloned(doc) == .Some(text)
+}

@@ -34,6 +34,7 @@ pub struct ContractTrapSite { pub expr: u32, pub op: u64 }
 /// Ownership references the concrete unit, including the per-instruction rows.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractSource {
+    pub logical: Vec<ContractLogic> = []
     pub key: str
     pub owner: str
     pub expansion: str = ""
@@ -108,6 +109,7 @@ priv fn contract_source(
     let result: Option<ContractBinding> = if x.result is .Some(r) { .Some(contract_binding(r)) } else { .None }
     ContractSource {
         key, owner, expansion, overflow, ownership, result,
+        logical: contract_logic(x.logical),
         params: [contract_binding(p) for p in x.params],
         pre: [contract_site(c) for c in x.pre],
         post: [contract_site(c) for c in x.post],

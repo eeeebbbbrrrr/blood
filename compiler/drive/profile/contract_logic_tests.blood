@@ -1,0 +1,53 @@
+namespace blood.drive;
+
+priv fn logic_bad_function(bytes: [u8]) -> bool {
+    let decoded: Option<blood.Def> = try blood.codec.decode(bytes)
+    decoded is .None
+}
+
+test "proof steps survive ordinary source ingestion, definition round trips and scratch reuse" {
+    let scratch = blood.parse_scratch_new()
+    let text = "spec fn ok(x: u8) -> bool { x > 0 }\nfn a(x: u8) -> u8 @proof { requires ok(x); ensures { y => y == x }; } { @proof { assert false; }; x }\nfn b() {}\nfn c() @proof { requires true; } {}"
+    let tree = blood.resolve.parse_for_unit_with_scratch("a.blood", "", text, mut scratch)?
+    assert tree.items.len() == 3 && tree.items[1].logical.len() == 0
+    let program = blood.check.logical_for_path(tree, "a.blood")?
+    assert program.proof.definition.attachments.len() == 4
+    let first = contract_logic(tree.items[0].logical)
+    assert first.len() == 4 && first[0].role == "specification" && first[1].role == "requires"
+    assert first[2].role == "ensures" && first[2].ordinal == 1 && first[3].role == "assert" && first[3].section == .Some(1)
+    assert contract_logic(tree.items[2].logical).len() == 2
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented_at(tree, 0, names, "")?
+    let bytes = blood.codec.encode(p.draft.def)?
+    let decoded = blood.codec.decode(bytes.view_of())?
+    assert decoded.kind is .Fn { func } && func.logical == tree.items[0].logical && func.pre.len() == 0 && func.post.len() == 0
+    assert blood.codec.encode(decoded)? == bytes
+    let last = bytes.len() - 1
+    assert logic_bad_function(bytes[0..last])
+    let tag = bytes.len() - tree.items[0].logical.len() - 5
+    assert bytes[tag] == blood.codec.LOGIC_TRAILER
+    bytes[tag + 4] = 255u8
+    assert logic_bad_function(bytes.view_of())
+    bytes[tag + 4] = 0u8
+    bytes[tag + 5] = 255u8
+    assert logic_bad_function(bytes.view_of())
+    let shifted = blood.resolve.parse_for_path("a.blood", "\n$text")?
+    assert tree.items[0].logical == shifted.items[0].logical
+    blood.parse_scratch_recycle(mut scratch, move tree)
+    let plain = blood.resolve.parse_for_unit_with_scratch("a.blood", "", "fn a() {}", mut scratch)?
+    assert plain.items[0].logical.len() == 0 && plain.proofs.sections.len() == 0
+}
+
+test "proof-only bindings confer no executable privileges or escape into the program" {
+    for src in [
+        "fn a() @proof { requires 4; } {}",
+        "fn a() @proof { requires true; } {}\nfn b() @proof { requires missing; } {}",
+        "fn a() -> u8 { @proof { ghost y = 2u8; assert false; }; y }",
+        "spec fn ok(x: u8) -> bool { true }",
+        "fn a() -> u8 @proof { requires false; } { true }"
+    ] {
+        assert (try blood.resolve.parse_for_path("a.blood", src)) is .Err
+    }
+    let plain = blood.resolve.parse_for_path("a.blood", "fn a() {}")?
+    assert plain.items[0].logical.len() == 0
+}

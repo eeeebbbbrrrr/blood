@@ -53,6 +53,10 @@
 				</dict>
 				<dict>
 					<key>include</key>
+					<string>#proof</string>
+				</dict>
+				<dict>
+					<key>include</key>
 					<string>#attribute</string>
 				</dict>
 				<dict>
@@ -157,6 +161,130 @@
 			<string>//.*</string>
 			<key>name</key>
 			<string>comment.line.double-slash.blood</string>
+		</dict>
+		<key>proof</key>
+		<dict>
+			<key>patterns</key>
+			<array>
+				<dict>
+					<key>match</key>
+					<string>(?&lt;![.#\w])(?:spec|lemma)(?=\s+fn\b)</string>
+					<key>name</key>
+					<string>storage.modifier.proof.blood</string>
+				</dict>
+				<dict>
+					<key>begin</key>
+					<string>@proof\b</string>
+					<key>beginCaptures</key>
+					<dict>
+						<key>0</key>
+						<dict>
+							<key>name</key>
+							<string>entity.name.attribute.blood</string>
+						</dict>
+					</dict>
+					<key>end</key>
+					<string>(?&lt;=[)}])|(?=[^\s({/])</string>
+					<key>name</key>
+					<string>meta.proof.blood</string>
+					<key>patterns</key>
+					<array>
+						<dict>
+							<key>include</key>
+							<string>#line-comment</string>
+						</dict>
+						<dict>
+							<key>begin</key>
+							<string>\{</string>
+							<key>end</key>
+							<string>\}</string>
+							<key>patterns</key>
+							<array>
+								<dict>
+									<key>include</key>
+									<string>#proof-content</string>
+								</dict>
+							</array>
+						</dict>
+						<dict>
+							<key>begin</key>
+							<string>\(</string>
+							<key>end</key>
+							<string>\)</string>
+							<key>patterns</key>
+							<array>
+								<dict>
+									<key>include</key>
+									<string>#proof-content</string>
+								</dict>
+							</array>
+						</dict>
+					</array>
+				</dict>
+			</array>
+		</dict>
+		<key>proof-content</key>
+		<dict>
+			<key>patterns</key>
+			<array>
+				<dict>
+					<key>include</key>
+					<string>#line-comment</string>
+				</dict>
+				<dict>
+					<key>include</key>
+					<string>#raw-identifier</string>
+				</dict>
+				<dict>
+					<key>include</key>
+					<string>#string</string>
+				</dict>
+				<dict>
+					<key>include</key>
+					<string>#char</string>
+				</dict>
+				<dict>
+					<key>include</key>
+					<string>#proof-keywords</string>
+				</dict>
+				<dict>
+					<key>begin</key>
+					<string>\{</string>
+					<key>end</key>
+					<string>\}</string>
+					<key>patterns</key>
+					<array>
+						<dict>
+							<key>include</key>
+							<string>#proof-content</string>
+						</dict>
+					</array>
+				</dict>
+				<dict>
+					<key>begin</key>
+					<string>\(</string>
+					<key>end</key>
+					<string>\)</string>
+					<key>patterns</key>
+					<array>
+						<dict>
+							<key>include</key>
+							<string>#proof-content</string>
+						</dict>
+					</array>
+				</dict>
+				<dict>
+					<key>include</key>
+					<string>#common-trailing</string>
+				</dict>
+			</array>
+		</dict>
+		<key>proof-keywords</key>
+		<dict>
+			<key>match</key>
+			<string>(?&lt;![.#\w])(?:requires|ensures|succeeds|only_errors|fails|as|when|modifies|invariant|decreases|ghost|set|snapshot|assert|apply|forall|exists|old|math|if|else)\b</string>
+			<key>name</key>
+			<string>keyword.other.proof.blood</string>
 		</dict>
 		<key>attribute</key>
 		<dict>

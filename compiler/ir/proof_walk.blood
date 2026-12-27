@@ -1,0 +1,268 @@
+namespace blood;
+
+/// Preorder is local to one executable owner. A cycle or a repeated host
+/// cannot turn a single attachment into two independently scoped claims.
+priv fn proof_node(s: Surface, mut env: ProofLexical, mut seats: ProofSeats, id: SurfaceExprId) -> u32 fails { ProofScopeGap } {
+    if id.index() >= s.exprs.len() || !seats.seen.insert(id.index()) {
+        fail proof_scope_gap("invalid or shared executable expression while binding a proof")
+    }
+    env.ordinal += 1
+    env.ordinal
+}
+
+/// Recover statement order before resolve folds block prefixes. An explicit
+/// source block can be the last expression after a let. Only parser-created
+/// suffixes belong to the enclosing statement sequence.
+priv fn proof_sequence(s: Surface, loc: ProofLocations, block: SurfaceExprId) -> Vec<SurfaceExprId> fails { ProofScopeGap } {
+    let seq: Vec<SurfaceExprId> = []
+    let id = block
+    loop {
+        if id.index() >= s.exprs.len() { fail proof_scope_gap("missing block expression") }
+        let next = match s.exprs[id.index()].kind {
+            .Block { stmts, tail } if id == block || loc.suffix.contains(id.index()) => {
+                for stmt in stmts { seq.push(stmt) }
+                let .Some(last) = tail else { break }
+                last
+            }
+            .Let { body, .. } | .LetPat { body, .. } | .Defer { body, .. } | .Errdefer { body, .. } => {
+                seq.push(id)
+                body
+            }
+            .Lit { spelling: "()" } if s.exprs[id.index()].span.lo == s.exprs[id.index()].span.hi => break
+            _ => { seq.push(id); break }
+        }
+        if next.index() >= id.index() { fail proof_scope_gap("invalid block continuation order") }
+        id = next
+    }
+    seq
+}
+
+priv fn proof_walk_block(s: Surface, loc: ProofLocations, mut env: ProofLexical, mut seats: ProofSeats,
+                         id: SurfaceExprId, site: u32, depth: u32) fails { ProofScopeGap } {
+    proof_scope_enter(mut env)
+    let seq = proof_sequence(s, loc, id)?
+    let rows = loc.rows[id.index()]
+    let cursor: u64 = 0
+    for pos in 0..seq.len() + 1 {
+        while cursor < rows.len() {
+            let at = rows[cursor]
+            let .Local { before, .. } = s.proofs.sections[at.to_u64()] else { cursor += 1; continue }
+            if before > pos { break }
+            if before < pos { fail proof_scope_gap("out of order local proof section") }
+            proof_place_seat(mut seats, env, id, site, at, false)?
+            env.prior.push(at)
+            cursor += 1
+        }
+        if pos == seq.len() { break }
+        let stmt = seq[pos]
+        if stmt.index() >= id.index() { fail proof_scope_gap("missing executable statement") }
+        match s.exprs[stmt.index()].kind {
+            .Let { name, value, .. } => {
+                let _ = proof_node(s, mut env, mut seats, stmt)?
+                proof_walk_host(s, loc, mut env, mut seats, value, depth)?
+                proof_scope_enter(mut env)
+                proof_lexical_local(loc, mut env, stmt, 0, name, .View)
+            }
+            .LetPat { pat, value, .. } => {
+                let _ = proof_node(s, mut env, mut seats, stmt)?
+                proof_walk_host(s, loc, mut env, mut seats, value, depth)?
+                if pat.index() >= s.pats.len() || !(s.pats[pat.index()].kind is .Wildcard) {
+                    // Do not resolve a shadowed name to an outer local when
+                    // the inner destructuring pattern has no checked identity.
+                    proof_unobserved(mut env)
+                    return
+                }
+            }
+            .Defer { action, .. } | .Errdefer { action, .. } => {
+                let _ = proof_node(s, mut env, mut seats, stmt)?
+                let n = seats.order.len()
+                proof_walk_host(s, loc, mut env, mut seats, action, depth)?
+                if seats.order.len() != n { fail proof_scope_gap("a cleanup proof needs an exit observation") }
+            }
+            _ => proof_walk_host(s, loc, mut env, mut seats, stmt, depth)?
+        }
+    }
+}
+
+/// An outer value consumed anywhere in the loop cannot be assumed available
+/// on a later visit, even at earlier proof points. State and element binders
+/// are introduced anew. A binding's scope and index disambiguate shadows.
+priv fn proof_loop_reads(env: ProofLexical, outer: u64, start: u64, mut seats: ProofSeats) {
+    if start == seats.order.len() { return }
+    let lost = Set.new<u64>()
+    for i in 0..outer {
+        if env.values[i].available { continue }
+        if env.values[i].binding.referent is .Binding { scope, index, .. } {
+            let _ = lost.insert((scope.to_u64() << 32u64) | index.to_u64())
+        }
+    }
+    if lost.len() == 0 { return }
+    for i in start..seats.order.len() {
+        let k = seats.order[i].to_u64()
+        for j in 0..seats.out.hosts[k].visible.len() {
+            let .Binding { scope, index, .. } = seats.out.hosts[k].visible[j].binding.referent else { continue }
+            if lost.contains((scope.to_u64() << 32u64) | index.to_u64()) { seats.out.hosts[k].visible[j].available = false }
+        }
+    }
+}
+
+priv fn proof_walk_loop(s: Surface, loc: ProofLocations, mut env: ProofLexical, mut seats: ProofSeats,
+                        id: SurfaceExprId, site: u32, depth: u32) fails { ProofScopeGap } {
+    let start = seats.order.len()
+    let outer = env.values.len()
+    defer { proof_loop_reads(env, outer, start, mut seats) }
+    proof_scope_enter(mut env)
+    env.loops.push(id)
+    if s.exprs[id.index()].kind is .TailLoop { init, .. } {
+        for i in 0..init.len() { proof_lexical_local(loc, mut env, id, i.to_u32(), init[i].name, .View) }
+    }
+    let annotated = false
+    for at in loc.rows[id.index()] {
+        if annotated || !(s.proofs.sections[at.to_u64()] is .Loop) { fail proof_scope_gap("invalid loop proof host") }
+        proof_place_seat(mut seats, env, id, site, at, false)?
+        annotated = true
+    }
+    match s.exprs[id.index()].kind {
+        .TailLoop { body, .. } => proof_walk_host(s, loc, mut env, mut seats, body, depth)?
+        .While { cond, body } => {
+            let before = env.patterns
+            proof_walk_host(s, loc, mut env, mut seats, cond, depth)?
+            if before == env.patterns { proof_walk_host(s, loc, mut env, mut seats, body, depth)? }
+            else { proof_unobserved(mut env) }
+        }
+        .For { pat, access, body, .. } => {
+            if pat.index() >= s.pats.len() { fail proof_scope_gap("missing for pattern") }
+            match s.pats[pat.index()].kind {
+                .Name { path } => {
+                    proof_scope_enter(mut env)
+                    proof_lexical_local(loc, mut env, id, 0, path, access)
+                }
+                .Wildcard => ()
+                _ => { proof_unobserved(mut env); return }
+            }
+            proof_walk_host(s, loc, mut env, mut seats, body, depth)?
+        }
+        _ => fail proof_scope_gap("expected executable loop")
+    }
+}
+
+/// An unsupported region may have consumed values along any incoming path.
+/// A checked shared parameter is read-only throughout the entire activation.
+priv fn proof_unobserved(mut env: ProofLexical) {
+    for i in 0..env.values.len() {
+        if !(env.values[i].entry && env.values[i].mode is .View) { env.values[i].available = false }
+    }
+}
+
+/// An explicit move of a projection makes the containing value unavailable.
+/// Never recover the same name from an outer scope or assume a refill.
+priv fn proof_consume(s: Surface, mut env: ProofLexical, value: SurfaceExprId) {
+    let id = value
+    while id.index() < s.exprs.len() {
+        let next = match s.exprs[id.index()].kind {
+            .Path { name } => {
+                for i in 0..env.values.len() {
+                    let at = env.values.len() - 1 - i
+                    if env.values[at].name == name { env.values[at].available = false; return }
+                }
+                return
+            }
+            .Index { base, .. } | .Field { base, .. } => base
+            _ => return
+        }
+        if next.index() >= id.index() { return }
+        id = next
+    }
+}
+
+priv fn proof_walk_host(s: Surface, loc: ProofLocations, mut env: ProofLexical, mut seats: ProofSeats,
+                        id: SurfaceExprId, depth: u32) fails { ProofScopeGap } {
+    if depth >= 256 { fail proof_scope_gap("executable proof scope exceeds the nesting limit") }
+    let site = proof_node(s, mut env, mut seats, id)?
+    let scope = env.scope
+    let n = env.values.len()
+    let prior = env.prior.len()
+    let loops = env.loops.len()
+    defer {
+        env.scope = scope
+        env.values.truncate(n)
+        env.prior.truncate(prior)
+        env.loops.truncate(loops)
+    }
+    let next = depth + 1
+    match s.exprs[id.index()].kind {
+        .Block => proof_walk_block(s, loc, mut env, mut seats, id, site, next)?
+        .TailLoop { init, .. } => {
+            for st in init { proof_walk_host(s, loc, mut env, mut seats, st.value, next)? }
+            proof_walk_loop(s, loc, mut env, mut seats, id, site, next)?
+        }
+        .While => proof_walk_loop(s, loc, mut env, mut seats, id, site, next)?
+        .For { start, end, access, otherwise, .. } => {
+            proof_walk_host(s, loc, mut env, mut seats, start, next)?
+            if access is .Move { proof_consume(s, mut env, start) }
+            if end is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+            proof_walk_loop(s, loc, mut env, mut seats, id, site, next)?
+            env.scope = scope
+            env.values.truncate(n)
+            env.loops.truncate(loops)
+            if otherwise is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+        }
+        .Call { callee, args, .. } | .DotCall { recv: callee, args, .. } => {
+            proof_walk_host(s, loc, mut env, mut seats, callee, next)?
+            for arg in args {
+                proof_walk_host(s, loc, mut env, mut seats, arg.value, next)?
+                if arg.binder is .Move { proof_consume(s, mut env, arg.value) }
+            }
+            if loc.rows[id.index()].len() > 1 { fail proof_scope_gap("duplicate ghost arguments") }
+            for at in loc.rows[id.index()] {
+                if !(s.proofs.sections[at.to_u64()] is .Arguments) { fail proof_scope_gap("invalid proof call host") }
+                proof_place_seat(mut seats, env, id, site, at, false)?
+            }
+        }
+        .Move { value } => {
+            proof_walk_host(s, loc, mut env, mut seats, value, next)?
+            proof_consume(s, mut env, value)
+        }
+        .If { cond, then_branch, else_branch } => {
+            let before = env.patterns
+            proof_walk_host(s, loc, mut env, mut seats, cond, next)?
+            if before == env.patterns { proof_walk_host(s, loc, mut env, mut seats, then_branch, next)? }
+            else { proof_unobserved(mut env) }
+            if else_branch is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+        }
+        .Is { value, .. } => {
+            proof_walk_host(s, loc, mut env, mut seats, value, next)?
+            env.patterns += 1
+        }
+        .Binary { lhs, rhs, .. } | .Assign { place: lhs, value: rhs } | .Index { base: lhs, index: rhs }
+        | .Default { operand: lhs, fallback: rhs } => {
+            let before = env.patterns
+            proof_walk_host(s, loc, mut env, mut seats, lhs, next)?
+            if before == env.patterns { proof_walk_host(s, loc, mut env, mut seats, rhs, next)? }
+            else { proof_unobserved(mut env) }
+        }
+        .Field { base, .. } | .Applied { base, .. } | .Unary { operand: base, .. } | .TryResult { operand: base }
+        | .Propagate { operand: base } | .Fail { value: base } | .Assert { cond: base } | .Repeat { value: base, .. } =>
+            proof_walk_host(s, loc, mut env, mut seats, base, next)?
+        .Return { value } | .Break { value } => {
+            if value is .Some(v) { proof_walk_host(s, loc, mut env, mut seats, v, next)? }
+        }
+        .List { items } | .Tuple { items } | .Recur { args: items } => {
+            for e in items { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+        }
+        .Construct { head, fields, update } => {
+            proof_walk_host(s, loc, mut env, mut seats, head, next)?
+            for field in fields { proof_walk_host(s, loc, mut env, mut seats, field.value, next)? }
+            if update is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+        }
+        .ByteSlice { base, lo, hi } => {
+            proof_walk_host(s, loc, mut env, mut seats, base, next)?
+            if lo is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+            if hi is .Some(e) { proof_walk_host(s, loc, mut env, mut seats, e, next)? }
+        }
+        .Lit | .Path | .Pinned | .ImplicitVariant => ()
+        // Opaque regions cannot acquire a host. Unvisited sections fail
+        // the inventory count, and subsequent reads must be conservative.
+        _ => proof_unobserved(mut env)
+    }
+}

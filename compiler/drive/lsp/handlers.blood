@@ -604,6 +604,8 @@ priv fn lsp_backend_handle(
             lsp_ensure_roots(mut be)
             let result: Option<blood.lsp.Hover> = if !be.has_indexed {
                 .None
+            } else if lsp_proof_hover(be, doc, byte_offset) is .Some(logical) {
+                .Some(move logical)
             } else {
                 match lsp_lookup_doc(be, doc, byte_offset) {
                     .Some((snap, hit)) => match lsp_resolve_target(be, hit, true) {
@@ -654,6 +656,14 @@ priv fn lsp_backend_handle(
                             span: d.span,
                             selection_span: d.selection_span,
                         })
+                    }
+                    if be.nav_by_uri.get_view_str(doc.uri) is .Some(nav) {
+                        for i in 0..nav.proofs.len() {
+                            let d = nav.proofs[i]
+                            drafts.push(blood.lsp.SymbolDraft { id: be.defs.len() + i, parent_id: .None,
+                                name: d.name.clone(), detail: .Some(d.signature.clone()), kind: blood.lsp.SYMBOL_FUNCTION,
+                                span: d.span, selection_span: d.selection })
+                        }
                     }
                     match be.snapshots.get_cloned(doc.uri) {
                         .Some(snap) => blood.lsp.build_document_symbols(drafts, snap.line_index, snap.text, be.encoding)

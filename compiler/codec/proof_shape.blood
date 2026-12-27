@@ -1,0 +1,105 @@
+namespace blood.codec;
+
+/// Shape is checked identically on the lowering, writing and reading paths.
+/// The resolver separately establishes the meaning of external type keys,
+/// executable locals, projections, instantiations and dependency identities.
+priv fn proof_is_term(c: ProofCode) -> bool {
+    c is .Literal | .Name | .Field | .Index | .Unary | .Binary | .If | .Call | .Forall | .Exists |
+        .Old | .Int | .Nat | .Len | .Size | .Narrow
+}
+
+priv fn proof_arity(c: ProofCode, n: u64) -> bool {
+    match c {
+        .Header | .Loop | .Local | .Arguments | .Decreases | .GhostParams => n != 0
+        .Spec => n == 3 || n == 4
+        .Lemma | .If => n == 3
+        .Formals | .Steps | .Fails | .Frame | .Call => true
+        .Row => n >= 1 && n <= 3
+        .Old => n == 1 || n == 2
+        .Index | .Binary => n == 2
+        .Forall | .Exists => n >= 2
+        .ReturnType | .OnlyErrors | .Snapshot | .Binder | .TypeArg | .Label | .Literal | .Name => n == 0
+        .Body | .Requires | .Ensures | .Succeeds | .Invariant | .When | .ErrorPost | .Ghost | .Set |
+        .Assert | .Apply | .Field | .Unary | .Int | .Nat | .Len | .Size | .Narrow => n == 1
+    }
+}
+
+priv fn proof_payload(n: ProofNode, parent: ProofCode, root: ProofCode) -> bool {
+    let v = n.resolved
+    let zero = blood.zero_hash()
+    if (n.evidence != zero) != (n.code is .Call) { return false }
+    if (n.literal != "") != (n.code is .Literal) { return false }
+    match n.code {
+        .Binary => { if n.op >= 18 { return false } }
+        .Unary => { if n.op >= 2 { return false } }
+        _ => { if n.op != 0 { return false } }
+    }
+    if n.code is .Int | .Nat | .Len | .Size && v.ty != blood.proof_math_type(!(n.code is .Int)) { return false }
+    let typed = proof_is_term(n.code) || n.code is .Binder | .TypeArg | .ReturnType | .Ghost | .Set | .ErrorPost ||
+        (n.code is .Ensures && !(root is .Lemma))
+    if typed != (v.ty != zero) { return false }
+    match n.code {
+        .Name => match v.referent {
+            .Binding { role, .. } => !(role is .Snapshot)
+            .Constant { id } => id != zero
+            _ => false
+        }
+        .Field => v.referent is .Field { owner, .. } && owner != zero
+        .Call => match v.referent {
+            .Spec { id } => !(parent is .Apply) && id != zero
+            .Lemma { id } => parent is .Apply && id != zero
+            _ => false
+        }
+        .Binder => {
+            let expected: blood.ProofRole = match parent {
+                .Formals => .Formal
+                .GhostParams => .GhostParam
+                _ => .Quantified
+            }
+            v.referent is .Binding { role, .. } && role == expected
+        }
+        .Ensures if !(root is .Lemma) => v.referent is .Binding { role: .Result, .. }
+        .ErrorPost => v.referent is .Binding { role: .Error, .. }
+        .Snapshot | .Label => v.referent is .Binding { role: .Snapshot, .. }
+        .Ghost | .Set => v.referent is .Binding { role: .Ghost, .. }
+        _ => v.referent is .Plain
+    }
+}
+
+priv fn proof_child_type(n: ProofNode, child: ProofNode, i: u64) -> bool {
+    match n.code {
+        .Field => n.resolved.referent is .Field { owner, .. } && owner == child.resolved.ty
+        .Ghost | .Set | .Unary => n.resolved.ty == child.resolved.ty
+        .Old => child.code is .Label || n.resolved.ty == child.resolved.ty
+        .If => i == 0 || n.resolved.ty == child.resolved.ty
+        .Narrow => child.resolved.ty == blood.proof_math_type(false) || child.resolved.ty == blood.proof_math_type(true)
+        _ => true
+    }
+}
+
+priv fn proof_child(parent: ProofNode, c: ProofCode, root: ProofCode, i: u64, prior: ProofCode) -> bool {
+    match parent.code {
+        .Spec => {
+            if i == 0 { c is .Formals } else if i == 1 { c is .ReturnType }
+            else if i == parent.arity - 1 { c is .Body } else { c is .Header }
+        }
+        .Lemma => (i == 0 && c is .Formals) || (i == 1 && c is .Header) || (i == 2 && c is .Steps)
+        .Header => c is .Requires | .Ensures | .Decreases ||
+            (root is .Header && ((i == 0 && c is .GhostParams) || c is .Succeeds | .Fails | .OnlyErrors | .Frame))
+        .Loop => c is .Invariant | .Decreases | .Frame
+        .Steps | .Local => c is .Ghost | .Set | .Snapshot | .Assert | .Apply
+        .Formals | .GhostParams => c is .Binder
+        .Fails => c is .Row
+        .Row => {
+            if i == 0 { c is .ErrorPost || (parent.arity > 1 && c is .When) }
+            else if prior is .When { c is .ErrorPost }
+            else { prior is .ErrorPost && c is .Frame }
+        }
+        .Frame => c is .Name | .Field | .Index
+        .Apply => c is .Call
+        .Call => proof_is_term(c) || (c is .TypeArg && (i == 0 || prior is .TypeArg))
+        .Forall | .Exists => if i == parent.arity - 1 { proof_is_term(c) } else { c is .Binder }
+        .Old => if i == parent.arity - 1 { c is .Name | .Field | .Index } else { c is .Label }
+        _ => proof_is_term(c)
+    }
+}

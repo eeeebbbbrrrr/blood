@@ -15,7 +15,7 @@ In this table `proof` is an ordinary Boolean for conditions, a user function for
 | Ordinary `old(x)`, `obj.old(x)`, `r#proof(x)` | `@proof { assert obj.old(x); }` with an executable method | Resolve the respective function, method on obj and escaped name. Disallow the executable call in logic. |
 | Types `int`, `nat` and values `spec`, `lemma`, `ghost`, `invariant`, `decreases`, `exists`, `forall`, `modifies` | Use an unbound `ghost` in an executable expression | Look up every ordinary name. An absent one is a name error. |
 | `pub fn f() @proof { requires true; } {}` | Add a second header, put it before executable clauses, or split the marker as `@ proof` | Reject the second section, misplaced clause or broken marker at the offending token. |
-| `pub fn f() @proof /* note */ { modifies(); } {}` | Insert a marker on an extern, intrinsic, closure, trait declaration or layer | The comment changes no attachment. Reject the unsupported owner. |
+| `pub fn f() @proof // note` followed on the next line by `{ modifies(); } {}` | Insert a marker on an extern, intrinsic, closure, trait declaration or layer | A line comment preserves the attachment. Reject the unsupported owner and Blood's unsupported block comment syntax. |
 | A newline before the header and before the body | Remove the second opening brace and start the next item | Reject a missing body and retain the next item for editor recovery. |
 | `@proof { assert true; }` in a block | Use the same text as a call argument or assignment RHS | It is a statement with no value. |
 | `@proof { assert true; }` | `@proof { assert ; }`, `@proof {}` or omit the semicolon | Report the missing predicate, missing step or separator. Never discard the obligation. |

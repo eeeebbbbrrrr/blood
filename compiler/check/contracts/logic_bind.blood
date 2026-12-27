@@ -1,0 +1,126 @@
+/// Bind proof terms against the checked observations at each host. A
+/// successor can read only a recorded lexical predecessor's introductions.
+namespace blood.check;
+
+pub struct CheckedLogic {
+    pub bindings: blood.ProofBindings
+    pub demands: Vec<LogicDemand> = []
+}
+
+priv struct LogicExports {
+    priv names: Vec<LogicName> = []
+    priv snapshots: Vec<LogicSnapshot> = []
+}
+
+priv fn logic_site(s: blood.ProofSection) -> blood.TextSpan {
+    match s {
+        .Header { header, .. } | .Loop { header, .. } => header.marker
+        .Arguments { marker, .. } | .Local { marker, .. } => marker
+    }
+}
+
+priv fn logic_from_host(host: blood.ProofHost, seat: blood.ProofSeat, mut frame: LogicFrame,
+                        prior: Map<u32, LogicExports>, seats: Vec<blood.ProofSeat>, span: blood.TextSpan) fails { LogicFault } {
+    for item in host.visible {
+        frame.names.push(LogicName { word: item.name.clone(), binding: item.binding, available: item.available,
+            at_entry: item.entry, writable: item.mode is .Mut })
+    }
+    let visible = host.prior.clone()
+    if host.header is .Some(index) { visible.push(index) }
+    let seen = Set.new<u32>()
+    for index in visible {
+        if index.to_u64() >= seats.len() || !seen.insert(index) { fail logic_fault(span, "invalid logical predecessor") }
+        let other = seats[index.to_u64()]
+        if other.owner != seat.owner || other.module != seat.module || other.body != seat.body {
+            fail logic_fault(span, "logical predecessor belongs to another owner")
+        }
+        let inherited = prior.get_view(index) ?? fail logic_fault(span, "logical predecessor out of scope")
+        for name in inherited.names {
+            if frame.names.any(|v| v.word == name.word) { fail logic_fault(span, "ambiguous executable and ghost binding") }
+            frame.names.push(name.clone())
+        }
+        for saved in inherited.snapshots { frame.snapshots.push(saved.clone()) }
+    }
+}
+
+priv fn logic_section(tree: blood.Surface, env: LogicCatalog, mut work: CheckedLogic, host: blood.ProofHost, index: u64,
+                      prior: Map<u32, LogicExports>, mut next: u32) -> LogicExports fails { LogicFault } {
+    let section = tree.proofs.sections[index]
+    let seat = work.bindings.sections[index]
+    let frame = LogicFrame { scope: seat.scope, next }
+    if env.owners.get_view(seat.owner) is .Some(info) {
+        frame.ns = info.0.clone()
+        frame.public_claim = info.1 && section is .Header
+    }
+    logic_from_host(host, seat, mut frame, prior, work.bindings.sections, logic_site(section))?
+    let first = frame.names.len()
+    let snapshots = frame.snapshots.len()
+    match section {
+        .Loop { header, .. } | .Header { header, .. } =>
+            logic_header(tree, env, mut work.bindings, mut frame, header, seat.owner, host.result)?
+        .Local { steps, .. } => logic_steps(tree, env, mut work.bindings, mut frame, steps)?
+        .Arguments { call, args, span, .. } => {
+            let types = env.ghost_args.get_view(blood.Ordinal.index(call).to_u32()) ?? fail logic_fault(span, "missing typed ghost argument signature")
+            if types.len() != args.len() { fail logic_fault(span, "ghost argument arity mismatch") }
+            for j in 0..args.len() {
+                let _ = logic_term(tree, env, mut work.bindings, mut frame, args[j], .Some(types[j]), 0)?
+            }
+        }
+    }
+    next = frame.next
+    for d in move frame.demands { work.demands.push(move d) }
+    LogicExports {
+        names: [frame.names[i].clone() for i in first..frame.names.len()],
+        snapshots: [frame.snapshots[i].clone() for i in snapshots..frame.snapshots.len()],
+    }
+}
+
+priv fn logic_item(tree: blood.Surface, env: LogicCatalog, mut work: CheckedLogic, index: u64) fails { LogicFault } {
+    let item = tree.proofs.items[index]
+    let seat = work.bindings.declarations[index]
+    let frame = LogicFrame { scope: seat.scope, ns: item.ns.clone(), public_claim: item.vis is .Public }
+    logic_group(tree, env, mut work.bindings, mut frame, item.params, .Formal)?
+    match item.kind {
+        .Spec { ret, header, body } => {
+            let result = logic_annotation(tree, env, mut work.bindings, ret, item.span)?
+            if header is .Some(h) { logic_header(tree, env, mut work.bindings, mut frame, h, seat.owner, result.key)? }
+            frame.public_claim = false
+            let _ = logic_term(tree, env, mut work.bindings, mut frame, body, .Some(result), 0)?
+        }
+        .Lemma { header, body } => {
+            logic_header(tree, env, mut work.bindings, mut frame, header, seat.owner, blood.zero_hash())?
+            frame.public_claim = false
+            logic_steps(tree, env, mut work.bindings, mut frame, body)?
+        }
+    }
+    for d in move frame.demands { work.demands.push(move d) }
+}
+
+/// An unsuccessful walk publishes no bindings. Check every attachment,
+/// including a local step whose value is unused by the executable code.
+pub fn bind_logic(tree: blood.Surface, env: LogicCatalog, move inventory: blood.ProofInventory)
+    -> CheckedLogic fails { LogicFault }
+{
+    let hosts = move inventory.hosts
+    let work = CheckedLogic { bindings: move inventory.bindings }
+    let b = work.bindings
+    if hosts.len() != tree.proofs.sections.len() || hosts.len() != b.sections.len() ||
+        tree.proofs.items.len() != b.declarations.len() || b.terms.len() != 0 || b.calls.len() != 0 ||
+        b.types.len() != 0 || b.binders.len() != 0 {
+        fail logic_fault(tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }, "unmatched proof host inventory")
+    }
+    for i in 0..tree.proofs.items.len() { logic_item(tree, env, mut work, i)? }
+    let order: Vec<(u32, u64)> = []
+    for i in 0..hosts.len() { order.push((logic_site(tree.proofs.sections[i]).lo, i)) }
+    order.sort_by_key(|pair: (u32, u64)| -> u32 { pair.0 })
+    let exports = Map.new<u32, LogicExports>()
+    let counters = Map.new<blood.Hash, u32>()
+    for (_, i) in order {
+        let owner = work.bindings.sections[i].owner
+        let next = counters.lookup(owner) ?? 0u32
+        let added = logic_section(tree, env, mut work, hosts[i], i, exports, mut next)?
+        counters.insert(owner, next)
+        exports.insert(i.to_u32(), move added)
+    }
+    work
+}

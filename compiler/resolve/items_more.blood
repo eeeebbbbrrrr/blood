@@ -271,7 +271,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
         }
     }
-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features }, scope }
+    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features, logical: it.logical.clone() }, scope }
 }
 
 /// The expression holding one `@target` argument's OS string: `os = "linux"` (`Assign`) or

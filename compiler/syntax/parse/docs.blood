@@ -54,6 +54,22 @@ priv fn docs_at(docs: Vec<SurfaceDoc>, mut pos: u64, offset: u32) fails { Reject
     }
 }
 
+/// Merge namespace and proof declaration locations between ordinary items.
+priv fn docs_between(tree: Surface, mut pos: u64, mut scope: u64, mut decl: u64, until: u32) fails { Rejected } {
+    while pos < tree.docs.len() {
+        let ns = if scope < tree.scopes.len() { tree.scopes[scope].span.lo } else { std.u32.MAX }
+        let proof = if decl < tree.proofs.items.len() { tree.proofs.items[decl].span.lo } else { std.u32.MAX }
+        if ns >= until && proof >= until { break }
+        if ns < proof {
+            docs_at(tree.docs, mut pos, ns)?
+            scope += 1
+        } else {
+            docs_at(tree.docs, mut pos, proof)?
+            decl += 1
+        }
+    }
+}
+
 /// Only a namespace, item, struct field, enum variant or variant field takes docs.
 /// Compare the actual parsed spans, not a guess from an identifier's spelling.
 pub fn validate_docs(tree: Surface, namespace_offset: Option<u32>) fails { Rejected } {
@@ -61,12 +77,10 @@ pub fn validate_docs(tree: Surface, namespace_offset: Option<u32>) fails { Rejec
         let pos: u64 = 0
         if namespace_offset is Option.Some(value) { docs_at(tree.docs, mut pos, value)? }
         let scope: u64 = 0
+        let decl: u64 = 0
         for item in tree.items {
             if pos == tree.docs.len() { break }
-            while scope < tree.scopes.len() && tree.scopes[scope].span.lo < item.span.lo {
-                docs_at(tree.docs, mut pos, tree.scopes[scope].span.lo)?
-                scope = scope + 1
-            }
+            docs_between(tree, mut pos, mut scope, mut decl, item.span.lo)?
             docs_at(tree.docs, mut pos, item.span.lo)?
             for a in item.attrs { docs_at(tree.docs, mut pos, a.span.lo)? }
             if item.head > item.span.lo { docs_at(tree.docs, mut pos, item.head)? }
@@ -80,10 +94,7 @@ pub fn validate_docs(tree: Surface, namespace_offset: Option<u32>) fails { Rejec
                 _ => ()
             }
         }
-        while scope < tree.scopes.len() && pos < tree.docs.len() {
-            docs_at(tree.docs, mut pos, tree.scopes[scope].span.lo)?
-            scope = scope + 1
-        }
+        docs_between(tree, mut pos, mut scope, mut decl, std.u32.MAX)?
         if pos < tree.docs.len() { fail parse_gap(tree.docs[pos].span.lo, "misplaced doc") }
     }
 }

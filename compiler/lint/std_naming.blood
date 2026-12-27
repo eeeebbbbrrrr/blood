@@ -144,7 +144,7 @@ priv fn sn_check_op_params_from_source(
 ) -> bool {
     if subject.source.len == 0u64 { return false }
     let parsed: Option<blood.Surface> = try {
-        Option<blood.Surface>.Some(blood.parse(subject.source)?)
+        Option<blood.Surface>.Some(blood.parse_proof_source(subject.source)?)
     } catch {
         blood.Rejected { .. } => Option<blood.Surface>.None
     }

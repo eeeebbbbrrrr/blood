@@ -1,0 +1,166 @@
+namespace blood.codec;
+
+/// Each surface term must be owned exactly once, including transparent groups
+/// and the path prefixes consumed when a checked call target is substituted.
+priv struct ProofBuild {
+    priv seen: Vec<bool> = []
+    priv count: u64 = 0
+    priv calls: u64 = 0
+    priv bytes: u64 = 0
+    priv nodes: Vec<ProofNode> = []
+    priv origins: Vec<ProofOrigin> = []
+}
+
+priv fn proof_emit_node(mut b: ProofBuild, span: blood.TextSpan, code: ProofCode, arity: u64 = 0,
+    resolved: blood.ProofUse = blood.ProofUse { ty: blood.zero_hash() },
+    word: Option<blood.ProofWord> = .None, term: Option<blood.ProofTermId> = .None,
+    op: u8 = 0, literal: str = "") fails { Malformed } {
+    if span.lo >= span.hi || b.count >= PROOF_NODES || arity > PROOF_NODES ||
+        literal.len() > PROOF_BYTES - b.bytes { fail Malformed { at: b.count } }
+    b.bytes += literal.len()
+    b.count += 1
+    b.nodes.push(ProofNode { code, arity, resolved, op, literal: literal.clone() })
+    b.origins.push(ProofOrigin { span, word: word.clone(), term })
+}
+
+priv fn proof_take(mut b: ProofBuild, id: blood.ProofTermId) -> u64 fails { Malformed } {
+    let i = blood.Ordinal.index(id)
+    if i >= b.seen.len() || b.seen[i] { fail Malformed { at: i } }
+    b.seen[i] = true
+    i
+}
+
+priv fn proof_surface_type(tree: blood.Surface, bindings: blood.ProofBindings, id: blood.SurfaceTyId) -> blood.Hash fails { Malformed } {
+    let i = blood.Ordinal.index(id)
+    if i >= tree.types.len() { fail Malformed { at: i } }
+    bindings.types.get_cloned(i.to_u32()) ?? fail Malformed { at: i }
+}
+
+priv fn proof_logic_type(tree: blood.Surface, bindings: blood.ProofBindings, ty: blood.ProofLogicType) -> blood.Hash fails { Malformed } {
+    match ty {
+        .Blood { id } => proof_surface_type(tree, bindings, id)?
+        .Integer => blood.proof_math_type(false)
+        .Natural => blood.proof_math_type(true)
+    }
+}
+
+priv fn proof_type_span(tree: blood.Surface, ty: blood.ProofLogicType) -> blood.TextSpan fails { Malformed } {
+    match ty {
+        .Blood { id } => {
+            let i = blood.Ordinal.index(id)
+            if i >= tree.types.len() { fail Malformed { at: i } }
+            tree.types[i].span
+        }
+        .Integer { span } | .Natural { span } => span
+    }
+}
+
+priv fn proof_word_use(bindings: blood.ProofBindings, word: blood.ProofWord) -> blood.ProofUse fails { Malformed } {
+    bindings.binders.get_cloned(word.span.lo) ?? fail Malformed { at: word.span.lo.to_u64() }
+}
+
+priv fn proof_binder_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, params: Vec<blood.ProofBinder>) fails { Malformed } {
+    for param in params {
+        let resolved = proof_word_use(bindings, param.word)?
+        if resolved.ty != proof_logic_type(tree, bindings, param.ty)? { fail Malformed { at: b.count } }
+        proof_emit_node(mut b, param.word.span, .Binder, 0, resolved, .Some(param.word.clone()))?
+    }
+}
+
+priv fn proof_path(tree: blood.Surface, mut b: ProofBuild, id: blood.ProofTermId) fails { Malformed } {
+    let next = id
+    loop {
+        let i = proof_take(mut b, next)?
+        match tree.proofs.terms[i].kind {
+            .Name => return
+            .Field { base, .. } => next = base
+            _ => fail Malformed { at: i }
+        }
+    }
+}
+
+priv fn proof_term_nodes(tree: blood.Surface, bindings: blood.ProofBindings, mut b: ProofBuild, id: blood.ProofTermId, depth: u64 = 0) fails { Malformed } {
+    if depth >= PROOF_DEPTH { fail Malformed { at: b.count } }
+    let i = proof_take(mut b, id)?
+    let src = tree.proofs.terms[i]
+    if src.kind is .Group { term } { return proof_term_nodes(tree, bindings, mut b, term, depth + 1)? }
+    let resolved = bindings.terms.get_cloned(i.to_u32()) ?? fail Malformed { at: i }
+    let span = src.span
+    let origin = Option.Some(id)
+    match src.kind {
+        .Group => fail Malformed { at: i }
+        .Name { word } => proof_emit_node(mut b, span, .Name, 0, resolved, .Some(word.clone()), origin)?
+        .Literal { spelling } => proof_emit_node(mut b, span, .Literal, 0, resolved, .None, origin, 0, spelling)?
+        .Field { base, field } => {
+            proof_emit_node(mut b, span, .Field, 1, resolved, .Some(field.clone()), origin)?
+            proof_term_nodes(tree, bindings, mut b, base, depth + 1)?
+        }
+        .Index { base, index } => {
+            proof_emit_node(mut b, span, .Index, 2, resolved, .None, origin)?
+            proof_term_nodes(tree, bindings, mut b, base, depth + 1)?
+            proof_term_nodes(tree, bindings, mut b, index, depth + 1)?
+        }
+        .Unary { op, arg } => {
+            proof_emit_node(mut b, span, .Unary, 1, resolved, .None, origin, WireOrdinal_for_unop_tag(op).to_u8())?
+            proof_term_nodes(tree, bindings, mut b, arg, depth + 1)?
+        }
+        .Binary { op, lhs, rhs, .. } => {
+            proof_emit_node(mut b, span, .Binary, 2, resolved, .None, origin, binop_wire_tag(op).to_u8())?
+            proof_term_nodes(tree, bindings, mut b, lhs, depth + 1)?
+            proof_term_nodes(tree, bindings, mut b, rhs, depth + 1)?
+        }
+        .If { cond, yes, no } => {
+            proof_emit_node(mut b, span, .If, 3, resolved, .None, origin)?
+            proof_term_nodes(tree, bindings, mut b, cond, depth + 1)?
+            proof_term_nodes(tree, bindings, mut b, yes, depth + 1)?
+            proof_term_nodes(tree, bindings, mut b, no, depth + 1)?
+        }
+        .Call { path, types, args } => {
+            proof_path(tree, mut b, path)?
+            let chosen = bindings.calls.get_view(i.to_u32()) ?? fail Malformed { at: i }
+            let target = match resolved.referent {
+                .Spec { id } | .Lemma { id } => id
+                _ => fail Malformed { at: i }
+            }
+            if chosen.target != target || chosen.types.len() > PROOF_NODES ||
+                (types.len() != 0 && types.len() != chosen.types.len()) { fail Malformed { at: i } }
+            b.calls += 1
+            let call = b.nodes.len()
+            proof_emit_node(mut b, span, .Call, chosen.types.len() + args.len(), resolved, .None, origin)?
+            b.nodes[call].evidence = chosen.evidence
+            for j in 0..chosen.types.len() {
+                let key = chosen.types[j]
+                let site = span
+                if types.len() != 0 {
+                    if key != proof_logic_type(tree, bindings, types[j])? { fail Malformed { at: i } }
+                    site = proof_type_span(tree, types[j])?
+                }
+                proof_emit_node(mut b, site, .TypeArg, 0, blood.ProofUse { ty: key })?
+            }
+            for arg in args { proof_term_nodes(tree, bindings, mut b, arg, depth + 1)? }
+        }
+        .Quantified { universal, binders, body } => {
+            let code: ProofCode = if universal { .Forall } else { .Exists }
+            proof_emit_node(mut b, span, code, binders.len() + 1, resolved, .None, origin)?
+            proof_binder_nodes(tree, bindings, mut b, binders)?
+            proof_term_nodes(tree, bindings, mut b, body, depth + 1)?
+        }
+        .Old { label, place } => {
+            proof_emit_node(mut b, span, .Old, if label is .Some { 2 } else { 1 }, resolved, .None, origin)?
+            if label is .Some(word) {
+                proof_emit_node(mut b, word.span, .Label, 0, proof_word_use(bindings, word)?, .Some(word.clone()))?
+            }
+            proof_term_nodes(tree, bindings, mut b, place, depth + 1)?
+        }
+        .Math { op, arg } => {
+            let code: ProofCode = match op { .Int => .Int, .Nat => .Nat, .Len => .Len, .Size => .Size }
+            proof_emit_node(mut b, span, code, 1, resolved, .None, origin)?
+            proof_term_nodes(tree, bindings, mut b, arg, depth + 1)?
+        }
+        .Narrow { ty, arg } => {
+            if resolved.ty != proof_surface_type(tree, bindings, ty)? { fail Malformed { at: i } }
+            proof_emit_node(mut b, span, .Narrow, 1, resolved, .None, origin)?
+            proof_term_nodes(tree, bindings, mut b, arg, depth + 1)?
+        }
+    }
+}

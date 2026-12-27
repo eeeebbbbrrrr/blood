@@ -1,0 +1,107 @@
+namespace blood;
+
+/// Proof nodes belong to the same source and type arena as the executable items.
+/// A separate term id makes crossing into the executable expression arena explicit.
+pub struct SurfaceProofs {
+    pub terms: Vec<ProofTerm> = []
+    pub items: Vec<ProofDecl> = []
+    pub sections: Vec<ProofSection> = []
+    /// Blocks introduced by folding let/defer prefixes. Unlike written nested
+    /// blocks these continue the enclosing block's statement numbering.
+    pub continuations: Vec<SurfaceExprId> = []
+}
+
+@derive(Eq, Copy)
+pub struct ProofTermId { priv raw: u32 }
+impl Ordinal for ProofTermId {
+    @inline fn of(value: u64) -> Self { ProofTermId { raw: ordinal_word(value) } }
+    @inline fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+pub struct ProofWord { pub name: str, pub span: TextSpan }
+pub struct ProofBinder { pub word: ProofWord, pub ty: ProofLogicType }
+@derive(Copy)
+pub enum ProofLogicType {
+    Blood { id: SurfaceTyId }
+    Integer { span: TextSpan }
+    Natural { span: TextSpan }
+}
+
+pub struct ProofTerm { pub span: TextSpan, pub kind: ProofTermKind }
+pub enum ProofTermKind {
+    Literal { spelling: str }
+    Name { word: ProofWord }
+    Field { base: ProofTermId, field: ProofWord }
+    Index { base: ProofTermId, index: ProofTermId }
+    Group { term: ProofTermId }
+    Unary { op: std.meta.UnOp, arg: ProofTermId }
+    Binary { op: std.meta.BinOp, operator: TextSpan, lhs: ProofTermId, rhs: ProofTermId }
+    If { cond: ProofTermId, yes: ProofTermId, no: ProofTermId }
+    Call { path: ProofTermId, types: Vec<ProofLogicType>, args: Vec<ProofTermId> }
+    Quantified { universal: bool, binders: Vec<ProofBinder>, body: ProofTermId }
+    Old { label: Option<ProofWord>, place: ProofTermId }
+    Math { op: ProofMath, arg: ProofTermId }
+    Narrow { ty: SurfaceTyId, arg: ProofTermId }
+}
+
+@derive(Copy, Eq)
+pub enum ProofMath { Int, Nat, Len, Size }
+
+pub struct ProofFrame { pub span: TextSpan, pub places: Vec<ProofTermId> }
+pub struct ProofErrorRow {
+    pub span: TextSpan
+    pub ty: SurfaceTyId
+    pub binder: ProofWord
+    pub guard: Option<ProofTermId>
+    pub predicate: ProofTermId
+    pub frame: Option<ProofFrame>
+}
+pub struct ProofHeader { pub marker: TextSpan, pub span: TextSpan, pub clauses: Vec<ProofClause> }
+pub struct ProofClause { pub span: TextSpan, pub kind: ProofClauseKind }
+pub enum ProofClauseKind {
+    Requires { predicate: ProofTermId }
+    Ensures { result: Option<ProofWord>, predicate: ProofTermId }
+    Succeeds { predicate: ProofTermId }
+    Fails { rows: Vec<ProofErrorRow> }
+    OnlyErrors
+    Modifies { frame: ProofFrame }
+    Decreases { terms: Vec<ProofTermId> }
+    Ghost { params: Vec<ProofBinder> }
+    Invariant { predicate: ProofTermId }
+}
+
+pub struct ProofStep { pub span: TextSpan, pub kind: ProofStepKind }
+pub enum ProofStepKind {
+    Ghost { word: ProofWord, ty: Option<ProofLogicType>, value: ProofTermId }
+    Set { word: ProofWord, value: ProofTermId }
+    Snapshot { word: ProofWord }
+    Assert { predicate: ProofTermId }
+    Apply { call: ProofTermId }
+}
+
+/// Every section references its source host directly. A local position counts the
+/// preceding executable statements in the written block, including let and defer.
+/// Multiple sections at that position keep source order, including after a tail.
+pub enum ProofSection {
+    Header { body: SurfaceExprId, header: ProofHeader }
+    Loop { owner: SurfaceExprId, header: ProofHeader }
+    Local { block: SurfaceExprId, before: u64, marker: TextSpan, span: TextSpan, steps: Vec<ProofStep> }
+    Arguments { call: SurfaceExprId, marker: TextSpan, span: TextSpan, args: Vec<ProofTermId> }
+}
+
+pub struct ProofDecl {
+    pub span: TextSpan
+    pub marker: TextSpan
+    pub ns: str
+    pub vis: Vis
+    pub vis_span: TextSpan
+    pub name: ProofWord
+    pub generics: Vec<SurfaceGeneric>
+    pub params: Vec<ProofBinder>
+    pub kind: ProofDeclKind
+}
+
+pub enum ProofDeclKind {
+    Spec { ret: ProofLogicType, header: Option<ProofHeader>, body: ProofTermId }
+    Lemma { header: ProofHeader, body: Vec<ProofStep> }
+}

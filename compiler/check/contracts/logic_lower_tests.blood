@@ -1,0 +1,70 @@
+namespace blood.check;
+
+priv fn logical_fixture(t: blood.Surface) -> blood.ProofHostOwner {
+    let .Fn { body, .. } = t.items[0].kind else {
+        assert false
+        return blood.ProofHostOwner { body: blood.Ordinal.of(0), seat: logical_owner("missing"), params: [], result: blood.zero_hash() }
+    }
+    let seat = logical_owner("f")
+    seat.body = blood.digest("body", [2u8])
+    let byte = blood.proof_builtin_type("u8")
+    blood.ProofHostOwner { seat, body, params: [byte], result: byte }
+}
+
+test "checked executable and logical observations agree on an inferred binding" {
+    let source = "fn f(x: u16) -> bool @proof { ensures { r => r == (old(x) > 0) }; } { let positive = x > 0u16; @proof { assert positive || x == 0; }; positive }"
+    let t = blood.parse_proof_source(source)?
+    let .Fn { body, .. } = t.items[0].kind else { assert false; return }
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented(t, 0, names)?
+    let checked = check_draft(p.draft, blood.Sigs.empty())?
+    let seat = logical_owner("f")
+    seat.body = checked.cfg.header.hash
+    let .Ok(row) = blood.proof_checked_owner(t, body, seat, checked, p) else { assert false; return }
+    let got = check_logical_unit(t, [row.clone()], [], LogicCatalog {})?
+    assert got.proof.definition.attachments.len() == 2
+    let bytes = blood.codec.encode_proofs(got.proof.definition)?
+    let again = check_logical_unit(t, [row], [], LogicCatalog {}, .Some(bytes))?
+    assert again.proof.definition == got.proof.definition
+}
+
+test "guarded partial operations keep their lexical paths after canonical storage and formatting" {
+    let src = "fn f(x: u8) -> u8 @proof { requires (x == 0) || 6u8 / x > 0; ensures { v => old(x) == v }; } { x }"
+    let t = blood.parse_proof_source(src)?
+    let row = logical_fixture(t)
+    let first = check_logical_unit(t, [row.clone()], [], LogicCatalog {})?
+    assert first.obligations.len() == 1
+    let division = first.obligations[0]
+    assert division.check is .Arithmetic && division.guards.len() == 1
+    assert !division.guards[0].positive && division.guards[0].node < division.node
+    let bytes = blood.codec.encode_proofs(first.proof.definition)?
+    let more = blood.parse_proof_source("\n\n$src")?
+    let second = check_logical_unit(more, [logical_fixture(more)], [], LogicCatalog {}, .Some(bytes.clone()))?
+    assert first.obligations == second.obligations && first.proof.definition == second.proof.definition
+    assert first.proof.origins[0][0].span.lo + 2 == second.proof.origins[0][0].span.lo
+    let altered = row.clone()
+    altered.seat.body = blood.digest("different", [3u8])
+    assert (try check_logical_unit(t, [altered], [], LogicCatalog {}, .Some(bytes))) is .Err
+}
+
+test "ghost names and a snapshot can cross one host boundary but cannot escape a child block" {
+    let src = "fn f(x: u8) -> u8 @proof { ghost(a: u8); requires x >= a; } { @proof { ghost v = a; snapshot s; }; @proof { set v = x; assert old[s](v) == a; }; x }"
+    let t = blood.parse_proof_source(src)?
+    let result = check_logical_unit(t, [logical_fixture(t)], [], LogicCatalog {})?
+    assert result.proof.definition.attachments.len() == 3 && result.obligations.len() == 0
+    let bad = blood.parse_proof_source("fn f(x: u8) -> u8 { { @proof { ghost v = x; }; x }; @proof { assert v == x; }; x }")?
+    assert (try check_logical_unit(bad, [logical_fixture(bad)], [], LogicCatalog {})) is .Err
+}
+
+test "selected logic calls preserve inferred specialization and evidence across encoding" {
+    let t = blood.parse_proof_source("spec fn g(x: u8) -> u8 { id(x) }")?
+    let byte = LogicType { key: blood.proof_builtin_type("u8"), sort: .Machine { bits: 8, signed: false } }
+    let env = LogicCatalog { calls: [LogicCall { name: "id", id: logical_owner("id").owner,
+        evidence: blood.proof_no_evidence(), type_args: [byte.key], lemma: false, params: [byte], result: byte,
+        pure: true, accessible: true }] }
+    let result = check_logical_unit(t, [], [logical_owner("g")], env)?
+    assert result.obligations.len() == 1 && result.obligations[0].check is .Spec
+    let bytes = blood.codec.encode_proofs(result.proof.definition)?
+    env.calls[0].evidence = blood.digest("other", [4u8])
+    assert (try check_logical_unit(t, [], [logical_owner("g")], env, .Some(bytes))) is .Err
+}

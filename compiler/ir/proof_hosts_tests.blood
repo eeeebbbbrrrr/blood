@@ -1,0 +1,202 @@
+namespace blood;
+
+priv fn host_fixture_seat(name: str, executable: bool) -> ProofSeat {
+    ProofSeat {
+        module: digest("module", [1u8]), owner: digest("owner", std.bytes.of_str(name)),
+        signature: digest("signature", [2u8]), body: if executable { digest("body", [3u8]) } else { zero_hash() }
+    }
+}
+
+/// Checked type keys supplied independently of the proof expressions.
+priv fn host_fixture_row(t: Surface) -> ProofHostOwner {
+    let .Fn { body, params, .. } = t.items[0].kind else { assert false; return ProofHostOwner { body: Ordinal.of(0), seat: host_fixture_seat("missing", true), params: [], result: zero_hash() } }
+    let ty = proof_builtin_type("u8")
+    let keys: Vec<Hash> = []
+    for _ in params { keys.push(ty) }
+    let locals: Vec<ProofLocalType> = []
+    for i in 0..t.exprs.len() {
+        let host: SurfaceExprId = Ordinal.of(i)
+        match t.exprs[i].kind {
+            .Let | .For => locals.push(ProofLocalType { host, ty })
+            .TailLoop { init, .. } => {
+                for j in 0..init.len() { locals.push(ProofLocalType { host, index: j.to_u32(), ty }) }
+            }
+            _ => ()
+        }
+    }
+    ProofHostOwner { body, seat: host_fixture_seat("f", true), params: move keys, result: ty, locals }
+}
+
+test "proof inventory tracks lexical shadowing, snapshot visibility and source owner identities" {
+    let t = parse_proof_source("fn f(x: u8) -> u8 @proof { ensures { r => r == x }; } { @proof { snapshot first; }; let y = x; @proof { ghost n = y; }; { let x = y; @proof { snapshot child; }; use(x) @proof(x) }; @proof { assert old[first](x) == x; }; x }\nspec fn id(x: u8) -> u8 { x }")?
+    let row = host_fixture_row(t)
+    let spec = host_fixture_seat("id", false)
+    let .Ok(inv) = proof_inventory(t, [row.clone()], [spec]) else { assert false; return }
+    assert inv.bindings.declarations == [spec] && inv.hosts.len() == 6
+    assert inv.bindings.scopes.len() == 2 && inv.bindings.scopes[1].parents == [Option<u32>.None]
+    let parents = inv.bindings.scopes[0].parents
+    for j in 1..parents.len() { assert parents[j] is .Some(p) && p.to_u64() < j }
+    for i in 0..inv.hosts.len() {
+        let seat = inv.bindings.sections[i]
+        let host = inv.hosts[i]
+        assert seat.owner == row.seat.owner && seat.signature == row.seat.signature && seat.body == row.seat.body
+        match t.proofs.sections[i] {
+            .Header => {
+                assert seat.site == 0 && seat.scope == 0 && seat.surface == .Some(row.body)
+                assert host.result == row.result && host.visible.len() == 1 && host.visible[0].entry
+            }
+            .Local { block, before, .. } if block == row.body => {
+                assert seat.site == 1 && seat.surface == .Some(block)
+                assert host.visible[0].entry && host.visible[0].binding.referent is .Binding { role: .Parameter, scope: 0, index: 0 }
+                if before == 0 { assert host.visible.len() == 1 && host.prior.len() == 0 }
+                else { assert host.visible.len() == 2 && host.visible[1].name == "y" }
+                if before == 2 { assert host.prior.len() == 2 }
+            }
+            .Local => {
+                assert host.header is .Some && host.prior.len() == 2
+                assert host.visible.len() == 2 && host.visible[0].name == "y" && host.visible[1].name == "x"
+                assert !host.visible[1].entry && host.visible[1].binding.referent is .Binding { role: .Local, .. }
+            }
+            .Arguments => {
+                assert seat.site > 1 && host.prior.len() == 3 && host.visible.len() == 2
+                assert host.result == zero_hash() && host.header is .Some
+            }
+            _ => assert false
+        }
+    }
+    assert proof_inventory(t, [], [spec]) is .Err
+    assert proof_inventory(t, [row.clone()], []) is .Err
+    assert proof_inventory(t, [row.clone(), row.clone()], [spec]) is .Err
+    let _ = row.locals.try_pop()
+    assert proof_inventory(t, [row], [spec]) is .Err
+}
+
+test "proof inventory preserves entry identity while refusing reads after a move" {
+    let t = parse_proof_source("fn f(move x: u8) @proof { requires x > 0; } { @proof { snapshot before; }; consume(move x) @proof(x); @proof { assert old[before](x) > 0; } }")?
+    let .Ok(inv) = proof_inventory(t, [host_fixture_row(t)], []) else { assert false; return }
+    assert inv.hosts.len() == 4
+    for i in 0..inv.hosts.len() {
+        let v = inv.hosts[i].visible[0]
+        assert v.entry && v.mode is .Move
+        let first = t.proofs.sections[i] is .Local { before: 0, .. }
+        assert v.available == first
+    }
+}
+
+test "proof inventory separates loop state, current element, exhaustion and body bindings" {
+    let t = parse_proof_source("fn f(n: u8) { loop (i: u8 = 0, j: u8 = 0) @proof { invariant i <= n; } { @proof { assert j == i; }; break }; for k in 0..n @proof { invariant true; } { @proof { assert k < n; }; break k } else { @proof { assert true; }; n } }")?
+    let .Ok(inv) = proof_inventory(t, [host_fixture_row(t)], []) else { assert false; return }
+    assert inv.hosts.len() == 5
+    for i in 0..inv.hosts.len() {
+        let host = inv.hosts[i]
+        if host.loops.len() == 0 {
+            assert host.visible.len() == 1 && t.proofs.sections[i] is .Local
+        } else if t.exprs[host.loops[0].index()].kind is .TailLoop {
+            assert host.visible.len() == 3 && host.visible[1].name == "i" && host.visible[2].name == "j"
+            assert host.visible[2].binding.referent is .Binding { role: .Local, index: 1, .. }
+        } else if t.proofs.sections[i] is .Loop {
+            assert host.visible.len() == 1
+        } else {
+            assert host.visible.len() == 2 && host.visible[1].name == "k"
+        }
+    }
+}
+
+test "proof inventory rejects fabricated sites, unresolved identities and unsupported capture scopes" {
+    let t = parse_proof_source("fn f(x: u8) { let y = x; @proof { assert x == y; }; y }")?
+    let row = host_fixture_row(t)
+    assert proof_inventory(t, [row.clone()], []) is .Ok
+    let bad = row.clone()
+    bad.params[0] = zero_hash()
+    assert proof_inventory(t, [bad], []) is .Err
+    let bad_site = row.clone()
+    bad_site.seat.site = 2
+    assert proof_inventory(t, [bad_site], []) is .Err
+    let dup = row.clone()
+    let repeated = dup.locals[0]
+    dup.locals.push(repeated)
+    assert proof_inventory(t, [dup], []) is .Err
+    let closure = parse_proof_source("fn f(x: u8) { let g = |x: u8| { @proof { assert x > 0; }; x }; g(x) }")?
+    assert proof_inventory(closure, [host_fixture_row(closure)], []) is .Err
+    assert proof_builtin_type("u8") != proof_builtin_type("i8")
+    assert proof_builtin_type("Nat") == zero_hash()
+}
+
+test "proof inventory refuses unproven liveness across an unsupported pattern branch" {
+    let t = parse_proof_source("fn f(move x: u8, y: u8) { if y is 1 { consume(move x) }; @proof { assert x == y; } }")?
+    let .Ok(inv) = proof_inventory(t, [host_fixture_row(t)], []) else { assert false; return }
+    let values = inv.hosts[0].visible
+    assert values.len() == 2 && !values[0].available && values[1].available
+    assert values[0].entry && values[1].entry
+}
+
+test "a move in a loop invalidates outer observations on revisits without affecting shadows" {
+    let t = parse_proof_source("fn f(move x: u8) { @proof { snapshot once; }; while true @proof { invariant true; } { @proof { assert x > 0; }; consume(move x); let x = 2u8; @proof { assert x == 2; } } }")?
+    let .Ok(inv) = proof_inventory(t, [host_fixture_row(t)], []) else { assert false; return }
+    assert inv.hosts.len() == 4
+    for host in inv.hosts {
+        assert host.visible.len() == 1
+        let v = host.visible[0]
+        assert v.available == (host.loops.len() == 0 || !v.entry)
+    }
+}
+
+test "checked proof owner joins inferred locals to resolved slots and refuses another body" {
+    let s = parse_proof_source("fn f(x: u16) -> bool @proof { ensures { r => r == (x > 0) }; } { let positive = x > 0u16; @proof { assert positive; }; positive }\nfn g(x: u16) -> bool { x == 0u16 }")?
+    let .Fn { body, .. } = s.items[0].kind else { assert false; return }
+    let .Fn { body: wrong, .. } = s.items[1].kind else { assert false; return }
+    let names = Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented(s, 0, names)?
+    let checked = blood.check.check_draft(p.draft, Sigs.empty())?
+    let seat = host_fixture_seat("f", true)
+    assert proof_checked_owner(s, body, seat, checked, p) is .Err
+    seat.body = checked.cfg.header.hash
+    assert proof_checked_owner(s, wrong, seat, checked, p) is .Err
+    let .Ok(row) = proof_checked_owner(s, body, seat, checked, p) else { assert false; return }
+    assert row.params == [proof_builtin_type("u16")] && row.result == proof_builtin_type("bool")
+    assert row.locals.len() == 1 && row.locals[0].ty == row.result
+    let .Ok(inv) = proof_inventory(s, [row], []) else { assert false; return }
+    assert inv.hosts.len() == 2
+    for i in 0..inv.hosts.len() {
+        if s.proofs.sections[i] is .Local {
+            assert inv.hosts[i].visible.len() == 2 && inv.hosts[i].visible[1].name == "positive"
+            assert inv.hosts[i].visible[1].binding.ty == proof_builtin_type("bool")
+        }
+    }
+    let overrides = Map.new<u64, Hash>()
+    overrides.insert(checked.cfg.header.ret.index(), proof_builtin_type("u8"))
+    assert proof_checked_owner(s, body, seat, checked, p, overrides) is .Err
+    let mismatch = p.clone()
+    mismatch.presentation.locals[1] = "different"
+    assert proof_checked_owner(s, body, seat, checked, mismatch) is .Err
+    let other = p.clone()
+    other.presentation.name = "g"
+    assert proof_checked_owner(s, body, seat, checked, other) is .Err
+    let stale = p.clone()
+    stale.expr_ends.clear()
+    assert proof_checked_owner(s, body, seat, checked, stale) is .Err
+}
+
+test "checked proof owner maps state and range iteration binders by their own ids" {
+    for src in [
+        "fn f(x: u64) -> u64 { loop (i: u64 = x) @proof { invariant i <= x; } { @proof { assert i <= x; }; break i } }",
+        "fn f(x: u64) -> u64 { for i in 0u64..x @proof { invariant true; } { @proof { assert i < x; }; break i } else { x } }",
+    ] {
+        let s = parse_proof_source(src)?
+        let .Fn { body, .. } = s.items[0].kind else { assert false; return }
+        let names = Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+        let p = blood.resolve.resolve_presented(s, 0, names)?
+        let checked = blood.check.check_draft(p.draft, Sigs.empty())?
+        let seat = host_fixture_seat("f", true)
+        seat.body = checked.cfg.header.hash
+        let .Ok(row) = proof_checked_owner(s, body, seat, checked, p) else { assert false; return }
+        assert row.locals.len() == 1 && row.locals[0].ty == proof_builtin_type("u64")
+        let .Ok(inv) = proof_inventory(s, [row], []) else { assert false; return }
+        assert inv.hosts.len() == 2
+        for i in 0..inv.hosts.len() {
+            if s.proofs.sections[i] is .Local {
+                assert inv.hosts[i].visible.len() == 2 && inv.hosts[i].visible[1].name == "i"
+            }
+        }
+    }
+}

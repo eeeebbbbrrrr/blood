@@ -1,0 +1,151 @@
+namespace blood;
+
+/// A marker is two adjacent tokens. The opener separates actual arguments
+/// from a clause on a loop whose condition ends in a call.
+@inline
+priv fn proof_marker(c: ParseCursor, open: Punct) -> bool {
+    if !at_punct(c, .At) || c.pos + 2 >= c.tokens.len() { return false }
+    let word = c.tokens[c.pos + 1]
+    word.kind is .Word && word.text == "proof" && word.span.lo == c.tokens[c.pos].span.hi &&
+        c.tokens[c.pos + 2].kind is .Punct { p } && p == open
+}
+
+priv fn proof_admit(c: ParseCursor, span: TextSpan) fails { Rejected } {
+    if !c.allow_proofs {
+        fail parse_gap_span(span, .Syntax, "logical proof syntax is unavailable until proof resolution and encoding are supported")
+    }
+}
+
+priv fn proof_ghost_names(params: Vec<SurfaceParam>, ghosts: Vec<ProofBinder>) fails { Rejected } {
+    let seen = name_seen_new()
+    for p in params { let _ = name_seen_take(mut seen, p.name, p.span.lo) }
+    for ghost in ghosts {
+        if name_seen_take(mut seen, ghost.word.name, ghost.word.span.lo) is .Some {
+            fail parse_gap(ghost.word.span.lo, "a ghost parameter cannot duplicate an executable parameter")
+        }
+    }
+}
+
+priv fn proof_take_marker(mut c: ParseCursor, open: Punct) -> TextSpan fails { Rejected } {
+    if !proof_marker(c, open) { fail parse_gap(peek_lo(c), "expected an adjacent `@proof` marker") }
+    let span = TextSpan { lo: peek_lo(c), hi: c.tokens[c.pos + 1].span.hi }
+    proof_admit(c, span)?
+    skip_token(mut c)
+    skip_token(mut c)
+    span
+}
+
+priv fn proof_frame(mut c: ParseCursor, mut tree: Surface, lo: u32) -> ProofFrame fails { Rejected } {
+    expect_punct(mut c, .LParen)?
+    let places: Vec<ProofTermId> = []
+    if !at_punct(c, .RParen) {
+        loop {
+            places.push(proof_place(mut c, mut tree)?)
+            if !eat_punct(mut c, .Comma) { break }
+        }
+    }
+    expect_punct(mut c, .RParen)?
+    ProofFrame { span: parsed_span(c, lo), places }
+}
+
+priv fn proof_errors(mut c: ParseCursor, mut tree: Surface) -> Vec<ProofErrorRow> fails { Rejected } {
+    expect_punct(mut c, .LBrace)?
+    let rows: Vec<ProofErrorRow> = []
+    if eat_punct(mut c, .RBrace) { return rows }
+    loop {
+        let lo = peek_lo(c)
+        let ty = parse_type(mut c, mut tree)?
+        expect_ctx(mut c, .As)?
+        let binder = proof_word(mut c)?
+        let guard: Option<ProofTermId> = if peek_token(c).text == "when" {
+            skip_token(mut c)
+            .Some(proof_parenthesized(mut c, mut tree)?)
+        } else { .None }
+        expect_punct(mut c, .FatArrow)?
+        let predicate = proof_expr(mut c, mut tree)?
+        let frame: Option<ProofFrame> = if peek_token(c).text == "modifies" {
+            let start = peek_lo(c)
+            skip_token(mut c)
+            .Some(proof_frame(mut c, mut tree, start)?)
+        } else { .None }
+        rows.push(ProofErrorRow { span: parsed_span(c, lo), ty, binder, guard, predicate, frame })
+        if !eat_punct(mut c, .Comma) { break }
+    }
+    expect_punct(mut c, .RBrace)?
+    rows
+}
+
+@derive(Copy)
+priv enum ProofOwner { Function, Loop, Spec, Lemma }
+
+priv fn proof_clause(mut c: ParseCursor, mut tree: Surface, owner: ProofOwner, head: ProofWord) -> ProofClauseKind fails { Rejected } {
+    match head.name {
+        "requires" if !(owner is .Loop) => .Requires { predicate: proof_expr(mut c, mut tree)? }
+        "ensures" if owner is .Lemma => .Ensures { result: .None, predicate: proof_expr(mut c, mut tree)? }
+        "ensures" if !(owner is .Loop) => {
+            expect_punct(mut c, .LBrace)?
+            let result = proof_word(mut c)?
+            expect_punct(mut c, .FatArrow)?
+            let predicate = proof_expr(mut c, mut tree)?
+            expect_punct(mut c, .RBrace)?
+            .Ensures { result: .Some(move result), predicate }
+        }
+        "succeeds" if owner is .Function => .Succeeds { predicate: proof_expr(mut c, mut tree)? }
+        "only_errors" if owner is .Function => .OnlyErrors
+        "fails" if owner is .Function => .Fails { rows: proof_errors(mut c, mut tree)? }
+        "ghost" if owner is .Function => .Ghost { params: proof_binders(mut c, mut tree, false)? }
+        "modifies" if owner is .Loop | .Function => .Modifies { frame: proof_frame(mut c, mut tree, head.span.lo)? }
+        "decreases" => .Decreases { terms: proof_arguments(mut c, mut tree, false)? }
+        "invariant" if owner is .Loop => .Invariant { predicate: proof_expr(mut c, mut tree)? }
+        _ => fail parse_gap_span(head.span, .Syntax, "this proof clause is not allowed here")
+    }
+}
+
+priv fn proof_header(mut c: ParseCursor, mut tree: Surface, owner: ProofOwner) -> ProofHeader fails { Rejected } {
+    let marker = proof_take_marker(mut c, .LBrace)?
+    expect_punct(mut c, .LBrace)?
+    let clauses: Vec<ProofClause> = []
+    let seen = name_seen_new()
+    let guarantee = false
+    let succeeds = false
+    let errors = false
+    let only_errors: Option<u32> = .None
+    while !at_punct(c, .RBrace) {
+        let token = peek_token(c)
+        if token.kind is .End | .Keyword { k: .Fn | .Priv | .Namespace } | .Context { k: .Pub } {
+            fail parse_gap(token.span.lo, "expected a proof clause or closing brace")
+        }
+        let head = ProofWord { name: word_token_text(token), span: token.span }
+        skip_token(mut c)
+        let lo = head.span.lo
+        let kind = proof_clause(mut c, mut tree, owner, head)?
+        if !(kind is .Requires | .Ensures | .Invariant) && name_seen_take(mut seen, head.name, lo) is .Some {
+            fail parse_gap(lo, "duplicate proof clause")
+        }
+        match kind {
+            .Ghost if clauses.len() != 0 => fail parse_gap(lo, "ghost parameters must come first")
+            .Ensures => guarantee = true
+            .Fails { rows } => errors = rows.len() != 0
+            .OnlyErrors => only_errors = .Some(lo)
+            .Succeeds => succeeds = true
+            _ => ()
+        }
+        expect_punct(mut c, .Semi)?
+        clauses.push(ProofClause { span: parsed_span(c, lo), kind })
+    }
+    if clauses.len() == 0 { fail parse_gap(peek_lo(c), "expected a nonempty proof header") }
+    if owner is .Lemma && !guarantee { fail parse_gap(peek_lo(c), "a lemma needs at least one guarantee") }
+    if only_errors is .Some(at) {
+        if succeeds || !errors { fail parse_gap(at, "`only_errors` requires a nonempty error row and excludes `succeeds`") }
+    }
+    skip_token(mut c)
+    if proof_marker(c, .LBrace) { fail parse_gap(peek_lo(c), "duplicate proof header") }
+    ProofHeader { span: parsed_span(c, marker.lo), marker, clauses }
+}
+
+priv fn optional_proof_header(mut c: ParseCursor, mut tree: Surface, owner: ProofOwner) -> Option<ProofHeader> fails { Rejected } {
+    if !proof_marker(c, .LBrace) { return .None }
+    let header = proof_header(mut c, mut tree, owner)?
+    if !at_punct(c, .LBrace) { fail parse_gap(peek_lo(c), "expected a body immediately after the proof header") }
+    .Some(move header)
+}

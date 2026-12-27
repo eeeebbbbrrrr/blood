@@ -147,6 +147,38 @@ A call to a user-defined reporting function follows ordinary call semantics. A r
 that returns can continue to a later check. Test harnesses can still be excluded from
 the selected scope.
 
+### Integer behavior
+
+The scalar model covers signed and unsigned 8, 16, 32 and 64 bit integers.
+Checked addition and subtraction compare an extended calculation with the
+extended result of the original operation. Multiplication uses twice the
+operand width. An invalid shift count is a guard failure in checked mode.
+Masked shifts and rotations use the low count bits. A signed widening
+preserves the sign, and narrowing keeps the low bits.
+
+The encoder handles the low word and flag from unsigned carry and borrow
+operations, including a local field projection. Registering the exact pair
+shape as an intermediate does not admit arbitrary tuple inputs. The
+[intrinsic tests](integer_intrinsics_tests.blood) also cover high products,
+byte order, counting bits and conversions. The separate
+[native](scalar_execution_tests.blood), [trap](scalar_traps_tests.blood)
+and [interpreter](integer_guards_tests.blood) tests exercise boundary values.
+
+Lengths are unsigned 64 bit quantities on both pointer widths. Their
+capacity limit also applies to zero-sized elements. For other element
+types the maximum addressable byte span on the selected target gives an
+additional bound. If the layout is missing, the encoder cannot claim an
+exact length witness.
+
+### Incomplete executions
+
+An opaque write invalidates affected values. If an unsupported operation
+might change which exits are possible, later checks on affected paths and
+the enclosing guarantee remain open. An earlier independent fault can
+still refute the function. Shared terms refer only to immutable values.
+Each check has its own key and can be queried independently. Exhausting
+the formula or model projection budget leaves explicit unresolved entries.
+
 ## Reading the work report
 
 JSON `metrics` applies to the current command. The driver records elapsed and solver

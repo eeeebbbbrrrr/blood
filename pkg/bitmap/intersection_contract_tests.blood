@@ -1,0 +1,152 @@
+/// A set oracle independent of the merge, search, dispatch and copy code.
+/// Raw inputs can be empty. Each present container must be canonical.
+namespace bitmap
+
+priv fn contract_keys(xs: [u16], allow_empty: bool) -> bool {
+    if xs.len > 4096u64 || (!allow_empty && xs.len == 0u64) { return false }
+    for i in 1u64..xs.len {
+        if xs[i - 1u64] >= xs[i] { return false }
+    }
+    true
+}
+
+/// Set one bit per input and count common keys without using a cursor
+/// shared by the inputs. Strict order and exact cardinality then imply
+/// completeness once every reported key is common.
+priv fn contract_intersection(xs: [u16], ys: [u16], answer: Option<Container>, count: u32) -> bool {
+    if !contract_keys(xs, true) || !contract_keys(ys, true) { return false }
+    let table = Vec.filled<u8>(65536u64, 0u8)
+    let common = 0u32
+    {
+        let marks = std.buf.slice_mut<u8>(mut table.items, 0u64, 65536u64)
+        for i in 0u64..xs.len { marks[xs[i].to_u64()] = 1u8 }
+        for i in 0u64..ys.len {
+            let k = ys[i].to_u64()
+            if marks[k] == 1u8 {
+                common += 1u32
+                marks[k] = 2u8
+            }
+        }
+    }
+    if common != count { return false }
+    let .Some(container) = answer else { return common == 0u32 }
+    let .Array { values } = container else { return false }
+    let keys = values.view_of()
+    if !contract_keys(keys, false) || keys.len != common.to_u64() { return false }
+    let marks = table.view_of()
+    for i in 0u64..keys.len { if marks[keys[i].to_u64()] != 2u8 { return false } }
+    true
+}
+
+priv fn contract_result(xs: [u16]) -> Option<Container> {
+    let values = Vec.with_capacity<u16>(xs.len)
+    for i in 0u64..xs.len { values.push(xs[i]) }
+    .Some(Container.Array { values: move values })
+}
+
+priv fn contract_run(xs: [u16], ys: [u16]) {
+    assert contract_keys(xs, true) && contract_keys(ys, true)
+    let result = array_and_array(xs, ys)
+    assert contract_intersection(xs, ys, result, array_and_array_card(xs, ys))
+}
+
+priv fn contract_stride(n: u64, stride: u64, start: u64) -> Vec<u16> {
+    let keys = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        let k = start + i * stride
+        assert k <= 65535u64
+        keys.push(k.to_u16())
+    }
+    keys
+}
+
+test "array intersection distinguishes empty inputs, invalid key order and absent results" {
+    let empty = Vec.with_capacity<u16>(0u64)
+    let xs: [u16; 3] = [0u16, 1u16, 65535u16]
+    let ys: [u16; 3] = [1u16, 2u16, 65535u16]
+    assert !contract_keys(empty.view_of(), false) && contract_keys(empty.view_of(), true)
+    assert !contract_keys([1u16, 1u16], true)
+    assert !contract_keys([2u16, 1u16], false)
+    let long = contract_stride(4097, 1, 0)
+    assert !contract_keys(long.view_of(), true)
+    assert !contract_intersection(xs, ys, .None, 2)
+    assert !contract_intersection(xs, ys, contract_result([1u16]), 2)
+    assert !contract_intersection(xs, ys, contract_result([1u16, 1u16]), 2)
+    assert !contract_intersection(xs, ys, contract_result([1u16, 2u16]), 2)
+    assert !contract_intersection(xs, ys, contract_result([65535u16, 1u16]), 2)
+    assert !contract_intersection(xs, ys, contract_result([1u16, 65535u16]), 1)
+    assert !contract_intersection(xs, empty.view_of(), contract_result(empty.view_of()), 0)
+    assert contract_intersection(xs, ys, contract_result([1u16, 65535u16]), 2)
+    contract_run(empty.view_of(), empty.view_of())
+    contract_run(xs, empty.view_of())
+    contract_run(empty.view_of(), ys)
+    contract_run(xs, ys)
+    contract_run([0u16], [65535u16])
+    contract_run([65535u16], [65535u16])
+}
+
+test "both array kernel directions match the set oracle at capacity and dispatch boundaries" {
+    for n in [1u64, 2, 63, 64, 65, 127, 128, 129, 4096] {
+        let xs = contract_stride(n, 13, 1)
+        for m in [1u64, 31, 32, 33, 63, 64, 65, 2015, 2016, 2017, 2048, 2049, 2080, 2081, 4096] {
+            let ys = contract_stride(m, 7, 2)
+            contract_run(xs.view_of(), ys.view_of())
+            contract_run(ys.view_of(), xs.view_of())
+        }
+    }
+    let a = contract_stride(4096, 16, 15)
+    let b = contract_stride(4096, 16, 14)
+    contract_run(a.view_of(), a.view_of())
+    contract_run(a.view_of(), b.view_of())
+}
+
+/// The oracle accepts order with duplicates for search. Its linear scan
+/// has no arithmetic in common with doubling or binary refinement.
+priv fn contract_partition(xs: [u16], pos: u64, key: u16, cut: u64) -> bool {
+    if pos > xs.len || cut < pos || cut > xs.len { return false }
+    for i in pos..xs.len {
+        if (xs[i] < key) != (i < cut) { return false }
+    }
+    true
+}
+
+priv fn contract_probes(xs: [u16], key: u16) {
+    assert contract_partition(xs, 0, key, lower_bound_u16(xs, key))
+    let end = xs.len + 1u64
+    for start in 0u64..end {
+        let result = advance_until_u16(xs, start, key)
+        assert contract_partition(xs, start, key, result)
+    }
+}
+
+test "ordered search isolates the first qualifying key including duplicate and end positions" {
+    let empty = Vec.with_capacity<u16>(0u64)
+    let xs: [u16; 8] = [0u16, 0u16, 3u16, 4u16, 4u16, 4u16, 9u16, 65535u16]
+    for key in [0u16, 1, 2, 3, 4, 5, 8, 9, 32768, 65534, 65535] {
+        contract_probes(empty.view_of(), key)
+        contract_probes([0u16], key)
+        contract_probes([65535u16], key)
+        contract_probes(xs, key)
+    }
+    // The executable early return alone cannot discharge the start bound.
+    assert !contract_partition(xs, 9, 3, advance_until_u16(xs, 9, 3))
+    assert !contract_partition(xs, 0, 4, 4)
+    assert !contract_partition(xs, 0, 4, 6)
+    assert contract_partition(xs, 4, 4, 4)
+}
+
+test "doubling preserves matches on both sides of a power of two" {
+    let xs = contract_stride(4096, 13, 1)
+    let keys = xs.view_of()
+    for start in [0u64, 1, 3, 4094, 4095, 4096] {
+        let span = 1u64
+        while span <= 4096u64 {
+            for i in [start + span - 1u64, start + span, start + span + 1u64] {
+                let key = if i < 4096u64 { keys[i] } else { 65535u16 }
+                assert contract_partition(keys, 0, key, lower_bound_u16(keys, key))
+                assert contract_partition(keys, start, key, advance_until_u16(keys, start, key))
+            }
+            span *= 2u64
+        }
+    }
+}

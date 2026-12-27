@@ -3,6 +3,7 @@ namespace blood.drive;
 priv fn pair_helpers() -> str {
     """
         namespace app;
+        pub const FLAG: u8 = 3u8;
         pub type Small = u8 where self >= 1 && self <= 5
         pub type Even = i8 where self >= -3 && self % 2 == 0 && self <= 2
         pub struct Bad { code: u8 }
@@ -31,6 +32,8 @@ priv fn pair_helpers() -> str {
 priv fn pair_library() -> str {
     """
         namespace std;
+        pub service std.r#test.Asserts { fn check(site: u64, ok: bool); }
+        pub fn std.u8.black_box(x: u8) -> u8 = @intrinsic("black_box");
         pub fn std.i8.to_i16(x: i8) -> i16 = @intrinsic("cast");
         pub fn std.u16.swap_bytes(x: u16) -> u16 = @intrinsic("swap_bytes");
         pub fn std.u16.to_u8(x: u16) -> u8 = @intrinsic("cast");
@@ -46,6 +49,8 @@ priv fn pair_library() -> str {
         pub fn std.u8.to_u16(x: u8) -> u16 = @intrinsic("cast");
         pub fn std.u8.trailing_zeros(x: u8) -> u8 = @intrinsic("trailing_zeros");
         pub fn std.u8.wrapping_add(lhs: u8, rhs: u8) -> u8 = @intrinsic("wrapping_add");
+        namespace std.perf;
+        pub fn std.perf.heap_bytes() -> u64 = @intrinsic("heap_bytes");
         namespace std.rt;
         pub fn buf_flush() {}
         """
@@ -80,7 +85,7 @@ priv fn pair_midpoint(name: str, good: bool, goals: Vec<ContractGoal>) -> bool {
         }
     }
     if !good && (name == "checked" || name == "wrapped") {
-        let inputs = [ContractInput { name: "lo", value: "2147483648" }, ContractInput { name: "hi", value: "2147483649" }]
+        let inputs: Vec<ContractInput> = [ContractInput { name: "lo", value: "2147483648" }, ContractInput { name: "hi", value: "2147483649" }]
         if name == "checked" {
             return goals.any(|g| g.clause == "safety" && g.operation == "int_add" && g.verdict == "refuted" && g.inputs == inputs) &&
                 goals.any(|g| g.clause == "ensures" && g.verdict == "unreachable")
@@ -110,6 +115,10 @@ priv fn pair_matches(row: ProofPair, batch: PairBatch, rep: ContractReport) -> b
     match row.claim {
         .Post => d.goals.any(|g| g.clause == "ensures" && g.verdict == wanted)
         .Guard(op) => d.goals.any(|g| g.clause == "safety" && g.operation == op && g.verdict == wanted)
+        .Dead(op) => {
+            let status = if good && !rep.listed { "unreachable" } else { wanted }
+            d.goals.any(|g| g.clause == "safety" && g.operation == op && g.verdict == status)
+        }
         .Requires => d.goals.any(|g| g.clause == "requires" && g.verdict == wanted)
         .Evaluation => d.goals.any(|g| g.clause == "requires-safety" && g.verdict == wanted)
         .Policy { operation, .. } => d.goals.any(|g| g.mode == EXIT_POLICY && g.operation.contains(operation) && g.verdict == wanted)

@@ -5,6 +5,7 @@ namespace blood.drive;
 priv enum PairClaim {
     Post
     Guard(str)
+    Dead(str)
     Requires
     Evaluation
     Policy { operation: str, positive: str, negative: str }
@@ -57,6 +58,8 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_pair("left", "(x: u8) -> u8 requires x < 8 { 1u8 << x }", "(x: u8) -> u8 { 1u8 << x }", .Guard("shl"))
         scalar_pair("right", "(x: u8) -> u8 requires x < 8 { 1u8 >> x }", "(x: u8) -> u8 { 1u8 >> x }", .Guard("shr"))
         scalar_pair("short", "(x: u8) -> bool { x != 0 && 7 / x > 0 }", "(x: u8) -> bool { x == 0 && 7 / x > 0 }", .Guard("int_div"))
+        scalar_pair("dead", "(x: u8) -> u8 requires x > 0 ensures { r => r == x } { if x == 0 { return 3 / x }; x }",
+            "(x: u8) -> u8 ensures { r => r == x } { if x == 0 { return 3 / x }; x }", .Dead("int_div"))
         scalar_pair("check", "(x: u8) -> u8 requires x > 0 { assert x > 0; x }", "(x: u8) -> u8 { assert x > 0; x }", .Guard("assertion_failed"))
         scalar_pair("call", "(x: u8) -> u8 requires x > 0 { take(x) }", "(x: u8) -> u8 { take(x) }", .Requires)
         scalar_pair("ordered", "(x: u8) -> u8 requires x > 0 && x < 9 { ordered(x) }", "(x: u8) -> u8 { reversed(x) }", .Evaluation)
@@ -68,6 +71,9 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_value("signed_rem", "(x: i8) -> i8 requires x == -7", "x % 2", "-1")
         scalar_value("bits", "(x: u8) -> u8 requires x == 3", "((~x & 15) | 1) ^ 4", "9")
         scalar_value("bools", "(x: bool) -> bool", "!x || x", "true")
+        scalar_value("opaque", "(x: u8) -> u8", "x.black_box()", "x")
+        scalar_value("constant", "() -> u8", "FLAG", "3")
+        scalar_pair("explicit", "(x: u8) -> u8 requires x == 255 ensures { r => r.wrapping_add(1) == 0 } { x }", "(x: u8) -> u8 requires x == 255 ensures { r => r.wrapping_add(1) != 0 } { x }")
         scalar_value("wide", "(x: u64) -> u64 requires x > 0", "(x - 1) + 1", "x")
         scalar_value("signed_wide", "(x: i64) -> i64 requires x == -3", "x >> 1", "-2")
         scalar_value("switch", "(x: u8) -> u8", "match x { 0 => 1, 2 => 1, _ => 0 }", "if x == 0 || x == 2 { 1u8 } else { 0u8 }")
@@ -98,6 +104,8 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_pair("loop", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: u8) -> u8 { let n = x; while n > 0 { n -= 1 }; n }", .Absent("loop"))
         scalar_pair("recursion", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: u8) -> u8 { if x == 0 { return 0 }; bad_recursion(x - 1) }", .Absent("recursive call"))
         scalar_pair("float", "(x: u32) -> u32 ensures { r => r == x } { x }", "(x: f32) -> f32 ensures { r => r == x } { x }", .Absent("input outside the scalar model"))
+        scalar_pair("measure", "() -> u64 ensures { r => r == 0 } { 0 }", "() -> u64 ensures { r => r > 0 } { std.perf.heap_bytes() }", .Absent("PerfCounter"))
+        scalar_pair("array", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: [u8; 2], i: u64) -> u8 requires i < 2 { x[i] }", .Absent("input outside the scalar model"))
         scalar_pair("record", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: Bad) -> u8 ensures { r => r == x.code } { x.code }", .Absent("input outside the scalar model"))
         scalar_pair("parity", "(x: Small) -> Small { x }", "(x: Even) -> Even { x }", .Absent("inexact input refinement"))
         scalar_pair("payload", "(x: u8) -> u8 fails { Bad } { x }", "(x: u8) -> u8 fails { Nested } { if x == 0 { fail Nested { inner: Bad { code: 2 } } }; x }", .Absent("failure"))

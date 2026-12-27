@@ -29,6 +29,7 @@ priv fn x_split(mut d: XG, bi: u64, k: u64, remaining: u64) -> (BlockId, Vec<XCa
         ops: tail.ops.slice(k + 1, n), loop_head: .None,
         term: tail.term, term_span: tail.term_span, edge_args: tail.edge_args,
     })
+    x_guard_split(mut d, blood.Ordinal.of(bi), cont)
     (cont, [])
 }
 
@@ -562,6 +563,7 @@ priv fn x_extract_alias(g: Cfg, place: PlaceId) -> XAlias fails { ExpandCfgStop 
 /// Call-site target slot, type/evidence arguments, and forwarded capability metadata for `x_splice`.
 priv struct SpliceCall {
     priv at: u16
+    priv method: Option<u32>
     priv targs: Vec<blood.TyId>
     priv evs: Vec<blood.EvidenceId>
     priv forwarded_caps: u32
@@ -661,7 +663,7 @@ priv fn x_splice_map_locals(mut x: XOut, mut d: XG, mut m: XMap, bi: u64, src: C
 
 /// Splices callee `src` (call-site inputs `sc`) at op `k` of block `bi`.
 priv fn x_splice(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, body: ExpandCfgBody, src: Cfg, move sc: SpliceCall) -> BlockId fails { ExpandCfgStop } {
-    let SpliceCall { at, targs, evs, forwarded_caps, site_evidence } = move sc
+    let SpliceCall { at, method, targs, evs, forwarded_caps, site_evidence } = move sc
     let call = d.blocks[bi].ops[k]
     let suppress_all = d.g.suppressed_calls.contains(call)
     let Op.Call { dst, callee, args, conventions, .. } = d.g.ops.rows[blood.Ordinal.index(call)].clone() else { fail x_bad() }
@@ -710,6 +712,7 @@ priv fn x_splice(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, body: 
     }
     let gen = { let sig = x.env.sig_view(x.env.slot[at.to_u64()].to_u64()); sig.generics.clone() }
     let m = XMap { locals: [], origin: XMapOrigin.Callee, table: src.closures.clone(), self_slot: at, span: Option.Some { value: span } }
+    m.guard_path = x_guard_path(d, call, body.def, .None, method)?
     for row in body.slots { m.slots.push(if row.to_u64() < x.env.defs.len() { Option.Some { value: x_slot_row(mut x, row)? } } else { Option<u16>.None }) }
     x_types(mut x, src.types, mut m, targs, site)?
     for e in src.evidence {
@@ -963,6 +966,7 @@ priv fn x_splice_block_copy(mut x: XOut, mut d: XG, call: OpId, closure: blood.C
         x.added_closure_cap = true
     }
     let m = XMap { locals: [XLocal.Local { id: blood.Ordinal.of(i) } for i: u64 in 0..x.locals.rows.len()] }
+    m.guard_path = x_guard_path(d, call, x.own_def, .Some(blood.Ordinal.index(closure).to_u32()))?
     let binds: Vec<XBind> = []
     let (cont, inner_catches) = x_split(mut d, bi, at.1, 0)?
     for j: u64 in 0..args.len() {
@@ -1252,7 +1256,11 @@ priv fn x_leave(mut x: XOut, mut d: XG, mut w: XWire, src: Cfg, mut chain: XChai
         for to in x_src_successors(src, w.m.table, b) { work.push(to) }
     }
     let first = w.c.clone()
+    // Include nested closures and calls when the unwind path is cloned.
+    let n = w.m.guard_path.len()
+    if n != 0 { w.m.guard_path[n - 1].copy = d.blocks.len().to_u32() }
     let c = x_copy(mut x, mut d, src, w.m, keep, Option.Some { value: first }, w.suppressed)?
+    if n != 0 { w.m.guard_path[n - 1].copy = 0 }
     // The copy's own block formal calls are spliced as the first copy's were, through it.
     let saved_c = std.mem.replace<XCopied>(mut w.c, move c)
     for j: u64 in 0..w.c.block_calls.len() { x_block_formal(mut x, mut d, mut w, src, j)? }

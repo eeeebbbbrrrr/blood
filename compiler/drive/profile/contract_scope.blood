@@ -16,6 +16,7 @@ pub struct ContractMember {
     /// An extra premise outside the scalar BIR guarantee. Strict runs refuse it.
     limitation: str = ""
     source: Option<ContractSource> = .None
+    guards: Vec<ContractGuard> = []
     signature: str = ""
     body: str = ""
     dependencies: Vec<str> = []

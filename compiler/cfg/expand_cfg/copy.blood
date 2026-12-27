@@ -359,6 +359,7 @@ priv fn x_copy(mut x: XOut, mut d: XG, src: Cfg, m: XMap, keep: Vec<bool>, outer
             next += 1
         }
     }
+    x_copy_guards(mut d, src, m, c, keep, outer is .Some)?
     let places: Vec<Option<PlaceId>> = []
     for p in src.places.rows {
         let q = x_place(mut d, m, c, places, p)?
@@ -584,7 +585,7 @@ priv fn x_copy_callee_closure(mut x: XOut, mut d: XG, ctx: XCopyCtx, mut uses: V
     let mapped_ret = x_ty(ctx.m, src_cl.ret)?
     let is_inline = src_cl.inline is Option.Some
     let (mapped_inline, adapter) = x_remap_inline_block_meta(ctx, src_cl.inline, src_cl.adapter)?
-    let (new_body, child_extra) = x_copy_body(mut x, src_cl.body, ctx.m, move captured_aliases, is_inline, ctx.suppress_all)?
+    let (new_body, child_extra) = x_copy_body(mut x, src_cl.body, ctx.m, move captured_aliases, is_inline, ctx.suppress_all, closure)?
     if saw_alias_cap {
         x.added_closure_cap = true
         for idx in 0..kept_caps.len() {
@@ -802,7 +803,7 @@ fn x_term(m: XMap, ids: Renames, term: Term, site: blood.Site) -> Term fails { E
 /// block formals (`XLocal.Block`) inside it are spliced inline here (rejecting exits that would
 /// leave the closure, and for lifted closures rejecting unscoped caller arenas or `SelfRef` /
 /// `Member` calls), returning every newly captured outer local for enclosing closures to capture.
-priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Option<XAlias>>, is_inline: bool, suppress_all: bool) -> (Cfg, Vec<(blood.LocalId, blood.Binder)>) fails { ExpandCfgStop } {
+priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Option<XAlias>>, is_inline: bool, suppress_all: bool, closure: blood.ClosureId) -> (Cfg, Vec<(blood.LocalId, blood.Binder)>) fails { ExpandCfgStop } {
     if m.copy_depth >= 64u32 || src.closures.rows.len() != 0 { fail x_bad() }
     let site = blood.Site.Whole
     let header = src.header.clone()
@@ -829,6 +830,10 @@ priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Opti
     }
     let d = XG.of(Cfg { header, entry: blood.Ordinal.of(0) })
     let bm = m.clone()
+    if bm.guard_path.len() != 0 {
+        let last = bm.guard_path.len() - 1
+        bm.guard_path[last].closure = .Some(blood.Ordinal.index(closure).to_u32())
+    }
     bm.alias_targets = move alias_targets
     bm.aliases = XAliasPolicy.Refuse
     let in_lifted = m.in_lifted || !is_inline
@@ -839,6 +844,7 @@ priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Opti
     let extra = c.extra_caps.clone()
     let calls = c.block_calls.clone()
     if calls.len() == 0 {
+        d.g.guard_copies = .Some(move d.guards)
         seal_owned(mut d.g, move d.blocks, d.uses)
         return (d.g, extra)
     }

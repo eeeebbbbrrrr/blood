@@ -1,0 +1,263 @@
+/// Relate typed source guards to their own emitted positions. An inference
+/// edit is useful evidence for inspection. It never settles a solver goal.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractGuardFrame {
+    pub definition: str
+    pub method: Option<u32>
+    pub closure: Option<u32>
+    pub expr: Option<u32>
+    pub op: u32
+    pub copy: u32
+}
+
+/// Keep both coordinate spaces. A generated guard has no source block.
+/// An unexplained source obligation has no final position and stays open.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractGuard {
+    pub origin: str = ""
+    pub expr: Option<u32> = .None
+    pub block: Option<u32> = .None
+    pub op: Option<u32> = .None
+    pub operand: u32 = 0
+    pub hop: u32 = 0
+    pub path: Vec<ContractGuardFrame> = []
+    pub expanded: Option<u32> = .None
+    pub expanded_op: Option<u32> = .None
+    pub bir_block: Option<u32> = .None
+    pub bir_inst: Option<u32> = .None
+    pub before: str = ""
+    pub after: str = ""
+    pub status: str = ""
+    pub goal: str = ""
+}
+
+priv fn typed_guard_id(site: blood.cfg.GuardCandidate) -> str {
+    blood.digest("blood.proof.site.v1", blood_core.packed(site)).hex()
+}
+
+/// Stable under expression renumbering and inserted non-guard instructions.
+/// Only the source order of guard occurrences contributes to the rank.
+priv fn contract_guard_row(owner: str, copy: blood.cfg.GuardCopy, ordinal: u64) -> ContractGuard {
+    let s = copy.source
+    let raw = blood_core.packed(owner)
+    bind.Pack.pack(ordinal, mut raw.items)
+    bind.Pack.pack(s.kind, mut raw.items)
+    bind.Pack.pack(s.operand, mut raw.items)
+    bind.Pack.pack(s.hop, mut raw.items)
+    for frame in copy.path {
+        bind.Pack.pack(frame.def, mut raw.items)
+        bind.Pack.pack(frame.method, mut raw.items)
+        bind.Pack.pack(frame.closure, mut raw.items)
+    }
+    let origin = blood.digest("blood.proof.guard.v1", raw).hex()
+    let path = [ContractGuardFrame { definition: frame.def.hex(), closure: frame.closure, method: frame.method,
+        expr: frame.expr, op: frame.op, copy: frame.copy } for frame in copy.path]
+    ContractGuard { origin, block: .Some(s.block), op: s.op, expr: s.expr, operand: s.operand, hop: s.hop,
+        path, expanded: copy.block, expanded_op: copy.op }
+}
+
+priv fn guard_compatible(site: blood.cfg.GuardCandidate, fact: blood.link.GuardFact) -> bool {
+    match site.kind {
+        .Binary { op, wrapping } => fact.role is .Binary { op: actual } && actual == op &&
+            (if wrapping { fact.mode is .Wrapping | .Proved } else { !(fact.mode is .Wrapping) })
+        .Neg { wrapping } => fact.role is .Neg && (if wrapping { fact.mode is .Wrapping | .Proved } else { !(fact.mode is .Wrapping) })
+        .Index => fact.role is .Index { hop, .. } && hop == site.hop
+        .Bounds { row } => fact.role is .Bounds || ((row is .BufGet | .BufTake | .BufSet) && fact.role is .Index)
+        .Utf8 => fact.role is .Utf8
+        .Repeat => fact.role is .Repeat
+        .Trap { kind } => fact.role is .Trap { kind: actual } && actual == kind
+        .Unreachable => fact.role is .Trap { kind: .AssertionFailed }
+        .Intrinsic { row } => row is .RtTrap && fact.role is .Runtime
+        .Call => false
+    }
+}
+
+priv fn guard_mode_text(mode: blood.link.GuardMode) -> str {
+    match mode {
+        .Checked => "checked"
+        .Wrapping => "wrapping"
+        .Proved => "proved"
+        .IndexMax { max } => "index <= $max"
+        .Explicit => "explicit"
+    }
+}
+
+priv fn guard_transition(before: blood.link.GuardFact, after: blood.link.GuardFact) -> Option<str> {
+    if before.block != after.block || before.inst != after.inst || before.role != after.role { return .None }
+    if before.mode == after.mode {
+        return .Some(if before.mode is .Proved | .IndexMax { "preexisting" } else { "retained" })
+    }
+    match before.mode {
+        .Wrapping if after.mode is .Proved => .Some("wrapping optimization")
+        .Checked if after.mode is .Proved | .IndexMax => .Some("inferred")
+        .IndexMax if after.mode is .Proved => .Some("inferred")
+        _ => .None
+    }
+}
+
+priv fn guard_goal_id(id: str, f: blood.link.GuardFact) -> str {
+    if f.role is .Trap { kind } {
+        if kind is .EnsuresViolation { return "$id/${blood.smt.ensures_key(f.block.to_u64())}" }
+        if kind is .RequiresViolation { return "$id/domain" }
+        return "$id/trap/${f.block}"
+    }
+    let i = f.inst ?? return ""
+    let op = "$id/op/${f.block}/$i"
+    match f.role {
+        .Binary => "$op/binary"
+        .Neg => "$op/neg"
+        .Bounds => "$op/bounds"
+        .Utf8 => "$op/utf8"
+        .Runtime => "$op/trap"
+        .Index { place, hop } => "$op/index/$place/$hop"
+        .Repeat => op
+        .Trap => ""
+    }
+}
+
+priv fn guard_gap(mut d: ContractDef, point: ContractPoint, mut row: ContractGuard, why: str) {
+    let id = "guard-gap/${d.goals.len()}"
+    contract_expect(mut d, point, id, .Unsupported, why)
+    row.goal = "${d.id}/$id"
+    row.status = why.clone()
+}
+
+/// Expansion order matters for multi-result lowering. Only allow an ordered
+/// match within one operation, with equal multiplicities and no repeated
+/// destination. A different group cannot consume a position a second time.
+priv struct GuardGroup {
+    priv candidates: Vec<u64> = []
+    priv offsets: Vec<u64> = []
+}
+
+priv fn guard_pairs(routes: Vec<blood.link.GuardRoute>, before: Vec<blood.link.GuardFact>) -> Vec<Option<u64>> {
+    let groups = Map.new<u64, u64>()
+    let rows: Vec<GuardGroup> = []
+    let uses = Vec.filled(before.len(), 0u64)
+    for i in 0..routes.len() {
+        let r = routes[i]
+        if r.site.source.kind is .Call || r.gap != "" || r.site.block is .None { continue }
+        let eligible = [j for j in r.offsets if j < before.len() && guard_compatible(r.site.source, before[j])]
+        if eligible.len() == 0 { continue }
+        let first = eligible[0]
+        if groups.lookup(first) is .Some(index) {
+            if rows[index].offsets != eligible {
+                for j in eligible { uses[j] += 1 }
+                rows[index].offsets = []
+            }
+            rows[index].candidates.push(i)
+        } else {
+            for j in eligible { uses[j] += 1 }
+            groups.insert(first, rows.len())
+            rows.push(GuardGroup { candidates: [i], offsets: move eligible })
+        }
+    }
+    let out = Vec.filled(routes.len(), Option<u64>.None)
+    for row in rows {
+        if row.candidates.len() != row.offsets.len() || row.offsets.any(|j| uses[j] != 1) { continue }
+        for k in 0..row.candidates.len() { out[row.candidates[k]] = .Some(row.offsets[k]) }
+    }
+    out
+}
+
+priv fn guard_attach(mut d: ContractDef, point: ContractPoint, ids: Map<str, u64>,
+                     mut row: ContractGuard, prior: blood.link.GuardFact, final: blood.link.GuardFact) {
+    row.bir_block = .Some(final.block)
+    row.bir_inst = final.inst
+    row.before = guard_mode_text(prior.mode)
+    row.after = guard_mode_text(final.mode)
+    let .Some(state) = guard_transition(prior, final) else {
+        guard_gap(mut d, point, mut row, "unjustified guard change")
+        return
+    }
+    row.status = if row.block is .None { "generated $state" } else { state.clone() }
+    if final.mode is .Wrapping { return }
+    let id = guard_goal_id(d.id, final)
+    let .Some(at) = ids.lookup(id) else {
+        guard_gap(mut d, point, mut row, "guard missing from linked inventory")
+        return
+    }
+    row.goal = move id
+    if d.goals[at].clause == "safety" { d.goals[at].origin = row.origin.clone() }
+}
+
+priv fn guard_reconcile(
+    mut d: ContractDef, member: ContractMember, point: ContractPoint, proof: blood.link.GuardReceipt,
+    final: Vec<blood.link.GuardFact>,
+) -> Vec<ContractGuard> {
+    let before = proof.before
+    let raw = proof.routes
+    let out: Vec<ContractGuard> = []
+    let ids = Map.new<str, u64>()
+    for i in 0..d.goals.len() { ids.insert(d.goals[i].id.clone(), i) }
+    let owner = if member.source is .Some(s) { s.key.clone() } else { member.id.clone() }
+    let pending: Set<str> = []
+    if member.source is .Some(s) {
+        for site in s.guards {
+            if !pending.insert(site.clone()) {
+                let row = ContractGuard {}
+                guard_gap(mut d, point, mut row, "duplicate source guard")
+                out.push(move row)
+            }
+        }
+    }
+    let pairs = guard_pairs(raw, before)
+    let seen: Set<str> = []
+    let matched = Vec.filled(final.len(), false)
+    for i in 0..raw.len() {
+        let r = raw[i]
+        if r.site.source.kind is .Call { continue }
+        let row = contract_guard_row(owner, r.site, out.len())
+        let key = blood_core.packed(r.site.source)
+        bind.Pack.pack(r.site.path, mut key.items)
+        let occurrence = blood.digest("blood.proof.occurrence.v1", key).hex()
+        let root = r.site.path.len() == 0 && member.source is .Some
+        if !seen.insert(move occurrence) || (root && !pending.remove(typed_guard_id(r.site.source))) {
+            guard_gap(mut d, point, mut row, "duplicate or foreign typed guard")
+        } else if r.gap != "" {
+            guard_gap(mut d, point, mut row, r.gap)
+        } else if pairs[i] is .Some(j) && j < final.len() && !matched[j] {
+            matched[j] = true
+            guard_attach(mut d, point, ids, mut row, before[j], final[j])
+        } else {
+            guard_gap(mut d, point, mut row, "missing or ambiguous guard position")
+        }
+        out.push(move row)
+    }
+    if member.source is .Some(s) {
+        for site in s.guards {
+            if pending.contains(site) {
+                let row = ContractGuard { origin: "$owner/$site" }
+                guard_gap(mut d, point, mut row, "typed guard disappeared before lowering")
+                out.push(move row)
+            }
+        }
+    }
+    for i in 0..final.len() {
+        if matched[i] { continue }
+        let row = ContractGuard {}
+        if i < before.len() {
+            guard_attach(mut d, point, ids, mut row, before[i], final[i])
+        } else { guard_gap(mut d, point, mut row, "missing pre-inference guard") }
+        out.push(move row)
+    }
+    for i in final.len()..before.len() {
+        let row = ContractGuard { bir_block: .Some(before[i].block), bir_inst: before[i].inst,
+            before: guard_mode_text(before[i].mode) }
+        guard_gap(mut d, point, mut row, "guard disappeared during inference")
+        out.push(move row)
+    }
+    out
+}
+
+priv fn contract_guard_map(mut d: ContractDef, member: ContractMember, point: ContractPoint,
+                           unit: blood.Unit, f: compiler.BirFunction) -> Vec<ContractGuard> {
+    let .Some(receipt) = blood.link.guard_receipt(unit) else {
+        let row = ContractGuard {}
+        guard_gap(mut d, point, mut row, "missing or stale guard provenance")
+        return [move row]
+    }
+    guard_reconcile(mut d, member, point, receipt, blood.link.guard_facts(f))
+}

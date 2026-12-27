@@ -417,6 +417,27 @@ priv fn tag_register(mut ex: Ex, pr: Proc, dst: u32, tag: str) -> Val {
     .Int { t, bits, signed: false }
 }
 
+priv fn switch_bits(value: u64, bits: u64) -> u64 {
+    if bits == 64 { value } else { value & ((1u64 << bits) - 1) }
+}
+
+/// Lowered failure dispatch extracts the tag immediately before switching.
+/// The alternatives of a constructed enum are exhaustive, including after
+/// a join. An empty set means the provenance is unknown and no pruning is
+/// justified. Track actual machine values, since the switch may be narrow.
+priv fn switch_tags(block: compiler.BirBlock, fr: Frame, discr: u32, width: u64) -> Set<u64> {
+    let tags = Set.new<u64>()
+    let n = block.insts.len()
+    if n == 0 { return tags }
+    let .ExtractEnumTag { dst, src, .. } = block.insts[n - 1].op else { return tags }
+    if dst != discr || src.to_u64() >= fr.regs.len() || dst.to_u64() >= fr.regs.len() { return tags }
+    let .Int { bits, signed: false, .. } = fr.regs[dst.to_u64()] else { return tags }
+    if bits != width || (width != 8 && width != 16 && width != 32 && width != 64) { return tags }
+    let .Var { alts, .. } = fr.regs[src.to_u64()] else { return tags }
+    for a in alts { let _ = tags.insert(switch_bits(a.variant.to_u64(), width)) }
+    tags
+}
+
 // --- joining paths ---
 
 priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
@@ -1472,13 +1493,23 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             .Switch { discr, discr_ty, cases, default_bb } => {
                 let w = compiler.bit_width(discr_ty)
                 let d = as_bits(mut ex, fr.regs[discr.to_u64()], w, compiler.is_signed_int(discr_ty))
+                let tags = switch_tags(f.blocks[b], fr, discr, w)
+                let covered = Set.new<u64>()
                 let none = "true"
                 for c in cases {
-                    let k = bv(if w == 64 { c.case } else { c.case & ((1u64 << w) - 1) }, w)
+                    let value = switch_bits(c.case, w)
+                    if tags.len() != 0 {
+                        // Keep every successor for guard discovery, including
+                        // those with no represented payload on this call.
+                        if !tags.contains(value) { go.push((c.block, "false")); continue }
+                        let _ = covered.insert(value)
+                    }
+                    let k = bv(value, w)
                     let hit = define_bool(mut ex, "(= $d $k)")
                     none = both(mut ex, none, negate(hit))
                     go.push((c.block, hit))
                 }
+                if tags.len() != 0 && covered.len() == tags.len() { none = "false" }
                 go.push((default_bb, none))
             }
             // Capture the return operand with the state at this exit. The

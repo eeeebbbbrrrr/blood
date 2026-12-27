@@ -41,8 +41,10 @@ priv fn review_clauses(mut rows: Vec<ReviewFact>, id: str, d: blood.Def, facet: 
         let text = review_expression(d, terms[i]) ?? "opaque"
         review_fact(mut rows, id, facet, "$i", text)
         let bytes: Vec<u8> = []
-        let encoded = try { blood.codec.put_expr_in_scope(d, terms[i], mut bytes, n, locals)?; true } catch { _ => false }
-        review_fact(mut rows, id, "predicate", "$facet/$i", if encoded { review_digest(bytes) } else { "interface-only" })
+        // A fragment can depend on the enclosing definition. In that case
+        // rely on its full interface digest and label the missing projection.
+        let encoded: Option<()> = try blood.codec.put_expr_in_scope(d, terms[i], mut bytes, n, locals)
+        review_fact(mut rows, id, "predicate", "$facet/$i", if encoded is .Some { review_digest(bytes) } else { "interface-only" })
     }
 }
 

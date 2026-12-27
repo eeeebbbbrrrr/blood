@@ -93,8 +93,8 @@ priv fn refined_return(mut ex: Ex, st: State, pr: Proc, block: u64, site: Option
         match crossing {
             .Result => check_refinement(mut ex, st, c, site, result, .None)
             .Predicate => {
-                let v = if args.len() == 1 { args[0].clone() } else { lost("missing predicate input") }
-                check_refinement(mut ex, st, c, site, v, .Some(result.clone()))
+                if args.len() == 1 { check_refinement(mut ex, st, c, site, args[0], .Some(result.clone())) }
+                else { check_refinement(mut ex, st, c, site, lost("missing predicate input"), .None) }
             }
             .Preserve { index } => {
                 let slot = pr.f.params[index.to_u64()].slot.to_u64()

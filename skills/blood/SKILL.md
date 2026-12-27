@@ -203,14 +203,14 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
+Intel macOS is a cross-compilation target only. `blood guide` shows a
+sample package, the workflow and the core laws.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
-| One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|proof\|ui\|perf` |
-| Check contracts | `blood guide proof` covers solver setup and exit codes. Use `blood --json proof --list ROOT` without a solver, then `blood --json proof --strict --solver "$Z3" ROOT` with a trusted solver path. To inspect a listed goal, use `blood proof --list --explain MANIFEST/ID ROOT` with the same scope and target. |
+| Offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|proof\|ui\|perf` |
 | A `std` function | The signatures above first. Then, inside a project, `blood map --sig 'std.text.*'` for a module, or `blood map --sig 'std.*gzip*'` to search by name |
 | How one definition behaves | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; for a type, plain `blood show` adds its fields or variants |
 | What a package offers | Its `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once it's added |

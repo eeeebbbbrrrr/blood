@@ -101,7 +101,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .BlackBox { ty, .. } => if proof_integer(types, ty) is .Some(_) { proof_builtin(.BlackBox) } else { .Unsupported }
         .Copy | .ContractBegin | .ContractEnd | .MakeStruct | .MakeTuple | .MakeEnum
         | .ExtractField | .ExtractEnumField | .ExtractEnumTag | .ReadRecTag | .StrConst
-        | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot => .Modeled
+        | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot | .UnwindBegin | .UnwindEnd => .Modeled
         .Call => .Evidence { need: .Call }
         .CheckBounds => .Evidence { need: .Guard }
         .BufLen { source, .. } => match source {
@@ -122,7 +122,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
                 proof_carry_word(types, f.reg_types[dst.to_u64()]) != .Some(scalar) { return .Unsupported }
             match carry { .Add => proof_builtin(.CarryingAdd), .Sub => proof_builtin(.BorrowingSub) }
         }
-        .TraceFail { step } => match step { .Raise | .Propagate => .Unsupported }
+        .TraceFail { step } => match step { .Raise | .Propagate => .Modeled }
         .PerfCounter { counter, .. } => match counter {
             .HeapAllocs | .NowNs | .HeapBytes | .BufferCopies | .Steps => .Unsupported
         }
@@ -142,7 +142,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             match width { .U8 | .U16 | .U32 | .U64 => .Unsupported }
         .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
-        .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .UnwindBegin | .UnwindEnd | .MonotonicNs
+        .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .MonotonicNs
         | .WallNs | .TargetLinux | .SiteHere | .MakeArrayRepeat | .ConstructRec | .TakeRec
         | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
         | .LoadLe | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate

@@ -1,0 +1,46 @@
+/// Only synthetic ResultOf rows and their flat error records may extend
+/// the scalar model. Resolve owners in the linked unit's own reference
+/// table, then join nominal payloads by content across units.
+namespace blood.drive;
+
+priv fn contract_failure_locals(prog: blood.query.ClosedBundle, bodies: ContractBodies, at: u64, unit: blood.Unit) -> Set<u32> {
+    let out = Set.new<u32>()
+    let pr = bodies.program.procs[at]
+    let errors = Set.new<blood.Hash>()
+    for i in 0..pr.types.len() {
+        let .Enum { def } = pr.types[i] else { continue }
+        if def.to_u64() >= unit.refs.len() { continue }
+        let .ResultOf { owner } = unit.refs[def.to_u64()] else { continue }
+        let target = if owner == 0 { at } else {
+            if owner.to_u64() >= pr.callees.len() { continue }
+            pr.callees[owner.to_u64()] ?? continue
+        }
+        if target >= bodies.program.procs.len() { continue }
+        let called = bodies.program.procs[target]
+        let .Some(decl) = called.f.fails else { continue }
+        if decl.variants.len() < 2 || decl.variants[0].fields.len() != 1 ||
+            !contract_scalar(called, decl.variants[0].fields[0].ty) { continue }
+        let valid = true
+        for row in 1..decl.variants.len() {
+            let v = decl.variants[row]
+            if v.fields.len() != 1 || v.fields[0].ty.to_u64() >= called.types.len() { valid = false; break }
+            let .Struct { def: err } = called.types[v.fields[0].ty.to_u64()] else { valid = false; break }
+            if err.to_u64() >= called.refs.len() { valid = false; break }
+            let .Some(h) = called.refs[err.to_u64()] else { valid = false; break }
+            let .Some(.Struct { fields, repr: .Default, types, linear: false, interior_mut: false, .. }) =
+                prog.nominals.get_view(blood.link.layout_id_content(h)) else { valid = false; break }
+            if fields.any(|field| field.ty.to_u64() >= types.len() ||
+                !(types[field.ty.to_u64()] is .Unit | .Bool ||
+                  (types[field.ty.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))) { valid = false; break }
+            let _ = errors.insert(h)
+        }
+        if valid { let _ = out.insert(i.to_u32()) }
+    }
+    if errors.len() != 0 {
+        for i in 0..pr.types.len() {
+            if pr.types[i] is .Struct { def } && def.to_u64() < pr.refs.len() &&
+                pr.refs[def.to_u64()] is .Some(h) && errors.contains(h) { let _ = out.insert(i.to_u32()) }
+        }
+    }
+    out
+}

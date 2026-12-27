@@ -43,8 +43,11 @@ pub fn Proc.refinement_checks(pr: Proc, block: u32, inst: Option<u32>) -> Vec<Re
         checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing } }, rule, scalar })
     }
     if inst is .None {
-        if !(pr.laws.result is .Any) {
-            checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing: .Result } }, rule: pr.laws.result, scalar: pr.integer_type(pr.f.return_type) })
+        // A failed return still owes every parameter's preservation check.
+        // Omit a result check only for a positively identified error row.
+        let error = pr.f.fails is .Some && result_row(pr.f, block.to_u64()) is .Some(row) && row != 0
+        if !(pr.laws.result is .Any) && !error {
+            checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing: .Result } }, rule: pr.laws.result, scalar: pr.success_scalar() })
         }
         if !(pr.laws.predicate is .Any) {
             let scalar: Option<compiler.BirScalar> = if pr.f.params.len() == 1 { pr.integer_type(pr.f.params[0].ty) } else { .None }
@@ -91,7 +94,14 @@ priv fn refined_return(mut ex: Ex, st: State, pr: Proc, block: u64, site: Option
     for c in pr.refinement_checks(block.to_u32(), .None) {
         let .Refinement { crossing } = c.point.role else { continue }
         match crossing {
-            .Result => check_refinement(mut ex, st, c, site, result, .None)
+            .Result => {
+                if pr.f.fails is .Some {
+                    let v = if result is .Var { alts, .. } && alts.len() == 1 && alts[0].variant == 0 && alts[0].fields.len() == 1 {
+                        alts[0].fields[0].clone()
+                    } else { lost("unresolved typed success payload") }
+                    check_refinement(mut ex, st, c, site, v, .None)
+                } else { check_refinement(mut ex, st, c, site, result, .None) }
+            }
             .Predicate => {
                 if args.len() == 1 { check_refinement(mut ex, st, c, site, args[0], .Some(result.clone())) }
                 else { check_refinement(mut ex, st, c, site, lost("missing predicate input"), .None) }

@@ -68,8 +68,8 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
 priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: blood.smt.Proc, inst: compiler.BirInst) {
     let op = inst.op
     let operands = compiler.local_operands(op)
-    // A projected drop names just its root on DropSlot. Code generation walks
-    // the ownership place, while the encoder forgets the entire slot.
+    // A projected drop names just its root on DropSlot. The encoder keeps
+    // direct sibling fields but does not certify projected destruction.
     if op is .DropSlot && inst.ownership is .Some(.Drop { access, .. }) {
         let place = compiler.access_place(access)
         if place.projections.len() != 0 {
@@ -174,9 +174,10 @@ priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFu
     let .Some(i) = row else { return false }
     if i.to_u64() >= sigs.sig_count() { return false }
     match sigs.sig_view(i.to_u64()).node {
-        .Fn { has_requires, params, .. } => params.len() == f.params.len() &&
+        .Fn { has_requires, params, fails, forwards_fails, .. } => !forwards_fails && params.len() == f.params.len() &&
+            (if f.fails is .Some(decl) { decl.variants.len() == fails.len() + 1 } else { fails.len() == 0 }) &&
             has_requires == f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. })
-        .Refined => f.params.len() == 1 && f.params[0].convention is .Read &&
+        .Refined => f.fails is .None && f.params.len() == 1 && f.params[0].convention is .Read &&
             !f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation | .EnsuresViolation, .. })
         _ => false
     }
@@ -196,20 +197,30 @@ priv fn contract_discover(
     let d = ContractDef { id: member.id.clone(), name: member.name.clone(), file: member.file.clone(), goals: [] }
     let ctx = contract_context(sites, u.def, member)
     let body = contract_point(d.file, .None, ctx)
-    if f.fails is .Some(_) { contract_expect(mut d, body, "failure", .Unsupported, "typed failure policy") }
+    let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
+    let needs_exit = failure_types.len() != 0 || f.fails is .Some
+    let assumptions: Vec<str> = []
+    if f.fails is .Some(decl) {
+        if !failure_types.contains(f.return_type) || !blood.smt.failure_abi(pr) {
+            contract_expect(mut d, body, "failure", .Unsupported, "unsupported typed failure ABI or payload")
+        } else {
+            assumptions.push("Return tag 0 witnesses success. Typed failure rows 1..${decl.variants.len() - 1} preserve writes and bypass success clauses.")
+        }
+    }
     if f.needs.len() != 0 { contract_expect(mut d, body, "services", .Unsupported, "service effects") }
     if f.budget is .Some(_) { contract_expect(mut d, body, "budget", .Unsupported, "resource budget") }
     if member.root && prog.const_trap is .Trapped { trap } {
         contract_expect(mut d, body, "entry", .Safety, compiler.trap_name(trap.kind), "entry constant")
     }
-    let assumptions: Vec<str> = []
     let limitation = member.limitation.clone()
     // Empty input types and abstract representations need independent inhabitation
     // evidence. In particular, a function that never reads an input can still be vacuous.
-    if !contract_local(pr, f.return_type) || f.reg_types.any(|t| !contract_local(pr, t)) ||
-        f.slots.any(|s| !contract_local(pr, s.ty)) { limitation = "body outside the scalar model" }
+    if (!contract_local(pr, f.return_type) && !(f.fails is .Some && failure_types.contains(f.return_type))) ||
+        f.reg_types.any(|t| !contract_local(pr, t) && !failure_types.contains(t)) ||
+        f.slots.any(|s| !contract_local(pr, s.ty) && !failure_types.contains(s.ty)) { limitation = "body outside the scalar model" }
     for param in f.params {
-        if !contract_scalar(pr, param.ty) || param.convention is .Inout { limitation = "input outside the scalar model" }
+        if !contract_scalar(pr, param.ty) { limitation = "input outside the scalar model" }
+        if param.convention is .Inout { needs_exit = true }
     }
     if f.call_caps.len() != 0 || f.uses_arena { limitation = "service or arena dependency" }
     if f.export_name is .Some(_) || f.target_features != 0 { limitation = "native entry or target features" }
@@ -257,6 +268,7 @@ priv fn contract_discover(
         let block = f.blocks[b]
         for i in 0..block.insts.len() {
             let inst = block.insts[i]
+            if inst.op is .UnwindBegin | .UnwindEnd { needs_exit = true }
             if inst.ownership is .Some(_) { ownership = true }
             let p = contract_point(d.file, inst.origin, ctx)
             let key = "op/$b/$i"
@@ -267,11 +279,8 @@ priv fn contract_discover(
                 .Call { callee, args, .. } if rule is .Evidence { need: .Call } => {
                     // call_muts is a summary table. A row exists even for calls
                     // whose actual arguments are all passed by value or read.
-                    for arg in args {
-                        if arg is .ByValue { convention: .Inout, .. } | .ByPlace { convention: .Inout, .. } {
-                            limitation = "mutable call argument"
-                        }
-                    }
+                    if !blood.smt.scalar_inout(pr, args) { limitation = "unresolved mutable call argument" }
+                    if args.any(|a| a is .ByPlace { convention: .Inout, .. }) { needs_exit = true }
                     let n = callee.to_u64()
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
                         if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", .Unsupported, "recursive call") }
@@ -345,7 +354,7 @@ priv fn contract_discover(
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
     let guards = contract_guard_map(mut d, member, body, prog.units[u.ui].unit.unit, f)
     if rep.no_wrap.len() != 0 { contract_wrap_goals(mut d, f, ctx, mut guards, selected) }
-    if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety") {
+    if needs_exit || domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety") {
         contract_expect(mut d, body, "exit", .Exit, "possible successful return")
     }
     if member.source is .Some(source) {

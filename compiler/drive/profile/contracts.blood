@@ -5,6 +5,8 @@ namespace blood.drive;
 
 /// How `blood proof` runs, apart from its targets.
 pub struct ContractOptions {
+    /// Project a single obligation after checking the usual scope.
+    explain: str = ""
     /// Explicitly emit and rerun one script pair. Never populated from project metadata.
     replay: str = ""
     minimize: bool = false
@@ -456,17 +458,19 @@ priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {
     }
 }
 
-pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat, explain: str = "") -> blood.diag.Rendered {
     if !contract_reconciled(rep) || (rep.listed && rep.strict) ||
         rep.unchecked != (if rep.listed { rep.expected } else { 0 }) {
         return contract_error("invalid_report", "incomplete or inconsistent proof inventory", fmt)
     }
     if !rep.scope.any(|m| m.root) { return contract_error("invalid_scope", "no matching root in the proof inventory", fmt) }
     let code: u8 = if rep.ok { 0 } else { 1 }
+    if explain != "" { return render_proof_explanation(rep, fmt, explain, code) }
     if fmt is .Json { return blood.diag.Rendered.json(rep, code) }
     let text = ""
     text.push("guarantee  ${rep.guarantee}\n")
     if rep.target != "" { text.push("target ${rep.target}\n") }
+    if rep.listed && rep.expected > 0 { text.push("manifest  ${rep.manifest}\nuse --explain MANIFEST/ID with a goal ID below\n") }
     for premise in rep.premises { text.push("premise  $premise\n") }
     for item in rep.scope {
         let role = if item.root { "root" } else { "dependency" }
@@ -492,7 +496,7 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
                 else if g.clause != "requires" { if g.mode == "" { "${g.clause} ${g.operation}" } else { "${g.clause} ${g.operation} (${g.mode})" } }
                 else if g.declared == "" { "requires of ${g.callee}" } else { "requires of ${g.callee} (${g.declared})" }
             text.push("  ${g.verdict.upper()}  $at  $what\n")
-            contract_explain(mut text, g)
+            contract_explain(mut text, g, rep.listed)
             if g.after_guard is .Some(id) && guards.lookup(id) is .Some(j) {
                 let prior = d.goals[j]
                 text.push("    preceding guard ${prior.diagnostic.key}  ${prior.verdict}")

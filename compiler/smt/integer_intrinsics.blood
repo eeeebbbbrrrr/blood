@@ -1,0 +1,72 @@
+/// Total integer intrinsics. Intermediate terms use the existing QF_BV
+/// vocabulary so the term checker and request limits apply to every step.
+namespace blood.smt;
+
+priv fn high_product(mut ex: Ex, a: str, b: str, bits: u64) -> str {
+    let product = "(bvmul ((_ zero_extend $bits) $a) ((_ zero_extend $bits) $b))"
+    define_bv(mut ex, bits, "((_ extract ${2 * bits - 1} $bits) $product)")
+}
+
+/// Blood's scalar clmul returns only the low word. Each selected partial
+/// product contributes by XOR, with shifts already truncated to 64 bits.
+priv fn carryless_product(mut ex: Ex, a: str, b: str) -> str {
+    let acc = bv(0, 64)
+    for i in 0u64..64 {
+        let select = "(= ((_ extract $i $i) $b) (_ bv1 1))"
+        acc = define_bv(mut ex, 64, "(bvxor $acc (ite $select (bvshl $a ${bv(i, 64)}) (_ bv0 64)))")
+    }
+    acc
+}
+
+/// A single extra bit holds the carry on addition or the sign on subtraction.
+/// Even 0 - MAX - 1 fits in the signed (bits + 1)-bit subtraction range.
+priv fn carry_pair(mut ex: Ex, scalar: compiler.BirScalar, op: compiler.BirCarryOp, lhs: Val, rhs: Val, carry: Val) -> Val {
+    let .Machine { bits, signed: false } = machine_sort(scalar) else {
+        term_fault(mut ex, "carry arithmetic requires unsigned integers")
+        return lost("invalid carry arithmetic")
+    }
+    let a = as_bits(mut ex, lhs, bits)
+    let b = as_bits(mut ex, rhs, bits)
+    let flag = as_bool(mut ex, carry)
+    let cmd = match op { .Add => "bvadd", .Sub => "bvsub" }
+    let pair = "($cmd ((_ zero_extend 1) $a) ((_ zero_extend 1) $b))"
+    let incoming = "((_ zero_extend $bits) (ite $flag (_ bv1 1) (_ bv0 1)))"
+    let full = define_bv(mut ex, bits + 1, "($cmd $pair $incoming)")
+    let low = define_bv(mut ex, bits, "((_ extract ${bits - 1} 0) $full)")
+    let high = define_bool(mut ex, "(= ((_ extract $bits $bits) $full) (_ bv1 1))")
+    .Rec { fields: [.Int { t: low, bits, signed: false }, .Bool { t: high }] }
+}
+
+priv fn is_carry_pair(value: Val) -> bool {
+    value is .Rec { fields } && fields.len() == 2 && fields[0] is .Int { signed: false, .. } && fields[1] is .Bool
+}
+
+/// Count the complement of the prefix filled from the high set bit, or
+/// count the low zeros selected by subtracting one. Both give bits for zero.
+priv fn bit_measure(mut ex: Ex, op: compiler.BirUnaryOp, a: str, bits: u64) -> str {
+    let value = a.clone()
+    if op is .LeadingZeros {
+        let n = 1u64
+        while n < bits {
+            value = define_bv(mut ex, bits, "(bvor $value (bvlshr $value ${bv(n, bits)}))")
+            n *= 2
+        }
+        value = define_bv(mut ex, bits, "(bvnot $value)")
+    } else if op is .TrailingZeros {
+        value = define_bv(mut ex, bits, "(bvand (bvnot $value) (bvsub $value ${bv(1, bits)}))")
+    }
+    // The mask selects the lower half of every pair of adjacent groups.
+    // Sum counts into twice as many bits, or exchange the two byte groups.
+    let swap = op is .SwapBytes
+    let group = if swap { 8u64 } else { 1u64 }
+    while group < bits {
+        let mask = bv((std.u64.MAX >> (64 - bits)) / ((1u64 << group) + 1), bits)
+        let n = bv(group, bits)
+        let low = "(bvand $value $mask)"
+        let high = "(bvand (bvlshr $value $n) $mask)"
+        let combine = if swap { "(bvor (bvshl $low $n) $high)" } else { "(bvadd $low $high)" }
+        value = define_bv(mut ex, bits, combine)
+        group *= 2
+    }
+    value
+}

@@ -1,0 +1,165 @@
+/// Unsupported execution, shared terms and split obligations must never turn
+/// a missing path or an incomplete transcript into a discharged guarantee.
+namespace blood.smt;
+
+test "an opaque write blocks the joined continuation but keeps an earlier fault visible" {
+    let f = et_fn(1, 1, 2, [2, 2, 4, 1, 2, 2, 1], [
+        et_block(0, [
+            et_load(0, 0), et_store(1, 0), et_bin(1, 2, .IntDivChecked, 0, 0)
+            .Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }
+            et_bin(3, 2, .Eq, 0, 1)
+        ], et_branch(3, 1, 2))
+        et_block(1, [.RtStoreU64 { base: 2, off: 2, val: 2 }], .Jump { target: 2 })
+        et_block(2, [et_load(4, 1), et_bin(5, 2, .IntAddChecked, 0, 4),
+            et_bin(6, 2, .Eq, 0, 0)], et_branch(6, 3, 4))
+        et_block(3, [], blood.eval.interp_ret(5))
+        et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(1) })
+    ])
+    let p = et_proc("opaque", f, [])
+    p.types.push(.Scalar { scalar: .U64 })
+    let enc = encode(Program { procs: [p] }, 0, et_params(), SAFETY)
+    assert request_fits(enc) && enc.goals.len() == 3
+    let before = safety_row(enc, "op/0/2/binary")
+    let after = safety_row(enc, "op/2/1/binary")
+    let post = safety_row(enc, "post/4")
+    assert before.blocked is .None && before.inexact is .None
+    assert after.blocked is .Some(_) && after.inexact is .Some(_)
+    assert post.bad == "false" && post.blocked is .Some(_)
+    let reply = st_answer(script(enc, []), "@bad 0\nsat\n((i0 #x00))\n@all\nsat\n@end\n")
+    let answers = verdicts(enc, reply)
+    assert answers[0] is .Refuted && answers[1] is .Unknown && answers[2] is .Unknown
+}
+
+test "unknown control keeps the enclosing guarantee open in either traversal order" {
+    for first in [false, true] { for interrupt in [false, true] {
+        let f = et_fn(1, 0, 1, [1, 1], [
+            et_block(0, [et_load(0, 0)], if first { et_branch(0, 1, 2) } else { et_branch(0, 2, 1) })
+            et_block(1, [], if interrupt { .Interrupt { origin: .None } } else {
+                .Trap { kind: .HostMemoryLimit, origin: .None }
+            })
+            et_block(2, [.Const { dst: 1, value: .Bool { value: true } }], et_branch(1, 3, 4))
+            et_block(3, [], blood.eval.interp_ret(1))
+            et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .None })
+        ])
+        let p = Program { procs: [et_proc("control", f, [])] }
+        let enc = encode(p, 0, et_params(), BOTH_PROBES)
+        assert safety_row(enc, "domain").blocked is .None
+        assert safety_row(enc, "exit").blocked is .Some(_)
+        assert safety_row(enc, "post/4").blocked is .Some(_)
+        let alone = encode(p, 0, et_params())
+        assert alone.goals.len() == 1 && alone.goals[0].bad == "false"
+        assert st_verdicts(alone, "@end\n")[0] is .Unknown
+        assert checked_response(alone, [], st_answer(script(alone, []), "@all\nsat\n@end\n"), 0) is .None
+    } }
+}
+
+test "sharing reuses a checked folded expression without merging distinct fresh values" {
+    let ex = Ex {}
+    let x = oracle_symbol(mut ex, "x", 8)
+    let a = fresh(mut ex, "(_ BitVec 8)", "a")
+    let b = fresh(mut ex, "(_ BitVec 8)", "b")
+    let t = define_bv(mut ex, 8, "(bvadd $x $a)")
+    let before = ex.text.len()
+    assert define_bv(mut ex, 8, "(bvadd (bvsub $x (_ bv0 8)) $a)") == t
+    assert ex.text.len() == before && taint_of(ex, t) == .Some("a")
+    let other = define_bv(mut ex, 8, "(bvadd $x $b)")
+    assert other != t && taint_of(ex, other) == .Some("b")
+    assert validate(export_terms(ex)) is .Ok(_)
+    let _ = define_bv(mut ex, 16, "(bvadd $x $a)")
+    assert ex.term_error is .Some(_)
+}
+
+priv fn split_guards(count: u32, name: str) -> Encoding {
+    let ops: Vec<compiler.BirOp> = [et_load(0, 0)]
+    let regs: Vec<u32> = [2]
+    for i in 0u32..count {
+        ops.push(et_bin(i + 1, 2, .IntAddChecked, i, 0))
+        regs.push(2)
+    }
+    let f = et_fn(1, 0, 2, regs, [et_block(0, ops, blood.eval.interp_ret(count))])
+    encode(Program { procs: [et_proc("sum", f, [])] }, 0, [Param { name: name.clone(), rule: .Any }], SAFETY)
+}
+
+test "a sliced guard keeps its original key and cannot settle its siblings" {
+    let enc = split_guards(3, "x")
+    assert request_fits(enc) && enc.goals.len() == 3
+    let full = script(enc, [])
+    // For x=128, 86 and 64 respectively, the first failing operation is
+    // 2*x, 3*x and 4*x. Every guard can be reached together at x=0.
+    let rows = ["@bad 0\nsat\n((i0 #x80))\n", "@bad 1\nsat\n((i0 #x56))\n", "@bad 2\nsat\n((i0 #x40))\n"]
+    let together = st_answer(full, "${rows[0]}${rows[1]}${rows[2]}@all\nsat\n@end\n")
+    let all = checked_response(enc, [], together, 0) ?? fail NotFound {}
+    for i in 0..rows.len() {
+        let request = script(enc, [i])
+        assert request.contains("@bad $i") && request.contains("@reach $i") && request.len() < full.len()
+        let reply = st_answer(request, "${rows[i]}@reach $i\nsat\n@end\n")
+        let response = checked_response(enc, [i], reply, 0) ?? fail NotFound {}
+        assert response.evidence(i) == all.evidence(i) && response.evidence(i).verdict is .Refuted
+        for j in 0..rows.len() {
+            if i == j { continue }
+            assert !request.contains("@bad $j") && response.evidence(j).verdict is .Open
+            assert checked_response(enc, [j], reply.replace(" $i\n", " $j\n"), 0) is .None
+        }
+        assert checked_response(enc, [], reply, 0) is .None
+    }
+    assert enc.goals[1].key == "op/0/2/binary" && enc.goals[1].prior == .Some(enc.goals[0].key.clone())
+    assert all.evidence(1).verdict == .Refuted { inputs: [("x", "86")] }
+    for x in 0u64..256 {
+        assert ev_holds(enc, [x], enc.goals[1].reach) == (x * 2 < 256)
+        assert ev_holds(enc, [x], enc.goals[1].bad) == (x * 2 < 256 && x * 3 >= 256)
+    }
+}
+
+test "excessive combined model projections keep every guard explicitly unresolved" {
+    // A long diagnostic label makes one projection fit and the batch exceed
+    // the budget without generating a huge solver script or reply.
+    let name = std.text.repeat("x", REQUEST_LIMIT / 128)
+    let single = split_guards(1, name)
+    assert request_fits(single) && single.goals[0].blocked is .None
+    let enc = split_guards(128, name)
+    assert request_fits(enc) && enc.goals.len() == 128
+    for i in 0..enc.goals.len() {
+        let g = enc.goals[i]
+        assert g.key == "op/0/${i + 1}/binary"
+        if i != 0 { assert g.prior == .Some(enc.goals[i - 1].key.clone()) }
+        assert g.blocked is .Some(why) && why.contains("budget")
+    }
+    assert script(enc, [0]) == "" && !script(enc, []).contains("check-sat")
+    assert st_verdicts(enc, "@end\n").all(|v| v is .Unknown)
+    assert checked_response(enc, [], st_answer(script(single, []), "@bad 0\nunsat\n@all\nsat\n@end\n"), 0) is .None
+}
+
+test "the checked midpoint keeps exact guards while its sum-first variant retains overflow" {
+    for buggy in [false, true] {
+        let body: Vec<compiler.BirOp> = [
+            .Const { dst: 3, value: .Scalar { scalar: .U32, bits: 2 } }
+            if buggy { et_bin(4, 4, .IntAddChecked, 0, 1) } else { et_bin(4, 4, .IntSubChecked, 1, 0) }
+            et_bin(5, 4, .IntDivChecked, 4, 3)
+            if buggy { .Copy { dst: 6, src: 5 } } else { et_bin(6, 4, .IntAddChecked, 0, 5) }
+            et_store(2, 6), .ContractBegin, et_load(7, 2), et_bin(8, 4, .Le, 0, 7)
+            et_bin(9, 4, .Lt, 7, 1), et_bin(10, 1, .BitAnd, 8, 9), .ContractEnd
+        ]
+        let f = et_fn(2, 1, 4, [4, 4, 1, 4, 4, 4, 4, 4, 1, 1, 1], [
+            et_block(0, [.ContractBegin, et_load(0, 0), et_load(1, 1),
+                et_bin(2, 4, .Lt, 0, 1), .ContractEnd], et_branch(2, 1, 2))
+            et_block(1, body, et_branch(10, 3, 4))
+            et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(1) })
+            et_block(3, [], blood.eval.interp_ret(7))
+            et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(2) })
+        ])
+        let p = et_proc("midpoint", f, [])
+        p.types.push(.Scalar { scalar: .U32 })
+        let enc = encode(Program { procs: [p] }, 0, et_params(),
+            Feasibility { safety: true, normal_exit: true, domain: true })
+        assert request_fits(enc) && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        assert enc.goals.len() == (if buggy { 5 } else { 6 })
+        for (lo, hi) in [(0u64, 1u64), (7, 7), (0, 4294967295), (2147483648, 2147483649), (4294967294, 4294967295)] {
+            let overflow = buggy && lo < hi && lo + hi > 4294967295
+            for g in enc.goals {
+                let reach = if g.kind is .Domain || g.key == "op/1/1/binary" { lo < hi } else { lo < hi && !overflow }
+                assert ev_holds(enc, [lo, hi], g.reach) == reach
+                assert ev_holds(enc, [lo, hi], g.bad) == (overflow && g.key == "op/1/1/binary")
+            }
+        }
+    }
+}

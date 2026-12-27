@@ -1,0 +1,175 @@
+/// Compare the public encoding, including its reach and violation predicates,
+/// to a complete VM run and a mathematical-integer reference.
+namespace blood.smt;
+
+priv fn checked_machine(scalar: compiler.BirScalar, op: Option<compiler.BirBinOp>) -> Program {
+    let p = if op is .Some(b) { et_op_fn(2, b) } else {
+        let f = et_fn(2, 0, 2, [2, 2, 2, 1], [
+            et_block(0, [et_load(0, 0), et_load(1, 1),
+                .Unary { dst: 2, ty: 2, op: .IntNegChecked, src: 0 }, et_bin(3, 2, .Eq, 2, 1)], et_branch(3, 1, 2))
+            et_block(1, [], blood.eval.interp_ret(2))
+            et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(9) })
+        ])
+        Program { procs: [et_proc("neg", f, [])] }
+    }
+    p.procs[0].types[2] = .Scalar { scalar }
+    for s in mut p.procs[0].f.slots { s.kind = .ParamBorrow }
+    p
+}
+
+priv fn machine_edges(row: compiler.BirScalarRow, op: Option<compiler.BirBinOp>, ptr: compiler.PtrWidth)
+    fails { blood.eval.Gap } {
+    let p = checked_machine(row.scalar, op)
+    let m = edge_module(p.procs[0].f)
+    m.types = p.procs[0].types.clone()
+    let enc = encode(p, 0, et_params(), Feasibility { safety: true, normal_exit: true, ptr_width: ptr })
+    assert request_fits(enc) && enc.goals.len() == 3
+    assert enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+    assert enc.inputs.all(|i| i.bits == row.bits && i.signed == row.signed)
+    let guard = safety_row(enc, if op is .Some { "op/0/3/binary" } else { "op/0/2/neg" })
+    let post = safety_row(enc, "post/2")
+    let exit = safety_row(enc, "exit")
+    let sign = 1u64 << (row.bits - 1)
+    let all = max_word(row.bits)
+    let edges: Vec<u64> = [0u64, 1, 2, sign - 1, sign, sign + 1, all - 1, all]
+    let rhs: Vec<u64> = if op is .Some { edges.clone() } else { [0u64] }
+    let trapped = 0u64
+    for x in edges { for y in rhs {
+        let want = if op is .Some(b) { exact_binary(b, row.bits, row.signed, x, y) } else {
+            exact_result(integer(x, row.bits, true).neg(), row.bits, true, false, false)
+        }
+        let z = if want is .Bits(n) { n } else { 0u64 }
+        let vals: Vec<u64> = if op is .Some { [x, y, z] } else { [x, z] }
+        let h = blood.eval.heap_new()
+        let args = [blood.eval.Val.Bits(v) for v in vals]
+        let vm = blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 64 }, ptr_width: ptr }
+        let live = try {
+            let result = blood.eval.eval_run(m, 0, args, mut h, vm)?.value
+            assert result is .Bits(n) && n == z
+            true
+        } catch {
+            blood.eval.Trap { kind, site, .. } => {
+                let zero = op is .Some(.IntDivChecked | .IntRemChecked) && y == 0
+                assert kind == (if zero { .DivisionByZero } else { .IntegerOverflow })
+                assert site == .Some(7)
+                trapped += 1
+                false
+            }
+            _ => ?
+        }
+        assert live == (want is .Bits)
+        assert ev_holds(enc, vals, guard.reach) && ev_holds(enc, vals, guard.bad) == !live
+        assert ev_holds(enc, vals, post.reach) == live && !ev_holds(enc, vals, post.bad)
+        assert ev_holds(enc, vals, exit.reach) == live
+        let wrong: Vec<u64> = if op is .Some { [x, y, z ^ 1] } else { [x, z ^ 1] }
+        assert ev_holds(enc, wrong, post.bad) == live && !ev_holds(enc, wrong, exit.reach)
+    } }
+    assert trapped > 0 && trapped < edges.len() * rhs.len()
+}
+
+test "each checked integer operation agrees with the VM across pointer widths and signed extrema" {
+    let count = 0u64
+    for row in compiler.BIR_SCALARS {
+        if row.float { continue }
+        assert machine_sort(row.scalar) == .Machine { bits: row.bits, signed: row.signed }
+        for ptr in [compiler.PtrWidth.B32, .B64] {
+            for op in [compiler.BirBinOp.IntAddChecked, .IntSubChecked, .IntMulChecked, .IntDivChecked, .IntRemChecked] {
+                machine_edges(row, .Some(op), ptr)?
+                count += 1
+            }
+            if row.signed {
+                machine_edges(row, .None, ptr)?
+                count += 1
+            }
+        }
+    }
+    assert count == 88
+}
+
+priv fn length_encoding(ptr: compiler.PtrWidth, elem: compiler.BirTypeNode, container: compiler.BirTypeNode) -> Encoding {
+    let types = et_types()
+    types.push(elem.clone())
+    types.push(container.clone())
+    let ex = Ex { probes: Feasibility { ptr_width: ptr } }
+    let v = object(mut ex, "data", false)
+    let n = len_of(mut ex, types, 5, v)
+    let ok = define_bool(mut ex, "(= $n (_ bv0 64))")
+    push_goal(mut ex, .Ensures, .None, .None, "true", ok)
+    export_terms(ex)
+}
+
+test "target byte limits constrain lengths only for nonzero sized elements" {
+    for ptr in [compiler.PtrWidth.B32, .B64] {
+        let cap = compiler.CAP_LIMIT
+        assert cap == std.rt.BUF_CAP_LIMIT
+        let text = length_encoding(ptr, .Unit, .Str)
+        let chars = if ptr is .B32 { 2147483648u64 } else { cap }
+        assert text.text.contains("(assert (bvult i0 (_ bv$chars 64)))")
+        for kind in [compiler.BirTypeNode.Slice { elem: 4 }, .Buf { elem: 4 }] {
+            let zst = length_encoding(ptr, .Array { elem: 2, len: 0 }, kind)
+            assert zst.text.contains("(assert (bvult i0 (_ bv$cap 64)))")
+            let words = length_encoding(ptr, .Scalar { scalar: .U64 }, kind)
+            let limit = if ptr is .B32 { 268435456u64 } else { cap }
+            assert words.text.contains("(assert (bvult i0 (_ bv$limit 64)))")
+            for enc in [zst, words] {
+                assert request_fits(enc) && enc.inputs.len() == 1
+                assert enc.inputs[0].bits == 64 && !enc.inputs[0].signed && !enc.inputs[0].vague
+            }
+            let unknown = length_encoding(ptr, .Struct { def: 99 }, kind)
+            assert unknown.inputs[0].vague && unknown.goals[0].inexact is .Some(why) && why.contains("element layout")
+            assert unknown.text.contains("(assert (bvult i0 (_ bv$cap 64)))")
+        }
+    }
+}
+
+/// None selects lo + (hi - lo) / 2. The other two versions evaluate
+/// (lo + hi) / 2 with a checked or deliberately wrapping sum.
+priv fn midpoint_program(sum: Option<compiler.BirBinOp>) -> Program {
+    let numerator = if sum is .Some(op) { et_bin(4, 2, op, 0, 1) } else { et_bin(4, 2, .IntSubChecked, 1, 0) }
+    let result: compiler.BirOp = if sum is .Some { .Copy { dst: 6, src: 5 } } else { et_bin(6, 2, .IntAddChecked, 0, 5) }
+    let f = et_fn(2, 0, 2, [2, 2, 1, 2, 2, 2, 2, 1, 1, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_bin(2, 2, .Lt, 0, 1)], et_branch(2, 1, 2))
+        et_block(1, [
+            .Const { dst: 3, value: .Scalar { scalar: .U32, bits: 2 } }
+            numerator
+            et_bin(5, 2, .IntDivChecked, 4, 3)
+            result
+            et_bin(7, 2, .Le, 0, 6)
+            et_bin(8, 2, .Lt, 6, 1)
+            et_bin(9, 1, .BitAnd, 7, 8)
+        ], et_branch(9, 3, 4))
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(10) })
+        et_block(3, [], blood.eval.interp_ret(6))
+        et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(11) })
+    ])
+    for s in mut f.slots { s.kind = .ParamBorrow }
+    let pr = et_proc("midpoint", f, [])
+    pr.types[2] = .Scalar { scalar: .U32 }
+    Program { procs: [pr] }
+}
+
+test "midpoint distinguishes checked overflow from a reachable false range clause" {
+    for sum in [Option<compiler.BirBinOp>.None, .Some(.IntAddChecked), .Some(.IntAddWrap)] {
+        let p = midpoint_program(sum)
+        let enc = encode(p, 0, et_params(), Feasibility { domain: true, normal_exit: true, safety: true })
+        assert request_fits(enc)
+        let guards = [g.clone() for g in enc.goals if g.kind is .Safety]
+        let wraps = sum is .Some(.IntAddWrap)
+        let checked = sum is .Some(.IntAddChecked)
+        assert guards.len() == (if wraps { 1 } else if checked { 2 } else { 3 })
+        let post = safety_row(enc, "post/4")
+        let domain = safety_row(enc, "domain")
+        let done = safety_row(enc, "exit")
+        for lo in [0u64, 1, 2147483647, 2147483648, 4294967294] {
+            for hi in [0u64, 1, 2147483648, 2147483649, 4294967295] {
+                let overflow = lo < hi && lo + hi >= 4294967296
+                let xs: Vec<u64> = [lo, hi]
+                assert ev_holds(enc, xs, domain.reach) == (lo < hi)
+                assert guards.any(|g| ev_holds(enc, xs, g.bad)) == (overflow && checked)
+                assert ev_holds(enc, xs, post.reach) == (lo < hi && !(overflow && checked))
+                assert ev_holds(enc, xs, post.bad) == (overflow && wraps)
+                assert ev_holds(enc, xs, done.reach) == (lo < hi && !(overflow && sum is .Some))
+            }
+        }
+    }
+}

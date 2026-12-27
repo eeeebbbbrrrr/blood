@@ -55,7 +55,7 @@ test "input constraints, lazy declarations and fresh terms pass before slicing" 
     assert validate(validation_example()) is .Ok(_)
     let ex = Ex {}
     let data = value_id(mut ex)
-    let len = leaf_len(mut ex, "data", false, data)
+    let len = leaf_len(mut ex, "data", false, data, [.Str], 0)
     let unknown = fresh(mut ex, "Bool", "opaque condition")
     let choice = value_id(mut ex)
     let tag = leaf_tag(mut ex, "choice", false, ["A", "B"], choice)
@@ -66,7 +66,7 @@ test "input constraints, lazy declarations and fresh terms pass before slicing" 
     enc.goals[0].known = 2
     assert validate(enc) is .Ok(_)
     let text = script(enc, [])
-    assert text.contains("(get-value ( i0 i1))") && text.contains("((_ extract 63 48) i0)")
+    assert text.contains("(get-value ( i0 i1))") && text.contains("(assert (bvult i0 (_ bv${compiler.CAP_LIMIT} 64)))")
     assert text.contains("(assert (bvult i1 (_ bv2 32)))")
     for exact in [true, false] {
         let signed = refined_identity(.Span { lo: 253, hi: 2, exact }, false)

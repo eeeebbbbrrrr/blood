@@ -24,7 +24,13 @@ pub struct Param { name: str, rule: ParamRule }
 /// Additional questions about which executions exist. Normal exits include
 /// separate reachability checks at calls with preconditions.
 @derive(Copy)
-pub struct Feasibility { pub domain: bool = false, pub normal_exit: bool = false, pub safety: bool = false }
+pub struct Feasibility {
+    pub domain: bool = false
+    pub normal_exit: bool = false
+    pub safety: bool = false
+    /// Lengths are u64 on every target. The addressable byte span varies.
+    pub ptr_width: compiler.PtrWidth = .B64
+}
 
 /// A closed function body and the tables its ids index.
 pub struct Proc {

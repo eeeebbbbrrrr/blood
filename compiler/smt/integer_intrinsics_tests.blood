@@ -1,0 +1,182 @@
+/// Independent references for total scalar intrinsics. Interpret the actual
+/// terms produced by step, including the widened products and carry pairs.
+namespace blood.smt;
+
+test "native signed widening, unsigned widening, narrowing and equal-width casts match BIR terms" {
+    let sign = scalar_instruction(3, 9, .Cast { dst: 2, src_ty: 3, dst_ty: 9, kind: .IntExtendSigned, src: 0 })
+    let zero = scalar_instruction(2, 9, .Cast { dst: 2, src_ty: 2, dst_ty: 9, kind: .IntExtendUnsigned, src: 0 })
+    let same = scalar_instruction(2, 3, .Cast { dst: 2, src_ty: 2, dst_ty: 3, kind: .Bitcast, src: 0 })
+    for n in 0u64..256 {
+        let x = byte_bits(n)
+        assert terms_agree(mut sign, x, byte_bits(0), .Bits(n.to_i8().to_i64().to_u64()), 64)
+        assert terms_agree(mut zero, x, byte_bits(0), .Bits(n.to_u8().to_i64().to_u64()), 64)
+        assert terms_agree(mut same, x, byte_bits(0), .Bits(n.to_u8().to_i8().to_u8().to_u64()), 8)
+    }
+    let narrow = scalar_instruction(9, 3, .Cast { dst: 2, src_ty: 9, dst_ty: 3, kind: .IntTrunc, src: 0 })
+    for n in edge_values(64) {
+        assert terms_agree(mut narrow, .N { n, bits: 64 }, byte_bits(0), .Bits(n.to_i64().to_i8().to_u8().to_u64()), 8)
+    }
+}
+
+priv fn count_reference(op: compiler.BirUnaryOp, x: u64, bits: u64) -> Expected {
+    let n = 0u64
+    if op is .SwapBytes {
+        for i in 0..(bits / 8) { n = n * 256 + ((x >> (8 * i)) & 255) }
+    } else {
+        for i in 0..bits {
+            let j = if op is .LeadingZeros { bits - 1 - i } else { i }
+            let bit = (x >> j) & 1
+            if op is .PopCount { n += bit }
+            else if bit == 0 { n += 1 } else { break }
+        }
+    }
+    .Bits(n)
+}
+
+test "scalar counts and byte swaps agree with individual bits at every position including zero" {
+    let ops: Vec<compiler.BirUnaryOp> = [.TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes]
+    for id in 2u32..10 {
+        let ty = compiler.BirTypeNode.Scalar { scalar: scalar_type(id) }
+        let bits = scalar_width(id)
+        let words = edge_values(bits)
+        for i in 0..bits { words.push(1u64 << i) }
+        if bits == 8 { for i in 0u64..256 { words.push(i) } }
+        for op in ops {
+            let e = scalar_instruction(id, id, .Unary { dst: 2, ty: id, op, src: 0 })
+            for n in words {
+                let want = count_reference(op, n, bits)
+                assert vm_agrees(blood.eval.scalar_fold_unary(ty, op, .Bits(n)), want)
+                assert terms_agree(mut e, .N { n, bits }, byte_bits(0), want, bits)
+            }
+        }
+    }
+}
+
+/// Count contributions to each output bit independently of the VM's
+/// shift-and-XOR implementation and the encoder's partial products.
+priv fn coefficient_reference(x: u64, y: u64) -> Expected {
+    let word = 0u64
+    for i in 0u64..64 {
+        let count = 0u64
+        for j in 0..(i + 1) { count += ((x >> j) & (y >> (i - j))) & 1 }
+        word |= (count % 2) << i
+    }
+    .Bits(word)
+}
+
+test "high product uses the upper mathematical word and clmul keeps the low parity coefficients" {
+    let ops: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul]
+    for id in [2u32, 4, 6, 8] {
+        let ty = compiler.BirTypeNode.Scalar { scalar: scalar_type(id) }
+        let bits = scalar_width(id)
+        let words = edge_values(bits)
+        for op in ops {
+            if op is .Clmul && bits != 64 { continue }
+            let e = scalar_instruction(id, id, et_bin(2, id, op, 0, 1))
+            for x in words { for y in words {
+                let want = if op is .Clmul { coefficient_reference(x, y) }
+                    else { low_bits(integer(x, bits, false).mul(integer(y, bits, false)).shr(bits), bits) }
+                assert vm_agrees(blood.eval.scalar_fold_binary(ty, op, .Bits(x), .Bits(y)), want)
+                assert terms_agree(mut e, .N { n: x, bits }, .N { n: y, bits }, want, bits)
+            } }
+        }
+    }
+}
+
+test "addition and subtraction return both the reduced word and the exact carry or borrow" {
+    let ops: Vec<compiler.BirCarryOp> = [.Add, .Sub]
+    for id in [2u32, 4, 6, 8] {
+        let bits = scalar_width(id)
+        let words = edge_values(bits)
+        for op in ops { for incoming in [false, true] {
+            let q = scalar_probe(id, id, 10)
+            q.program.procs[0].types.push(.Tuple { items: [id, 1] })
+            q.program.procs[0].f.reg_types[3] = 1
+            feed(mut q, [
+                .Const { dst: 3, value: .Bool { value: incoming } }
+                .CarryArith { dst: 2, scalar: scalar_type(id), op, lhs: 0, rhs: 1, carry: 3 }
+            ])
+            assert is_carry_pair(q.fr.regs[2])
+            let .Rec { fields } = q.fr.regs[2] else { assert false; continue }
+            let low = scalar_terms(q.ex, q.st.pc, fields[0])
+            let high = scalar_terms(q.ex, q.st.pc, fields[1])
+            for x in words { for y in words {
+                let a = integer(x, bits, false)
+                let b = integer(y, bits, false).add(integer(if incoming { 1 } else { 0 }, bits, false))
+                let n = if op is .Add { a.add(b) } else { a.sub(b) }
+                let flag = n.is_neg() || n.bit_len() > bits
+                let lhs = Sv.N { n: x, bits }
+                let rhs = Sv.N { n: y, bits }
+                assert terms_agree(mut low, lhs, rhs, low_bits(n, bits), bits)
+                assert terms_agree(mut high, lhs, rhs, .Truth(flag), bits)
+            } }
+        } }
+    }
+}
+
+test "a symbolic carry reaches the postcondition through a register and a stored tuple projection" {
+    let f = et_fn(3, 1, 2, [2, 2, 1, 4, 2, 1], [
+        et_block(0, [
+            et_load(0, 0), et_load(1, 1), et_load(2, 2)
+            .CarryArith { dst: 3, scalar: .U8, op: .Add, lhs: 0, rhs: 1, carry: 2 }
+            .ExtractField { dst: 4, base_ty: 4, base: 3, field_idx: 0 }
+            et_store(3, 3)
+            .LoadPlace { dst: 5, place: compiler.BirPlace { root: 3, projections: [.Field { field_idx: 1, field_ty: 1 }] } }
+        ], et_branch(5, 1, 2))
+        et_block(1, [], .Return { value: 4, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(9) })
+    ])
+    f.params[2].ty = 1
+    f.slots[2].ty = 1
+    f.slots[3].ty = 4
+    let p = et_proc("carry", f, [])
+    p.types.push(.Tuple { items: [2, 1] })
+    let enc = encode(Program { procs: [move p] }, 0, et_params(), Feasibility { normal_exit: true, safety: true })
+    assert validate(enc) is .Ok(_) && request_fits(enc)
+    assert enc.goals.len() == 2 && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+    let post = safety_row(enc, "post/2")
+    let done = safety_row(enc, "exit")
+    for x in [0u64, 1, 254, 255] { for y in [0u64, 1, 254, 255] { for c in 0u64..2 {
+        let flag = x + y + c >= 256
+        assert ev_holds(enc, [x, y, c], post.bad) == !flag
+        assert ev_holds(enc, [x, y, c], done.reach) == flag
+    } } }
+}
+
+test "invalid signed products, wrong clmul widths and ill-typed carry inputs fail closed" {
+    let bad: Vec<(u32, compiler.BirBinOp)> = [(3, .IntMulHigh), (9, .IntMulHigh), (6, .Clmul), (9, .Clmul)]
+    for (id, op) in bad {
+        let q = scalar_probe(id, id, id)
+        feed(mut q, [et_bin(2, id, op, 0, 1)])
+        assert q.ex.term_error is .Some(_) && q.fr.regs[2] is .Lost
+    }
+    for id in [2u32, 3] {
+        let q = scalar_probe(id, id, 10)
+        q.program.procs[0].types.push(.Tuple { items: [id, 1] })
+        feed(mut q, [.CarryArith { dst: 2, scalar: scalar_type(id), op: .Sub, lhs: 0, rhs: 1, carry: 1 }])
+        assert q.ex.term_error is .Some(_)
+    }
+}
+
+test "an abstract word or carry input stays inexact through every integer intrinsic" {
+    let unary: Vec<compiler.BirUnaryOp> = [.TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes]
+    let binary: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul]
+    let ops = [compiler.BirOp.Unary { dst: 3, ty: 8, op, src: 0 } for op in unary]
+    for op in binary { ops.push(et_bin(3, 8, op, 0, 1)) }
+    for inst in ops {
+        let q = scalar_probe(8, 8, 1)
+        q.fr.regs[0] = lost("abstract word")
+        feed(mut q, [inst.clone(), et_bin(2, 8, .Eq, 3, 1)])
+        assert q.ex.term_error is .None && q.st.pc == "true"
+        assert q.fr.regs[2] is .Bool { t } && taint_of(q.ex, t) == .Some("abstract word")
+    }
+    let q = scalar_probe(8, 8, 10)
+    q.program.procs[0].types.push(.Tuple { items: [8, 1] })
+    q.program.procs[0].f.reg_types[3] = 1
+    q.fr.regs[3] = lost("abstract flag")
+    feed(mut q, [.CarryArith { dst: 2, scalar: .U64, op: .Add, lhs: 0, rhs: 1, carry: 3 }])
+    assert q.ex.term_error is .None
+    let .Rec { fields } = q.fr.regs[2] else { assert false; return }
+    assert fields[0] is .Int { t, .. } && taint_of(q.ex, t) == .Some("abstract flag")
+    assert fields[1] is .Bool { t } && taint_of(q.ex, t) == .Some("abstract flag")
+}

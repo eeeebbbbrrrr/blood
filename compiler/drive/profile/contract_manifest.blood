@@ -152,6 +152,12 @@ priv fn contract_scalar(pr: blood.smt.Proc, ty: u32) -> bool {
     i < pr.types.len() && (pr.types[i] is .Unit | .Bool || (pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)))
 }
 
+/// A carry pair is a possible intermediate or return value. Accepting an
+/// arbitrary pair as an input would require a structured input witness.
+priv fn contract_local(pr: blood.smt.Proc, ty: u32) -> bool {
+    contract_scalar(pr, ty) || blood.link.proof_carry_word(pr.types, ty) is .Some(_)
+}
+
 /// An empty parameter-rule vector cannot distinguish a nullary function from a
 /// missing signature. Check the actual declaration and its entry-clause marker.
 priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFunction) -> bool {
@@ -165,7 +171,7 @@ priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFu
 /// enter this walk. A call records each precondition and one evaluation-safety obligation.
 priv fn contract_discover(
     at: u64, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, calls: compiler.CsrScc,
-    sites: ImportSites, mut rep: ContractReport,
+    sites: ImportSites, selected: Set<str>, mut rep: ContractReport,
 ) {
     let u = units[at]
     let pr = bodies.program.procs[at]
@@ -185,8 +191,8 @@ priv fn contract_discover(
     let limitation = member.limitation.clone()
     // Empty input types and abstract representations need independent inhabitation
     // evidence. In particular, a function that never reads an input can still be vacuous.
-    if !contract_scalar(pr, f.return_type) || f.reg_types.any(|t| !contract_scalar(pr, t)) ||
-        f.slots.any(|s| !contract_scalar(pr, s.ty)) { limitation = "body outside the scalar model" }
+    if !contract_local(pr, f.return_type) || f.reg_types.any(|t| !contract_local(pr, t)) ||
+        f.slots.any(|s| !contract_local(pr, s.ty)) { limitation = "body outside the scalar model" }
     for param in f.params {
         if !contract_scalar(pr, param.ty) || param.convention is .Inout { limitation = "input outside the scalar model" }
     }
@@ -311,6 +317,8 @@ priv fn contract_discover(
         }
     }
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
+    let guards = contract_guard_map(mut d, member, body, prog.units[u.ui].unit.unit, f)
+    if rep.no_wrap.len() != 0 { contract_wrap_goals(mut d, f, ctx, mut guards, selected) }
     if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety") {
         contract_expect(mut d, body, "exit", .Exit, "possible successful return")
     }
@@ -330,7 +338,6 @@ priv fn contract_discover(
     if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
         limitation = "missing or mismatched function signature or entry clause"
     }
-    let guards = contract_guard_map(mut d, member, body, prog.units[u.ui].unit.unit, f)
     rep.scope[u.member].guards = move guards
     rep.scope[u.member].limitation = move limitation
     for s in assumptions { rep.scope[u.member].premises.push(s.clone()) }
@@ -352,6 +359,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
     bind.Pack.pack(rep.snapshot, mut raw.items)
     bind.Pack.pack(rep.targets, mut raw.items)
     bind.Pack.pack(rep.instance, mut raw.items)
+    bind.Pack.pack(rep.no_wrap, mut raw.items)
     bind.Pack.pack(rep.premises, mut raw.items)
     bind.Pack.pack(rep.scope, mut raw.items)
     bind.Pack.pack(rep.expected, mut raw.items)
@@ -384,7 +392,9 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
 
 priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) {
     let calls = contract_call_components(bodies)
-    for at in 0..units.len() { contract_discover(at, prog, units, bodies, calls, sites, mut rep) }
+    let selected: Set<str> = []
+    for origin in rep.no_wrap { let _ = selected.insert(origin.clone()) }
+    for at in 0..units.len() { contract_discover(at, prog, units, bodies, calls, sites, selected, mut rep) }
     contract_freeze(mut rep)
 }
 
@@ -402,6 +412,7 @@ priv fn contract_freeze(mut rep: ContractReport) {
 }
 
 priv fn contract_reconciled(rep: ContractReport) -> bool {
+    if !contract_wrap_complete(rep) { return false }
     if rep.manifest == "" || rep.manifest != contract_fingerprint(rep) { return false }
     if rep.ok != contract_success(rep) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }
     let members = Map.new<str, u64>()

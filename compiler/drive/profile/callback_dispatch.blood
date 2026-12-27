@@ -152,8 +152,24 @@ priv fn callback_edge(p: blood.smt.Program, caller: blood.smt.Proc, b: u64, i: u
     .Some(CallbackEdge { site, call: .Call { dst, callee: code, args: move actual } })
 }
 
+/// Substitution passes capture places at the point of use. A task
+/// packet can instead copy a shared value at construction. Use the
+/// same classifier as native lowering and exclude unclassified shapes.
+priv fn callback_borrows(pr: blood.smt.Proc) -> bool {
+    for block in pr.f.blocks {
+        for inst in block.insts {
+            if inst.op is .MakeStackFn { dst, captures, .. } &&
+                !(compiler.bir_task_packet_dst_status(pr.types.view_of(), pr.f, dst, captures.len()) is .No) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn callback_plan(p: blood.smt.Program, at: u64) -> Option<CallbackPlan> {
     let caller = p.procs[at]
+    if !callback_borrows(caller) { return .None }
     let f = caller.f
     if f.params.any(|q| callback_handle(caller, q.ty)) || callback_handle(caller, f.return_type) { return .None }
     let handles = [callback_handle(caller, ty) for ty in f.reg_types]

@@ -125,6 +125,7 @@ priv fn relay_register(f: compiler.BirFunction, handles: Vec<bool>) -> Option<u3
 priv fn relay_plan(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, p: blood.smt.Program,
     rep: ContractReport, parent: u64, incoming: Vec<u64>) -> Option<RelayPlan> {
     let caller = p.procs[parent]
+    if !callback_borrows(caller) { return .None }
     let f = caller.f
     let handles = [callback_handle(caller, ty) for ty in f.reg_types]
     let reg = relay_register(f, handles)?

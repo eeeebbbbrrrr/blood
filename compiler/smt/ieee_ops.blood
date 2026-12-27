@@ -1,0 +1,116 @@
+/// A closed vocabulary of typed IEEE-754 operations with bit-vector
+/// inputs and outputs. The request generator supplies the bodies. No
+/// caller-supplied FP operator, format, rounding mode or binder is emitted.
+namespace blood.smt;
+
+priv struct FloatOp {
+    priv name: str
+    priv width: u64
+    priv arity: u64
+    priv result: u64
+    priv body: str
+}
+
+priv fn fp_format(w: u64) -> str { if w == 32 { "8 24" } else { "11 53" } }
+
+priv fn fp_read(w: u64, name: str) -> str {
+    "((_ to_fp ${fp_format(w)}) $name)"
+}
+
+/// NaN payloads are unobservable in the eligible operations. Match the
+/// evaluator's quiet NaN for transport across named definitions. A cast
+/// exposing any computed float's integer representation remains excluded.
+priv fn fp_pack(w: u64, expr: str) -> str {
+    let nan = if w == 32 { 0x7fc00000u64 } else { 0x7ff8000000000000u64 }
+    "(let ((z $expr)) (ite (fp.isNaN z) ${bv(nan, w)} (fp.to_ieee_bv z)))"
+}
+
+priv fn fp_integer_bounds(w: u64, n: u64, signed: bool) -> (u64, u64, str, str) {
+    let power = if signed { n - 1 } else { n }
+    let exponent = if w == 32 { (power + 127) << 23 } else { (power + 1023) << 52 }
+    let upper = fp_read(w, bv(exponent, w))
+    let lower = if signed { "(fp.neg $upper)" } else { fp_read(w, bv(0, w)) }
+    let top = if power == 64 { std.u64.MAX } else { (1u64 << power) - 1 }
+    let bottom = if signed { 1u64 << power } else { 0u64 }
+    (bottom, top, lower, upper)
+}
+
+/// Saturating conversion truncates towards zero only inside the range
+/// where SMT defines the result. The exact power-of-two threshold avoids
+/// rounding an integer maximum into a neighboring representable value.
+priv fn fp_saturate(w: u64, n: u64, signed: bool) -> str {
+    let (lo, hi, lower, upper) = fp_integer_bounds(w, n, signed)
+    let x = fp_read(w, "a")
+    let op = if signed { "fp.to_sbv" } else { "fp.to_ubv" }
+    let finite = "((_ $op $n) RTZ $x)"
+    let bounded = "(ite (fp.geq $x $upper) ${bv(hi, n)} $finite)"
+    let clipped = "(ite (fp.leq $x $lower) ${bv(lo, n)} $bounded)"
+    "(ite (fp.isNaN $x) ${bv(0, n)} $clipped)"
+}
+
+priv fn fp_conversions(mut out: Vec<FloatOp>, w: u64) {
+    for n in [8u64, 16, 32, 64] {
+        for sign in ["s", "u"] {
+            let to = if sign == "s" { "to_fp" } else { "to_fp_unsigned" }
+            out.push(FloatOp { name: "bfp${w}_from_$sign$n", width: n, arity: 1, result: w,
+                body: fp_pack(w, "((_ $to ${fp_format(w)}) RNE a)") })
+            out.push(FloatOp { name: "bfp${w}_sat_$sign$n", width: w, arity: 1, result: n,
+                body: fp_saturate(w, n, sign == "s") })
+        }
+    }
+    let src = if w == 32 { 64u64 } else { 32u64 }
+    let source = fp_read(src, "a")
+    out.push(FloatOp { name: "bfp${w}_resize", width: src, arity: 1, result: w,
+        body: fp_pack(w, "((_ to_fp ${fp_format(w)}) RNE $source)") })
+}
+
+priv fn fp_operators() -> Vec<FloatOp> {
+    let out: Vec<FloatOp> = []
+    for w in [32u64, 64u64] {
+        let x = fp_read(w, "a")
+        let y = fp_read(w, "b")
+        let z = fp_read(w, "c")
+        for name in ["eq", "lt", "leq", "gt", "geq"] {
+            out.push(FloatOp { name: "bfp${w}_$name", width: w, arity: 2, result: 0,
+                body: "(fp.$name $x $y)" })
+        }
+        for name in ["add", "sub", "mul", "div"] {
+            out.push(FloatOp { name: "bfp${w}_$name", width: w, arity: 2, result: w,
+                body: fp_pack(w, "(fp.$name RNE $x $y)") })
+        }
+        out.push(FloatOp { name: "bfp${w}_neg", width: w, arity: 1, result: w,
+            body: fp_pack(w, "(fp.neg $x)") })
+        out.push(FloatOp { name: "bfp${w}_fma", width: w, arity: 3, result: w,
+            body: fp_pack(w, "(fp.fma RNE $x $y $z)") })
+        fp_conversions(mut out, w)
+    }
+    out
+}
+
+priv fn fp_definitions(text: str) -> str {
+    if !text.contains("(bfp") { return "" }
+    let prelude = ""
+    for op in fp_operators() {
+        if !text.contains("(${op.name} ") { continue }
+        let arg = "(_ BitVec ${op.width})"
+        let params = "(a $arg)"
+        if op.arity >= 2 { params.push(" (b $arg)") }
+        if op.arity == 3 { params.push(" (c $arg)") }
+        let result = if op.result == 0 { "Bool" } else { "(_ BitVec ${op.result})" }
+        prelude.push("(define-fun ${op.name} ($params) $result ${op.body})\n")
+    }
+    prelude
+}
+
+priv fn fp_sort(op: str, text: str, mut at: u64, names: Map<str, SmtBinding>,
+    mut needed: u64, depth: u64) -> Option<Sort> {
+    for item in fp_operators() {
+        if item.name != op { continue }
+        for i in 0..item.arity {
+            let part = term_sort(text, mut at, names, mut needed, depth + 1, true)?
+            if part != (.Bits { width: item.width }) { return .None }
+        }
+        return if item.result == 0 { .Some(.Bool) } else { .Some(.Bits { width: item.result }) }
+    }
+    .None
+}

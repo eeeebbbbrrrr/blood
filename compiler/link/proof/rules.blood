@@ -32,14 +32,20 @@ pub fn proof_carry_word(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<com
     if compiler.is_signed_int(word) { .None } else { .Some(word) }
 }
 
+priv fn proof_float(types: Vec<compiler.BirTypeNode>, id: u32) -> bool {
+    id.to_u64() < types.len() && types[id.to_u64()] is .Scalar { scalar } && (scalar is .F32 | .F64)
+}
+
 priv fn proof_cast(types: Vec<compiler.BirTypeNode>, a: u32, b: u32, kind: compiler.BirCastKind) -> ProofRule {
-    let from = proof_integer(types, a) ?? return .Unsupported
-    let to = proof_integer(types, b) ?? return .Unsupported
+    if a.to_u64() >= types.len() || b.to_u64() >= types.len() { return .Unsupported }
+    let .Scalar { scalar: from } = types[a.to_u64()] else { return .Unsupported }
+    let .Scalar { scalar: to } = types[b.to_u64()] else { return .Unsupported }
+    if from is .F16 || to is .F16 || (kind is .Bitcast && compiler.is_float(from)) { return .Unsupported }
     if !compiler.bir_cast_ok(kind, from, to) { return .Unsupported }
     match kind {
         .IntExtendSigned | .IntExtendUnsigned | .IntTrunc | .Bitcast => proof_builtin(.Cast)
         .IntToFloatSigned | .IntToFloatUnsigned | .FloatToIntSatSigned | .FloatToIntSatUnsigned
-        | .FloatExtend | .FloatTrunc => .Unsupported
+        | .FloatExtend | .FloatTrunc => proof_builtin(.Cast)
     }
 }
 
@@ -54,14 +60,14 @@ priv fn proof_unary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.BirU
         .LeadingZeros => if integer { proof_builtin(.LeadingZeros) } else { .Unsupported }
         .PopCount => if integer { proof_builtin(.Popcount) } else { .Unsupported }
         .SwapBytes => if integer { proof_builtin(.SwapBytes) } else { .Unsupported }
-        .FloatNeg => .Unsupported
+        .FloatNeg => proof_when(proof_float(types, ty))
     }
 }
 
 priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.BirBinOp) -> ProofRule {
     if ty.to_u64() >= types.len() { return .Unsupported }
     let integer = proof_integer(types, ty) is .Some(_)
-    if !integer && !(types[ty.to_u64()] is .Bool) { return .Unsupported }
+    if !integer && !proof_float(types, ty) && !(types[ty.to_u64()] is .Bool) { return .Unsupported }
     if !compiler.bir_binary_accepts(op, types[ty.to_u64()]) { return .Unsupported }
     match op {
         .IntAddChecked | .IntSubChecked | .IntMulChecked | .IntDivChecked | .IntRemChecked
@@ -75,7 +81,8 @@ priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.Bir
         .RotateLeft => if integer { proof_builtin(.RotateLeft) } else { .Unsupported }
         .IntMulHigh => proof_builtin(.MulHi)
         .Clmul => proof_builtin(.ClmulU64)
-        .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => .Unsupported
+        .FloatAdd | .FloatSub | .FloatMul | .FloatDiv => proof_when(proof_float(types, ty))
+        .FloatRem => .Unsupported
     }
 }
 
@@ -83,9 +90,11 @@ priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.Bir
 /// The source unsafe bitcast intrinsic has a wider domain and no such rule.
 pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> ProofRule {
     match op {
-        .Const { value, .. } => match value {
+        .Const { value, dst } => match value {
             .Unit | .Bool => .Modeled
-            .Scalar { scalar, .. } => proof_when(compiler.is_int(scalar))
+            .Scalar { scalar, .. } => proof_when(compiler.is_int(scalar) ||
+                (proof_reg(f, dst) is .Some(t) && proof_float(types, t) &&
+                    types[t.to_u64()] is .Scalar { scalar: declared } && declared == scalar))
         }
         .LoadConstDef { dst, .. } => {
             if dst.to_u64() >= f.reg_types.len() { return .Unsupported }
@@ -157,9 +166,9 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             | .FsMkdir | .FsReadlink | .ProcessRun => .Unsupported
         }
         .LaneOp { kind, .. } => match kind {
-            .Load | .Store | .Movemask | .Compress => lane_op(f, types, op)
+            .Load | .Store | .Movemask | .Compress | .Fma => lane_op(f, types, op)
             .LoadSlice | .StoreSlice | .Select | .Swizzle | .Alignr
-            | .Fma | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot | .SDot | .Madd
+            | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot | .SDot | .Madd
             | .WidenU8 | .WidenI8 | .UsDot => .Unsupported
         }
         .LaneBinary | .LaneSplat | .LaneGet => lane_op(f, types, op)

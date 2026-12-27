@@ -88,14 +88,16 @@ test "unavailable scope members count as skipped even when the manifest is rebui
     assert contract_reconciled(rep)
 }
 
-test "static bits do not establish support for a floating point constant" {
+test "floating literals require a matching format and never authorize external constant loads" {
     let f = contract_missing_body()
     f.reg_types = [1, 0, 2]
     let pr = blood.smt.Proc {
         name: "app.value", f, refs: [], callees: [],
         types: [.Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }, .Bool],
     }
-    assert blood.link.proof_op(pr.f, pr.types, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 0 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 0 }) is .Modeled
+    assert blood.link.proof_op(pr.f, pr.types, .Const { value: .Scalar { scalar: .F64, bits: 0 }, dst: 0 }) is .Unsupported
+    assert blood.link.proof_op(pr.f, pr.types, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 1 }) is .Unsupported
     assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 0, def_hash: 0 }) is .Unsupported
     assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 1, def_hash: 0 }) is .Evidence { need: .Constant }
     assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 2, def_hash: 0 }) is .Evidence { need: .Constant }

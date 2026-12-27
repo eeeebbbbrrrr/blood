@@ -33,6 +33,7 @@ priv fn contract_condition(c: blood.smt.GuardCondition) -> str {
         .TestCheck => "test condition is true"
         .Trap => "explicit trap is unreachable"
         .Refinement => "refinement law holds"
+        .Exit => "exit policy holds"
     }
 }
 
@@ -117,6 +118,7 @@ priv fn contract_route(
                 let guard = rep.defs[i].goals[j]
                 guard_id = guard.diagnostic.key.clone()
                 if check is .Refinement { condition = "${guard.operation} ${guard.mode}" }
+                if check is .Exit { condition = guard.operation.clone() }
                 if guard.diagnostic.original is .Some(original) { span = .Some(original.clone()) }
             }
         }

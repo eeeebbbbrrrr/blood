@@ -1,0 +1,364 @@
+/// Compare the same lowered cleanup graph with the VM and the symbolic walker.
+/// The high digits of the return value record stores in cleanup order.
+namespace blood.smt;
+
+priv fn failure_module(digit: u64) -> compiler.BirModule
+    fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let src = """
+        namespace cases;
+        struct First { code: u64 }
+        struct Second { code: u64 }
+        fn choose(mode: u64, mut log: u64) -> u64 fails { First, Second } {
+            defer { log = log * 10u64 + 1u64 }
+            errdefer { log = log * 10u64 + ${digit}u64 }
+            if mode == 1u64 { fail First { code: 11u64 } }
+            if mode == 2u64 { fail Second { code: 22u64 } }
+            if mode == 4u64 { return 1u64 / (mode - 4u64) }
+            7u64
+        }
+        fn relay(mode: u64, mut log: u64) -> u64 fails { First } {
+            try { choose(mode, mut log)? } catch {
+                First { code } => fail First { code }
+                Second { code } => fail First { code: code + 1u64 }
+            }
+        }
+        fn pass(mode: u64, mut log: u64) -> u64 fails { First } { relay(mode, mut log)? }
+        fn observe(mode: u64) -> u64 {
+            let log = 0u64
+            let value = if mode == 3u64 {
+                choose(1u64, mut log) ?? 44u64
+            } else {
+                try { pass(mode, mut log)? } catch { First { code } => code }
+            }
+            log * 100u64 + value
+        }
+        fn entry() -> u64 { observe(0u64) }
+        """
+    blood.check.check_k2_link([], src, "cases.entry")?
+}
+
+priv fn failure_program(m: compiler.BirModule) -> Program {
+    let callees: Vec<Option<u64>> = [if v is .Some(n) { .Some(n.to_u64()) } else { .None } for v in blood.eval.eval_callees(m)]
+    let procs: Vec<Proc> = []
+    for row in m.functions {
+        let name = for label in m.names { if label.def == row.def { break label.name.clone() } } else { "f${row.def}" }
+        procs.push(Proc { name, f: row.function.clone(), callees: callees.clone(), refs: [], types: m.types.clone() })
+    }
+    Program { procs }
+}
+
+test "failure tags retain the corresponding payload and final mutable state after cleanup" {
+    for digit in [2u64, 8] {
+        let m = failure_module(digit)?
+        let p = failure_program(m)
+        let at = for i in 0..p.procs.len() {
+            let pr = p.procs[i]
+            if pr.f.params.len() == 1 && pr.f.fails is .None { break i }
+        } else { assert false; return }
+        let ex = Ex { probes: Feasibility { normal_exit: true, safety: true } }
+        let input = leaf(mut ex, p.procs[at].types, p.procs[at].f.params[0].ty, "mode", false, .Parameter { index: 0 })
+        let out = run(mut ex, p, at, [input], "true", .None, false, [at])
+        if ex.term_error is .Some(why) { let _ = dbg(why.clone()); assert false; return }
+        if ex.gap is .Some || ex.incomplete is .Some { let _ = dbg((ex.gap.clone(), ex.incomplete.clone())) }
+        let cleanup = (digit * 10 + 1) * 100
+        let cases = [(0u64, 107u64), (1, cleanup + 11), (2, cleanup + 23), (3, cleanup + 44), (4, 0)]
+        for (mode, expected) in cases {
+            let h = blood.eval.heap_new()
+            let vm = try {
+                let v = blood.eval.run(m, at.to_u32(), [.Bits(mode)], mut h, blood.eval.Budget { max_steps: 4000 })?
+                blood.eval.eval_bits(v)?
+            } catch {
+                blood.eval.Trap { kind: .DivisionByZero } => { assert mode == 4; 0u64 }
+                blood.eval.Gap { what } => { let _ = dbg(what.clone()); assert false; return }
+                _ => ?
+            }
+            assert vm == expected
+        }
+        assert ex.incomplete is .None && ex.gap is .None
+        let .Int { t, bits: 64, .. } = out.value else { assert false; return }
+        let enc = export_terms(ex)
+        for (mode, expected) in cases {
+            assert ev_holds(enc, [mode], out.pc) == (mode != 4)
+            if mode != 4 { assert ev_holds(enc, [mode], "(= $t ${bv(expected, 64)})") }
+        }
+        // The only multiplications in choose are stores to the cleanup log.
+        // A divide trap executes neither store, even though defers are pending.
+        let choose = for i in 0..p.procs.len() {
+            if p.procs[i].f.fails is .Some(decl) && decl.variants.len() == 3 { break i }
+        } else { assert false; return }
+        let inner = encode(p, choose, et_params(), Feasibility { normal_exit: true, safety: true })
+        assert validate(inner) is .Ok
+        for (mode, copies) in [(0u64, 1u64), (1, 2), (2, 2), (4, 0)] {
+            let active = 0u64
+            let returns = 0u64
+            let traps = 0u64
+            for g in inner.goals {
+                assert g.blocked is .None
+                if g.kind is .NormalExit {
+                    returns += 1
+                    assert ev_holds(inner, [mode, 0], g.reach) == (mode == 0)
+                }
+                if g.kind is .Safety { point } && point.inst is .Some(i) {
+                    let op = p.procs[choose].f.blocks[point.block.to_u64()].insts[i.to_u64()].op
+                    if op is .Binary { op: .IntMulChecked | .IntMulNoWrap, .. } && ev_holds(inner, [mode, 0], g.reach) { active += 1 }
+                    if ev_holds(inner, [mode, 0], g.bad) { traps += 1 }
+                }
+            }
+            assert returns == 1 && active == copies && traps == (if mode == 4 { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+priv fn failure_pair() -> Program {
+    let f = et_fn(1, 0, 1, [1, 4, 4], [
+        et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+        et_block(1, [.MakeEnum { dst: 1, enum_hash: 7, variant_idx: 0, fields: [0] }], .Return { value: 1, origin: .None })
+        et_block(2, [.MakeEnum { dst: 2, enum_hash: 7, variant_idx: 1, fields: [0] }], .Return { value: 2, origin: .None })
+    ])
+    f.return_type = 4
+    f.fails = .Some(compiler.BirEnumDef { def: 7, variants: compiler.result_enum_variants(1u32, [1u32]), group: [] })
+    let pr = et_proc("conditional", f, [])
+    pr.types.push(.Enum { def: 7 })
+    Program { procs: [move pr] }
+}
+
+test "only the successful ABI tag witnesses a normal exit but ordinary enum values all return" {
+    let p = failure_pair()
+    let probes = Feasibility { normal_exit: true, safety: true }
+    let enc = encode(p, 0, et_params(), probes)
+    assert enc.goals.len() == 1 && enc.goals[0].kind is .NormalExit && enc.goals[0].blocked is .None
+    assert ev_holds(enc, [1], enc.goals[0].reach) && !ev_holds(enc, [0], enc.goals[0].reach)
+    p.procs[0].f.blocks[1].insts[0].op = .MakeEnum { dst: 1, enum_hash: 7, variant_idx: 1, fields: [0] }
+    let none = encode(p, 0, et_params(), probes)
+    assert none.goals[0].blocked is .None && none.goals[0].reach == "false"
+    p.procs[0].f.fails = .None
+    let plain = encode(p, 0, et_params(), probes)
+    assert plain.goals[0].blocked is .None
+    for x in [0u64, 1] { assert ev_holds(plain, [x], plain.goals[0].reach) }
+}
+
+test "inconsistent failure layouts, escaping interruption and unbalanced cleanup stay unresolved" {
+    for mutation in 0u64..6 {
+        let p = failure_pair()
+        match mutation {
+            0 => p.procs[0].f.blocks[1].insts[0].op = .MakeEnum { dst: 1, enum_hash: 8, variant_idx: 0, fields: [0] }
+            1 => p.procs[0].f.blocks[2].insts[0].op = .MakeEnum { dst: 2, enum_hash: 7, variant_idx: 3, fields: [0] }
+            2 => p.procs[0].f.blocks[2].term = .Interrupt { origin: .None }
+            3 => p.procs[0].f.blocks[2].insts.push(et_inst(.UnwindEnd { prev: 0 }))
+            4 => {
+                p.procs[0].types.push(.Scalar { scalar: .I32 })
+                p.procs[0].f.reg_types.push(5)
+                p.procs[0].f.blocks[2].insts.push(et_inst(.UnwindBegin { dst: 3 }))
+            }
+            _ => {
+                p.procs[0].f.reg_types.push(1)
+                p.procs[0].f.blocks[1].insts.push(et_inst(.InterruptTake { dst: 3 }))
+            }
+        }
+        let enc = encode(p, 0, et_params(), Feasibility { normal_exit: true, safety: true })
+        assert enc.goals.len() == 1 && enc.goals[0].blocked is .Some
+    }
+}
+
+test "interrupts reach caller cleanup without witnessing a normal exit" {
+    let probes = Feasibility { normal_exit: true, safety: true }
+    for interrupts in [true, false] { for returns in [true, false] {
+        let caller = et_fn(1, 0, 1, [1, 1, 1, 2, 2], [
+            et_block(0, [
+                et_load(0, 0)
+                .Call { dst: 1, callee: 0, args: [.ByValue { reg: 0, convention: .Read }] }
+                .InterruptTake { dst: 2 }
+            ], et_branch(2, 1, 2))
+            et_block(1, [
+                .Const { dst: 3, value: .Scalar { scalar: .U8, bits: 0 } }
+                et_bin(4, 2, .IntDivChecked, 3, 3)
+            ], .Interrupt { origin: .None })
+            et_block(2, [], .Return { value: 1, origin: .None })
+        ])
+        let child = et_fn(1, 0, 1, [1, 1], [
+            et_block(0, [et_load(0, 0), .Const { dst: 1, value: .Bool { value: true } }], et_branch(1, 1, 4))
+            et_block(1, [], et_branch(0, 2, 3))
+            et_block(2, [], .Trap { kind: .AssertionFailed, origin: .None })
+            et_block(3, [], .Trap { kind: .AssertionFailed, origin: .None })
+            et_block(4, [], .Trap { kind: .RequiresViolation, origin: .Some(8) })
+        ])
+        if interrupts { child.blocks[2].term = .Interrupt { origin: .None } }
+        if returns { child.blocks[3].term = .Return { value: 0, origin: .None } }
+        let p = Program { procs: [et_proc("caller", caller, [.Some(1)]), et_proc("child", child, [])] }
+        let ex = Ex { probes }
+        let flag = leaf(mut ex, p.procs[1].types, 1, "flag", false, .Parameter { index: 0 })
+        let out = run(mut ex, p, 1, [flag], "true", .None, false, [0, 1])
+        assert (out.uncertain is .Some) == interrupts
+        assert ev_holds(export_terms(ex), [1], out.pc) == interrupts
+        assert ev_holds(export_terms(ex), [0], out.pc) == returns
+        if interrupts { assert out.value is .Lost && out.finals[0] is .Lost }
+        let root = encode(p, 1, et_params(), probes)
+        let exit = safety_row(root, "exit")
+        assert (exit.blocked is .Some) == interrupts
+        assert !ev_holds(root, [1], exit.reach) && ev_holds(root, [0], exit.reach) == returns
+        let enc = encode(p, 0, et_params(), probes)
+        assert validate(enc) is .Ok
+        assert enc.goals.any(|g| g.kind is .CallEntry && g.blocked is .None)
+        let guard = safety_row(enc, "op/1/1/binary")
+        // The unmodelled InterruptTake blocks every live continuation.
+        // A callee that only traps has no continuation at all.
+        assert (guard.reach != "false") == (interrupts || returns)
+        assert (initial_verdict(guard) is .Unknown) == (interrupts || returns)
+        assert (safety_row(enc, "exit").blocked is .Some) == (interrupts || returns)
+    } }
+}
+
+test "an implicit direct field drop retires only that field and indirect drops cannot settle claims" {
+    let q = probe([.Tuple { items: [2, 2] }], [2, 2], [4])
+    let remain = Val.Int { t: bv(17, 8), bits: 8, signed: false }
+    q.st.slots[0].value = .Rec { fields: [remain.clone(), remain.clone()] }
+    let first = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let inst = et_inst(.DropSlot { slot: 0 })
+    inst.ownership = .Some(.Drop { access: .Root { at: first.clone() }, flag: .None, reuse: .None })
+    step(mut q.ex, q.program, 0, mut q.fr, mut q.st, inst, false, [0])
+    assert q.st.uncertain is .None && q.st.slots[0].value is .Rec { fields } && fields[0] is .Lost && fields[1] == remain
+    inst.ownership = .Some(.Drop { access: .Through { at: first, loan: 0, path: [] }, flag: .None, reuse: .None })
+    step(mut q.ex, q.program, 0, mut q.fr, mut q.st, inst, false, [0])
+    assert q.st.uncertain is .Some
+}
+
+test "a single unprojected mutable argument is isolated from every aliased argument" {
+    let pr = et_proc("caller", et_fn(1, 0, 2, [], []), [])
+    let x = compiler.BirCallArg.ByPlace { place: et_place(0), convention: .Inout }
+    assert scalar_inout(pr, [x.clone()])
+    assert !scalar_inout(pr, [x.clone(), x.clone()])
+    assert !scalar_inout(pr, [.ByPlace { place: et_place(0), convention: .Read }, x])
+    assert !scalar_inout(pr, [.ByValue { reg: 0, convention: .Inout }])
+}
+
+test "an extracted tag uses the linked unsigned register width" {
+    for (scalar, bits) in [(compiler.BirScalar.U8, 8u64), (.U16, 16), (.U32, 32), (.U64, 64)] {
+        let q = probe([.Enum { def: 0 }, .Scalar { scalar }], [4, 5, 5], [4])
+        feed(mut q, [
+            .MakeEnum { dst: 0, enum_hash: 0, variant_idx: 1, fields: [] }
+            .ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }
+            et_store(0, 0)
+            .ReadRecTag { dst: 2, enum_hash: 0, place: et_place(0) }
+        ])
+        assert q.ex.term_error is .None && q.fr.regs[1] == q.fr.regs[2]
+        let .Int { t, bits: width, signed: false } = q.fr.regs[1] else { assert false; return }
+        assert width == bits && t == bv(1, bits)
+        let symbolic = object(mut q.ex, "choice", false)
+        q.fr.regs[0] = symbolic
+        feed(mut q, [.ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }])
+        let .Int { t: dynamic, bits: n, signed: false } = q.fr.regs[1] else { assert false; return }
+        assert n == bits && ev_holds(export_terms(q.ex), [1], "(= $dynamic ${bv(1, bits)})")
+    }
+}
+
+test "only success owes the refined result while failure still owes refined mutable state" {
+    for code in [7u64, 9] {
+        let f = et_fn(1, 0, 2, [2, 2, 1, 4, 4, 2], [
+            et_block(0, [et_load(0, 0), .Const { dst: 1, value: .Scalar { scalar: .U8, bits: code } },
+                .Const { dst: 5, value: .Scalar { scalar: .U8, bits: 10 } },
+                et_bin(2, 2, .Lt, 0, 5)], et_branch(2, 1, 2))
+            et_block(1, [.MakeEnum { dst: 3, enum_hash: 7, variant_idx: 0, fields: [1] }], .Return { value: 3, origin: .Some(1) })
+            et_block(2, [et_store(0, 1), .MakeEnum { dst: 4, enum_hash: 7, variant_idx: 1, fields: [0] }], .Return { value: 4, origin: .Some(2) })
+        ])
+        f.params[0].convention = .Inout
+        f.return_type = 4
+        f.fails = .Some(compiler.BirEnumDef { def: 7, variants: compiler.result_enum_variants(2u32, [2u32]), group: [] })
+        let pr = et_proc("checked", f, [])
+        pr.types.push(.Enum { def: 7 })
+        pr.laws = Refinements { result: .Span { lo: 1, hi: 8, exact: true }, params: [.Span { lo: 8, hi: 12, exact: true }] }
+        let params: Vec<Param> = [Param { name: "x", rule: pr.laws.params[0] }]
+        let enc = encode(Program { procs: [pr] }, 0, params, Feasibility { normal_exit: true, safety: true })
+        let results = 0u64
+        let writes = 0u64
+        for g in enc.goals {
+            assert g.blocked is .None
+            let .Safety { point } = g.kind else { continue }
+            let .Refinement { crossing } = point.role else { assert false; return }
+            if crossing is .Result {
+                results += 1
+                assert point.block == 1 && ev_holds(enc, [8], g.bad) == (code == 9)
+                assert !ev_holds(enc, [11], g.reach)
+            } else if crossing is .Preserve { index: 0 } {
+                writes += 1
+                if point.block == 2 {
+                    assert ev_holds(enc, [11], g.bad) == (code == 7)
+                    assert !ev_holds(enc, [8], g.reach)
+                }
+            }
+        }
+        assert results == 1 && writes == 2
+    }
+}
+
+test "typed failures can bypass only the success clauses in a linked body" {
+    let p = failure_pair()
+    p.procs[0].f.blocks[0].term = et_branch(0, 3, 2)
+    p.procs[0].f.blocks.push(et_block(3, [], et_branch(0, 1, 4)))
+    p.procs[0].f.blocks.push(et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(7) }))
+    assert clause_order(p.procs[0].f) is .Some
+    p.procs[0].f.blocks[2].insts[0].op = .MakeEnum { dst: 2, enum_hash: 7, variant_idx: 0, fields: [0] }
+    assert clause_order(p.procs[0].f) is .None
+    p.procs[0].f.blocks[2].insts[0].op = .MakeEnum { dst: 2, enum_hash: 7, variant_idx: 1, fields: [0] }
+    p.procs[0].f.blocks[4].term = .Trap { kind: .RequiresViolation, origin: .Some(7) }
+    assert clause_order(p.procs[0].f) is .None
+}
+
+/// Join success with exactly one of two errors. The handler for tag 2
+/// always divides by zero, so its presence must affect both guard and exit.
+priv fn sparse_dispatch(error: u32, default_two: bool) -> Program {
+    let explicit = if default_two { 1u32 } else { 2u32 }
+    let fallback = if default_two { 6u32 } else { 5u32 }
+    let f = et_fn(1, 1, 1, [1, 4, 4, 4, 2, 1, 1, 1, 2, 2], [
+        et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+        et_block(1, [.MakeEnum { dst: 1, enum_hash: 0, variant_idx: 0, fields: [0] }, et_store(1, 1)], .Jump { target: 3 })
+        et_block(2, [.MakeEnum { dst: 2, enum_hash: 0, variant_idx: error, fields: [0] }, et_store(1, 2)], .Jump { target: 3 })
+        et_block(3, [et_load(3, 1), .ExtractEnumTag { dst: 4, enum_hash: 0, src: 3 }],
+            .Switch { discr: 4, discr_ty: .U8, cases: [
+                compiler.BirSwitchCase { case: 0, block: 4 }
+                compiler.BirSwitchCase { case: explicit.to_u64(), block: 4 + explicit }
+            ], default_bb: fallback })
+        et_block(4, [.ExtractEnumField { dst: 5, enum_hash: 0, variant_idx: 0, field_idx: 0, src: 3 }], .Return { value: 5, origin: .None })
+        et_block(5, [.ExtractEnumField { dst: 6, enum_hash: 0, variant_idx: 1, field_idx: 0, src: 3 }], .Return { value: 6, origin: .None })
+        et_block(6, [
+            .ExtractEnumField { dst: 7, enum_hash: 0, variant_idx: 2, field_idx: 0, src: 3 }
+            .Const { dst: 8, value: .Scalar { scalar: .U8, bits: 0 } }
+            et_bin(9, 2, .IntDivChecked, 8, 8)
+        ], .Return { value: 7, origin: .None })
+    ])
+    f.slots[1].ty = 4
+    let pr = et_proc("dispatch", f, [])
+    pr.types.push(.Enum { def: 0 })
+    Program { procs: [move pr] }
+}
+
+test "a sparse symbolic result retains the guard in both explicit and default handlers" {
+    for default_two in [false, true] { for error in [1u32, 2] {
+        let enc = encode(sparse_dispatch(error, default_two), 0, et_params(), Feasibility { normal_exit: true, safety: true })
+        assert enc.goals.len() == 2 && validate(enc) is .Ok
+        let guard = safety_row(enc, "op/6/2/binary")
+        let exit = safety_row(enc, "exit")
+        assert guard.blocked is .None && exit.blocked is .None
+        for flag in [0u64, 1] {
+            let trap = flag == 0 && error == 2
+            assert ev_holds(enc, [flag], guard.reach) == trap
+            assert ev_holds(enc, [flag], guard.bad) == trap
+            assert ev_holds(enc, [flag], exit.reach) != trap
+        }
+    } }
+}
+
+test "only immediate constructed tags justify pruning and tag sets use the switch width" {
+    let block = et_block(0, [.ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }], .Jump { target: 0 })
+    let q = probe([.Enum { def: 0 }], [4, 2], [])
+    q.fr.regs[1] = .Int { t: "tag", bits: 8, signed: false }
+    q.fr.regs[0] = object(mut q.ex, "input", false)
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+    q.fr.regs[0] = lost("unknown result")
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+    q.fr.regs[0] = .Var { tag: "choice", alts: [Alt { variant: 257, fields: [] }, Alt { variant: 1, fields: [] }] }
+    let tags = switch_tags(block, q.fr, 1, 8)
+    assert tags.len() == 1 && tags.contains(1) && switch_bits(257, 64) == 257
+    assert switch_tags(block, q.fr, 1, 16).len() == 0
+    block.insts.push(et_inst(.Copy { dst: 1, src: 1 }))
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+}

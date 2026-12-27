@@ -1,0 +1,78 @@
+/// The proof command's exit claims are Blood data. Share the package
+/// reader's closed records, duplicate-key rejection and literal handling.
+/// Expressions remain syntax until a concrete linked signature is available.
+namespace blood.drive_core;
+
+pub struct FailureSpec {
+    variant: u32
+    permitted: Option<blood.SurfaceExprId>
+    post: Option<blood.SurfaceExprId>
+    writes: Option<Vec<str>>
+}
+
+pub struct ExitSpec {
+    member: str
+    signature: str
+    success: Option<blood.SurfaceExprId>
+    only_errors: bool
+    errors: Option<Vec<FailureSpec>>
+}
+
+pub struct ExitFile { tree: blood.Surface, specs: Vec<ExitSpec> }
+
+priv fn exit_failure(tree: blood.Surface, id: blood.SurfaceExprId) -> FailureSpec fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Failure", ["variant", "when", "post", "writes"])?
+    let tag = pkg_need(tree, id, fields, "Failure", "variant")?
+    let e = tree.exprs[tag.index()]
+    let variant: Option<u64> = if e.kind is .Lit { spelling } { try std.num.parse_u64(spelling) } else { .None }
+    if !(variant is .Some(n) && n > 0 && n <= 4294967295u64) {
+        fail ManifestError.WrongShape { at: e.span, field: "variant", want: "a positive failure variant" }
+    }
+    let writes: Option<Vec<str>> = .None
+    if pkg_field(fields, "writes") is .Some {
+        let names: Vec<str> = []
+        for item in pkg_list(tree, fields, "writes", "a list of mutable parameter names")? {
+            let name = pkg_word(tree, item, "writes", "a mutable parameter name")?
+            if names.contains(name) { fail ManifestError.DuplicateKey { at: e.span, field: "writes", key: name } }
+            names.push(move name)
+        }
+        writes = .Some(move names)
+    }
+    FailureSpec { variant: (variant ?? 0).to_u32(), permitted: pkg_field(fields, "when"), post: pkg_field(fields, "post"), writes }
+}
+
+pub fn parse_exit_file(source: str) -> ExitFile fails { ManifestError, blood.Rejected } {
+    let (tree, root) = blood.parse_data_expr(source)?
+    let top = tree.exprs[root.index()]
+    let .List { items } = top.kind else {
+        fail ManifestError.WrongShape { at: top.span, field: "exits", want: "a list of exit specifications" }
+    }
+
+    let specs: Vec<ExitSpec> = []
+    for id in items {
+        let fields = pkg_fields(tree, id, "Exits", ["member", "signature", "success", "only_errors", "errors"])?
+        let member = pkg_text(tree, pkg_need(tree, id, fields, "Exits", "member")?, "member")?
+        let signature = pkg_text_or(tree, fields, "signature", "")?
+        let success = pkg_field(fields, "success")
+        let only_errors = pkg_flag(tree, fields, "only_errors")?
+        let errors: Option<Vec<FailureSpec>> = .None
+        if pkg_field(fields, "errors") is .Some {
+            let rows: Vec<FailureSpec> = []
+            for item in pkg_list(tree, fields, "errors", "a list of permitted failures")? {
+                let row = exit_failure(tree, item)?
+                if rows.any(|r| r.variant == row.variant) {
+                    fail ManifestError.DuplicateKey { at: tree.exprs[item.index()].span, field: "errors", key: "${row.variant}" }
+                }
+                rows.push(move row)
+            }
+            errors = .Some(move rows)
+        }
+        if member.trim() == "" || (only_errors && (success is .Some || !(errors is .Some(rows) && rows.len() > 0))) ||
+            (success is .None && errors is .None) {
+            fail ManifestError.WrongShape { at: tree.exprs[id.index()].span, field: "Exits", want: "a member and a consistent exit policy" }
+        }
+        specs.push(ExitSpec { member, signature, success, only_errors, errors })
+    }
+    if specs.len() == 0 || tree.exprs.len() > 4096 { fail ManifestError.WrongShape { at: top.span, field: "exits", want: "at least one policy" } }
+    ExitFile { tree: move tree, specs: move specs }
+}

@@ -62,6 +62,11 @@ test "an uncached direct shard reconstructs a private scalar guard only at the s
     }
     let alone_ir = emit_direct_run_bucket(ctx, alone.clone())?.ir
     assert alone_ir.contains("dz_trap_")
+    let orphan = alone.clone()
+    orphan.leaf_units = [job.units[0].clone()]
+    let orphan_ir = emit_direct_run_bucket(ctx, orphan.clone())?.ir
+    assert orphan_ir.contains("dz_trap_")
+    assert emit_direct_run_bucket(ctx, move orphan, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == orphan_ir
     assert emit_direct_run_bucket(ctx, move alone, .Reconstruct { unit: uid, block: 0, step: 2 })?.ir == alone_ir
 
     // A raw leaf that takes the address disqualifies the direct target

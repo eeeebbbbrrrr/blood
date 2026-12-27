@@ -395,7 +395,7 @@ priv fn emit_direct_run_bucket_core(
         emit_direct_buf_facts(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
     }
     let private_call_sites = emit_direct_private_buf_call_sites(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
-    let selected = emit_division_target(guard, ctx, ids, counted, decs, pool.cands, raw_idxs, private_ids)
+    let selected = emit_division_target(guard, ctx, ids, counted, decs, by_name.len(), raw_idxs, private_ids)
     // The facts above read every raw leaf; `kept` names (in `raw_idxs` order) the pool leaves a
     // unit may attach, and `leaf_idx` maps each one's id to its position in `kept`.
     let nl = raw_idxs.len()
@@ -496,8 +496,8 @@ priv fn emit_direct_run_bucket_core(
                 let final_unit = if selected is .Some((target_id, sites)) && target_id == ids[idx] {
                     match guard {
                         .Off => move verified
-                        .Reconstruct { block, step, .. } => blood.prove.reconstruct_division(move verified, block, step, sites)
-                        .Replay { evidence, .. } => blood.prove.replay_division(move verified, evidence, sites)
+                        .Reconstruct { block, step, .. } => reconstruct_division(move verified, block, step, sites)
+                        .Replay { evidence, .. } => replay_division(move verified, evidence, sites)
                     }
                 } else { move verified }
                 emit_verified_direct_unit(move final_unit, metadata_base, mut shard_glue)?

@@ -20,7 +20,9 @@ no value, leave the request off. An empty or corrupted replay request
 does not trigger reconstruction.
 
 The shard computes eligibility again from current private membership,
-direct calls and references in the members and raw leaves. It excludes
+direct calls among primary members and address references. Any raw
+external leaf, duplicate member name or duplicate ID disqualifies the
+shard. Only the emitter's private helpers perform this rewrite. It excludes
 address-taken, exported, step-counted and externally callable bodies. The
 count used by the checker does not change the backend's linkage, inlining
 or buffer hints. No caller argument, service result or external promise
@@ -63,7 +65,7 @@ The argument also covers a suffix which never returns. It gives no
 permission to delete predicate evaluation, inline a contract or remove a
 different instruction.
 
-[The transformation](guard_removal.blood) changes only the selected
+[The transformation](../emit/direct/bucket/guard_removal.blood) changes only the selected
 opcode on a private copy. Mandatory unit validation and independent
 proof checking run again. On a missing premise or any rejected edit,
 the original verified unit remains available. An invalid original cannot

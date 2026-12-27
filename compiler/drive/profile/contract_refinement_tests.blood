@@ -36,10 +36,56 @@ test "signed refinement signatures preserve the interval and distinguish unread 
             let .Some(name) = names.get_view(unit.id) else { continue }
             if name.pkg != "app" || (name.label != "plain" && name.label != "even") { continue }
             assert found.insert(name.label.clone())
-            let rules = contract_rules(prog, unit.content, 1)
+            let pr = blood.smt.Proc { name: name.label.clone(), f: blood.link.decode_unit_body(unit.unit)?,
+                types: unit.unit.unit.types.clone(), refs: [], callees: [] }
+            let rules = contract_rules(prog, unit.content, pr).params
             assert rules.len() == 1
             assert rules[0] is .Span { lo, hi, exact } && lo == 253 && hi == 2 && exact == (name.label == "plain")
         }
         assert found.len() == 2
     }
+}
+
+test "proof inventory keeps conversion traps, predicate equivalence and all refined boundaries" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-laws")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 117)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/main.blood", """
+            namespace app;
+            pub type Small = u8 where self >= 1 && self <= 5
+            pub type Narrow = Small where self <= 3
+            pub fn make(x: u8) -> Small { Small(x) }
+            pub fn keep(x: Small) -> Small { x }
+            pub fn narrow(x: Narrow) -> Narrow { x }
+            pub fn main() -> u8 { keep(make(2)) }
+            """)
+        let list = contract_inventory_run(dir, id, ["proof", "--list", "app.main"])?
+        if list.code != 0 { let _ = dbg(list.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(list.text.trim())?
+        assert rep.defs.any(|d| d.name == "app.main" && d.goals.any(|g| g.operation == "refined argument 0 of app.keep"))
+        assert rep.defs.any(|d| d.name == "app.make" && d.goals.any(|g| g.operation == "refined return") &&
+            d.goals.any(|g| g.id.contains("/trap/")))
+        assert rep.defs.any(|d| d.name == "app.Small" && d.goals.any(|g| g.operation == "refinement predicate"))
+        assert rep.scope.any(|m| m.name == "app.Small" && m.source is .Some(_) && m.limitation == "")
+        for d in rep.defs {
+            for g in d.goals {
+                if g.origin == "" { let _ = dbg("missing origin ${d.name} ${g.id} ${g.operation}"); assert false }
+            }
+        }
+        let next = contract_inventory_run(dir, id, ["proof", "--list", "app.narrow"])?
+        assert next.code == 0
+        let nested = std.json.decode<ContractReport>(next.text.trim())?
+        assert nested.defs.any(|d| d.name == "app.narrow" && d.goals.any(|g| g.mode == "inclusive range [1, 3]" && g.diagnostic.property == "refined return satisfies the inclusive range [1, 3]"))
+    }
+}
+
+test "refinement diagnostics render signed bounds in source order" {
+    assert contract_range(253, 2, .Some(.I8)) == "inclusive range [-3, 2]"
+    assert contract_range(128, 255, .Some(.I8)) == "inclusive range [-128, -1]"
+    assert contract_range(128, 255, .Some(.U8)) == "inclusive range [128, 255]"
+    assert contract_range(1u64 << 63, 0u64, .Some(.I64)) == "inclusive range [-9223372036854775808, 0]"
 }

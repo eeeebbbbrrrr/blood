@@ -975,6 +975,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let label = if target is .Some(t) { p.procs[t].name.clone() } else { "a function whose body is not available" }
     let recursive = target is .Some(t) && (for s in stack { if s == t { break true } } else { false })
     let top = stack.len() == 1
+    if fr.safety && target is .Some(t) { refined_arguments(mut ex, st, p.procs[t], origin, vals) }
     if target is .Some(t) && readable && !recursive && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit) {
         if ex.probes.enabled() {
             for a in args {
@@ -1412,8 +1413,13 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             }
             // Capture the return operand with the state at this exit. The
             // remaining blocks may write locals but cannot change that value.
-            .Return { value, .. } => if st.pc != "false" {
-                exits.push((st.clone(), fr.regs[value.to_u64()].clone()))
+            .Return { value, origin } => {
+                if fr.safety {
+                    ex.route.push(GoalSite { proc: at, block: b, inst: .None })
+                    refined_return(mut ex, st, pr, b, origin, args, fr.regs[value.to_u64()])
+                    if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
+                }
+                if st.pc != "false" { exits.push((st.clone(), fr.regs[value.to_u64()].clone())) }
             }
             .Trap { kind, origin } => {
                 if !trap_guard(kind) && !(kind is .RequiresViolation | .EnsuresViolation) {
@@ -1491,8 +1497,7 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }
-            let le = if signed { "bvsle" } else { "bvule" }
-            let _ = emit_binding(mut ex, "(assert (and ($le ${bv(lo, bits)} $t) ($le $t ${bv(hi, bits)})))")
+            let _ = emit_binding(mut ex, "(assert ${span_test(t, bits, signed, lo, hi)})")
         }
         args.push(move v)
     }

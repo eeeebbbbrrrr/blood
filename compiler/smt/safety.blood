@@ -12,6 +12,7 @@ pub enum SafetyRole {
     Runtime
     TestCheck
     Trap { kind: compiler.BirTrapKind }
+    Refinement { crossing: Crossing }
 }
 
 @derive(Copy, Eq, bind.Pack)
@@ -36,6 +37,15 @@ pub fn SafetyPoint.key(point: SafetyPoint) -> str {
     if point.role is .Trap { kind } {
         return if point.inst is .None && trap_guard(kind) { "trap/${point.block}" } else { "" }
     }
+    if point.role is .Refinement { crossing } {
+        return match (point.inst, crossing) {
+            (.Some(i), .Argument { index }) => "op/${point.block}/$i/refined/$index"
+            (.None, .Result) => "return/${point.block}/refined"
+            (.None, .Preserve { index }) => "return/${point.block}/preserve/$index"
+            (.None, .Predicate) => "return/${point.block}/law"
+            _ => ""
+        }
+    }
     let i = point.inst ?? return ""
     let op = "op/${point.block}/$i"
     match point.role {
@@ -46,7 +56,7 @@ pub fn SafetyPoint.key(point: SafetyPoint) -> str {
         .Utf8 => "$op/utf8"
         .Runtime => "$op/trap"
         .TestCheck => "$op/test"
-        .Trap => ""
+        .Trap | .Refinement => ""
     }
 }
 

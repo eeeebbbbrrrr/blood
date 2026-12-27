@@ -89,6 +89,17 @@ priv fn contract_property(g: ContractGoal) -> str {
         "domain" => "some input satisfies every entry condition"
         "exit" => "some admitted input returns successfully"
         "safety" => {
+            if g.operation == "assertion_failed" {
+                if g.diagnostic.original is .Some(s) { return "assertion holds at ${s.text}" }
+                if g.diagnostic.site is .Some(s) { return "assertion holds at ${s.text}" }
+                return "assertion holds"
+            }
+            if g.mode == WRAP_CLAIM { return "${g.operation} fits its integer type without wrapping" }
+            if g.mode == "unread refinement" { return "${g.operation} satisfies the unresolved refinement" }
+            if g.mode.starts_with("inclusive range [") {
+                if g.operation == "refinement predicate" { return "predicate agrees with the ${g.mode}" }
+                return "${g.operation} satisfies the ${g.mode}"
+            }
             if g.diagnostic.original is .Some(s) { "${g.operation} does not trap in ${s.text}" }
             else if g.diagnostic.site is .Some(s) { "${g.operation} does not trap in ${s.text}" }
             else { "${g.operation} does not trap" }

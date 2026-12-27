@@ -1,0 +1,169 @@
+/// Recover only the range facts carried by the accepted signature, and
+/// compare the final scalar against the declared base before using any fact.
+namespace blood.drive;
+
+/// Whether `ty`, read from signature row `row`, holds a refined type anywhere. Anything that can't
+/// be resolved counts, so a rule is never silently dropped.
+priv fn contract_refined(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, mut seen: Set<u32>) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return true }
+    match types.nodes[i] {
+        .View { elem } | .Mut { elem } | .Slice { elem } | .Array { elem, .. } | .Buf { elem } => contract_refined(sigs, row, types, elem, mut seen)
+        .Tuple { items } => { for t in items { if contract_refined(sigs, row, types, t, mut seen) { return true } }; false }
+        .Named { slot, args } => {
+            for t in args { if contract_refined(sigs, row, types, t, mut seen) { return true } }
+            let .Some(next) = blood.row_from(sigs, row, slot) else { return true }
+            if next.to_u64() >= sigs.sig_count() { return true }
+            if !seen.insert(next) { return false }
+            let sig = sigs.sig_view(next.to_u64())
+            match sig.node {
+                .Refined => true
+                .Struct { fields, .. } => { for f in fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } }; false }
+                .Enum { variants, .. } => {
+                    for v in variants { for f in v.fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } } }
+                    false
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn contract_law(sigs: blood.Sigs, at: u32, scalar: Option<compiler.BirScalar>) -> blood.smt.ParamRule {
+    let machine = scalar ?? return .Vague
+    let width = compiler.bit_width(machine)
+    if compiler.is_float(machine) || !(width == 8 || width == 16 || width == 32 || width == 64) { return .Vague }
+    let mask = blood.check.law_word_max(width.to_u8())
+    let top = 1u64 << 63
+    let half = 1u64 << (width - 1)
+    let signed = compiler.is_signed_int(machine)
+    let lo = if signed { top - half } else { 0u64 }
+    let hi = if signed { top + (half - 1) } else { mask }
+    let exact = true
+    let seen = Set.new<u32>()
+    let row = at
+    // Follow the same bounded alias chain as blood.check.refine_unwrap.
+    for _ in 0..32 {
+        if row.to_u64() >= sigs.sig_count() || !seen.insert(row) { return .Vague }
+        let sig = sigs.sig_view(row.to_u64())
+        let .Refined { base, law, .. } = sig.node else { return .Vague }
+        if sig.generics.len() != 0 || law.clauses.len() == 0 { return .Vague }
+        for clause in law.clauses {
+            match clause {
+                .InSpan { lo: l, hi: h } => { if l > lo { lo = l }; if h < hi { hi = h } }
+                .Unread => exact = false
+            }
+        }
+        let i = blood.Ordinal.index(base)
+        if i >= sig.types.nodes.len() { return .Vague }
+        match sig.types.nodes[i] {
+            .Named { slot, args } if args.len() == 0 => row = blood.row_from(sigs, row, slot) ?? return .Vague
+            .Int { signed: sign, bits } if sign == signed && bits.to_u64() == width => {
+                // Empty intersections stay empty even if narrowing a bound
+                // to this width would otherwise wrap it back into the domain.
+                if lo > hi { return .Span { lo: 1, hi: 0, exact } }
+                return if signed { .Span { lo: (lo ^ top) & mask, hi: (hi ^ top) & mask, exact } }
+                    else { .Span { lo, hi, exact } }
+            }
+            _ => return .Vague
+        }
+    }
+    .Vague
+}
+
+priv fn contract_rule(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, scalar: Option<compiler.BirScalar>) -> blood.smt.ParamRule {
+    let t = ty
+    for _ in 0..types.nodes.len() {
+        let i = blood.Ordinal.index(t)
+        if i >= types.nodes.len() { return .Vague }
+        if types.nodes[i] is .View { elem } { t = elem; continue }
+        if types.nodes[i] is .Named { slot, args } {
+            let next = blood.row_from(sigs, row, slot) ?? return .Vague
+            if next.to_u64() >= sigs.sig_count() { return .Vague }
+            if sigs.sig_view(next.to_u64()).node is .Refined {
+                if args.len() != 0 { return .Vague }
+                return contract_law(sigs, next, scalar)
+            }
+        }
+        let seen: Set<u32> = []
+        return if contract_refined(sigs, row, types, t, mut seen) { .Vague } else { .Any }
+    }
+    .Vague
+}
+
+priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc) -> blood.smt.Refinements {
+    let count = pr.f.params.len()
+    if prog.def_rows.lookup(content) is .Some(row) && row.to_u64() < prog.sigs.sig_count() {
+        let sig = prog.sigs.sig_view(row.to_u64())
+        match sig.node {
+            .Fn { params, ret, .. } if params.len() == count => {
+                let args = [contract_rule(prog.sigs, row, sig.types, params[i].ty, pr.integer_type(pr.f.params[i].ty)) for i in 0..count]
+                let result = contract_rule(prog.sigs, row, sig.types, ret, pr.integer_type(pr.f.return_type))
+                return blood.smt.Refinements { params: move args, result }
+            }
+            .Refined { base, .. } if count == 1 => {
+                let scalar = pr.integer_type(pr.f.params[0].ty)
+                let arg = contract_rule(prog.sigs, row, sig.types, base, scalar)
+                let predicate = contract_law(prog.sigs, row, scalar)
+                return blood.smt.Refinements { params: [arg], predicate }
+            }
+            _ => ()
+        }
+    }
+    blood.smt.Refinements { params: [blood.smt.ParamRule.Vague for _ in 0..count] }
+}
+
+priv fn contract_endpoint(bits: u64, n: u64) -> str {
+    if bits == 64 { return "${n.to_i64()}" }
+    if bits != 0 && bits < 64 && n >= (1u64 << (bits - 1)) && n < (1u64 << bits) {
+        return "-${(1u64 << bits) - n}"
+    }
+    "$n"
+}
+
+priv fn contract_range(lo: u64, hi: u64, scalar: Option<compiler.BirScalar>) -> str {
+    if scalar is .Some(t) && compiler.is_signed_int(t) {
+        let bits = compiler.bit_width(t)
+        return "inclusive range [${contract_endpoint(bits, lo)}, ${contract_endpoint(bits, hi)}]"
+    }
+    "inclusive range [$lo, $hi]"
+}
+
+priv fn contract_crossings(mut d: ContractDef, p: ContractPoint, pr: blood.smt.Proc, b: u64, i: Option<u32>,
+                            source: Option<ContractSource> = .None, origin: Option<u32> = .None) {
+    for c in pr.refinement_checks(b.to_u32(), i) {
+        let .Refinement { crossing } = c.point.role else { continue }
+        let what = match crossing {
+            .Argument { index } => "refined argument $index of ${pr.name}"
+            .Result => "refined return"
+            .Predicate => "refinement predicate"
+            .Preserve { index } => "preserve refined parameter $index"
+        }
+        let mode = if c.rule is .Span { lo, hi, exact: true } { contract_range(lo, hi, c.scalar) } else { "unread refinement" }
+        let at = d.goals.len()
+        contract_expect(mut d, p, c.point.key(), .Safety, what, mode)
+        if crossing is .Argument { index } {
+            d.goals[at].ordinal = .Some(index.to_u64())
+        } else if source is .Some(s) && refined_return_rank(s, origin) is .Some(rank) {
+            let role = blood.digest("blood.proof.refinement.v1", blood_core.packed(crossing)).hex()
+            d.goals[at].ordinal = .Some(rank)
+            d.goals[at].origin = contract_origin(s.key, role, "", .Some(rank))
+        }
+    }
+}
+
+/// The checked postcondition join has a single result binding. Without
+/// that join, match the returning expression to a unique checked exit.
+priv fn refined_return_rank(source: ContractSource, origin: Option<u32>) -> Option<u64> {
+    if source.result is .Some { return .Some(0) }
+    let expr = origin ?? return .None
+    let rank: Option<u64> = .None
+    for i in 0..source.returns.len() {
+        if source.returns[i].expr == expr {
+            if rank is .Some { return .None }
+            rank = .Some(i)
+        }
+    }
+    rank
+}

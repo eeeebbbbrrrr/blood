@@ -133,6 +133,8 @@ priv fn contract_call_checks(
         contract_expect(mut d, point, "missing/$b/$i", .Unsupported, "missing body of ${member.name}")
         return
     }
+    let first = d.goals.len()
+    contract_crossings(mut d, point, target, b, .Some(i.to_u32()))
     let start = d.goals.len()
     for t in 0..target.f.blocks.len() {
         if target.f.blocks[t].term is .Trap { kind: .RequiresViolation, origin } {
@@ -144,11 +146,12 @@ priv fn contract_call_checks(
             if declared.located { d.goals[at].declared = "${declared.file}:${declared.line}:${declared.col}" }
         }
     }
-    if d.goals.len() == start { return }
-    contract_expect(mut d, point, blood.smt.evaluation_key(b, i), .RequiresSafety, "precondition evaluation")
-    let last = d.goals.len() - 1
-    d.goals[last].diagnostic.declaration = contract_span(ctx, .Decl { part: .Header })
-    for j in start..d.goals.len() {
+    if d.goals.len() != start {
+        contract_expect(mut d, point, blood.smt.evaluation_key(b, i), .RequiresSafety, "precondition evaluation")
+        let last = d.goals.len() - 1
+        d.goals[last].diagnostic.declaration = contract_span(ctx, .Decl { part: .Header })
+    }
+    for j in first..d.goals.len() {
         d.goals[j].callee_id = member.id.clone()
         d.goals[j].callee = target.name.clone()
     }
@@ -170,8 +173,13 @@ priv fn contract_local(pr: blood.smt.Proc, ty: u32) -> bool {
 priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFunction) -> bool {
     let .Some(i) = row else { return false }
     if i.to_u64() >= sigs.sig_count() { return false }
-    let .Fn { has_requires, params, .. } = sigs.sig_view(i.to_u64()).node else { return false }
-    params.len() == f.params.len() && has_requires == f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. })
+    match sigs.sig_view(i.to_u64()).node {
+        .Fn { has_requires, params, .. } => params.len() == f.params.len() &&
+            has_requires == f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. })
+        .Refined => f.params.len() == 1 && f.params[0].convention is .Read &&
+            !f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation | .EnsuresViolation, .. })
+        _ => false
+    }
 }
 
 /// Discover checks before encoding. No path conditions, SMT simplifications or verdicts
@@ -227,13 +235,14 @@ priv fn contract_discover(
         assumptions.push("Closure arguments and captures have no known relationship")
         limitation = "unverified closure environment"
     } else {
-        let rules = bodies.rules[at]
+        let rules = pr.laws.params
         for k in 0..rules.len() {
             match rules[k] {
                 .Any => ()
                 .Span { lo, hi, exact } => {
                     if !exact { limitation = "inexact input refinement" }
-                    assumptions.push("Parameter $k has inclusive range bits [$lo, $hi], exact=$exact")
+                    let ty = if k < f.params.len() { pr.integer_type(f.params[k].ty) } else { .None }
+                    assumptions.push("Parameter $k has ${contract_range(lo, hi, ty)}, exact=$exact")
                     domain = true
                 }
                 .Vague => {
@@ -277,8 +286,9 @@ priv fn contract_discover(
                                 call_ordinals.lookup(expr) is .Some(call) && occurrence < (copies.lookup(expr) ?? 0u64) {
                                 for j in first..d.goals.len() {
                                     let g = d.goals[j]
-                                    if g.clause != "requires-safety" && !(g.clause == "requires" && g.ordinal is .Some) { continue }
-                                    let key = contract_origin(source.key, g.clause, decl.key, g.ordinal, .Some(call), occurrence)
+                                    if g.clause != "requires-safety" && g.ordinal is .None { continue }
+                                    let role = if g.clause == "safety" { "refined argument" } else { g.clause.clone() }
+                                    let key = contract_origin(source.key, role, decl.key, g.ordinal, .Some(call), occurrence)
                                     d.goals[j].origin = move key
                                     d.goals[j].call = .Some(call)
                                     d.goals[j].occurrence = occurrence
@@ -318,6 +328,14 @@ priv fn contract_discover(
                     }
                     .Evidence { need: .Guard } => contract_expect(mut d, p, "trap/$b", .Safety, compiler.trap_name(kind), "explicit")
                     .Unsupported | .Modeled | .Evidence => contract_expect(mut d, p, "trap/$b", .Unsupported, compiler.trap_name(kind), "explicit")
+                }
+            }
+            .Return { origin, .. } => {
+                let p = contract_point(d.file, origin, ctx)
+                let first = d.goals.len()
+                contract_crossings(mut d, p, pr, b, .None, member.source, origin)
+                for j in first..d.goals.len() {
+                    if d.goals[j].origin == "" { limitation = "unresolved refined return" }
                 }
             }
             .Interrupt => contract_expect(mut d, body, "interrupt/$b", .Unsupported, "interruption")

@@ -17,8 +17,6 @@ priv const MAX_DEPTH: u64 = 8
 priv const MAX_BLOCKS: u64 = 256
 /// Ends the name of the input that says which variant an enum input holds.
 priv const TAG_SUFFIX: str = " (variant)"
-/// Every slice, text and buffer length is below this (`compiler.CAP_LIMIT` in `compiler/prove`).
-priv const LEN_BITS: u64 = 48
 
 priv struct Ex {
     probes: Feasibility = Feasibility {}
@@ -229,12 +227,44 @@ priv fn leaf(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, key: str, va
     v
 }
 
-/// The length of the input called `key`.
-priv fn leaf_len(mut ex: Ex, key: str, vague: bool, base: ValueId) -> str {
+/// Consult the same element layout as code generation. The proof unit
+/// retains no nominal layout table, so those sizes may be unavailable.
+priv fn item_size(types: Vec<compiler.BirTypeNode>, ty: u32, ptr: compiler.PtrWidth) -> Option<u64> {
+    let t = ty
+    for _ in 0..types.len() {
+        match node(types, t) {
+            .View { elem } | .Mut { elem } => t = elem
+            .Str => return .Some(1)
+            .Slice { elem } | .Buf { elem } => {
+                let m = compiler.empty_module()
+                m.types = types.clone()
+                let memo = compiler.abi_memo_at(m, ptr)
+                let layout = compiler.type_layout(m, mut memo, elem) ?? return .None
+                return .Some(layout.size)
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// All lengths lie below the capacity niche. Only elements that occupy
+/// storage are also limited by the target's maximum addressable byte span.
+priv fn leaf_len(mut ex: Ex, key: str, vague: bool, base: ValueId, types: Vec<compiler.BirTypeNode>, ty: u32) -> str {
     let k = "$key.len()"
     if ex.leaves.get_cloned(.Length { base }) is .Some(.Seq { len }) { return len }
-    let sym = input(mut ex, k, "(_ BitVec 64)", 64, false, vague, [])
-    let _ = emit_binding(mut ex, "(assert (= ((_ extract 63 $LEN_BITS) $sym) (_ bv0 ${64 - LEN_BITS})))")
+    let ptr = ex.probes.ptr_width
+    let size = item_size(types, ty, ptr)
+    let limit = if size is .Some(n) && n != 0 {
+        std.num.min(compiler.CAP_LIMIT, compiler.max_type_bytes(ptr) / n + 1)
+    } else { compiler.CAP_LIMIT }
+    let sym = input(mut ex, k, "(_ BitVec 64)", 64, false, vague || size is .None, [])
+    if size is .None {
+        let why = "the element layout of `$key` is unknown"
+        ex.taint.insert(sym.clone(), why.clone())
+        witness_gap(mut ex, why)
+    }
+    let _ = emit_binding(mut ex, "(assert (bvult $sym ${bv(limit, 64)}))")
     ex.leaves.insert(.Length { base }, Val.Seq { len: sym.clone() })
     sym
 }
@@ -284,7 +314,7 @@ priv fn len_of(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, v: Val) ->
     }
     match v {
         .Seq { len } => len.clone()
-        .Obj { id, key, vague } => leaf_len(mut ex, key, vague, id)
+        .Obj { id, key, vague } => leaf_len(mut ex, key, vague, id, types, ty)
         .Lost { why } => fresh(mut ex, "(_ BitVec 64)", why)
         _ => fresh(mut ex, "(_ BitVec 64)", "a value of unexpected shape")
     }

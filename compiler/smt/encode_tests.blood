@@ -2,9 +2,9 @@
 /// concrete inputs and must say exactly what the machine does.
 namespace blood.smt;
 
-/// A value of a term: a truth value, or the low `bits` bits of `n`.
+/// Wide intermediates occur in the encoder's 65-bit and 128-bit overflow checks.
 @derive(Copy)
-priv enum Sv { B { v: bool }, N { n: u64, bits: u64 } }
+priv enum Sv { B { v: bool }, N { n: u64, bits: u64 }, Wide { lo: u64, hi: u64, bits: u64 }, Invalid }
 
 priv struct Eval { env: Map<str, Sv>, toks: Vec<str>, at: u64 }
 
@@ -26,48 +26,97 @@ priv fn ev_tokens(s: str) -> Vec<str> {
 priv fn ev_next(mut e: Eval) -> str { e.at += 1; e.toks[e.at - 1].clone() }
 priv fn ev_num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 priv fn ev_mask(bits: u64) -> u64 { if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 } }
-priv fn ev_true(v: Sv) -> bool { v is .B { v: true } }
-priv fn ev_bits(v: Sv) -> (u64, u64) { if v is .N { n, bits } { (n, bits) } else { (0, 1) } }
 priv fn ev_signed(n: u64, bits: u64) -> i64 { ((n << (64 - bits)).to_i64()) >> (64 - bits).to_i64() }
+
+priv fn ev_same_sort(a: Sv, b: Sv) -> bool {
+    match (a, b) {
+        (.B, .B) => true
+        (.N { bits: x, .. }, .N { bits: y, .. }) | (.Wide { bits: x, .. }, .Wide { bits: y, .. }) => x == y
+        _ => false
+    }
+}
+
+/// Bit-vector arithmetic modulo 2^bits using two words. Discard every carry above the
+/// upper word and then mask that word to its declared width.
+@overflow(wrap)
+priv fn ev_wide(op: str, x: Sv, y: Sv) -> Sv {
+    let .Wide { lo: a, hi: ah, bits } = x else { return .Invalid }
+    let .Wide { lo: b, hi: bh, bits: w } = y else { return .Invalid }
+    if w != bits { return .Invalid }
+    let (lo, hi) = match op {
+        "=" => return .B(a == b && ah == bh)
+        "bvadd" => {
+            let (l, c) = std.u64.add_carry(a, b, 0)
+            (l, ah + bh + c)
+        }
+        "bvsub" => {
+            let (l, c) = std.u64.sub_borrow(a, b, 0)
+            (l, ah - bh - c)
+        }
+        "bvmul" => (a * b, a.mul_hi(b) + ah * b + a * bh)
+        _ => return .Invalid
+    }
+    .Wide { lo, hi: hi & ev_mask(bits - 64), bits }
+}
 
 /// Reads and evaluates the term at the cursor.
 priv fn ev_term(mut e: Eval) -> Sv {
     let t = ev_next(mut e)
     if t == "true" { return .B { v: true } }
     if t == "false" { return .B { v: false } }
-    if t != "(" { return e.env.lookup(t) ?? .N { n: 0, bits: 0 } }
+    if t != "(" { return e.env.lookup(t) ?? .Invalid }
     let op = ev_next(mut e)
     let k: u64 = 0
     let lo: u64 = 0
     if op == "_" {
         let n = ev_next(mut e)
         let bits = ev_num(ev_next(mut e))
-        let _ = ev_next(mut e)
-        return .N { n: ev_num(n[2..n.len()]), bits }
+        if ev_next(mut e) != ")" || !n.starts_with("bv") || bits == 0 || bits > 64 { return .Invalid }
+        let value = std.num.parse_u64(n[2..n.len()]) ?? return .Invalid
+        if value > ev_mask(bits) { return .Invalid }
+        return .N { n: value, bits }
     }
-    if op == "(" {
-        let _ = ev_next(mut e)
+    let indexed = op == "("
+    if indexed {
+        if ev_next(mut e) != "_" { return .Invalid }
         op = ev_next(mut e)
-        k = ev_num(ev_next(mut e))
-        if op == "extract" { lo = ev_num(ev_next(mut e)) }
-        let _ = ev_next(mut e)
+        k = std.num.parse_u64(ev_next(mut e)) ?? return .Invalid
+        if op == "extract" { lo = std.num.parse_u64(ev_next(mut e)) ?? return .Invalid }
+        if ev_next(mut e) != ")" { return .Invalid }
     }
+    if indexed != (op == "extract" || op == "zero_extend" || op == "sign_extend") { return .Invalid }
     let args: Vec<Sv> = []
     while e.toks[e.at] != ")" { args.push(ev_term(mut e)) }
     let _ = ev_next(mut e)
-    if op == "ite" { return if ev_true(args[0]) { args[1] } else { args[2] } }
-    if op == "not" { return .B { v: !ev_true(args[0]) } }
-    if op == "and" { return .B { v: ev_true(args[0]) && ev_true(args[1]) } }
-    if op == "xor" { return .B { v: ev_true(args[0]) != ev_true(args[1]) } }
-    if op == "or" { return .B { v: ev_true(args[0]) || ev_true(args[1]) } }
-    let (a, bits) = ev_bits(args[0])
+    if args.len() == 0 { return .Invalid }
+    if args[0] is .B(x) {
+        if op == "ite" && args.len() == 3 && ev_same_sort(args[1], args[2]) { return if x { args[1] } else { args[2] } }
+        if op == "not" && args.len() == 1 { return .B(!x) }
+        if args.len() != 2 { return .Invalid }
+        let .B(y) = args[1] else { return .Invalid }
+        return match op {
+            "=" => .B(x == y), "and" => .B(x && y), "xor" => .B(x != y), "or" => .B(x || y)
+            _ => .Invalid
+        }
+    }
+    if args[0] is .Wide && args.len() == 2 { return ev_wide(op, args[0], args[1]) }
+    let .N { n: a, bits } = args[0] else { return .Invalid }
     let mask = ev_mask(bits)
-    if op == "bvnot" { return .N { n: ~a & mask, bits } }
-    if op == "zero_extend" { return .N { n: a, bits: bits + k } }
-    if op == "sign_extend" { return .N { n: ev_signed(a, bits).to_u64() & ev_mask(bits + k), bits: bits + k } }
-    if op == "extract" { return .N { n: (a >> lo) & ev_mask(k - lo + 1), bits: k - lo + 1 } }
-    if op == "=" && args[0] is .B { v: x } { return .B { v: x == ev_true(args[1]) } }
-    let (b, _) = ev_bits(args[1])
+    if args.len() == 1 {
+        if op == "bvnot" { return .N { n: ~a & mask, bits } }
+        if op == "zero_extend" || op == "sign_extend" {
+            if k > 128 - bits { return .Invalid }
+            let neg = op == "sign_extend" && ev_signed(a, bits) < 0
+            let n = if neg { a | ~mask } else { a }
+            if bits + k <= 64 { return .N { n: n & ev_mask(bits + k), bits: bits + k } }
+            return .Wide { lo: n, hi: if neg { ev_mask(bits + k - 64) } else { 0 }, bits: bits + k }
+        }
+        if op == "extract" && lo <= k && k < bits { return .N { n: (a >> lo) & ev_mask(k - lo + 1), bits: k - lo + 1 } }
+        return .Invalid
+    }
+    if args.len() != 2 { return .Invalid }
+    let .N { n: b, bits: w } = args[1] else { return .Invalid }
+    if bits != w { return .Invalid }
     let (sa, sb) = (ev_signed(a, bits), ev_signed(b, bits))
     let n: u64 = match op {
         "=" => return .B { v: a == b }
@@ -91,11 +140,33 @@ priv fn ev_term(mut e: Eval) -> Sv {
         // SMT-LIB gives division by zero a value, so the encoder must rule it out itself.
         "bvudiv" => if b == 0 { mask } else { a / b }
         "bvurem" => if b == 0 { a } else { a % b }
-        "bvsdiv" => if sb == 0 { if sa < 0 { 1 } else { mask } } else { (sa / sb).to_u64() }
-        "bvsrem" => if sb == 0 { a } else { (sa % sb).to_u64() }
-        _ => { assert op == "a known operator"; 0 }
+        "bvsdiv" => if sb == 0 { if sa < 0 { 1 } else { mask } } else if sb == -1 { 0u64.wrapping_sub(a) } else { (sa / sb).to_u64() }
+        "bvsrem" => if sb == 0 { a } else if sb == -1 { 0 } else { (sa % sb).to_u64() }
+        _ => return .Invalid
     }
     .N { n: n & mask, bits }
+}
+
+/// Check the declared sort of each nullary definition against its actual RHS.
+priv fn ev_definition(mut e: Eval) -> bool {
+    let name = e.toks[e.at + 2].clone()
+    if e.env.contains(name) { return false }
+    if e.toks[e.at + 3] != "(" || e.toks[e.at + 4] != ")" { return false }
+    e.at += 5
+    let sort = e.at
+    if e.toks[sort] == "(" {
+        if e.toks[sort + 1] != "_" || e.toks[sort + 2] != "BitVec" || e.toks[sort + 4] != ")" { return false }
+        e.at += 5
+    } else { e.at += 1 }
+    let val = ev_term(mut e)
+    match val {
+        .B => if e.toks[sort] != "Bool" { return false }
+        .N { bits, .. } | .Wide { bits, .. } => if e.toks[sort] != "(" || ev_num(e.toks[sort + 3]) != bits { return false }
+        .Invalid => return false
+    }
+    if ev_next(mut e) != ")" { return false }
+    e.env.insert(name, val)
+    true
 }
 
 /// Whether term `t` of `enc` holds when its inputs take `vals`, in order.
@@ -107,18 +178,15 @@ priv fn ev_holds(enc: Encoding, vals: Vec<u64>, t: str) -> bool {
     }
     for line in enc.text.lines() {
         if !line.starts_with("(define-fun ") { continue }
-        // (define-fun NAME () SORT TERM)
         e.toks = ev_tokens(line)
-        let name = e.toks[2].clone()
-        e.at = 5
-        if e.toks[5] == "(" { while e.toks[e.at] != ")" { e.at += 1 } }
-        e.at += 1
-        let v = ev_term(mut e)
-        e.env.insert(name, v)
+        e.at = 0
+        assert ev_definition(mut e) && e.at == e.toks.len()
     }
     e.toks = ev_tokens(t)
     e.at = 0
-    ev_true(ev_term(mut e))
+    let .B(v) = ev_term(mut e) else { assert false; return false }
+    assert e.at == e.toks.len()
+    v
 }
 
 // --- small BIR bodies. Types: 0 unit, 1 bool, 2 u8, 3 i8 ---

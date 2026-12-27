@@ -1,0 +1,130 @@
+/// A chain of identities exposes exactly where a body ceases to be followed. The outer
+/// comparison has a concrete result until then. A lost return must leave the path live.
+namespace blood.smt;
+
+priv fn identity_chain(depth: u64, first_blocks: u64) -> Encoding {
+    let call_x: compiler.BirOp = .Call { dst: 1, callee: 0, args: [.ByValue { reg: 0, convention: .Read }] }
+    let root = et_fn(1, 0, 2, [2, 2, 1], [
+        et_block(0, [et_load(0, 0), call_x.clone(), et_bin(2, 2, .Eq, 0, 1)], et_branch(2, 1, 2))
+        et_block(1, [], .Return { value: 1, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    let p = Program { procs: [et_proc("root", root, [.Some(1)])] }
+    for i in 1u64..depth {
+        let blocks: Vec<compiler.BirBlock> = []
+        if i == 1 {
+            for b in 0u64..(first_blocks - 1) {
+                blocks.push(et_block(b.to_u32(), [], .Jump { target: (b + 1).to_u32() }))
+            }
+        }
+        let last = blocks.len().to_u32()
+        blocks.push(et_block(last, [et_load(0, 0), call_x.clone()], .Return { value: 1, origin: .None }))
+        p.procs.push(et_proc("hop$i", et_fn(1, 0, 2, [2, 2], blocks), [.Some(i + 1)]))
+    }
+    let leaf = et_fn(1, 0, 2, [2], [et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })])
+    p.procs.push(et_proc("leaf", leaf, []))
+    encode(p, 0, et_params())
+}
+
+test "call depth and block limits forget the result without discarding the return path" {
+    for (depth, blocks, followed) in [(8u64, 1u64, true), (9, 1, false), (2, 255, true), (2, 256, false)] {
+        let enc = identity_chain(depth, blocks)
+        assert enc.goals.len() == 1
+        let g = enc.goals[0]
+        assert g.kind is .Ensures && g.reach == "true" && g.blocked is .None
+        if followed {
+            assert g.inexact is .None && g.bad == "false"
+        } else {
+            assert g.inexact is .Some(why) && why.contains("leaf") && g.bad != "false"
+            assert verdicts(enc, "@bad 0\nsat\n((i0 #x00))\n@all\nsat\n@end\n")[0] is .Unknown
+        }
+    }
+}
+
+test "direct calls copy back only mutable arguments and missing bodies lose only writable arguments" {
+    let save = et_fn(1, 0, 2, [2], [et_block(0, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 41 } }, et_store(0, 0)
+    ], .Return { value: 0, origin: .None })])
+    save.params[0].convention = .Inout
+    let q = probe([], [2, 2, 2], [2, 2, 2])
+    q.program.procs.push(et_proc("save", save, []))
+    q.program.procs[0].callees = [.Some(1), .None]
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 7 } }
+        et_store(0, 0), et_store(1, 0), et_store(2, 0)
+        .Call { dst: 1, callee: 0, args: [.ByPlace { place: et_place(0), convention: .Inout }] }
+    ])
+    assert q.st.slots[0] == .Int { t: "(_ bv41 8)", bits: 8, signed: false }
+    assert q.fr.regs[1] == q.st.slots[0] && q.st.slots[1] == q.fr.regs[0]
+    feed(mut q, [.Call { dst: 2, callee: 1, args: [
+        .ByPlace { place: et_place(0), convention: .Read }
+        .ByPlace { place: et_place(1), convention: .Inout }
+        .ByPlace { place: et_place(2), convention: .Move }
+    ] }])
+    assert q.st.pc == "true" && q.fr.regs[2] is .Lost
+    assert q.st.slots[0] == q.fr.regs[1] && q.st.slots[1] is .Lost && q.st.slots[2] is .Lost
+}
+
+test "a precondition trap belongs to the immediate caller but a body trap only ends the path" {
+    // requires x < 10 / y. The body also divides, but cannot be blamed on the caller.
+    let callee = et_fn(2, 0, 2, [2, 2, 2, 2, 1, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 10 } },
+            et_bin(3, 2, .IntDivChecked, 2, 1), et_bin(4, 2, .Lt, 0, 3)], et_branch(4, 1, 2))
+        et_block(1, [et_bin(5, 2, .IntDivChecked, 1, 0)], .Return { value: 5, origin: .None })
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(5) })
+    ])
+    let caller = et_fn(2, 0, 2, [2, 2, 2, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), .Call { dst: 2, callee: 0, args: [
+            .ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read }
+        ] }, et_bin(3, 2, .Eq, 0, 2)], et_branch(3, 1, 2))
+        et_block(1, [], .Return { value: 2, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    let enc = encode(Program { procs: [et_proc("f", caller, [.Some(1)]), et_proc("divide", callee, [])] }, 0, et_params())
+    assert enc.goals.len() == 3
+    let kinds: Set<str> = []
+    for g in enc.goals {
+        assert g.blocked is .None && g.inexact is .None
+        let kind = match g.kind {
+            .RequiresTrap { callee } => { assert callee == "divide" && g.site is .Some(7); "trap" }
+            .Requires { callee } => { assert callee == "divide" && g.clause is .Some((1, .Some(5))); "requires" }
+            .Ensures => "ensures"
+        }
+        assert kinds.insert(kind.clone())
+        for x in 0u64..12 { for y in 0u64..12 {
+            let pass = y != 0 && x < 10 / y
+            let returns = pass && x != 0
+            let bad = if kind == "trap" { y == 0 } else if kind == "requires" { y != 0 && !pass }
+                else { returns && y / x != x }
+            assert ev_holds(enc, [x, y], g.bad) == bad
+            if kind == "ensures" { assert ev_holds(enc, [x, y], g.reach) == returns }
+        } }
+    }
+}
+
+test "a helper called inside a precondition keeps the outer call site when it traps" {
+    // guard(x) requires nonzero(x), which evaluates 1 / x before returning true.
+    let inner = et_fn(1, 0, 2, [2, 2, 2, 1], [
+        et_block(0, [et_load(0, 0), .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 1 } },
+            et_bin(2, 2, .IntDivChecked, 1, 0), .Const { dst: 3, value: .Bool(true) }], .Return { value: 3, origin: .None })
+    ])
+    inner.return_type = 1
+    let forward: compiler.BirOp = .Call { dst: 1, callee: 0, args: [.ByValue { reg: 0, convention: .Read }] }
+    let guard = et_fn(1, 0, 2, [2, 1], [
+        et_block(0, [et_load(0, 0), forward.clone()], et_branch(1, 1, 2))
+        et_block(1, [], .Return { value: 0, origin: .None })
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(5) })
+    ])
+    guard.blocks[0].insts[1].origin = .Some(13)
+    let f = et_fn(1, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 0), forward], .Return { value: 1, origin: .None })
+    ])
+    let p = Program { procs: [et_proc("caller", f, [.Some(1)]), et_proc("guard", guard, [.Some(2)]), et_proc("nonzero", inner, [])] }
+    let enc = encode(p, 0, et_params())
+    let traps = [g.clone() for g in enc.goals if g.kind is .RequiresTrap { .. }]
+    assert traps.len() == 1
+    let g = traps[0]
+    assert g.kind is .RequiresTrap { callee } && callee == "guard"
+    assert g.site is .Some(7) && g.clause is .Some((1, .None))
+    assert ev_holds(enc, [0], g.bad) && !ev_holds(enc, [1], g.bad)
+}

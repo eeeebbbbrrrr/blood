@@ -1,0 +1,311 @@
+/// Exercise the proof premises separately from the advisory encoder. The caller knows
+/// the sequence has at least four elements. It need not have a fifth.
+namespace blood.smt;
+
+priv fn range_premise(buffer: bool, lo: u64, hi: u64) -> bool {
+    let length: compiler.BirOp = if buffer { .BufLen { dst: 0, source: .Place { place: et_place(0) } } }
+        else { .SliceLen { dst: 0, place: et_place(0) } }
+    let body: Vec<compiler.BirOp> = [
+        .Const { dst: 3, value: .Scalar { scalar: .U64, bits: lo } }
+        .Const { dst: 4, value: .Scalar { scalar: .U64, bits: hi } }
+    ]
+    if buffer {
+        body.push(.BufSlice { dst: 6, elem_ty: 2, place: et_place(0), start: 3, end: 4, bounds: .Proved, writable: false })
+    } else {
+        body.push(et_load(5, 0))
+        body.push(.SliceSub { dst: 6, elem_ty: 2, src: 5, start: 3, end: 4, bounds: .Proved })
+    }
+    let f = et_fn(1, 0, if buffer { 6 } else { 5 }, [4, 4, 1, 4, 4, 5, 5], [
+        et_block(0, [length, .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 4 } },
+            et_bin(2, 4, .Ge, 0, 1)], et_branch(2, 1, 2))
+        et_block(1, body, .Return { value: 6, origin: .None })
+        et_block(2, [], .Trap { kind: .AssertionFailed, origin: .None })
+    ])
+    f.return_type = 5
+    let types = et_types()
+    types.push(.Scalar { scalar: .U64 })
+    types.push(.Slice { elem: 2 })
+    types.push(.Buf { elem: 2 })
+    try {
+        blood.prove.verify_proved_unit(types, f)?
+        true
+    } catch {
+        blood.prove.ProofInvalid { block, kind, .. } => { assert block == 1 && kind is .SliceRange; false }
+    }
+}
+
+test "proved subranges require ordered endpoints within the known length and emit only the difference" {
+    for buffer in [false, true] {
+        let q = probe([.Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Buf { elem: 2 }], [4, 4, 5, 5, 4], [5, 6])
+        q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+        q.fr.regs[1] = .Int { t: "y", bits: 64, signed: false }
+        q.fr.regs[2] = .Seq { len: "(_ bv4 64)" }
+        q.st.slots[1] = .Obj { key: "a", vague: false }
+        if buffer {
+            feed(mut q, [.BufSlice { dst: 3, elem_ty: 2, place: et_place(1), start: 0, end: 1, bounds: .Proved, writable: false }])
+            assert q.st.slots[1] is .Obj && q.ex.inputs.len() == 0
+        } else {
+            feed(mut q, [.SliceSub { dst: 3, elem_ty: 2, src: 2, start: 0, end: 1, bounds: .Proved }])
+        }
+        feed(mut q, [et_store(0, 3), .SliceLen { dst: 4, place: et_place(0) }])
+        assert q.ex.goals.len() == 0 && q.st.pc == "true"
+        let lengths = scalar_terms(q.ex, q.st.pc, q.fr.regs[4])
+        for x in 0u64..6 { for y in 0u64..6 {
+            let legal = x <= y && y <= 4
+            assert range_premise(buffer, x, y) == legal
+            if !legal { continue }
+            let a = Sv.N { n: x, bits: 64 }
+            let b = Sv.N { n: y, bits: 64 }
+            assert terms_agree(mut lengths, a, b, .Bits(y - x), 64)
+            assert !terms_agree(mut lengths, a, b, .Bits(y - x + 1), 64)
+        } }
+    }
+}
+
+test "proved array reads validate the index first and keep repeated equal indices correlated" {
+    for bounds in [compiler.Bounds.Proved, compiler.Bounds.IndexMax { max: 3 }] {
+        let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds }] }
+        let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 4 }], [4, 2, 2], [5])
+        for n in [0u64, 1, 2, 3, 4, std.u64.MAX] {
+            let f = et_fn(1, 0, 5, [4, 2], [
+                et_block(0, [
+                    .Const { dst: 0, value: .Scalar { scalar: .U64, bits: n } }
+                    .LoadPlace { dst: 1, place: place.clone() }
+                ], .Return { value: 1, origin: .None })
+            ])
+            f.return_type = 2
+            let accepted = try {
+                blood.prove.verify_proved_unit(q.program.procs[0].types, f)?
+                true
+            } catch {
+                blood.prove.ProofInvalid { kind, .. } => { assert kind is .IndexBounds; false }
+            }
+            assert accepted == (n < 4)
+        }
+        q.st.slots[0] = .Obj { key: "a", vague: false }
+        feed(mut q, [
+            .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }
+            .LoadPlace { dst: 1, place: place.clone() }
+            .LoadPlace { dst: 2, place: place.clone() }
+        ])
+        assert q.ex.goals.len() == 0 && q.st.pc == "true"
+        assert q.ex.inputs.len() == 1 && q.ex.inputs[0].vague && q.fr.regs[1] == q.fr.regs[2]
+        feed(mut q, [.StorePlace { place: place.clone(), src: 1 }, .LoadPlace { dst: 2, place: place.clone() }])
+        assert q.ex.goals.len() == 0 && q.fr.regs[2] is .Lost && q.st.slots[0] == .Seq { len: "(_ bv4 64)" }
+    }
+}
+
+test "variant places select the active payload and partial writes lose the enum" {
+    let q = probe([.Enum { def: 0 }], [2, 2, 4, 2, 2, 2], [4, 2])
+    let active = compiler.BirPlace { root: 0, projections: [.Variant { variant_idx: 1, field_idx: 1, field_ty: 2 }] }
+    let absent = compiler.BirPlace { root: 0, projections: [.Variant { variant_idx: 0, field_idx: 1, field_ty: 2 }] }
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 13 } }
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 97 } }
+        .MakeEnum { dst: 2, enum_hash: 0, variant_idx: 1, fields: [0, 1] }
+        et_store(0, 2), et_store(1, 0)
+        .LoadPlace { dst: 3, place: active.clone() }
+        .LoadPlace { dst: 4, place: absent }
+        .StorePlace { place: active.clone(), src: 0 }
+        .LoadPlace { dst: 5, place: active }
+    ])
+    assert q.fr.regs[3] == .Int { t: "(_ bv97 8)", bits: 8, signed: false }
+    assert q.fr.regs[4] is .Lost && q.fr.regs[5] is .Lost && q.st.slots[0] is .Lost
+    assert q.st.slots[1] == q.fr.regs[0] && q.ex.inputs.len() == 0
+}
+
+test "union reads remain inexact and a union store cannot retain overlapping fields" {
+    let q = probe([.Struct { def: 0 }, .Tuple { items: [4, 2] }], [2, 2, 2, 2], [5])
+    let inner = compiler.BirProj.Field { field_idx: 0, field_ty: 4 }
+    let first = compiler.BirPlace { root: 0, projections: [inner, .UnionField { field_idx: 0, field_ty: 2 }] }
+    let other = compiler.BirPlace { root: 0, projections: [inner, .UnionField { field_idx: 1, field_ty: 2 }] }
+    let sibling = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 2 }] }
+    q.st.slots[0] = .Rec { fields: [.Obj { key: "u", vague: false }, .Int { t: "(_ bv11 8)", bits: 8, signed: false }] }
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 19 } }
+        .LoadPlace { dst: 1, place: first.clone() }
+        .StorePlace { place: first, src: 0 }
+        .LoadPlace { dst: 2, place: other }
+        .LoadPlace { dst: 3, place: sibling }
+    ])
+    assert q.fr.regs[1] is .Lost && q.fr.regs[2] is .Lost
+    assert q.st.slots[0] is .Rec { fields } && fields[0] is .Lost
+    assert q.fr.regs[3] == .Int { t: "(_ bv11 8)", bits: 8, signed: false }
+    let t = as_bits(mut q.ex, q.fr.regs[2], 8)
+    assert q.ex.inputs.len() == 0 && taint_of(q.ex, t) is .Some(_)
+}
+
+test "linked Boolean constants and signed bytes use their low bits while float and missing inputs stay opaque" {
+    let q = probe([.Scalar { scalar: .F32 }], [1, 1, 3, 4, 4, 2, 0], [])
+    let one = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let zero = blood.zero_hash()
+    q.program.procs[0].refs = [.Some(one), .Some(zero), .None]
+    q.program.scalars.insert(one, 1)
+    q.program.scalars.insert(zero, 0)
+    feed(mut q, [
+        .LoadConstDef { dst: 0, def_hash: 0 }
+        .LoadConstDef { dst: 1, def_hash: 1 }
+        .Const { dst: 2, value: .Scalar { scalar: .I8, bits: std.u64.MAX } }
+        .LoadConstDef { dst: 3, def_hash: 0 }
+        .Const { dst: 4, value: .Scalar { scalar: .F32, bits: 0 } }
+        .LoadConstDef { dst: 5, def_hash: 2 }
+        .Const { dst: 6, value: .Unit }
+    ])
+    assert q.fr.regs[0] == .Bool { t: "true" } && q.fr.regs[1] == .Bool { t: "false" }
+    assert q.fr.regs[2] == .Int { t: "(_ bv255 8)", bits: 8, signed: true }
+    assert q.fr.regs[3] is .Lost && q.fr.regs[4] is .Lost && q.fr.regs[5] is .Lost
+    assert q.fr.regs[6] is .Unit
+}
+
+/// The loop-header abstraction must also notice writes even if the body executes zero times.
+priv fn aggregate_writes(q: Probe, ops: Vec<compiler.BirOp>) -> Vec<bool> {
+    let f = q.program.procs[0].f.clone()
+    f.blocks = [et_block(0, ops, .Trap { kind: .AssertionFailed, origin: .None })]
+    all_writes(q.program.procs[0].types, f)
+}
+
+test "unmodelled string reads drop only their results and concatenating into a place drops only its old state" {
+    let q = probe([.Scalar { scalar: .U64 }, .Str], [5, 4, 4, 5, 1, 2, 4], [5, 5])
+    feed(mut q, [
+        .StrConst { dst: 0, value: "abc" }
+        .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }
+        .Const { dst: 2, value: .Scalar { scalar: .U64, bits: 1 } }
+        et_store(0, 0), et_store(1, 0)
+    ])
+    let reads: Vec<compiler.BirOp> = [
+        .StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked }
+        .StrEq { dst: 4, lhs: 0, rhs: 0 }
+        .StrByte { dst: 5, src: 0, index: 1, bounds: .Checked }
+        .BufLen { dst: 6, source: .Const { def: 0, fields: [] } }
+    ]
+    assert aggregate_writes(q, reads) == [false, false]
+    feed(mut q, reads)
+    for i in 3u64..7 { assert q.fr.regs[i] is .Lost }
+    assert q.st.slots[0] == q.fr.regs[0] && q.st.slots[1] == q.fr.regs[0]
+    assert q.fr.escaped == [.None, .None]
+    let append: Vec<compiler.BirOp> = [.StrPush { place: et_place(1), src: 0 }]
+    assert aggregate_writes(q, append) == [false, true]
+    feed(mut q, append)
+    assert q.st.slots[0] == .Seq { len: "(_ bv3 64)" } && q.st.slots[1] is .Lost
+    assert q.fr.escaped == [.None, .None] && q.st.pc == "true"
+}
+
+test "word and SIMD stores retain the slice length while volatile zero forgets the whole slice" {
+    let q = probe([.Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Simd { lane: .U8, width: 16 }], [4, 4, 6], [5, 2])
+    let old = Val.Obj { key: "s", vague: false }
+    q.st.slots[0] = old.clone()
+    q.st.slots[1] = .Int { t: "(_ bv23 8)", bits: 8, signed: false }
+    q.fr.regs[0] = .Int { t: "(_ bv0 64)", bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: "(_ bv255 64)", bits: 64, signed: false }
+    let before = len_of(mut q.ex, q.program.procs[0].types, 5, old)
+    let stores: Vec<compiler.BirOp> = [
+        .StoreLe { place: et_place(0), width: .U64, value: 1, index: 0, bounds: .Checked }
+        .LaneOp { dst: .None, ty: 6, kind: .Store, args: [2, 0], place: .Some(et_place(0)), bounds: .Checked }
+    ]
+    for op in stores {
+        q.st.slots[0] = old.clone()
+        assert aggregate_writes(q, [op.clone()]) == [true, false]
+        feed(mut q, [op.clone()])
+        assert q.st.slots[0] is .Seq { len } && len == before
+        assert q.st.slots[1] == .Int { t: "(_ bv23 8)", bits: 8, signed: false }
+    }
+    feed(mut q, [.VolatileZero { place: et_place(0) }])
+    assert q.st.slots[0] is .Lost && q.st.slots[1] is .Int && q.fr.escaped == [.None, .None]
+}
+
+test "a foreign call loses both result registers and all potentially aliased slots" {
+    let q = probe([.Scalar { scalar: .I32 }], [4, 4, 2, 2], [2, 2])
+    let sig = compiler.CSignature {
+        symbol: "opaque", kind: .Plain, params: [], ret: .Int { scalar: .I32 },
+        errno: true, variadic_from: .None, callbacks: [],
+    }
+    let ops: Vec<compiler.BirOp> = [.CCall { dst: 0, errno: .Some(1), sig, args: [] }]
+    q.st.slots[0] = .Int { t: "(_ bv23 8)", bits: 8, signed: false }
+    q.st.slots[1] = .Int { t: "(_ bv47 8)", bits: 8, signed: false }
+    assert aggregate_writes(q, ops) == [true, true]
+    feed(mut q, ops)
+    feed(mut q, [et_load(2, 0), et_load(3, 1)])
+    for r in q.fr.regs { assert r is .Lost }
+    assert q.fr.escaped[0] is .Some(_) && q.fr.escaped[1] is .Some(_)
+    assert q.st.pc == "true"
+}
+
+/// The index fits its declared upper bound of seven. The actual length is only four.
+priv fn aggregate_index_guard(store: bool) {
+    let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 4 }], [4, 2, 2], [5])
+    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: "(_ bv13 8)", bits: 8, signed: false }
+    q.st.slots[0] = .Seq { len: "(_ bv4 64)" }
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds: .IndexMax { max: 7 } }] }
+    if store { feed(mut q, [.StorePlace { place, src: 1 }]) }
+    else { feed(mut q, [.LoadPlace { dst: 2, place }]) }
+    let terms = scalar_terms(q.ex, q.st.pc, q.fr.regs[1])
+    for i in 0u64..8 {
+        let want: Expected = if i < 4 { .Bits(13) } else { .Trap }
+        assert terms_agree(mut terms, .N { n: i, bits: 64 }, byte_bits(0), want, 8)
+    }
+}
+
+test "IndexMax keeps the actual length check on projected reads" { aggregate_index_guard(false) }
+test "IndexMax keeps the actual length check on projected writes" { aggregate_index_guard(true) }
+
+priv fn aggregate_range_guard(buffer: bool) {
+    let q = probe([.Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Buf { elem: 2 }], [4, 4, 5, 5, 4], [5, 6])
+    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: "y", bits: 64, signed: false }
+    q.fr.regs[2] = .Seq { len: "(_ bv4 64)" }
+    q.st.slots[1] = q.fr.regs[2].clone()
+    let bounds = compiler.Bounds.IndexMax { max: 7 }
+    if buffer {
+        feed(mut q, [.BufSlice { dst: 3, elem_ty: 2, place: et_place(1), start: 0, end: 1, bounds, writable: false }])
+    } else {
+        feed(mut q, [.SliceSub { dst: 3, elem_ty: 2, src: 2, start: 0, end: 1, bounds }])
+    }
+    feed(mut q, [et_store(0, 3), .SliceLen { dst: 4, place: et_place(0) }])
+    let terms = scalar_terms(q.ex, q.st.pc, q.fr.regs[4])
+    for x in 0u64..6 { for y in 0u64..6 {
+        let want: Expected = if x <= y && y <= 4 { .Bits(y - x) } else { .Trap }
+        assert terms_agree(mut terms, .N { n: x, bits: 64 }, .N { n: y, bits: 64 }, want, 64)
+    } }
+}
+
+test "IndexMax keeps the endpoint checks on a subslice" { aggregate_range_guard(false) }
+test "IndexMax keeps the endpoint checks on a buffer slice" { aggregate_range_guard(true) }
+
+test "a proved empty buffer slice still checks the containing array index" {
+    let q = probe([.Scalar { scalar: .U64 }, .Buf { elem: 2 }, .Array { elem: 5, len: 4 }, .Slice { elem: 2 }],
+        [4, 4, 7], [6])
+    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: "(_ bv0 64)", bits: 64, signed: false }
+    q.st.slots[0] = .Seq { len: "(_ bv4 64)" }
+    let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 5, bounds: .Checked }] }
+    feed(mut q, [.BufSlice { dst: 2, elem_ty: 2, place, start: 1, end: 1, bounds: .Proved, writable: false }])
+    let terms = scalar_terms(q.ex, q.st.pc, q.fr.regs[1])
+    for i in [0u64, 3, 4, std.u64.MAX] {
+        let want: Expected = if i < 4 { .Bits(0) } else { .Trap }
+        assert terms_agree(mut terms, .N { n: i, bits: 64 }, byte_bits(0), want, 64)
+    }
+}
+
+test "matrix reads and writes check both dimensions in order" {
+    for store in [false, true] {
+        let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 3 }, .Array { elem: 5, len: 2 }],
+            [4, 4, 2, 2], [6])
+        q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+        q.fr.regs[1] = .Int { t: "y", bits: 64, signed: false }
+        q.fr.regs[2] = .Int { t: "(_ bv23 8)", bits: 8, signed: false }
+        q.st.slots[0] = .Seq { len: "(_ bv2 64)" }
+        let place = compiler.BirPlace { root: 0, projections: [
+            .Index { index: 0, elem_ty: 5, bounds: .Checked }
+            .Index { index: 1, elem_ty: 2, bounds: .Checked }
+        ] }
+        if store { feed(mut q, [.StorePlace { place, src: 2 }]) }
+        else { feed(mut q, [.LoadPlace { dst: 3, place }]) }
+        let terms = scalar_terms(q.ex, q.st.pc, q.fr.regs[2])
+        for i in [0u64, 1, 2, std.u64.MAX] { for j in [0u64, 2, 3, std.u64.MAX] {
+            let want: Expected = if i < 2 && j < 3 { .Bits(23) } else { .Trap }
+            assert terms_agree(mut terms, .N { n: i, bits: 64 }, .N { n: j, bits: 64 }, want, 8)
+        } }
+        assert q.ex.goals.len() == 2
+    }
+}

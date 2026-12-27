@@ -446,16 +446,21 @@ priv fn push_goal(mut ex: Ex, move kind: GoalKind, site: Option<u32>, clause: Op
 priv fn slot_ty(f: compiler.BirFunction, slot: u32) -> u32 { f.slots[slot.to_u64()].ty }
 
 priv fn read_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace) -> Val {
+    read_through(mut ex, pr, fr, mut st, place, place.projections.len())
+}
+
+priv fn read_through(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, count: u64) -> Val {
     let root = place.root.to_u64()
     let v: Val = if fr.escaped[root] is .Some(why) { lost(why) } else { st.slots[root].clone() }
     let ty = pr.f.slots[root].ty
-    for hop in place.projections {
+    for k in 0..count {
+        let hop = place.projections[k]
         match hop {
             .Field { field_idx, field_ty } => v = field(mut ex, pr, ty, v, field_idx, field_ty)
             .Variant { variant_idx, field_idx, field_ty } => v = payload(mut ex, pr, ty, v, variant_idx, field_idx, field_ty)
             .Index { index, elem_ty, bounds } => {
                 let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
-                if bounds is .Checked {
+                if !(bounds is .Proved) {
                     let n = len_of(mut ex, pr.types, ty, v)
                     let ok = define_bool(mut ex, "(bvult $i $n)")
                     assume(mut ex, fr, mut st, ok)
@@ -479,12 +484,12 @@ priv fn read_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compil
 
 /// `cur`, of type `ty`, after storing `v` at the hops of `place` from `k` on. Fields beside the
 /// written one keep their value, and a sequence keeps its length but forgets its elements.
-priv fn stored(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, cur: Val, place: compiler.BirPlace, k: u64, v: Val) -> Val {
+priv fn stored(mut ex: Ex, pr: Proc, ty: u32, cur: Val, place: compiler.BirPlace, k: u64, v: Val) -> Val {
     if k == place.projections.len() { return v.clone() }
     match place.projections[k] {
         .Field { field_idx, field_ty } => {
             let old = field(mut ex, pr, ty, cur, field_idx, field_ty)
-            let now = stored(mut ex, pr, fr, mut st, field_ty, old, place, k + 1, v)
+            let now = stored(mut ex, pr, field_ty, old, place, k + 1, v)
             match cur {
                 .Rec { fields } if field_idx < fields.len() => {
                     let next = fields.clone()
@@ -504,32 +509,78 @@ priv fn stored(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, cur: Val
                 _ => lost("a value changed in part")
             }
         }
-        .Index { index, bounds, .. } => {
-            let n = len_of(mut ex, pr.types, ty, cur)
-            if bounds is .Checked {
-                let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
-                let ok = define_bool(mut ex, "(bvult $i $n)")
-                assume(mut ex, fr, mut st, ok)
-            }
-            .Seq { len: n }
-        }
+        .Index => .Seq { len: len_of(mut ex, pr.types, ty, cur) }
         _ => lost("a value changed in part")
     }
 }
 
-priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
+/// Update a place whose projections were already checked by `read_place`.
+priv fn replace_place(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, v: Val) {
     let root = place.root.to_u64()
     let cur = st.slots[root].clone()
-    let next = stored(mut ex, pr, fr, mut st, pr.f.slots[root].ty, cur, place, 0, v)
+    let next = stored(mut ex, pr, pr.f.slots[root].ty, cur, place, 0, v)
     st.slots[root] = next
+}
+
+priv fn write_place(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, v: Val) {
+    // The update forgets all elements at the first index. Reach the last checked
+    // index first, without creating an input for the element about to be overwritten.
+    let k = place.projections.len()
+    while k > 0 {
+        k -= 1
+        if place.projections[k] is .Index { index, bounds, .. } && !(bounds is .Proved) {
+            let base = read_through(mut ex, pr, fr, mut st, place, k)
+            let ty = if k == 0 { slot_ty(pr.f, place.root) } else { compiler.proj_ty(place.projections[k - 1]) }
+            let n = len_of(mut ex, pr.types, ty, base)
+            check_index(mut ex, fr, mut st, index, n)
+            break
+        }
+    }
+    replace_place(mut ex, pr, mut st, place, v)
+}
+
+priv fn place_len(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace) -> str {
+    let v = read_place(mut ex, pr, fr, mut st, place)
+    len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
+}
+
+priv fn check_index(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str) {
+    let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
+    let ok = define_bool(mut ex, "(bvult $i $len)")
+    assume(mut ex, fr, mut st, ok)
+}
+
+/// The VM checks the remaining length. Adding the span to the index can wrap.
+priv fn check_span(mut ex: Ex, fr: Frame, mut st: State, index: u32, len: str, span: str) {
+    let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
+    let ok = define_bool(mut ex, "(and (bvule $i $len) (bvule $span (bvsub $len $i)))")
+    assume(mut ex, fr, mut st, ok)
+}
+
+priv fn lane_extent(mut ex: Ex, pr: Proc, ty: u32, bytes: bool) -> str {
+    match node(pr.types, ty) {
+        .Simd { lane, width } => bv(width.to_u64() * (if bytes { compiler.bit_width(lane) / 8 } else { 1 }), 64)
+        .Array { len, elem } if node(pr.types, elem) is .Bool => bv(len.to_u64(), 64)
+        _ => fresh(mut ex, "(_ BitVec 64)", "an unknown vector width")
+    }
+}
+
+priv fn load_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, src: u32, index: u32, span: str) {
+    let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()])
+    check_span(mut ex, fr, mut st, index, n, span)
+}
+
+priv fn store_span(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace, index: u32, span: str, bounds: compiler.Bounds) {
+    let n = place_len(mut ex, pr, fr, mut st, place)
+    if !(bounds is .Proved) { check_span(mut ex, fr, mut st, index, n, span) }
+    replace_place(mut ex, pr, mut st, place, .Seq { len: n })
 }
 
 /// Forgets the elements of the sequence at `place`, which something may write from here on.
 /// Nothing that writes through a slice can change its length.
 priv fn write_elements(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace) {
-    let v = read_place(mut ex, pr, fr, mut st, place)
-    let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
-    write_place(mut ex, pr, fr, mut st, place, Val.Seq { len: n })
+    let n = place_len(mut ex, pr, fr, mut st, place)
+    replace_place(mut ex, pr, mut st, place, Val.Seq { len: n })
 }
 
 /// Whether the type at `place` is a sequence whose elements an op can overwrite in place.
@@ -703,7 +754,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         fr.regs[dst.to_u64()] = out.value
         for i in 0..args.len() {
             if args[i] is .ByPlace { place, convention } {
-                if convention is .Inout { write_place(mut ex, pr, fr, mut st, place, out.finals[i]) }
+                if convention is .Inout { replace_place(mut ex, pr, mut st, place, out.finals[i]) }
                 else if convention is .Move && place.projections.len() == 0 { st.slots[place.root.to_u64()] = lost("a moved value") }
             }
         }
@@ -714,7 +765,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         ex.goals.push(Goal { kind: .Requires { callee: label.clone() }, site: origin, clause: .None, known: ex.inputs.len(), reach: st.pc.clone(), bad: "false", blocked: .Some("$why is not followed") })
     }
     fr.regs[dst.to_u64()] = lost(why)
-    for a in args { if a is .ByPlace { place, convention } && !(convention is .Read) { write_place(mut ex, pr, fr, mut st, place, lost(why)) } }
+    for a in args { if a is .ByPlace { place, convention } && !(convention is .Read) { replace_place(mut ex, pr, mut st, place, lost(why)) } }
 }
 
 priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst: compiler.BirInst, clause: bool, stack: Vec<u64>) {
@@ -774,8 +825,9 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             match node(pr.types, pr.f.reg_types[dst.to_u64()]) {
                 .View => fr.regs[dst.to_u64()] = v
                 .Slice if is_sequence(pr, place) => {
-                    fr.regs[dst.to_u64()] = .Seq { len: len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v) }
-                    write_elements(mut ex, pr, fr, mut st, place)
+                    let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
+                    fr.regs[dst.to_u64()] = .Seq { len: n.clone() }
+                    replace_place(mut ex, pr, mut st, place, .Seq { len: n })
                 }
                 _ => fr.escaped[place.root.to_u64()] = .Some("a value lent out for writing")
             }
@@ -787,11 +839,73 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .DropSlot { slot } => st.slots[slot.to_u64()] = lost("a dropped value")
         .CheckBounds { place, index } => {
-            let v = read_place(mut ex, pr, fr, mut st, place)
-            let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
-            let i = as_bits(mut ex, fr.regs[index.to_u64()], 64)
-            let ok = define_bool(mut ex, "(bvult $i $n)")
-            assume(mut ex, fr, mut st, ok)
+            let n = place_len(mut ex, pr, fr, mut st, place)
+            check_index(mut ex, fr, mut st, index, n)
+        }
+        .BufGet { dst, source, index, bounds, take } => {
+            // IndexMax still checks against the runtime length. Proved discharges
+            // only this access, so always evaluate any checks in the source place.
+            match source {
+                .Place { place } => {
+                    let v = read_place(mut ex, pr, fr, mut st, place)
+                    if !(bounds is .Proved) {
+                        let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
+                        check_index(mut ex, fr, mut st, index, n)
+                    }
+                }
+                .Const => if !(bounds is .Proved) {
+                    let n = fresh(mut ex, "(_ BitVec 64)", "the length of a constant buffer")
+                    check_index(mut ex, fr, mut st, index, n)
+                }
+            }
+            fr.regs[dst.to_u64()] = lost("an element of a buffer")
+            if take { forget(mut ex, mut fr, mut st, pr, inst.op) }
+        }
+        .BufSet { place, index, bounds, .. } => {
+            // Check and retain the same length, even when a resize made it unknown.
+            let n = place_len(mut ex, pr, fr, mut st, place)
+            if !(bounds is .Proved) { check_index(mut ex, fr, mut st, index, n) }
+            replace_place(mut ex, pr, mut st, place, .Seq { len: n })
+        }
+        .LoadLe { dst, src, index, is_u64, bounds } => {
+            if !(bounds is .Proved) {
+                load_span(mut ex, pr, fr, mut st, src, index, bv(if is_u64 { 8 } else { 4 }, 64))
+            }
+            fr.regs[dst.to_u64()] = lost("the contents of a word")
+        }
+        .StoreLe { place, index, width, bounds, .. } => {
+            let span = bv(compiler.bit_width(compiler.word_scalar(width)) / 8, 64)
+            store_span(mut ex, pr, fr, mut st, place, index, span, bounds)
+        }
+        .LaneGet { dst, ty, index, bounds, .. } => {
+            if !(bounds is .Proved) {
+                let n = lane_extent(mut ex, pr, ty, false)
+                check_index(mut ex, fr, mut st, index, n)
+            }
+            fr.regs[dst.to_u64()] = lost("the contents of a lane")
+        }
+        .LaneOp { kind, args, ty, place: .Some(place), bounds, .. } if kind is .Store | .StoreSlice && args.len() == 2 => {
+            let span = lane_extent(mut ex, pr, ty, kind is .Store)
+            store_span(mut ex, pr, fr, mut st, place, args[1], span, bounds)
+        }
+        .LaneOp { kind, args, ty, dst: .Some(dst), place: .None, bounds } => {
+            if !(bounds is .Proved) {
+                match kind {
+                    .Load | .LoadSlice if args.len() == 2 => {
+                        let span = lane_extent(mut ex, pr, ty, kind is .Load)
+                        load_span(mut ex, pr, fr, mut st, args[0], args[1], span)
+                    }
+                    .Alignr if args.len() == 3 => {
+                        // Aligning by the whole width selects the second vector.
+                        let n = lane_extent(mut ex, pr, ty, false)
+                        let k = as_bits(mut ex, fr.regs[args[2].to_u64()], 64)
+                        let ok = define_bool(mut ex, "(bvule $k $n)")
+                        assume(mut ex, fr, mut st, ok)
+                    }
+                    _ => ()
+                }
+            }
+            fr.regs[dst.to_u64()] = lost("the contents of a vector operation")
         }
         .StrConst { dst, value } => fr.regs[dst.to_u64()] = .Seq { len: bv(value.len(), 64) }
         .StrLen { dst, src } => {
@@ -799,14 +913,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = .Int { t, bits: 64, signed: false }
         }
         .SliceLen { dst, place } | .BufLen { dst, source: .Place { place } } => {
-            let v = read_place(mut ex, pr, fr, mut st, place)
-            let t = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
+            let t = place_len(mut ex, pr, fr, mut st, place)
             fr.regs[dst.to_u64()] = .Int { t, bits: 64, signed: false }
         }
         .SliceSub { dst, src, start, end, bounds, .. } => {
             let a = as_bits(mut ex, fr.regs[start.to_u64()], 64)
             let b = as_bits(mut ex, fr.regs[end.to_u64()], 64)
-            if bounds is .Checked {
+            if !(bounds is .Proved) {
                 let n = len_of(mut ex, pr.types, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
                 let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
                 assume(mut ex, fr, mut st, ok)
@@ -828,13 +941,15 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         .BufSlice { dst, place, start, end, writable, bounds, .. } => {
             let a = as_bits(mut ex, fr.regs[start.to_u64()], 64)
             let b = as_bits(mut ex, fr.regs[end.to_u64()], 64)
-            if bounds is .Checked {
-                let v = read_place(mut ex, pr, fr, mut st, place)
+            let v = read_place(mut ex, pr, fr, mut st, place)
+            if writable || !(bounds is .Proved) {
                 let n = len_of(mut ex, pr.types, compiler.place_ty(pr.f, place), v)
-                let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
-                assume(mut ex, fr, mut st, ok)
+                if !(bounds is .Proved) {
+                    let ok = define_bool(mut ex, "(and (bvule $a $b) (bvule $b $n))")
+                    assume(mut ex, fr, mut st, ok)
+                }
+                if writable { replace_place(mut ex, pr, mut st, place, .Seq { len: n }) }
             }
-            if writable { write_elements(mut ex, pr, fr, mut st, place) }
             fr.regs[dst.to_u64()] = .Seq { len: define_bv(mut ex, 64, "(bvsub $b $a)") }
         }
         .RtTrap => assume(mut ex, fr, mut st, "false")
@@ -852,14 +967,13 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
 priv fn forget(mut ex: Ex, mut fr: Frame, mut st: State, pr: Proc, op: compiler.BirOp) {
     let what = compiler.bir_op_name(op)
     match op {
-        .StoreLe { place, .. } | .BufSet { place, .. } | .LaneOp { place: .Some(place), .. } | .CryptoSha1Blocks { state: place, .. }
+        .LaneOp { place: .Some(place), .. } | .CryptoSha1Blocks { state: place, .. }
         | .CryptoSha256Blocks { state: place, .. } | .CryptoSha512Blocks { state: place, .. } if is_sequence(pr, place) => {
             write_elements(mut ex, pr, fr, mut st, place)
             return
         }
-        .StoreLe { place, .. } | .VolatileZero { place } | .CryptoSha1Blocks { state: place, .. } | .CryptoSha256Blocks { state: place, .. }
-        | .CryptoSha512Blocks { state: place, .. } | .StorePlace { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. }
-        | .VolatileZero { place } | .StoreLe { place, .. } | .BufSet { place, .. } => {
+        .VolatileZero { place } | .CryptoSha1Blocks { state: place, .. } | .CryptoSha256Blocks { state: place, .. }
+        | .CryptoSha512Blocks { state: place, .. } | .StorePlace { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } => {
             write_place(mut ex, pr, fr, mut st, place, lost("a value changed by `$what`"))
             return
         }

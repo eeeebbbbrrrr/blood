@@ -138,6 +138,11 @@ and a maximum of 65,536 launch attempts. Deadlines still apply to every process.
 The Z3 command sets its own memory limit. The driver also requests a 512 MiB
 child budget. On macOS and Linux this uses resident memory samples of the solver
 process. Brief spikes and memory used by other processes can escape sampling.
+On Windows a job limits committed memory before the child starts running.
+The proof driver watches for interrupt and termination signals while solving.
+A cancellation stops new launches and reaps active children. An interrupted
+batch does not publish a proof report or solver answers.
+
 Keep experimental wrappers simple. They receive no inherited application secrets
 or custom tool locations and must use absolute paths to any supporting programs.
 

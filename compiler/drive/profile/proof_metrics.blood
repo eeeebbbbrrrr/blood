@@ -19,7 +19,10 @@ pub struct SolverUsage {
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ProofMetrics {
+    /// The report decision for this invocation, independent of solver hits.
+    pub cache_status: str = "disabled"
     pub report_hit: bool = false
+    pub query_receipt: bool = false
     pub answer_hits: u64 = 0
     pub batches: u64 = 0
     pub replacement_checks: u64 = 0
@@ -40,9 +43,12 @@ priv fn solver_usage(s: Solver) -> SolverUsage {
 
 /// A cached report keeps its tool identities, never the charges of the
 /// original invocation. Reading cache entries does not start any process.
-priv fn report_reused(old: ProofMetrics, start: u64) -> ProofMetrics {
+priv fn report_reused(old: ProofMetrics, start: u64, selected: Vec<Solver>) -> ProofMetrics {
     let tools = [SolverUsage { name: s.name.clone(), flags: s.flags.clone(), version: s.version.clone() } for s in old.solvers]
-    ProofMetrics { report_hit: true, elapsed_ns: std.rt.monotonic_ns() - start, solvers: move tools }
+    if selected.len() == tools.len() {
+        for i in 0..tools.len() { tools[i].name = solver_usage(selected[i]).name }
+    }
+    ProofMetrics { cache_status: "report-hit", report_hit: true, elapsed_ns: std.rt.monotonic_ns() - start, solvers: move tools }
 }
 
 priv fn solver_version_line(raw: str) -> Option<str> {

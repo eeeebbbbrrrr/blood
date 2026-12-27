@@ -34,7 +34,12 @@ pub fn read_proof_interface<R: blood_core.Reads + FrontReads>(
     try {
         let bytes = required(mut ctx, .Output(output_key(proof_product(id), .ProofInterface)))?
         let publication = checked_publication(id, bytes.view_of())?
-        if publication.result is .Declared(p) | .Missing(p) && !p.exported {
+        let hidden = match publication.result {
+            .Declared(p) => !p.exported
+            .Missing(p) => !p.exported
+            .Unavailable => false
+        }
+        if hidden {
             return ProofPublication { owner: id, result: .Unavailable(.Inaccessible) }
         }
         publication

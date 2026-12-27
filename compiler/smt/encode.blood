@@ -1680,8 +1680,16 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     }
     let saved = if probes.modular && probes.normal_exit { args.clone() } else { [] }
     let result = run(mut ex, p, at, move args, "true", .None, false, [at])
+    // Seal every conditional term, including the rewrite root, before the
+    // concrete walk appends any implementation-dependent definitions.
+    let replacements = ex.differences.len()
+    let difference = any_difference(mut ex)
+    let witness_start: Option<u64> = .None
     if probes.normal_exit {
-        if ex.used_contract { concrete_exit(mut ex, p, at, move saved) }
+        if ex.used_contract {
+            witness_start = .Some(ex.text.len())
+            concrete_exit(mut ex, p, at, move saved)
+        }
         else { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
     }
     if pr.promises is .Some {
@@ -1706,10 +1714,9 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
             if g.kind is .RequiresTrap && g.route.len() < 2 { g.route.clear() }
         }
     }
-    let replacements = ex.differences.len()
-    let difference = any_difference(mut ex)
     let out = bounded_goals(export_terms(ex), ex.exhausted)
     if out.term_error is .None && !ex.exhausted && out.inputs.len() == ex.inputs.len() {
+        if out.text.len() == ex.text.len() { out.witness_start = witness_start }
         out.origins = .Some(witness_origins(ex, pr, params))
         if probes.observe_edges && ex.edges.len() <= WITNESS_EDGES { out.edges = .Some(ex.edges.clone()) }
     }

@@ -35,6 +35,8 @@ test "failure and success may observe a changed owned slot but never copy it bac
 
 test "a modular call checks its domain while hiding the body from an ordinary caller" {
     let p = modular_pair()
+    let audited = Feasibility { modular: true, normal_exit: true, safety: true, rewrites: .Audit }
+    let before = encode(p, 0, et_params(), audited)
     let mode = Feasibility { modular: true }
     let enc = encode(p, 0, et_params(), mode)
     assert validate(enc) is .Ok && enc.goals.len() == 2
@@ -46,6 +48,11 @@ test "a modular call checks its domain while hiding the body from an ordinary ca
     // Return the first argument instead, leaving the signature unchanged.
     p.procs[1].f.blocks[1].insts.clear()
     p.procs[1].f.blocks[1].term = .Return { value: 0, origin: .None }
+    let after = encode(p, 0, et_params(), audited)
+    let .Some(start) = before.witness_start else { assert false; return }
+    let .Some(next) = after.witness_start else { assert false; return }
+    assert before.text[0..start] == after.text[0..next] && before.difference == after.difference
+    assert !before.text[0..start].contains("bvsub")
     let changed = encode(p, 0, et_params(), mode)
     assert changed.text == enc.text && changed.goals[1].bad == enc.goals[1].bad
     // A concrete feasibility probe may witness a return. It cannot

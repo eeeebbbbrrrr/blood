@@ -46,7 +46,7 @@ priv fn gt_opt_digests() -> Vec<Option<blood_core.ContentDigest>> {
 priv fn gt_phases() -> Vec<blood_core.Phase> {
     [
         .Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior,
-        .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit,
+        .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit, .ProofResult,
     ]
 }
 
@@ -56,6 +56,7 @@ priv fn gt_facets() -> Vec<blood_core.Facet> {
         .CheckedUnit, .EmbeddedBody, .BakedValue, .Behavior, .Object, .LinkInputs,
         .Executable, .Verdict, .Diagnostics, .Calls, .Parameters, .Failure, .StepEdges,
         .Body, .DevRow, .DevInput, .TestCones, .Fields, .TestManifest, .ProofInterface,
+        .ProofAnswer, .ProofEvidence, .ProofReport,
     ]
 }
 

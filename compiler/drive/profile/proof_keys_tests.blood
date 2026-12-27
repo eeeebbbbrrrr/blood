@@ -1,0 +1,218 @@
+namespace blood.drive;
+
+priv fn pk_cache() -> ProofCache {
+    ProofCache { file: .None, compiler: blood.zero_hash(), write: false }
+}
+
+priv fn pk_member() -> ContractMember {
+    let source = ContractSource {
+        key: "typed", owner: "def", overflow: "checked", ownership: "loans",
+        params: [], result: .None, pre: [], post: [], calls: [], returns: [], failures: [], cleanups: [], trapping: [],
+    }
+    ContractMember { id: "inst-a", name: "item", package: "app", file: "old.blood", kind: "function",
+        root: true, signature: "u32", body: "checked", source: .Some(source) }
+}
+
+priv fn pk_keys(cache: ProofCache, m: ContractMember) -> ProofObligations {
+    proof_obligations(cache, m, blood_core.digest("checked", []), .None, Map.new())
+}
+
+test "body obligations separate source presentation from semantic changes" {
+    let c = pk_cache()
+    let m = pk_member()
+    let keys = pk_keys(c, m)
+    let moved = ContractMember { file: "new.blood", ..m.clone() }
+    assert pk_keys(c, moved) == keys
+    assert pk_keys(c, ContractMember { root: false, ..m.clone() }) == keys
+    let .Some(s) = m.source else { assert false; return }
+    let changes: Vec<ContractMember> = [
+        ContractMember { id: "inst-b", ..m.clone() }
+        ContractMember { body: "different", ..m.clone() }
+        ContractMember { signature: "u64", ..m.clone() }
+        ContractMember { interface_digest: "changed guarantee", ..m.clone() }
+        ContractMember { premises: ["different runtime"], ..m.clone() }
+        ContractMember { guards: [ContractGuard { goal: "no-wrap", can_check_wrap: true }], ..m.clone() }
+        ContractMember { source: .Some(ContractSource { ownership: "other", ..s.clone() }), ..m.clone() }
+        ContractMember { source: .Some(ContractSource { overflow: "wrap", ..s.clone() }), ..m.clone() }
+        ContractMember { failure_rows: [ContractFailureRow { variant: 1, owner: "error", fields: ["code"] }], ..m.clone() }
+    ]
+    for changed in changes {
+        let other = pk_keys(c, changed)
+        assert keys.universal != other.universal && keys.feasibility != other.feasibility
+    }
+    let digest = blood_core.digest("checked", [])
+    assert proof_obligations(c, m, blood_core.digest("checked", [1u8]), .None, Map.new()) != keys
+    assert proof_obligations(c, m, digest, .Some(blood.zero_hash()), Map.new()) != keys
+}
+
+test "a concrete witness depends on callee code even when a universal proof uses only its promise" {
+    let c = pk_cache()
+    c.policy.modular = true
+    let m = pk_member()
+    m.calls = [ContractCall { block: 0, instruction: 1, target: "callee", promise: "ensures", witness_body: "one" }]
+    let same = pk_keys(c, m)
+    let body = m.clone()
+    body.calls[0].witness_body = "two"
+    let changed = pk_keys(c, body)
+    assert same.universal == changed.universal && same.feasibility != changed.feasibility
+    let altered = m.clone()
+    altered.calls[0].promise = "weaker"
+    let spec = pk_keys(c, altered)
+    assert same.universal != spec.universal && same.feasibility != spec.feasibility
+    altered.calls[0].promise = "ensures"
+    altered.calls[0].target = "other"
+    assert same.universal != pk_keys(c, altered).universal
+    c.policy.modular = false
+    assert pk_keys(c, m).universal != pk_keys(c, body).universal
+}
+
+test "a modular call imports only its target's resolved range and failure policy" {
+    let c = pk_cache()
+    c.policy.modular = true
+    let m = pk_member()
+    m.calls = [ContractCall { block: 0, instruction: 1, target: "callee", promise: "ensures", witness_body: "one" }]
+    let callee = ContractMember { id: "callee", interface_digest: "ensures", ..pk_member() }
+    let pr = blood.smt.Proc { name: "callee", f: contract_missing_body(), types: [], refs: [], callees: [] }
+    let rel = Map.new<str, blood_core.ContentDigest>()
+    rel.insert("callee", proof_relation(callee, pr))
+    let checked = blood_core.digest("checked", [])
+    let first = proof_obligations(c, m, checked, .None, rel)
+    pr.laws.result = .Span { lo: 1, hi: 9, exact: true }
+    rel.insert("unrelated", proof_relation(callee, pr))
+    assert first == proof_obligations(c, m, checked, .None, rel)
+    rel.insert("callee", proof_relation(callee, pr))
+    let refined = proof_obligations(c, m, checked, .None, rel)
+    assert first.universal != refined.universal
+    let error = blood.smt.FailurePromise { variant: 1, writes: .Some([]) }
+    let policy = blood.smt.ExitPromises { stamp: blood.zero_hash(), errors: .Some([error.clone()]) }
+    policy.stamp = policy.semantic_stamp()
+    pr.promises = .Some(policy.clone())
+    rel.insert("callee", proof_relation(callee, pr))
+    let denied = proof_obligations(c, m, checked, .None, rel)
+    assert refined.universal != denied.universal
+    error.writes = .Some([0u32])
+    policy.errors = .Some([error])
+    policy.stamp = policy.semantic_stamp()
+    pr.promises = .Some(policy)
+    rel.insert("callee", proof_relation(callee, pr))
+    assert denied.universal != proof_obligations(c, m, checked, .None, rel).universal
+}
+
+test "compiler theory model target and axiom versions reach obligations and answers while solver limits affect only answers" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let c = pk_cache()
+        let m = pk_member()
+        let keys = pk_keys(c, m)
+        let raw = proof_cache_tools(c, []) ?? { assert false; return }
+        let answer = proof_answer_key(raw, sv_enc())
+        let changes: Vec<ProofPolicy> = [
+            ProofPolicy { verifier: 2 }
+            ProofPolicy { theory: 2 }
+            ProofPolicy { model: 2 }
+            ProofPolicy { target: "wasm32-unknown-unknown" }
+            ProofPolicy { ptr_width: .B32 }
+            ProofPolicy { modular: true }
+            ProofPolicy { axioms: [blood_core.digest("axiom", [0u8])] }
+        ]
+        for policy in changes {
+            let other = ProofCache { policy: policy.clone(), ..c.clone() }
+            assert pk_keys(other, m).universal != keys.universal
+            let base = proof_cache_tools(other, []) ?? { assert false; return }
+            assert proof_answer_key(base, sv_enc()) != answer
+        }
+        let limits: Vec<ProofResources> = [
+            ProofResources { protocol: 2 }
+            ProofResources { header: "(set-logic QF_BV)\n" }
+            ProofResources { first_ms: 1 }
+            ProofResources { retry_ms: 1 }
+            ProofResources { memory: 1 }
+            ProofResources { request: 1 }
+            ProofResources { batch: 1 }
+            ProofResources { response: 1 }
+            ProofResources { goals: 1 }
+        ]
+        for limit in limits {
+            let other = ProofCache { resources: limit.clone(), ..c.clone() }
+            assert pk_keys(other, m) == keys
+            let base = proof_cache_tools(other, []) ?? { assert false; return }
+            assert proof_answer_key(base, sv_enc()) != answer
+        }
+        let strict = ProofCache { policy: ProofPolicy { strict: true }, ..c.clone() }
+        assert pk_keys(strict, m).universal != keys.universal && proof_cache_tools(strict, []) is .None
+    }
+}
+
+test "identical solver bytes follow a move while a replacement at the same path and strict proofs always rerun" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-identity")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }),
+            reports: .Some(CheckoutFile { path: "$dir/reports", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let s = sv_solver(dir, "one", "$SV_PROVED #a")
+        let twin = sv_solver(dir, "two", "$SV_PROVED #a")
+        assert pc_runs(dir, cache, s, sv_enc()) == 1
+        assert pc_runs(dir, cache, twin, sv_enc()) == 1
+        let opts = ContractOptions { solver: s.path.clone() }
+        let first = pc_report_key(cache, opts, [1]) ?? { assert false; return }
+        let replaced = sv_solver(dir, "one", "$SV_PROVED #b")
+        assert s.path == replaced.path && pc_runs(dir, cache, replaced, sv_enc()) == 2
+        assert pc_runs(dir, cache, twin, sv_enc()) == 2
+        assert pc_report_key(cache, opts, [1]) is .Some(after) && first != after
+        assert pc_report_key(cache, ContractOptions { strict: true, ..opts.clone() }, [1]) is .None
+        assert pc_report_key(cache, ContractOptions { replay: "goal", ..opts.clone() }, [1]) is .None
+        assert pc_report_key(cache, ContractOptions { reproduce: "model", ..opts.clone() }, [1]) is .None
+        let strict = ProofCache { policy: ProofPolicy { strict: true }, ..cache.clone() }
+        let before = blood_core.packed(proof_cache_rows(cache))
+        assert pc_runs(dir, strict, s, sv_enc()) == 3 && pc_runs(dir, strict, s, sv_enc()) == 4
+        assert blood_core.packed(proof_cache_rows(cache)) == before
+        assert proof_cache_tools(cache, [Solver { path: "$dir/missing", args: [] }]) is .None
+    }
+}
+
+test "moving a source line rerenders the report and reuses the checked question" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-line")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        let id = contract_inventory_seed(dir, 131)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let source = "namespace app;\npub fn one() -> u64 ensures { r => r == 1u64 } { 1u64 }\n"
+        b2b_put(ws, "src/lib.blood", source)
+        let s = sv_solver(dir, "ok", "grep '^[(]echo \"@bad ' \"$$1\" | cut -d '\"' -f2 | while read key; do echo \"$$key\"; echo unsat; done; $SV_PROVED")
+        let flags: Vec<str> = ["proof", "--solver", s.path.clone(), "app.one"]
+        let out = contract_inventory_run(dir, id, flags)?
+        let first = std.json.decode<ContractReport>(out.text.trim())?
+        assert out.code == 0 && first.metrics.batches > 0 && first.metrics.answer_hits == 0
+        b2b_put(ws, "src/lib.blood", "\n$source")
+        let again = contract_inventory_run(dir, id, flags)?
+        let moved = std.json.decode<ContractReport>(again.text.trim())?
+        assert again.code == 0 && !moved.metrics.report_hit && moved.snapshot != first.snapshot
+        assert moved.metrics.answer_hits == first.metrics.batches && moved.metrics.solve_ns == 0
+        assert contract_test_clauses(moved)[0].line == contract_test_clauses(first)[0].line + 1
+    }
+}
+
+test "answer evidence belongs to an exact occurrence within an ordered batch" {
+    let enc = sv_enc()
+    let single = proof_answer_key([], enc)
+    let other = enc.goals[0].clone()
+    enc.goals.push(move other)
+    let batch = proof_answer_key([], enc)
+    let row = ProofCacheRow { key: batch, answers: [
+        .Answer { question: proof_observation_key(batch, 0), observed: .Proved }
+        .Answer { question: proof_observation_key(batch, 1), observed: .Proved }
+    ] }
+    assert proof_cached_answers(row, 2) is .Some && proof_cached_answers(row, 1) is .None
+    row.answers[1] = .Answer { question: proof_observation_key(batch, 0), observed: .Proved }
+    assert proof_cached_answers(row, 2) is .None
+    row.answers[1] = .Answer { question: proof_observation_key(single, 1), observed: .Proved }
+    assert proof_cached_answers(row, 2) is .None
+    row.answers[1] = .Report { selection: batch, members: [] }
+    assert proof_cached_answers(row, 2) is .None
+}

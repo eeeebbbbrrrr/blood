@@ -47,7 +47,7 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
         }
         let .Ok(bodies) = contract_bodies(prog, units, move checked, sites, mut rep) else { assert false; return }
         assert compiler.target_from_triple(prog.target) is .Some(arch) && bodies.ptr_width == compiler.target_ptr_width(arch)
-        let origins = contract_manifest(mut read.cs, prog, units, bodies, sites, mut rep)?
+        let (origins, _) = contract_manifest(mut read.cs, prog, units, bodies, sites, mut rep)?
         contract_generated(origins, sites, mut rep)
         contract_freeze(mut rep)
         assert contract_reconciled(rep)

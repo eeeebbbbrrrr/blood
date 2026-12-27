@@ -1211,7 +1211,8 @@ priv enum AnswerLane {
 /// Classify each facet into its answer-pack lane. Summary and link lanes share the smaller
 /// `SUMMARY_BLOCK_MAX` cap; all other facets pack into body blocks under `ANSWER_BLOCK`.
 priv fn answer_lane(facet: blood_core.Facet) -> AnswerLane {
-    if facet is .Signature | .Fields | .Effects | .ControlFlowLoan | .ProofInterface { return .Summary }
+    if facet is .Signature | .Fields | .Effects | .ControlFlowLoan | .ProofInterface | .ProofAnswer { return .Summary }
+    if facet is .ProofEvidence | .ProofReport { return .Link }
     if facet is .Calls | .StepEdges | .DevRow | .Parameters { return .Link }
     .Body
 }

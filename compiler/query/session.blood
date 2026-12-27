@@ -123,6 +123,7 @@ impl<R: blood_core.Reads + FrontReads> blood_core.Stage<R> for QueryStage<R> {
             .Link => stage_link(mut ctx, product)?
             .Test => stage_test(mut ctx, product)?
             .Verify => stage_proof_output(mut ctx, product)?
+            .ProofResult => stage_proof_result(mut ctx, product)?
         }
     }
 }

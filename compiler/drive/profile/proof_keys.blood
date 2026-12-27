@@ -1,0 +1,219 @@
+/// Cache keys name advisory observations. No digest substitutes for the
+/// live validation of unit bindings, current premises or solver evidence.
+namespace blood.drive;
+
+/// Semantic inputs shared by the obligation producer and the answer reader.
+/// The current verifier accepts no additional trusted axioms.
+@derive(bind.Pack)
+priv struct ProofPolicy {
+    target: str = ""
+    ptr_width: compiler.PtrWidth = .B64
+    strict: bool = false
+    modular: bool = false
+    verifier: u32 = 1
+    theory: u32 = 1
+    model: u32 = 1
+    axioms: Vec<blood_core.ContentDigest> = []
+}
+
+/// Rejoined claims have a different authority from raw solver observations.
+/// Each key covers the unsplit question, including its concrete reach inputs
+/// and rewrite evidence, along with the exact tool and theory that settled it.
+priv fn proof_job_observations(tools: Vec<u8>, jobs: Vec<ContractJob>, answers: Vec<Vec<blood.smt.Verdict>>)
+    -> Vec<Vec<blood.query.ProofRecord>> {
+    if jobs.len() != answers.len() { return [] }
+    let rows: Vec<Vec<blood.query.ProofRecord>> = []
+    for i in 0..jobs.len() {
+        let enc = blood.smt.require_evidence(jobs[i].enc.clone())
+        if enc.goals.len() != answers[i].len() || !proof_settled(answers[i]) { return [] }
+        let raw = tools.clone()
+        blood.smt.question(enc, mut raw)
+        bind.Pack.pack(enc.witness_start, mut raw.items)
+        let digest = blood_core.digest("blood.proof.audited-job.v1", raw)
+        rows.push([blood.query.ProofRecord.Answer {
+            question: proof_observation_key(digest, j), observed: answers[i][j].clone(),
+        } for j in 0..answers[i].len()])
+    }
+    move rows
+}
+
+/// The backend invocation and retry policy affect solver reuse only.
+/// Scheduling independent questions over more workers has no semantic role.
+@derive(bind.Pack)
+priv struct ProofResources {
+    protocol: u32 = 1
+    header: str = blood.smt.SCRIPT_HEADER
+    first_ms: u64 = SOLVER_FIRST_MS
+    retry_ms: u64 = SOLVER_RETRY_MS
+    request: u64 = SOLVER_SCRIPT_BYTES
+    batch: u64 = SOLVER_BATCH_BYTES
+    memory: u64 = SOLVER_MEMORY_BYTES
+    response: u64 = SOLVER_STREAM_BYTES
+    goals: u64 = SOLVER_GOALS
+}
+
+@derive(std.Eq, bind.Pack, Copy)
+priv struct ProofObligations {
+    universal: blood_core.ContentDigest
+    feasibility: blood_core.ContentDigest
+}
+
+/// Address by linked identity and typed coordinates. Paths, presentation,
+/// line numbers and unrelated members belong to the aggregate report only.
+/// A call proved from a promise has a separate concrete reachability query.
+priv fn proof_obligations(cache: ProofCache, m: ContractMember, checked: blood_core.ContentDigest,
+                          exits: Option<blood.Hash>, relations: Map<str, blood_core.ContentDigest>) -> ProofObligations {
+    let raw = blood_core.packed(cache.compiler)
+    bind.Pack.pack(cache.policy, mut raw.items)
+    bind.Pack.pack(m.id, mut raw.items)
+    bind.Pack.pack(m.kind, mut raw.items)
+    bind.Pack.pack(m.body, mut raw.items)
+    bind.Pack.pack(m.signature, mut raw.items)
+    bind.Pack.pack(checked, mut raw.items)
+    bind.Pack.pack(m.source, mut raw.items)
+    // The reconciled guard carries a goal exactly when its optional wrap
+    // check was requested. No other member's selector enters this digest.
+    bind.Pack.pack(m.guards, mut raw.items)
+    bind.Pack.pack(m.failure_rows, mut raw.items)
+    bind.Pack.pack(m.premises, mut raw.items)
+    bind.Pack.pack(m.interface_digest, mut raw.items)
+    bind.Pack.pack(m.interface_status, mut raw.items)
+    bind.Pack.pack(exits, mut raw.items)
+    bind.Pack.pack(m.calls.len(), mut raw.items)
+    let witnesses: Vec<u8> = []
+    for dep in m.calls {
+        bind.Pack.pack(dep.block, mut raw.items)
+        bind.Pack.pack(dep.instruction, mut raw.items)
+        bind.Pack.pack(dep.target, mut raw.items)
+        bind.Pack.pack(dep.promise, mut raw.items)
+        bind.Pack.pack(relations.lookup(dep.target), mut raw.items)
+        if !cache.policy.modular { bind.Pack.pack(dep.witness_body, mut raw.items) }
+        else { bind.Pack.pack(dep.witness_body, mut witnesses.items) }
+    }
+    let universal = blood_core.digest("blood.proof.universal.v1", raw)
+    bind.Pack.pack(universal, mut witnesses.items)
+    let feasibility = blood_core.digest("blood.proof.feasibility.v1", witnesses)
+    ProofObligations { universal, feasibility }
+}
+
+/// Project only the concrete types, refinements, scalar values and layouts
+/// indexed by this checked unit. Never serialize a map in iteration order.
+priv fn proof_checked_facts(prog: blood.query.ClosedBundle, u: ContractUnit, pr: blood.smt.Proc,
+                            program: blood.smt.Program, basis: blood_core.ContentDigest) -> blood_core.ContentDigest {
+    let cu = prog.units[u.ui]
+    let raw = blood_core.packed(cu.content_digest)
+    bind.Pack.pack(basis, mut raw.items)
+    bind.Pack.pack(cu.unit.inst_digest, mut raw.items)
+    bind.Pack.pack(pr.laws, mut raw.items)
+    bind.Pack.pack(pr.refs, mut raw.items)
+    for r in pr.refs {
+        if r is .Some(h) {
+            bind.Pack.pack(program.scalars.lookup(h), mut raw.items)
+            let layout = prog.nominals.get_view(blood.link.layout_id_content(h))
+            bind.Pack.pack(layout is .Some, mut raw.items)
+            if layout is .Some(n) { bind.Pack.pack(n, mut raw.items) }
+        }
+    }
+    blood_core.digest("blood.proof.checked-inputs.v1", raw)
+}
+
+priv fn proof_exit_stamp(pr: blood.smt.Proc) -> Option<blood.Hash> {
+    if pr.promises is .Some(p) { .Some(p.stamp) } else { .None }
+}
+
+/// A modular call consumes the declared contract plus the resolved range
+/// laws and optional proof-only error and write policy of that callee.
+priv fn proof_relation(m: ContractMember, pr: blood.smt.Proc) -> blood_core.ContentDigest {
+    let raw = blood_core.packed(m.interface_status)
+    bind.Pack.pack(m.interface_digest, mut raw.items)
+    bind.Pack.pack(m.signature, mut raw.items)
+    bind.Pack.pack(m.failure_rows, mut raw.items)
+    bind.Pack.pack(pr.contract is .Some, mut raw.items)
+    bind.Pack.pack(pr.laws, mut raw.items)
+    bind.Pack.pack(proof_exit_stamp(pr), mut raw.items)
+    blood_core.digest("blood.proof.relation.v1", raw)
+}
+
+/// Use the same direct call inventory as modular discharge. Each key sees
+/// only the promises it imports, even when the selected scope has many roots.
+priv fn proof_scope_keys(cache: ProofCache, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
+                         bodies: ContractBodies, rep: ContractReport, basis: blood.query.ProofUnitFacts,
+                         calls: compiler.CsrScc) -> Option<Vec<ProofObligations>> {
+    if units.len() != basis.members.len() || units.len() != bodies.program.procs.len() { return .None }
+    let relations = Map.with_capacity<str, blood_core.ContentDigest>(units.len())
+    for i in 0..units.len() {
+        let m = rep.scope[units[i].member]
+        relations.insert(m.id.clone(), proof_relation(m, bodies.program.procs[i]))
+    }
+    let keys: Vec<ProofObligations> = []
+    let facts: Vec<blood_core.ContentDigest> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        let m = rep.scope[u.member]
+        let pr = bodies.program.procs[i]
+        let checked = proof_checked_facts(prog, u, pr, bodies.program, basis.members[i])
+        facts.push(checked)
+        keys.push(proof_obligations(cache, m, checked, proof_exit_stamp(pr), relations))
+    }
+    if !proof_witnesses(rep, [u.member for u in units], calls, facts, mut keys) { return .None }
+    .Some(move keys)
+}
+
+/// A concrete path may depend on bodies several calls away. Use the
+/// inventory's components in dependency order. A cycle receives one stamp
+/// for invalidation only. It still cannot pass modular discharge.
+priv fn proof_witnesses(rep: ContractReport, members: Vec<u64>, calls: compiler.CsrScc,
+                        facts: Vec<blood_core.ContentDigest>, mut keys: Vec<ProofObligations>) -> bool {
+    let n = members.len()
+    if calls.comp.len() != n || calls.members.len() != n || calls.at.len() == 0 ||
+        keys.len() != n || facts.len() != n { return false }
+    if calls.at[0] != 0 || calls.at[calls.at.len() - 1] != n { return false }
+    let index = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        if members[i] >= rep.scope.len() { return false }
+        index.insert(rep.scope[members[i]].id.clone(), i)
+    }
+    if index.len() != n { return false }
+    let stamps: Vec<blood_core.ContentDigest> = []
+    for c in 0..calls.at.len() - 1 {
+        if calls.at[c] >= calls.at[c + 1] || calls.at[c + 1] > n { return false }
+        let raw: Vec<u8> = []
+        for j in calls.at[c]..calls.at[c + 1] {
+            let i = calls.members[j]
+            if i >= n || calls.comp[i] != c { return false }
+            let member = rep.scope[members[i]]
+            bind.Pack.pack(member.id, mut raw.items)
+            bind.Pack.pack(facts[i], mut raw.items)
+            bind.Pack.pack(member.calls.len(), mut raw.items)
+            for dep in member.calls {
+                let k = index.lookup(dep.target) ?? return false
+                let target = rep.scope[members[k]]
+                if dep.promise != target.interface_digest || dep.witness_body != target.body { return false }
+                let next = calls.comp[k]
+                if next > c { return false }
+                bind.Pack.pack(dep.target, mut raw.items)
+                bind.Pack.pack(next == c, mut raw.items)
+                if next < c { bind.Pack.pack(stamps[next], mut raw.items) }
+            }
+        }
+        let stamp = blood_core.digest("blood.proof.concrete-closure.v1", raw)
+        stamps.push(stamp)
+        for j in calls.at[c]..calls.at[c + 1] {
+            let i = calls.members[j]
+            keys[i].feasibility = blood_core.digest("blood.proof.return-path.v1", blood_core.packed((keys[i].feasibility, stamp)))
+        }
+    }
+    true
+}
+
+/// One response describes an ordered batch, including aggregate reach.
+/// A goal occurrence is identified by that whole question and its ordinal.
+priv fn proof_answer_key(base: Vec<u8>, enc: blood.smt.Encoding) -> blood_core.ContentDigest {
+    let raw = base.clone()
+    blood.smt.question(enc, mut raw)
+    blood_core.digest(PROOF_CACHE_TAG, raw)
+}
+
+priv fn proof_observation_key(batch: blood_core.ContentDigest, ordinal: u64) -> blood_core.ContentDigest {
+    blood_core.digest("blood.proof.observation.v1", blood_core.packed((batch, ordinal)))
+}

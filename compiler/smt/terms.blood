@@ -4,7 +4,7 @@
 /// integers until a corresponding theory and lowering exist.
 namespace blood.smt;
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 priv enum LogicalSort {
     Unit, Bool, Machine { bits: u64, signed: bool }, Bits { width: u64 },
     Aggregate, Reference, Collection, MathInt, Unsupported

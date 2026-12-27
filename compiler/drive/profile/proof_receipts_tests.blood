@@ -1,0 +1,89 @@
+namespace blood.drive;
+
+/// The first request can ask shared or individual reachability. Reply
+/// once per marker in the exact order emitted by the driver.
+priv const RECEIPT_PROVED: str = "awk -F'\"' '/^[(]echo \"@(bad |reach |all)/ { print $$2; print ($$2 ~ /^@bad / ? \"unsat\" : \"sat\") }' \"$$1\"; echo \"$$end\""
+
+/// Run the actual driver twice, including its read-only graph evaluation.
+/// A solver stub settles these identity functions, never an unsupported row.
+test "advisory cache rechecks public call receipts against every final verdict and observation" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-receipt")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        let id = contract_inventory_seed(dir, 196)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "app" }"#)
+        let source = """
+            namespace app;
+            pub fn leaf(x: u64) -> u64 ensures { r => r == x } { x }
+            pub fn run(x: u64) -> u64 ensures { r => r == x } { leaf(x) }
+            pub fn idle(x: u64) -> u64 { x }
+            """
+        b2b_put(ws, "src/lib.blood", source)
+        let solver = sv_solver(dir, "ok", RECEIPT_PROVED)
+        let flags: Vec<str> = ["proof", "--solver", solver.path.clone(), "app.run"]
+        let first = contract_inventory_run(dir, id, flags)?
+        let rep = std.json.decode<ContractReport>(first.text.trim())?
+        assert first.code == 0 && rep.scope.len() == 2 && rep.proved == rep.expected
+        assert rep.metrics.query_receipt && !rep.metrics.report_hit
+        let cache = proof_cache("$dir/db", false, id.image)
+        let stored = proof_report_rows(cache)
+        assert stored.len() == 1
+        let .Some(receipt) = stored[0].receipt else { assert false; return }
+        assert receipt.rows.len() == 2 && receipt.rows.all(|r| r.len() != 0 && r.all(|cell| cell is .Answer))
+        let warm = contract_inventory_run(dir, id, flags)?
+        let hit = std.json.decode<ContractReport>(warm.text.trim())?
+        assert warm.code == 0 && hit.metrics.query_receipt && hit.metrics.report_hit && hit.defs == rep.defs
+
+        // The manifest deliberately excludes verdicts. Substitute a different
+        // terminal outcome and internally consistent totals under the old key.
+        let altered = rep.clone()
+        let changed = false
+        for d in mut altered.defs {
+            if changed { break }
+            for goal in mut d.goals {
+                if goal.clause == "ensures" {
+                    goal.verdict = "unreachable"
+                    changed = true
+                    break
+                }
+            }
+        }
+        assert changed
+        altered.proved -= 1
+        altered.unreachable += 1
+        assert altered.manifest == rep.manifest && contract_reconciled(altered)
+        proof_report_keep(cache, stored[0].key, altered, .Some(receipt.clone()))
+        let retried = contract_inventory_run(dir, id, flags)?
+        let restored = std.json.decode<ContractReport>(retried.text.trim())?
+        assert restored.metrics.cache_status == "invalid-receipt" && !restored.metrics.report_hit
+        assert restored.metrics.query_receipt && restored.defs == rep.defs
+
+        let damaged = receipt.clone()
+        damaged.rows[0].clear()
+        proof_report_keep(cache, stored[0].key, rep, .Some(move damaged))
+        let retry = contract_inventory_run(dir, id, flags)?
+        let recovered = std.json.decode<ContractReport>(retry.text.trim())?
+        assert recovered.metrics.cache_status == "invalid-receipt" && recovered.metrics.query_receipt
+        proof_report_keep(cache, stored[0].key, rep)
+        let stripped = contract_inventory_run(dir, id, flags)?
+        let missing = std.json.decode<ContractReport>(stripped.text.trim())?
+        assert missing.metrics.cache_status == "invalid-receipt" && !missing.metrics.report_hit
+
+        let strict = contract_inventory_run(dir, id, ["proof", "--strict", "--solver", solver.path.clone(), "app.run"])?
+        let fresh = std.json.decode<ContractReport>(strict.text.trim())?
+        assert strict.code == 0 && !fresh.metrics.query_receipt && !fresh.metrics.report_hit && fresh.metrics.answer_hits == 0
+        let list = contract_inventory_run(dir, id, ["proof", "--list", "app.run"])?
+        assert !std.json.decode<ContractReport>(list.text.trim())?.metrics.query_receipt
+        let idle = contract_inventory_run(dir, id, ["proof", "--solver", solver.path.clone(), "app.idle"])?
+        assert !std.json.decode<ContractReport>(idle.text.trim())?.metrics.query_receipt
+        b2b_put(ws, "src/lib.blood", source.replace("pub fn leaf", "priv fn leaf"))
+        let private_run = contract_inventory_run(dir, id, flags)?
+        assert !std.json.decode<ContractReport>(private_run.text.trim())?.metrics.query_receipt
+    }
+}

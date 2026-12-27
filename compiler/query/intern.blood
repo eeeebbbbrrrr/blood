@@ -296,9 +296,10 @@ priv fn decode_intern_directory(
 }
 
 /// Wire codes for the task word, in `Phase` declaration order. A code is a tag, never a
-/// scheduling order, and all codes fit the four ordinal bits the word reserves.
-priv const TASK_PHASES: [blood_core.Phase; 14] = [
-    .Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior, .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit
+/// scheduling order. The low nibble reserves zero for absence. ProofResult
+/// takes the final code 15. Widen the task and snapshot codecs before adding another.
+priv const TASK_PHASES: [blood_core.Phase; 15] = [
+    .Expand, .Members, .Contract, .Access, .Check, .Emit, .Behavior, .Link, .Test, .Bake, .Instance, .Verify, .Unit, .CountedUnit, .ProofResult
 ]
 
 pub fn phase_code(phase: blood_core.Phase) -> u64 {
@@ -317,6 +318,7 @@ pub fn phase_code(phase: blood_core.Phase) -> u64 {
         .Verify => 12
         .Unit => 13
         .CountedUnit => 14
+        .ProofResult => 15
     }
 }
 

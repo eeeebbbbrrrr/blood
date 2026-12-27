@@ -31,7 +31,7 @@ test "a verified direct scalar helper refines only the call marker on the replay
             assert loops.trace.sites.len() == 1 && loops.trace.sites[0].opaque_writes
             let unit = prog.units[at].unit
             let f = bodies[at]
-            let .Some(cuts) = proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) else { assert false; return }
+            let .Ok(cuts) = proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) else { assert false; return }
             assert cuts.len() == 1 && !cuts[0].opaque_writes && cuts[0].writes.len() == 1
             let .Some(input) = cs.member_at(id)? else { assert false; return }
             let .Some(d) = expand_hydrate(input) else { assert false; return }
@@ -43,14 +43,14 @@ test "a verified direct scalar helper refines only the call marker on the replay
             let peers = loops.peers.clone()
             peers[0].name = "unrelated"
             assert blood.check.loop_headers(caller, loops.cfg, loops.trace, func.logical, input.name.ns, peers) is .None
-            assert proof_loop_cuts(loops, f, unit.unit.hash) is .None
+            assert proof_loop_cuts(loops, f, unit.unit.hash) is .Err
             let binding: Vec<Option<blood.Hash>> = [Option.Some(blood.zero_hash()) for _ in unit.refs]
-            assert proof_loop_cuts(loops, f, unit.unit.hash, binding) is .None
+            assert proof_loop_cuts(loops, f, unit.unit.hash, binding) is .Err
             let stale = loops.clone()
             stale.peers[0].target = blood.slot_lineage_handle(1, 987654)
-            assert proof_loop_cuts(stale, f, unit.unit.hash, unit.refs) is .None
+            assert proof_loop_cuts(stale, f, unit.unit.hash, unit.refs) is .Err
             loops.loans[0] = .None
-            assert proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) is .None
+            assert proof_loop_cuts(loops, f, unit.unit.hash, unit.refs) is .Err
         }
     }
 }

@@ -53,6 +53,7 @@ priv struct ProofLexical {
     priv loops: Vec<SurfaceExprId> = []
     priv values: Vec<ProofVisible> = []
     priv locals: Map<u64, (Hash, Option<LocalId>)> = Map.new()
+    priv fixed_arrays: Set<LocalId> = Set.new()
     priv used: u64 = 0
     priv patterns: u64 = 0
 }
@@ -76,7 +77,8 @@ priv fn proof_lexical_local(loc: ProofLocations, mut env: ProofLexical, host: Su
         key
     } else { (zero_hash(), Option<LocalId>.None) }
     let binding = ProofUse { ty, referent: .Binding { role: .Local, scope: env.scope, index } }
-    env.values.push(ProofVisible { source: .Some(host), name: name.clone(), binding, mode, entry: false, available: loc.scalar.contains(ty), local })
+    let available = loc.scalar.contains(ty) || (local is .Some(slot) && env.fixed_arrays.contains(slot))
+    env.values.push(ProofVisible { source: .Some(host), name: name.clone(), binding, mode, entry: false, available, local })
 }
 
 priv fn proof_visible(values: Vec<ProofVisible>) -> Vec<ProofVisible> fails { ProofScopeGap } {
@@ -143,7 +145,7 @@ priv fn proof_owner_scopes(s: Surface, loc: ProofLocations, row: ProofHostOwner,
         !(s.exprs[row.body.index()].kind is .Block) || (seat.surface is .Some(id) && id != row.body) {
         fail proof_scope_gap("invalid checked proof owner")
     }
-    let env = ProofLexical { seat, result: row.result }
+    let env = ProofLexical { seat, result: row.result, fixed_arrays: row.fixed_arrays.clone() }
     let params = proof_parameters_at(s, row.body)?
     if params.len() != row.params.len() { fail proof_scope_gap("checked parameter count differs from declaration") }
     for i in 0..params.len() {
@@ -152,7 +154,8 @@ priv fn proof_owner_scopes(s: Surface, loc: ProofLocations, row: ProofHostOwner,
         if ty == zero_hash() { fail proof_scope_gap("unresolved executable parameter type") }
         let binding = ProofUse { ty, referent: .Binding { role: .Parameter, scope: 0, index: i.to_u32() } }
         env.values.push(ProofVisible { source: .Some(row.body), name: p.name.clone(), binding, mode: p.binder, entry: true,
-            available: p.binder is .View || loc.scalar.contains(ty), local: .Some(Ordinal.of(i)) })
+            available: p.binder is .View || loc.scalar.contains(ty) || row.fixed_arrays.contains(Ordinal.of(i)),
+            local: .Some(Ordinal.of(i)) })
     }
     for item in row.locals {
         let key = proof_local_key(item.host, item.index)

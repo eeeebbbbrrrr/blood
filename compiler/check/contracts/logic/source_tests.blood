@@ -47,6 +47,41 @@ test "loop variants, invariant and frame retain a checked executable site" {
     assert unit.proof.definition == warm.proof.definition
 }
 
+test "a local concrete error admits only a frame over the entire activation" {
+    let module = blood.digest("logical frame", [5u8])
+    let text = """
+        namespace cases;
+        struct Bad { code: u8 }
+        fn change(mode: u8, mut log: u8) -> u8 fails { Bad } @proof { modifies(log); } {
+            if mode == 1u8 { return 7u8 }
+            errdefer { log = 3u8 }
+            fail Bad { code: 8u8 }
+        }
+        """
+    let unit = check_closed_logic(text, module)?
+    assert unit.proof.definition.attachments.len() == 1
+    let nodes = unit.proof.definition.attachments[0].nodes
+    assert nodes.len() == 3 && nodes[1].code is .Frame && nodes[2].resolved.referent is .Binding { role: .Parameter, index: 1, .. }
+    let row = text.replace("modifies(log);", "fails { Bad as e when (mode != 1u8) => log == 3u8 modifies(log) };")
+    let typed = check_closed_logic(row, module)?
+    assert typed.proof.definition.attachments[0].nodes.any(|n| n.code is .ErrorPost && n.resolved.ty != blood.zero_hash())
+    for bad in [
+        row.replace("Bad as e", "Other as e"),
+        row.replace("modifies(log)", "modifies(mode)"),
+        row.replace("log == 3u8", "e.code == 8u8"),
+        text.replace("modifies(log);", "modifies(mode);"),
+        text.replace("modifies(log);", "modifies(log); succeeds true;"),
+        text.replace("modifies(log);", "modifies(log); ensures { r => true };"),
+        text.replace("modifies(log);", "modifies(log); fails { Bad as e => true };"),
+        text.replace("struct Bad { code: u8 }", ""),
+        text.replace("code: u8", "code: bool"),
+        text.replace("fails { Bad }", "needs { Unknown } fails { Bad }"),
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(bad, module)
+        assert refused is .None
+    }
+}
+
 test "closed units reject missing, effectful or untyped inputs without dropping sections" {
     let module = blood.digest("logical module", [3u8])
     for src in [
@@ -62,4 +97,61 @@ test "closed units reject missing, effectful or untyped inputs without dropping 
         let refused: Option<LogicalUnit> = try check_closed_logic(src, module)
         assert refused is .None
     }
+}
+
+test "frame hosts bind closed mutable helpers without admitting them as read-only loop helpers" {
+    let module = blood.digest("frame call", [9u8])
+    let src = """
+        namespace cases;
+        fn write(mut cell: u8) { cell = 9u8 }
+        fn caller(mut x: u8, mut y: u8) -> u8 @proof { modifies(y); ensures { r => x == old(x) }; } {
+            write(mut y)
+            x
+        }
+        """
+    let checked = check_closed_logic(src, module)?
+    assert checked.proof.definition.attachments.len() == 1
+    let tree = blood.parse_proof_source(src)?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let peers = logic_local_peers(tree, module, mut names, true)
+    assert peers.declarations.len() == 1 && !loop_peer_signature(peers.declarations.values_view()[0].sig)
+    for bad in [
+        src.replace("mut cell: u8", "mut cell: bool"),
+        src.replace("modifies(y);", ""),
+        src.replace("write(mut y)", "write(y)"),
+        src.replace("cell = 9u8", "cell = outside()")
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(bad, module)
+        assert refused is .None
+    }
+}
+
+test "only checked fixed storage makes a local sequence readable at the loop head" {
+    let module = blood.digest("loop storage", [1u8])
+    let text = """
+        fn f(mut xs: [u8; 2], n: u64) -> u8
+            @proof { modifies(xs[math.nat(0)]); ensures { r => r == seq_u8.at(xs, 0) }; }
+        {
+            let out: [u8; 2] = [0u8; 2]
+            let i = 0u64
+            while i < n @proof { invariant seq_u8.at(out, 1) == 0u8; } {
+                out[0] = xs[1]
+                i = i + 1u64
+            }
+            xs[0] = out[0]
+            xs[0]
+        }
+        """
+    let unit = check_closed_logic(text, module)?
+    assert unit.proof.definition.attachments.len() == 2
+    let slice = """
+        fn f(xs: [u8], n: u64) -> u64 {
+            let out = xs
+            let i = 0u64
+            while i < n @proof { invariant math.len(out) >= 0; } { i = i + 1u64 }
+            i
+        }
+        """
+    let refused: Option<LogicalUnit> = try check_closed_logic(slice, module)
+    assert refused is .None
 }

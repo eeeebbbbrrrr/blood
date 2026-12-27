@@ -1,0 +1,111 @@
+/// Production BIR steps, with deliberately stale and mismatched controls
+/// after the point where source ownership would already reject them.
+namespace blood.smt;
+
+priv fn deref_byte(slot: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root: slot, projections: [.Deref { elem_ty: 2, mutable: false }] }
+}
+
+test "a cloned shared reborrow follows its field through a temporary and a container" {
+    let q = probe([.Tuple { items: [2, 2] }, .View { elem: 2 }, .Tuple { items: [5, 2] }],
+        [2, 2, 4, 5, 5, 5, 6, 5, 2, 2], [4, 5, 5])
+    feed(mut q, [
+        edge_const(0, 5), edge_const(1, 17), .MakeTuple { dst: 2, ty: 4, elems: [0, 1] }
+        et_store(0, 2), .LendPlace { dst: 3, place: field_cell(0, 0) }, et_store(1, 3)
+        .LendPlace { dst: 4, place: deref_byte(1) }, .DropSlot { slot: 1 }
+        .Copy { dst: 5, src: 4 }, .MakeTuple { dst: 6, ty: 6, elems: [5, 1] }
+        .ExtractField { dst: 7, base_ty: 6, base: 6, field_idx: 0 }, et_store(2, 7)
+        .StorePlace { place: field_cell(0, 1), src: 0 }
+        .LoadPlace { dst: 8, place: deref_byte(2) }
+    ])
+    assert q.st.uncertain is .None && q.fr.regs[8] == q.fr.regs[0]
+    assert q.fr.regs[5] == q.fr.regs[4] && live_borrows(q.ex, q.fr.regs[6])
+    feed(mut q, [
+        .StorePlace { place: field_cell(0, 0), src: 0 }
+        .LoadPlace { dst: 9, place: deref_byte(2) }
+    ])
+    assert !live_borrows(q.ex, q.fr.regs[6]) && q.fr.regs[9] is .Lost && q.st.uncertain is .Some
+}
+
+priv fn view_result(source: blood.OriginSource) -> blood.ProofLoan {
+    let row = blood.ResultOrigin { out_steps: [], kind: .View, sources: [source.clone()] }
+    blood.ProofLoan { reads: [[path_input(0)], []], changes: [[], []], result_origins: [[move row]], escapes: [] }
+}
+
+test "a view returned from a call must name the actual lender even for equal arguments" {
+    for mode in 0u64..5 {
+        let q = probe([.View { elem: 2 }], [2, 4, 2, 2], [2, 2, 4])
+        let f = et_fn(2, 0, 2, [4], [
+            et_block(0, [.LendPlace { dst: 0, place: et_place(0) }], .Return { value: 0, origin: .None })
+        ])
+        f.return_type = 4
+        let callee = et_proc("borrow_first", move f, [])
+        callee.types = q.program.procs[0].types.clone()
+        callee.loan = match mode {
+            0 => .Some(view_result(.Storage { input: 0, steps: [] }))
+            1 => .Some(view_result(.Storage { input: 1, steps: [] }))
+            2 => .Some(view_result(.Held { input: 0, steps: [] }))
+            3 => .Some(view_result(.CallableEnv { input: 0, steps: [] }))
+            _ => .None
+        }
+        q.program.procs[0].callees = [.Some(1)]
+        q.program.procs.push(move callee)
+        feed(mut q, [
+            edge_const(0, 11), et_store(0, 0), et_store(1, 0)
+            .Call { dst: 1, callee: 0, args: [
+                .ByPlace { place: et_place(0), convention: .Read }
+                .ByPlace { place: et_place(1), convention: .Read }
+            ] }
+        ])
+        if mode != 0 { assert q.st.uncertain is .Some && q.fr.regs[1] is .Lost; continue }
+        feed(mut q, [et_store(2, 1), .DropSlot { slot: 1 }, .LoadPlace { dst: 2, place: deref_byte(2) }])
+        assert q.st.uncertain is .None && q.fr.regs[2] == q.fr.regs[0]
+        feed(mut q, [.DropSlot { slot: 0 }, .LoadPlace { dst: 3, place: deref_byte(2) }])
+        assert q.fr.regs[3] is .Lost && q.st.uncertain is .Some
+    }
+}
+
+test "a returned held view survives retirement of its holder but not its backing cell" {
+    let q = probe([.View { elem: 2 }], [2, 4, 4, 2, 2], [2, 4, 4])
+    let f = et_fn(2, 0, 2, [4], [et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })])
+    f.params[0].ty = 4
+    f.slots[0].ty = 4
+    f.return_type = 4
+    let callee = et_proc("forward", move f, [])
+    callee.types = q.program.procs[0].types.clone()
+    callee.loan = .Some(view_result(.Held { input: 0, steps: [] }))
+    q.program.procs[0].callees = [.Some(1)]
+    q.program.procs.push(move callee)
+    feed(mut q, [
+        edge_const(0, 11), et_store(0, 0), .LendPlace { dst: 1, place: et_place(0) }, et_store(1, 1)
+        .Call { dst: 2, callee: 0, args: [
+            .ByPlace { place: et_place(1), convention: .Read }
+            .ByValue { reg: 0, convention: .Read }
+        ] }
+        et_store(2, 2), .DropSlot { slot: 1 }, .LoadPlace { dst: 3, place: deref_byte(2) }
+    ])
+    assert q.st.uncertain is .None && q.fr.regs[3] == q.fr.regs[0]
+    feed(mut q, [et_store(0, 0), .LoadPlace { dst: 4, place: deref_byte(2) }])
+    assert q.st.uncertain is .Some && q.fr.regs[4] is .Lost
+}
+
+test "a lender through a buffer index expires on an overlapping slice edit" {
+    let q = edit_probe()
+    q.program.procs[0].types.push(.View { elem: 2 })
+    q.program.procs[0].f.reg_types[15] = 7
+    let place = compiler.BirPlace { root: 2, projections: [.Index { index: 2, elem_ty: 2, bounds: .Checked }] }
+    feed(mut q, [.LendPlace { dst: 15, place }])
+    assert q.st.uncertain is .None && live_borrows(q.ex, q.fr.regs[15])
+    feed(mut q, [edit_at(1, 3, 9)])
+    assert !live_borrows(q.ex, q.fr.regs[15])
+}
+
+test "dropping a slice ends only that handle while dropping its backing array ends sibling views" {
+    let q = edit_probe()
+    feed(mut q, [et_load(16, 0), et_store(3, 16), .DropSlot { slot: 1 }, window_read(15, 2, 2)])
+    assert q.fr.regs[15] == q.fr.regs[8] && q.st.uncertain is .None
+    feed(mut q, [.DropSlot { slot: 0 }, window_read(17, 3, 2)])
+    assert q.fr.regs[17] == q.fr.regs[8] && q.st.uncertain is .None
+    feed(mut q, [window_read(18, 2, 2)])
+    assert q.fr.regs[18] is .Lost && q.st.uncertain is .Some
+}

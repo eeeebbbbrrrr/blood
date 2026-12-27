@@ -212,7 +212,9 @@ priv fn header_nodes(nodes: Vec<blood.codec.ProofNode>, closed: bool = false) ->
         let n = nodes[i]
         match n.code {
             .Requires => if post { return [] }
-            .Ensures => post = true
+            .Ensures | .Frame | .Fails => post = true
+            .Row | .When | .ErrorPost if post => ()
+            .Field if n.arity == 1 => ()
             .Call if closed && n.resolved.referent is .Spec => ()
             .Name => if !(n.resolved.referent is .Binding { role: .Parameter | .Result | .Quantified, .. }) { return [] }
             .Literal | .Unary | .Binary | .If | .Int | .Nat | .Narrow | .Binder | .Forall | .Exists | .Len | .Index => ()
@@ -225,11 +227,14 @@ priv fn header_nodes(nodes: Vec<blood.codec.ProofNode>, closed: bool = false) ->
     nodes.clone()
 }
 
-pub fn load_scalar_claims(mut pr: Proc, bytes: [u8]) {
+pub fn load_scalar_claims(mut pr: Proc, bytes: [u8], failure_key: Option<blood.Hash> = .None) {
     pr.ghosts = []
     let specs = ScalarSpecs {}
     pr.logical_gap = .None
     let nodes = scalar_claims(bytes, mut specs, mut pr.logical_gap)
+    if nodes.any(|n| n.code is .Fails) && !bound_error_frame(pr, nodes, failure_key) {
+        pr.logical_gap = .Some("failure frame has no matching linked signature")
+    }
     pr.logical = if pr.logical_gap is .None { move nodes } else { [] }
     pr.specs = if pr.logical.len() > 0 { move specs } else { ScalarSpecs {} }
     if pr.logical.len() == 0 && pr.logical_gap is .None && bytes.len() > 0 { let _ = entry_proofs(mut pr, bytes) }
@@ -244,8 +249,10 @@ priv fn scalar_goals(mut ex: Ex, pr: Proc, nodes: Vec<blood.codec.ProofNode>, ar
     // A checked loop has an independent concrete exit prefix which also
     // requires the logical input domain. The abstract walk contributes
     // only universal obligations, guarded by its admitted return paths.
-    // An ordinary modular witness does not yet enforce that domain.
-    if ex.used_contract && (pr.induction is .None || recurrence_group(pr) is .Some || !ex.probes.modular) { return .None }
+    // A framed modular caller likewise requires a real successful path
+    // under its logical domain, independently of any permitted writes.
+    if ex.used_contract && ((pr.induction is .None && !nodes.any(|n| n.code is .Frame)) ||
+        recurrence_group(pr) is .Some || !ex.probes.modular) { return .None }
     let domain = for i in 0..ex.goals.len() {
         if ex.goals[i].kind is .Domain { break i }
     } else { return .None }
@@ -258,6 +265,29 @@ priv fn scalar_goals(mut ex: Ex, pr: Proc, nodes: Vec<blood.codec.ProofNode>, ar
     for i in 0..nodes[0].arity {
         if frame.at >= nodes.len() { return .None }
         let c = nodes[frame.at]
+        if c.code is .Fails {
+            let (failed, ok) = error_frame_test(mut ex, pr, mut frame, nodes, args)?
+            let reach = both(mut ex, pre, failed)
+            let bad = both(mut ex, reach, negate(ok))
+            let blocked = if ex.trace.gap is .Some { ex.trace.gap.clone() } else { ex.gap.clone() }
+            push_goal(mut ex, .Ensures, .None, .None, reach, bad, 0, blocked)
+            let last = ex.goals.len() - 1
+            ex.goals[last].key = "logical/${i + scalar_header_offset(pr.specs)}"
+            continue
+        }
+        if c.code is .Frame {
+            frame.at += 1
+            frame.result = .None
+            let ok = modifies_test(mut ex, pr, mut frame, nodes, args, out, c.arity)?
+            // A failure or a later trap does not cancel earlier writes.
+            let bad = both(mut ex, pre, negate(ok))
+            let blocked = if ex.trace.gap is .Some { ex.trace.gap.clone() } else { ex.gap.clone() }
+            push_goal(mut ex, .Ensures, .None, .None, pre, bad, 0, blocked)
+            let last = ex.goals.len() - 1
+            if pr.induction is .Some { ex.goals[last].inexact = .Some(ITERATION_REASON) }
+            ex.goals[last].key = "logical/${i + scalar_header_offset(pr.specs)}"
+            continue
+        }
         if c.arity != 1 || !(c.code is .Requires | .Ensures) { return .None }
         frame.at += 1
         frame.result = if c.code is .Ensures { .Some(c.resolved) } else { .None }

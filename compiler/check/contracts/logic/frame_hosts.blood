@@ -1,0 +1,76 @@
+/// A local concrete error can carry its own frame in addition to a
+/// whole-function frame. The bound row may observe scalar parameters,
+/// including their entry state. No payload fields are exposed.
+namespace blood.check;
+
+priv fn logic_only_frame(tree: blood.Surface, item: blood.SurfaceItem) -> bool {
+    let found = false
+    for section in tree.proofs.sections {
+        let at = logic_site(section)
+        if at.lo < item.span.lo || at.hi > item.span.hi { continue }
+        let .Header { header, .. } = section else { return false }
+        if found || header.clauses.len() == 0 { return false }
+        let direct = false
+        let failure = false
+        for clause in header.clauses {
+            match clause.kind {
+                .Modifies if !direct => direct = true
+                .Fails { rows } if !failure && rows.len() == 1 && rows[0].frame is .Some => failure = true
+                _ => return false
+            }
+        }
+        found = true
+    }
+    found
+}
+
+/// Resolve a sibling signature from the same source. No imports, generic
+/// types, dependencies of the error type or user-defined conversions.
+priv fn logic_frame_error(tree: blood.Surface, index: u64, module: blood.Hash, mut names: blood.Names, mut env: LogicCatalog)
+    -> Option<LogicPeers> {
+    let host = tree.items[index]
+    let .Fn { generics, needs_row: .None, fails_row: .Declared { errors }, .. } = host.kind else { return .None }
+    if generics.len() != 0 || errors.len() != 1 || errors[0].index() >= tree.types.len() ||
+        !logic_only_frame(tree, host) { return .None }
+    let .Path { name, args } = tree.types[errors[0].index()].kind else { return .None }
+    if args.len() != 0 { return .None }
+    let local: Option<u64> = .None
+    for i in 0..tree.items.len() {
+        let item = tree.items[i]
+        if item.ns != host.ns || item.name != name { continue }
+        if local is .Some || !(item.kind is .Struct) || logic_annotated(tree, item.span) { return .None }
+        local = .Some(i)
+    }
+    let pos = local?
+    let home = logic_path_name(host.ns, name)
+    if names.bindings.contains(home) { return .None }
+    let p = (try blood.resolve.resolve_presented_at(tree, pos.to_u32(), names, "")).ok()?
+    if p.draft.def.slots.len() != 0 { return .None }
+    let sig = (try sig_of(p.draft.def, blood.Sigs.empty())).ok()?
+    let .Struct { interior_mut: false, fields, lang, .. } = sig.node else { return .None }
+    if lang != "" || fields.any(|field| field.has_default) || sig.values.len() != 0 ||
+        sig.generics.len() != 0 || !sig.types.nodes.all(|t| t is .Int | .Bool | .Unit) { return .None }
+    let target = logic_host_id(module, home)
+    names.bind(home, target)
+    let peers = LogicPeers {}
+    let owner = logic_host_id(module, logic_path_name(host.ns, host.name))
+    for s in tree.proofs.sections {
+        let .Header { header, .. } = s else { continue }
+        if header.marker.lo < host.span.lo || header.marker.hi > host.span.hi { continue }
+        for clause in header.clauses {
+            let .Fails { rows } = clause.kind else { continue }
+            if rows.len() != 1 || rows[0].ty.index() >= tree.types.len() { return .None }
+            let at = rows[0].ty.index()
+            let .Path { name: nominal, args: params } = tree.types[at].kind else { return .None }
+            if nominal != name || params.len() != 0 || sig.hash == blood.zero_hash() || env.failures.contains(owner) {
+                return .None
+            }
+            env.named.insert(at.to_u32(), sig.hash)
+            env.types.insert(sig.hash, .Nominal)
+            env.failures.insert(owner, [sig.hash])
+        }
+    }
+    peers.ids.insert(index, owner)
+    peers.declarations.insert(target, LogicPeer { ns: host.ns.clone(), sig, slots: 0 })
+    .Some(move peers)
+}

@@ -1,0 +1,94 @@
+/// A value may compare equal to a value in another cell. A local place
+/// follows the identity of its slot, while indexed places in slices follow
+/// the backing allocation, even through two different slot roots.
+namespace blood.smt;
+
+priv struct Location {
+    priv home: ValueId
+    priv steps: Vec<blood.PathStep>
+}
+
+priv fn overlaps(a: Location, b: Location) -> bool {
+    a.home == b.home && blood.place.steps_alias(a.steps.view_of(), b.steps.view_of())
+}
+
+priv fn allocation(pr: Proc, st: State, slot: u32) -> Option<ValueId> {
+    let ty = node(pr.types, slot_ty(pr.f, slot))
+    if !(ty is .Array | .Buf | .Slice) { return .None }
+    match st.slots[slot.to_u64()].value {
+        .Obj { id, .. } if !(ty is .Slice) => .Some(id)
+        .Window { data } if data.frozen is .None => .Some(data.storage ?? data.id)
+        _ => .None
+    }
+}
+
+/// A summary has no concrete index. Deliberately erase index registers
+/// using the same overlap relation as ownership. A missing location is
+/// unknown aliasing, never evidence for splitting a borrow.
+priv fn location(pr: Proc, st: State, place: compiler.BirPlace, tail: Vec<blood.PathStep> = []) -> Option<Location> {
+    let s = place.root.to_u64()
+    if s >= st.slots.len() || s >= pr.f.slots.len() || st.slots[s].escaped is .Some { return .None }
+    let steps = [blood.place.bir_step(hop) for hop in place.projections]
+    for hop in tail { steps.push(hop) }
+    let home = st.slots[s].home
+    for k in 0..steps.len() {
+        match steps[k] {
+            .Element if k == 0 => home = allocation(pr, st, place.root)?
+            .Field | .VariantField => ()
+            _ => return .None
+        }
+    }
+    .Some(Location { home, steps: move steps })
+}
+
+/// A finalized signature is useful only at exactly the same interface.
+priv fn call_loan(target: Proc, args: Vec<compiler.BirCallArg>) -> bool {
+    let .Some(loan) = target.loan else { return false }
+    let exits = if target.f.fails is .Some(row) { row.variants.len() } else { 1u64 }
+    if args.len() != target.f.params.len() || !loan.covers(args.len(), exits) { return false }
+    for i in 0..args.len() {
+        let mode = match args[i] {
+            .ByValue { convention, .. } | .ByPlace { convention, .. } => convention
+        }
+        if mode != target.f.params[i].convention { return false }
+        if mode is .Read && loan.changes[i].len() != 0 { return false }
+    }
+    true
+}
+
+/// Follow scalar field arguments only when independent writeback is exact.
+/// Nested products are split by the owner's path vocabulary. A shared
+/// argument may read a sibling, never the cell the exclusive argument owns.
+pub fn projected_inout(pr: Proc, target: Proc, args: Vec<compiler.BirCallArg>) -> bool {
+    if !args.any(|a| a is .ByPlace { place, .. } && place.projections.len() != 0) || !call_loan(target, args) {
+        return false
+    }
+    let .Some(loan) = target.loan else { return false }
+    if loan.escapes.len() != 0 || loan.result_origins.any(|rows| rows.len() != 0) { return false }
+    let reads: Vec<compiler.BirPlace> = []
+    let writes: Vec<compiler.BirPlace> = []
+    for i in 0..args.len() {
+        let ty = match args[i] {
+            .ByValue { reg, convention: .Read } if reg.to_u64() < pr.f.reg_types.len() => pr.f.reg_types[reg.to_u64()]
+            .ByPlace { place, convention } if !(convention is .Move) => {
+                if place.root.to_u64() >= pr.f.slots.len() || !place.projections.all(|hop| hop is .Field) { return false }
+                if convention is .Inout { writes.push(place.clone()) }
+                else { reads.push(place.clone()) }
+                compiler.place_ty(pr.f, place)
+            }
+            _ => return false
+        }
+        if ty.to_u64() >= pr.types.len() || target.f.params[i].ty.to_u64() >= target.types.len() { return false }
+        let shape = node(pr.types, ty)
+        if !(shape is .Unit | .Bool || (shape is .Scalar { scalar } && !compiler.is_float(scalar))) ||
+            shape != node(target.types, target.f.params[i].ty) { return false }
+        if loan.reads[i].any(|p| p.steps.len() != 0) || loan.changes[i].any(|p| p.steps.len() != 0) {
+            return false
+        }
+    }
+    for i in 0..writes.len() {
+        if reads.any(|r| blood.place.bir_places_alias(writes[i], r)) { return false }
+        for j in 0..i { if blood.place.bir_places_alias(writes[i], writes[j]) { return false } }
+    }
+    true
+}

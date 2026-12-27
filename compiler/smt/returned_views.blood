@@ -1,0 +1,95 @@
+/// Translate local lenders to actual caller storage only at a settled
+/// result-origin row. An identical scalar from another parameter cannot
+/// justify a returned reference. Held references retain their old tickets.
+namespace blood.smt;
+
+priv fn holds_borrow(v: Val, depth: u64 = 0) -> bool {
+    if depth >= 128 { return true }
+    match v {
+        .Borrow => true
+        .Rec { fields } => fields.any(|x| holds_borrow(x, depth + 1))
+        .Var { alts, .. } => alts.any(|a| a.fields.any(|x| holds_borrow(x, depth + 1)))
+        .Upd { sets, .. } => sets.any(|s| holds_borrow(s.now, depth + 1))
+        _ => false
+    }
+}
+
+/// Read only already materialized handles. Never introduce an SMT input
+/// while looking for a lender or replay an argument's bounds checks.
+priv fn held_ticket(fr: Frame, st: State, arg: compiler.BirCallArg, steps: Vec<blood.PathStep>) -> Option<u64> {
+    let v = match arg {
+        .ByValue { reg, .. } => fr.regs[reg.to_u64()].clone()
+        .ByPlace { place, .. } if place.projections.len() == 0 => st.slots[place.root.to_u64()].value.clone()
+        _ => return .None
+    }
+    for step in steps {
+        let .Field { index } = step else { return .None }
+        let .Rec { fields } = v else { return .None }
+        if index.to_u64() >= fields.len() { return .None }
+        v = fields[index.to_u64()].clone()
+    }
+    if v is .Borrow { ticket } { .Some(ticket) } else { .None }
+}
+
+priv fn caller_lender(ex: Ex, pr: Proc, fr: Frame, st: State, args: Vec<compiler.BirCallArg>,
+    homes: Vec<ValueId>, ticket: u64, row: blood.ResultOrigin) -> Option<Location> {
+    let inner = ex.lenders[ticket].owner
+    for src in row.sources {
+        let path = src.param() ?? continue
+        let i = path.input.to_u64()
+        if i >= args.len() || i >= homes.len() { continue }
+        if src is .Storage {
+            let .ByPlace { place, convention: .Read } = args[i] else { continue }
+            if inner.steps != path.steps { continue }
+            let outer = location(pr, st, place, path.steps) ?? continue
+            if inner.home == homes[i] || (inner.home == outer.home && inner.steps.any(|s| s is .Element)) {
+                return .Some(move outer)
+            }
+        } else if src is .Held {
+            let parent = held_ticket(fr, st, args[i], path.steps) ?? continue
+            if parent >= ex.lenders.len() || ex.lenders[parent].retired { continue }
+            let old = ex.lenders[parent].owner
+            if old.home == inner.home && old.steps == inner.steps { return .Some(inner.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn returned_views(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, args: Vec<compiler.BirCallArg>,
+    homes: Vec<ValueId>, rows: Vec<blood.ResultOrigin>, path: Vec<blood.PathStep>, v: Val) -> Option<Val> {
+    if path.len() >= 128 { return .None }
+    match v {
+        .Borrow { ticket } => {
+            if !live_borrows(ex, v) { return .None }
+            for row in rows {
+                if !(row.kind is .View) || row.out_steps != path { continue }
+                let owner = caller_lender(ex, pr, fr, st, args, homes, ticket, row) ?? continue
+                let value = ex.lenders[ticket].value.clone()
+                if holds_borrow(value) { return .None }
+                return .Some(new_lender(mut ex, mut st, move owner, move value))
+            }
+            .None
+        }
+        .Rec { fields } => {
+            let result: Vec<Val> = []
+            for i in 0..fields.len() {
+                let child = path.clone()
+                child.push(.Field { index: i.to_u32() })
+                result.push(returned_views(mut ex, pr, fr, mut st, args, homes, rows, child, fields[i])?)
+            }
+            .Some(.Rec { fields: move result })
+        }
+        _ if holds_borrow(v) => .None
+        _ => .Some(v.clone())
+    }
+}
+
+priv fn returned_value(mut ex: Ex, pr: Proc, target: Proc, fr: Frame, mut st: State,
+    args: Vec<compiler.BirCallArg>, homes: Vec<ValueId>, move v: Val) -> Val {
+    if st.pc == "false" || ex.lenders.len() == 0 || !holds_borrow(v) { return v }
+    if target.f.fails is .None && call_loan(target, args) && target.loan is .Some(loan) &&
+        loan.escapes.len() == 0 && returned_views(mut ex, pr, fr, mut st, args, homes,
+            loan.result_origins[0], [], v) is .Some(value) { return move value }
+    uncertain_path(mut ex, mut st, "unresolved returned borrow")
+    lost("a reference with no matching final origin")
+}

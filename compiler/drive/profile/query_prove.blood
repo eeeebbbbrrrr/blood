@@ -674,6 +674,14 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
+            if evidence.bindings.len() != units.len() { return contract_error("invalid_unit", "missing proof binding", fmt) }
+            for i in 0..units.len() {
+                let binding = evidence.bindings[i]
+                if binding.slot != units[i].ui || binding.name != units[i].def {
+                    return contract_error("invalid_unit", "mismatched proof binding", fmt)
+                }
+                if binding.plain { bodies.program.procs[i].loan = binding.loan.clone() }
+            }
             let source_names = try { contract_sources(mut cs, prog, units, mut bodies, sites, mut contract_rep)? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }

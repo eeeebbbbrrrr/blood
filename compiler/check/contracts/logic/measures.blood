@@ -19,9 +19,20 @@ pub struct LoopMeasure {
 }
 
 @derive(Eq)
+pub struct LoopPermission {
+    pub origin: u32
+    pub attachment: u64
+    pub ordinal: u64
+    pub start: u64
+    pub end: u64
+    pub bindings: Vec<LoopBinding>
+}
+
+@derive(Eq)
 pub struct LoopHeaders {
     pub invariants: Vec<LoopInvariant> = []
     pub measures: Vec<LoopMeasure> = []
+    pub permissions: Vec<LoopPermission> = []
 }
 
 priv fn measure_parts(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, clause: u64, host: blood.ProofHost)

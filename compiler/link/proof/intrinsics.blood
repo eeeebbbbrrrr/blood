@@ -11,9 +11,32 @@ priv fn proof_builtin(id: blood.intrinsics.IntrinsicId) -> ProofRule {
 
 pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
     if !r.deterministic || r.caps != 0 || r.worker_sync || r.target_abi || r.writes_elements ||
-        r.short is .Some(_) || r.element_of is .Some(_) || r.args.len() != r.types.len() { return .Unsupported }
+        r.args.len() != r.types.len() { return .Unsupported }
+    if r.id is .BufCopyBytes {
+        if r.short != .Some(4) { return .Unsupported }
+    } else if r.short is .Some { return .Unsupported }
     let n = r.args.len()
+    if r.id is .BufGet | .BufPop {
+        if r.element_of != .Some(0) { return .Unsupported }
+    } else if r.element_of is .Some { return .Unsupported }
     let shape = match r.id {
+        .BufCopyBytes => n == 5 && r.args[0] is .AnyMut && r.args[1] is .AnyView && r.args[2] is .AnyView &&
+            r.args[3] is .AnyView && r.args[4] is .AnyView && r.types[0] is .Buf &&
+            r.types[1] is .Index && r.types[2] is .SliceText && r.types[3] is .Index &&
+            r.types[4] is .Index && r.ret is .Unit
+        .BufNew => n == 0 && r.ret is .Buf
+        .BufFilled => n == 2 && r.args[0] is .Index && r.args[1] is .Elem &&
+            r.types[0] is .Index && r.types[1] is .Elem && r.ret is .Buf
+        .BufGet => n == 2 && r.args[0] is .BufRead && r.args[1] is .Index &&
+            r.types[0] is .Buf && r.types[1] is .Index && r.ret is .Elem
+        .BufPop => n == 1 && r.args[0] is .BufWrite && r.types[0] is .Buf && r.ret is .Elem
+        .BufPush | .BufTruncate => n == 2 && r.args[0] is .BufWrite && r.types[0] is .Buf && r.ret is .Unit &&
+            (if r.id is .BufPush { r.args[1] is .Elem && r.types[1] is .Elem }
+             else { r.args[1] is .Index && r.types[1] is .Index })
+        .BufSet => n == 3 && r.args[0] is .BufWrite && r.args[1] is .Index && r.args[2] is .Elem &&
+            r.types[0] is .Buf && r.types[1] is .Index && r.types[2] is .Elem && r.ret is .Unit
+        .BufGrowU8 => n == 3 && r.args[0] is .AnyMut && r.args[1] is .AnyView && r.args[2] is .AnyView &&
+            r.types[0] is .Buf && r.types[1] is .Index && r.types[2] is .Index && r.ret is .Unit
         .BlackBox => n == 1 && r.args[0] is .AnyView && r.types[0] is .Scalar && r.ret is .Scalar
         .Cast => n == 1 && r.args[0] is .AnyView && r.types[0] is .Num && r.ret is .Num
         .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes =>
@@ -45,8 +68,7 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .AtomicFence | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd | .AtomicFetchAndAt
         | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicIntoInner
         | .AtomicLoad | .AtomicLoadAt | .AtomicStore | .AtomicStoreAt | .AtomicSwap | .AtomicSwapAt
-        | .Bitcast | .BufCopyBytes | .BufFilled | .BufGet | .BufGrowU8 | .BufIntoStrUnchecked
-        | .BufNew | .BufPop | .BufPush | .BufSet | .BufStrView | .BufSwap | .BufTruncate
+        | .Bitcast | .BufIntoStrUnchecked | .BufStrView | .BufSwap
         | .CellLoadAt | .CellStoreAt | .F32Abs | .F32Sqrt | .F64Abs | .F64Sqrt | .HeapAllocs
         | .Lend | .LoadU32Le | .LoadU64Le | .MonotonicNs | .NowNs
         | .ParkU32 | .RegionSliceNew | .RtAlloc
@@ -71,9 +93,15 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
     }
     let length = r.id is .BufLen | .SliceLen | .StrLen
     let slice = r.id is .BufSlice | .BufSliceMut | .SliceSub
-    let guarded = slice || r.id is .RtTrap
-    let result = if length { r.result is .Index } else if r.id is .SliceSub { r.result is .Slice } else { r.result is .Absent }
-    if !shape || !result || r.transient != length || r.views_first != slice ||
-        r.total != (!guarded && !(r.id is .Cast)) { return .Unsupported }
+    let guarded = slice || r.id is .RtTrap | .BufPop | .BufGet | .BufSet | .BufPush | .BufTruncate | .BufGrowU8 | .BufFilled | .BufCopyBytes
+    let result = match r.id {
+        .BufNew | .BufFilled => r.result is .Buffer
+        .BufGet | .BufPop => r.result is .Elem
+        .BufSet | .BufPush | .BufTruncate => r.result is .Unit
+        .SliceSub => r.result is .Slice
+        _ => if length { r.result is .Index } else { r.result is .Absent }
+    }
+    if !shape || !result || r.transient != (length || r.id is .BufCopyBytes) || r.views_first != slice ||
+        r.total != ((!guarded && !(r.id is .Cast)) || r.id is .BufFilled) { return .Unsupported }
     if guarded { .Evidence { need: .Guard } } else { .Modeled }
 }

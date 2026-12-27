@@ -1,0 +1,136 @@
+/// Finalized path rows, instantiated in the caller's own slot coordinates.
+namespace blood.smt;
+
+priv fn path_input(input: u32, steps: Vec<blood.PathStep> = []) -> blood.ParamPath {
+    blood.ParamPath { input, steps: steps.clone() }
+}
+
+priv fn field_cell(slot: u32, index: u64) -> compiler.BirPlace {
+    compiler.BirPlace { root: slot, projections: [.Field { field_idx: index, field_ty: 2 }] }
+}
+
+priv fn sibling_probe() -> Probe {
+    let q = probe([.Tuple { items: [2, 2] }], [2, 2, 4, 2, 2, 2], [4, 4])
+    feed(mut q, [edge_const(0, 5), edge_const(1, 17), .MakeTuple { dst: 2, ty: 4, elems: [0, 1] },
+        et_store(0, 2), et_store(1, 2)])
+    q.program.procs[0].callees = [.Some(1)]
+    let f = et_fn(2, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 1), edge_const(1, 8), et_store(0, 1)], .Return { value: 0, origin: .None })
+    ])
+    f.params[0].convention = .Inout
+    let callee = et_proc("replace", move f, [])
+    callee.loan = .Some(blood.ProofLoan {
+        reads: [[], [path_input(1)]], changes: [[path_input(0)], []], result_origins: [[]], escapes: [],
+    })
+    q.program.procs.push(move callee)
+    q
+}
+
+test "versions change at assignment and storage survives even when values coincide" {
+    let q = sibling_probe()
+    assert q.st.slots[0].value == q.st.slots[1].value
+    let .Some(a) = location(q.program.procs[0], q.st, field_cell(0, 0)) else { assert false; return }
+    let .Some(b) = location(q.program.procs[0], q.st, field_cell(1, 0)) else { assert false; return }
+    let version = q.st.slots[0].id
+    feed(mut q, [et_store(0, 2)])
+    let .Some(next) = location(q.program.procs[0], q.st, field_cell(0, 0)) else { assert false; return }
+    assert !overlaps(a, b) && overlaps(a, next) && q.st.slots[0].id != version
+}
+
+test "a followed projected inout preserves its sibling and rejects overlap or an absent footprint" {
+    for mode in 0u64..5 {
+        let q = sibling_probe()
+        q.ex.probes = Feasibility { safety: true, domain: true, normal_exit: true }
+        if mode == 2 { q.program.procs[1].loan = .None }
+        if mode == 3 || mode == 4 {
+            let .Some(loan) = q.program.procs[1].loan else { assert false; return }
+            let bad = loan.clone()
+            if mode == 3 { bad.changes = [] }
+            else { bad.reads[1][0].input = 0 }
+            q.program.procs[1].loan = .Some(move bad)
+        }
+        let other = if mode == 1 { 0u64 } else { 1u64 }
+        let args: Vec<compiler.BirCallArg> = [
+            .ByPlace { place: field_cell(0, 0), convention: .Inout }
+            .ByPlace { place: field_cell(0, other), convention: .Read }
+        ]
+        assert projected_inout(q.program.procs[0], q.program.procs[1], args) == (mode == 0)
+        feed(mut q, [
+            .Call { dst: 3, callee: 0, args: move args }
+            .LoadPlace { dst: 4, place: field_cell(0, 0) }
+            .LoadPlace { dst: 5, place: field_cell(0, 1) }
+        ])
+        if mode != 0 { assert q.st.uncertain is .Some; continue }
+        assert q.st.uncertain is .None && q.ex.term_error is .None && q.ex.gap is .None
+        assert q.fr.regs[4] is .Int { t, bits: 8, .. } && t == bv(8, 8)
+        assert q.fr.regs[5] == q.fr.regs[1] && q.fr.regs[3] == q.fr.regs[1]
+    }
+}
+
+test "modular copy-out abstracts only the permitted scalar projection" {
+    let u = LogicalSort.Machine { bits: 8, signed: false }
+    for mode in 0u64..3 {
+        let q = sibling_probe()
+        q.ex.probes = Feasibility { safety: true, domain: true, normal_exit: true, modular: true }
+        q.program.procs[1].contract = .Some(CallSpec { params: [u, u], result: u })
+        if mode == 2 { q.program.procs[1].loan = .None }
+        let other = if mode == 1 { 0u64 } else { 1u64 }
+        feed(mut q, [
+            .Call { dst: 3, callee: 0, args: [
+                .ByPlace { place: field_cell(0, 0), convention: .Inout }
+                .ByPlace { place: field_cell(0, other), convention: .Read }
+            ] }
+            .LoadPlace { dst: 4, place: field_cell(0, 0) }
+            .LoadPlace { dst: 5, place: field_cell(0, 1) }
+        ])
+        if mode != 0 { assert q.st.uncertain is .Some && !q.ex.used_contract; continue }
+        assert q.st.uncertain is .None && q.ex.used_contract && q.ex.gap is .None
+        assert q.fr.regs[4] is .Int { t, bits: 8, .. } && taint_of(q.ex, t) == .Some(ABSTRACT_EXIT)
+        assert q.fr.regs[5] == q.fr.regs[1]
+    }
+}
+
+priv fn unknown_writer(mut q: Probe, slot: u32, place_ty: u32, steps: Vec<blood.PathStep>, settled: bool) {
+    let f = et_fn(1, 0, place_ty, [], [])
+    f.params[0].convention = .Inout
+    f.return_type = 2
+    let callee = et_proc("unknown_writer", move f, [])
+    callee.types = q.program.procs[0].types.clone()
+    if settled {
+        callee.loan = .Some(blood.ProofLoan {
+            reads: [[]], changes: [[path_input(0, steps)]], result_origins: [[]], escapes: [],
+        })
+    }
+    q.program.procs[0].callees = [.Some(q.program.procs.len())]
+    q.program.procs.push(move callee)
+    let dst = if place_ty == 6 { 15u32 } else { 0u32 }
+    feed(mut q, [.Call { dst, callee: 0, args: [.ByPlace { place: et_place(slot), convention: .Inout }] }])
+    assert q.st.uncertain is .Some && q.ex.incomplete is .Some
+}
+
+test "a summary field changes that field and keeps its sibling without discharging the missing body" {
+    for known in [true, false] {
+        let q = sibling_probe()
+        unknown_writer(mut q, 0, 4, [.Field { index: 0 }], known)
+        feed(mut q, [.LoadPlace { dst: 4, place: field_cell(0, 0) }, .LoadPlace { dst: 5, place: field_cell(0, 1) }])
+        assert q.fr.regs[4] is .Lost
+        if known { assert q.fr.regs[5] == q.fr.regs[1] }
+        else { assert q.fr.regs[5] is .Lost }
+    }
+}
+
+test "a summary element retires every subview of one backing region but leaves an earlier copy intact" {
+    for known in [true, false] {
+        let q = edit_probe()
+        feed(mut q, [et_load(16, 0), et_store(3, 16)])
+        let .Some(a) = location(q.program.procs[0], q.st, et_place(1), [.Element]) else { assert false; return }
+        let .Some(b) = location(q.program.procs[0], q.st, et_place(2), [.Element]) else { assert false; return }
+        let .Some(c) = location(q.program.procs[0], q.st, et_place(3), [.Element]) else { assert false; return }
+        assert overlaps(a, b) && !overlaps(a, c)
+        unknown_writer(mut q, 1, 6, [.Element], known)
+        feed(mut q, [window_read(15, 2, 2), window_read(17, 0, 6), window_read(18, 3, 2)])
+        assert q.fr.regs[15] is .Lost && q.fr.regs[17] is .Lost
+        if known { assert !q.ex.elements_retired && q.fr.regs[18] == q.fr.regs[8] }
+        else { assert q.ex.elements_retired && q.fr.regs[18] is .Lost }
+    }
+}

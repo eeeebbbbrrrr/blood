@@ -1,0 +1,67 @@
+/// Point observations of primitive, read-only slice arguments. Every
+/// admitted read uses a common source identity and an absolute u64 index.
+/// There is no bound on the input length besides the executable ABI.
+namespace blood.smt;
+
+priv struct SliceInput {
+    priv window: SequenceWindow
+    priv element: blood.check.LogicType
+}
+
+/// Restrict admission to an independently checked closed loop. No mutable
+/// argument, callback, callee or writable view can supply witness contents.
+pub fn slice_model_input(pr: Proc, ty: u32) -> bool {
+    let .Slice { elem } = node(pr.types, ty) else { return false }
+    pr.induction is .Some && pr.callees.len() == 0 && pr.f.params.all(|q| q.convention is .Read) &&
+        pr.logical.any(|n| n.code is .Call | .Index | .Len) && primitive_element(pr.types, elem) is .Some
+}
+
+priv fn slice_input(mut ex: Ex, pr: Proc, ty: u32, source: Val) -> Val {
+    let .Obj { id, key, vague: false } = source else { return source.clone() }
+    let .Slice { elem } = node(pr.types, ty) else { return source.clone() }
+    let .Some(element) = primitive_element(pr.types, elem) else { return source.clone() }
+    let .Some(stride) = item_size(pr.types, ty, ex.probes.ptr_width) else { return source.clone() }
+    let len = leaf_len(mut ex, key, false, id, pr.types, ty)
+    let data = SequenceWindow { id, key: .Some(key.clone()), start: bv(0, 64), len, stride }
+    ex.slices.insert(id, SliceInput { window: data.clone(), element })
+    .Window { data: move data }
+}
+
+priv fn readable_window(ex: Ex, v: Val) -> bool {
+    if concrete_window(v) { return true }
+    if ex.elements_retired { return false }
+    let .Window { data } = v else { return false }
+    ex.slices.get_view(data.id) is .Some(s) && s.window == data && !ex.edits.any(|e| e.storage == data.id)
+}
+
+priv fn slice_sequence(mut ex: Ex, pr: Proc, elem: u32, v: Val) -> Option<FiniteSequence> {
+    let .Window { data } = v else { return .None }
+    if !readable_window(ex, v) { return .None }
+    let element = primitive_element(pr.types, elem)?
+    if ex.slices.get_view(data.id)?.element != element { return .None }
+    let seq = blood.check.logic_collection(.Sequence { element: element.key })?
+    let length = integer_value(mut ex, "(ubv_to_int ${data.len})")
+    .Some(FiniteSequence { ty: seq.key, elem: element, length, items: [], source: .Some(data.id) })
+}
+
+/// A finite, coherent assignment to reads of a primitive slice extends
+/// to a full slice by filling every other cell arbitrarily. These internal
+/// values cannot be displayed as a counterexample. For existence only,
+/// the separate concrete walk specializes all cells to zero. Failure to
+/// witness that narrower execution leaves the exit question open.
+priv fn slice_read(mut ex: Ex, id: ValueId, elem: blood.check.LogicType, index: str) -> Val {
+    if ex.elements_retired || !(ex.slices.get_view(id) is .Some(s) && s.element == elem) ||
+        ex.edits.any(|e| e.storage == id) { return lost("unavailable immutable slice contents") }
+    for old in ex.selected { if old.source == id && old.index == index { return old.value.clone() } }
+    let why = "a symbolic slice element without a materialized counterexample"
+    let value: Val = match elem.sort {
+        .Bool => .Bool { t: if ex.concrete_prefix { "false" } else { fresh(mut ex, "Bool", why) } }
+        .Machine { bits, signed } => {
+            let width = bits.to_u64()
+            let t = if ex.concrete_prefix { bv(0, width) } else { fresh(mut ex, "(_ BitVec $width)", why) }
+            .Int { t, bits: width, signed }
+        }
+        _ => return lost("unsupported immutable slice element")
+    }
+    coherent_read(mut ex, id, index, move value)
+}

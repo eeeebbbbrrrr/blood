@@ -3,12 +3,12 @@ namespace blood.check;
 priv fn logical_fixture(t: blood.Surface) -> blood.ProofHostOwner {
     let .Fn { body, .. } = t.items[0].kind else {
         assert false
-        return blood.ProofHostOwner { body: blood.Ordinal.of(0), seat: logical_owner("missing"), params: [], result: blood.zero_hash() }
+        return blood.proof_host_owner(blood.Ordinal.of(0), logical_owner("missing"), [], blood.zero_hash())
     }
     let seat = logical_owner("f")
     seat.body = blood.digest("body", [2u8])
     let byte = blood.proof_builtin_type("u8")
-    blood.ProofHostOwner { seat, body, params: [byte], result: byte }
+    blood.proof_host_owner(body, seat, [byte], byte)
 }
 
 test "checked executable and logical observations agree on an inferred binding" {

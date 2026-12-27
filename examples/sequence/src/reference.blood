@@ -1,0 +1,39 @@
+namespace app;
+
+/// First index whose value is at least key in a nondecreasing slice.
+/// Empty input and insertion after the final element both return xs.len.
+pub fn lower_bound(xs: [u64], key: u64) -> u64 {
+    let lo = 0u64
+    let hi = xs.len
+    while lo < hi {
+        let p = search_probe(lo, hi, xs.len)
+        let pivot = xs[p]
+        let start = search_endpoint(lo, hi, p, pivot, key, false)
+        hi = search_endpoint(lo, hi, p, pivot, key, true)
+        lo = start
+    }
+    lo
+}
+
+/// First matching index, or the slice length if there is no match.
+pub fn binary_search(xs: [u64], key: u64) -> u64 {
+    let cut = lower_bound(xs, key)
+    let head = if cut < xs.len { xs[cut] } else { 0u64 }
+    search_result(cut, xs.len, head, key)
+}
+
+/// Strictly increasing inputs. Neither input is modified, and each
+/// common value appears once in the freshly built output.
+pub fn intersection(xs: [u64], ys: [u64]) -> Vec<u64> {
+    let i = 0u64
+    let j = 0u64
+    let out: Vec<u64> = []
+    while i < xs.len && j < ys.len {
+        let a = xs[i]
+        let b = ys[j]
+        if emit_head(a, b) { out.push(a) }
+        i = merge_cursor(i, xs.len, a, b)
+        j = merge_cursor(j, ys.len, b, a)
+    }
+    move out
+}

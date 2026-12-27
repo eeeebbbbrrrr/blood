@@ -31,6 +31,15 @@ pub struct ProofHostOwner {
     pub params: Vec<Hash>
     pub result: Hash
     pub locals: Vec<ProofLocalType> = []
+    /// A slice and array can share one sequence sort. Preserve checked
+    /// fixed storage by slot, never by the logical element sort alone.
+    priv fixed_arrays: Set<LocalId> = Set.new()
+}
+
+/// Begin with no local bindings or fixed-storage privileges. The checker
+/// adds those only after validating the corresponding storage slots.
+pub fn proof_host_owner(body: SurfaceExprId, seat: ProofSeat, move params: Vec<Hash>, result: Hash) -> ProofHostOwner {
+    ProofHostOwner { body, seat, params: move params, result }
 }
 
 /// The current spelling resolves to this exact binding. A shadowing local

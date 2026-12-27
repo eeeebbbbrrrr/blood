@@ -1,0 +1,122 @@
+/// Lifetimes never come from equality of two terms. A live shared loan
+/// names the actual lender and the value observed when it was created.
+/// The ownership pass already rejects invalid programs. These checks keep
+/// malformed or unsupported lowerings from silently reusing a stale term.
+namespace blood.smt;
+
+priv struct Lender {
+    priv owner: Location
+    priv value: Val
+    priv retired: bool = false
+}
+
+/// An edit on one feasible branch invalidates a loan conservatively even
+/// on a sibling branch. This can lose a proof but cannot revive a ticket.
+priv fn end_place(mut ex: Ex, changed: Location) {
+    for i in 0..ex.lenders.len() {
+        if !ex.lenders[i].retired && overlaps(ex.lenders[i].owner, changed) {
+            ex.lenders[i].retired = true
+        }
+    }
+}
+
+priv fn end_region(mut ex: Ex, storage: ValueId) {
+    if ex.lenders.len() != 0 { end_place(mut ex, Location { home: storage, steps: [.Element] }) }
+}
+
+/// A handle may be dropped without ending its lender. Replacing an
+/// owning array or buffer ends all outstanding windows into that storage.
+priv fn end_owner(mut ex: Ex, pr: Proc, st: State, slot: u32) {
+    if st.pc == "false" || ex.viewed.len() == 0 || !(node(pr.types, slot_ty(pr.f, slot)) is .Array | .Buf) { return }
+    if allocation(pr, st, slot) is .Some(id) && ex.viewed.contains(id) { let _ = ex.ended.insert(id) }
+}
+
+priv fn clear_slot(mut ex: Ex, pr: Proc, mut st: State, slot: u32) {
+    end_owner(mut ex, pr, st, slot)
+    set_slot(mut ex, mut st, slot.to_u64(), .Uninit)
+}
+
+priv fn end_lenders(mut ex: Ex, slot: SlotValue, steps: Vec<compiler.BirProj>) {
+    end_place(mut ex, Location { home: slot.home, steps: [blood.place.bir_step(step) for step in steps] })
+    match slot.value {
+        .Window { data } => end_region(mut ex, data.storage ?? data.id)
+        .Obj { id, .. } => end_region(mut ex, id)
+        _ => ()
+    }
+}
+
+priv fn live_borrows(ex: Ex, v: Val, depth: u64 = 0) -> bool {
+    if ex.lenders.len() == 0 && ex.ended.len() == 0 && ex.buffers.len() == 0 && !(v is .Borrow) { return true }
+    if depth >= 128 { return false }
+    match v {
+        .Borrow { ticket } => ticket < ex.lenders.len() && !ex.lenders[ticket].retired &&
+            !(ex.elements_retired && ex.lenders[ticket].owner.steps.any(|s| s is .Element))
+        .Window { data } => buffer_live(ex, data) && (data.frozen is .Some || !ex.ended.contains(data.storage ?? data.id))
+        .Rec { fields } => fields.all(|x| live_borrows(ex, x, depth + 1))
+        .Var { alts, .. } => alts.all(|a| a.fields.all(|x| live_borrows(ex, x, depth + 1)))
+        .Upd { sets, .. } => sets.all(|s| live_borrows(ex, s.now, depth + 1))
+        _ => true
+    }
+}
+
+priv fn borrowed_value(mut ex: Ex, mut st: State, v: Val) -> Val {
+    if v is .Borrow { ticket } && live_borrows(ex, v) { return ex.lenders[ticket].value.clone() }
+    uncertain_path(mut ex, mut st, "dereference of a stale borrow")
+    lost("a stale borrow")
+}
+
+/// A reborrow from a staged view follows the original lender. Dropping
+/// the temporary holding that view does not drop what the view refers to.
+priv fn lender_at(ex: Ex, pr: Proc, st: State, place: compiler.BirPlace) -> Option<Location> {
+    let hops = place.projections
+    if hops.len() == 0 || !(hops[0] is .Deref { mutable: false, .. }) {
+        return location(pr, st, place)
+    }
+    let v = st.slots[place.root.to_u64()].value
+    let .Borrow { ticket } = v else { return .None }
+    if !live_borrows(ex, v) { return .None }
+    let owner = ex.lenders[ticket].owner.clone()
+    for k in 1..hops.len() {
+        if !(hops[k] is .Field | .Variant) { return .None }
+        owner.steps.push(blood.place.bir_step(hops[k]))
+    }
+    .Some(move owner)
+}
+
+priv fn new_lender(mut ex: Ex, mut st: State, move owner: Location, move value: Val) -> Val {
+    let ticket = ex.lenders.len()
+    if ticket >= EDIT_BOUND || owner.steps.len() > 128 {
+        uncertain_path(mut ex, mut st, "borrow tracking limit")
+        return lost("borrow tracking limit")
+    }
+    ex.lenders.push(Lender { owner, value })
+    .Borrow { ticket }
+}
+
+priv fn lend_value(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace, move value: Val) -> Val {
+    if st.pc == "false" { return lost("a dead borrow") }
+    let .Some(owner) = lender_at(ex, pr, st, place) else {
+        uncertain_path(mut ex, mut st, "unresolved borrow origin")
+        return lost("a borrow with unknown origin")
+    }
+    new_lender(mut ex, mut st, move owner, move value)
+}
+
+/// BIR evaluates both projections in order before exchanging either
+/// value. Allow only independent, directly held products or handles.
+priv fn swap_places(mut ex: Ex, pr: Proc, mut fr: Frame, mut st: State, a: compiler.BirPlace, b: compiler.BirPlace) {
+    let x = read_place(mut ex, pr, fr, mut st, a)
+    fr.place += 1
+    let y = read_place(mut ex, pr, fr, mut st, b)
+    if compiler.place_ty(pr.f, a) != compiler.place_ty(pr.f, b) ||
+        !a.projections.all(|h| h is .Field | .Variant) || !b.projections.all(|h| h is .Field | .Variant) ||
+        blood.place.bir_places_alias(a, b) || sequence_escaped(ex, x) || sequence_escaped(ex, y) {
+        uncertain_path(mut ex, mut st, "unsupported or overlapping swap")
+        ex.elements_retired = true
+        replace_place(mut ex, pr, mut st, a, lost("an unresolved swap"))
+        replace_place(mut ex, pr, mut st, b, lost("an unresolved swap"))
+        return
+    }
+    replace_place(mut ex, pr, mut st, a, y)
+    replace_place(mut ex, pr, mut st, b, x)
+}

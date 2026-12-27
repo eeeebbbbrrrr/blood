@@ -141,9 +141,10 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         assert row.id == ids[i]
         let want: ProofRule = match ids[i] {
             .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
-            .RotateLeft | .RotateRight => .Modeled
+            .RotateLeft | .RotateRight | .BufNew => .Modeled
             .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes | .MulHi | .ClmulU64 | .CarryingAdd | .BorrowingSub => .Modeled
-            .SliceSub | .BufSlice | .BufSliceMut | .RtTrap => .Evidence { need: .Guard }
+            .SliceSub | .BufSlice | .BufSliceMut | .RtTrap | .BufFilled | .BufGet | .BufSet | .BufPop
+            | .BufTruncate | .BufPush | .BufGrowU8 | .BufCopyBytes => .Evidence { need: .Guard }
             _ => .Unsupported
         }
         assert proof_intrinsic(row) == want && proof_builtin(ids[i]) == want
@@ -152,7 +153,15 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         assert proof_intrinsic(blood.intrinsics.Row { total: !row.total, ..row.clone() }) is .Unsupported
         assert proof_intrinsic(blood.intrinsics.Row { caps: 1, ..row.clone() }) is .Unsupported
         assert proof_intrinsic(blood.intrinsics.Row { views_first: !row.views_first, ..row.clone() }) is .Unsupported
+        if row.args.len() == 0 {
+            assert proof_intrinsic(blood.intrinsics.Row { args: [.AnyView], ..row.clone() }) is .Unsupported
+            assert proof_intrinsic(blood.intrinsics.Row { result: .Unit, ..row.clone() }) is .Unsupported
+            continue
+        }
         assert proof_intrinsic(blood.intrinsics.Row { args: [], ..row.clone() }) is .Unsupported
+        if row.id is .BufCopyBytes {
+            assert proof_intrinsic(blood.intrinsics.Row { short: .None, ..row.clone() }) is .Unsupported
+        }
         let changed = row.clone()
         changed.types[0] = .Bool
         assert proof_intrinsic(changed) is .Unsupported

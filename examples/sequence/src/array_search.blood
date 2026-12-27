@@ -1,0 +1,41 @@
+namespace app;
+
+/// Search the active prefix, including lengths zero and one. In insertion
+/// mode return its partition. In matching mode return the first occurrence
+/// or the active length. The two modes share a single loop and read path.
+pub fn array_search(xs: [u8; 2], n: u64, key: u8, matching: bool) -> u64
+    requires n <= 2u64
+    requires n < 2u64 || xs[0] <= xs[1]
+    @proof {
+        ensures { r => r <= n };
+        ensures { r => matching || n == 0u64 || ((r > 0u64) == (seq_u8.at(xs, 0) < key)) };
+        ensures { r => matching || n < 2u64 || ((r > 1u64) == (seq_u8.at(xs, 1) < key)) };
+        ensures { r => !matching || r == n || seq_u8.at(xs, math.nat(r)) == key };
+        ensures { r => !matching || n == 0u64 || seq_u8.at(xs, 0) != key || r == 0u64 };
+        ensures { r => !matching || n < 2u64 || seq_u8.at(xs, 1) != key || r <= 1u64 };
+    }
+{
+    let lo = 0u64
+    let hi = n
+    while lo < hi @proof {
+        invariant lo <= hi && hi <= n;
+        invariant lo == 0u64 || seq_u8.at(xs, 0) < key;
+        invariant lo <= 1u64 || seq_u8.at(xs, 1) < key;
+        invariant n == 0u64 || hi > 0u64 || seq_u8.at(xs, 0) >= key;
+        invariant n < 2u64 || hi > 1u64 || seq_u8.at(xs, 1) >= key;
+        decreases(math.nat(hi) - math.nat(lo));
+    } {
+        let p = lo + (hi - lo) / 2u64
+        if xs[p] < key { lo = p + 1u64 } else { hi = p }
+    }
+    if matching && (lo == n || xs[lo] != key) { n } else { lo }
+}
+
+test "the fixed search reads only the active prefix and retains the first duplicate" {
+    assert array_search([9, 1], 0, 4, true) == 0
+    assert array_search([9, 1], 1, 1, true) == 1
+    assert array_search([9, 9], 2, 9, true) == 0
+    assert array_search([1, 9], 2, 7, false) == 1
+    assert array_search([1, 9], 2, 9, true) == 1
+    assert array_search([1, 9], 2, 10, false) == 2
+}

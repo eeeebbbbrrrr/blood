@@ -92,6 +92,7 @@ priv fn guard_intrinsic(g: Cfg, at: GuardCandidate, dst: TempId, row: blood.intr
             if ty is .Str { rows.push(GuardCandidate { kind: .Utf8, ..at }) }
         }
         .StrByte | .SliceSub | .BufGet | .BufSet | .BufTake | .BufPop | .BufIntoStrUnchecked
+        | .BufFilled | .BufPush | .BufTruncate
         | .BufSlice | .BufSliceMut | .BufStrView | .BufCopyBytes | .BufGrowU8
         | .LoadU32Le | .LoadU64Le | .StoreU16Le | .StoreU32Le | .StoreU64Le
         | .SimdLane | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdAlignr

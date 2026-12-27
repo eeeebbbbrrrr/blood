@@ -1,0 +1,49 @@
+/// Direct buffers and single-field Vec or Box owners use the same lease.
+/// A read-only view lacks the owner ticket even when it spans the whole
+/// allocation. It cannot move, release or resize that storage.
+namespace blood.smt;
+
+priv fn owned_backing(v: Val) -> Option<SequenceWindow> {
+    let data = match v {
+        .Window { data } => data.clone()
+        .Rec { fields } if fields.len() == 1 => {
+            let .Window { data } = fields[0] else { return .None }
+            data.clone()
+        }
+        _ => return .None
+    }
+    if data.lease is .Some(lease) && lease.owner is .Some { .Some(move data) } else { .None }
+}
+
+priv fn transfer_buffer(mut ex: Ex, mut st: State, v: Val) -> Val {
+    if st.pc == "false" || ex.buffers.len() == 0 { return v.clone() }
+    let data = owned_backing(v) ?? return v.clone()
+    if !live_borrows(ex, v) || !buffer_move(mut ex, mut data) {
+        uncertain_path(mut ex, mut st, "transfer of a stale buffer owner")
+        return .Uninit
+    }
+    let _ = ex.viewed.remove(data.storage ?? data.id)
+    let owner = Val.Window { data: move data }
+    if v is .Rec { .Rec { fields: [move owner] } } else { move owner }
+}
+
+priv fn release_buffer(mut ex: Ex, mut st: State, v: Val) {
+    if st.pc == "false" || ex.buffers.len() == 0 { return }
+    let .Some(data) = owned_backing(v) else { return }
+    if !buffer_drop(mut ex, data) { uncertain_path(mut ex, mut st, "drop of a stale buffer owner") }
+}
+
+priv fn exact_owner(ex: Ex, v: Val) -> bool {
+    owned_backing(v) is .Some && !ex.elements_retired && live_borrows(ex, v)
+}
+
+priv fn indexed_buffer_store(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, place: compiler.BirPlace,
+                             base: Val, ty: u32, index: u32, v: Val) -> bool {
+    let owner = place.clone()
+    let _ = owner.projections.try_pop()
+    let data = buffer_owner(ex, base) ?? return false
+    if !buffer_location(owner) || !record_element(mut ex, pr, fr, st, ty, base, index, v) ||
+        !buffer_move(mut ex, mut data) { return false }
+    commit_buffer(mut ex, pr, mut st, owner, move data)
+    true
+}

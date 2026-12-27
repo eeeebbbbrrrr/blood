@@ -52,7 +52,7 @@ priv fn contract_guard_row(owner: str, copy: blood.cfg.GuardCopy, ordinal: u64) 
         bind.Pack.pack(frame.method, mut raw.items)
         bind.Pack.pack(frame.closure, mut raw.items)
     }
-    let origin = blood.digest("blood.proof.guard.v1", raw).hex()
+    let origin = blood.digest("blood.proof.guard.v2", raw).hex()
     let path = [ContractGuardFrame { definition: frame.def.hex(), closure: frame.closure, method: frame.method,
         expr: frame.expr, op: frame.op, copy: frame.copy } for frame in copy.path]
     ContractGuard { origin, block: .Some(s.block), op: s.op, expr: s.expr, operand: s.operand, hop: s.hop,

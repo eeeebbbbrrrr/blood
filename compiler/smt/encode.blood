@@ -381,9 +381,12 @@ priv fn join_puts(mut ex: Ex, cond: str, base: Vec<Val>, xs: Vec<Put>, ys: Vec<P
     .Upd { base: base.clone(), sets: move sets }
 }
 
-/// Join shared versions once. Two independent writes get a new identity even
-/// if folding happens to give them the same value. A possible escape persists.
+/// A dead edge can still lead to a reportable check, but its slot versions,
+/// escapes and consumed registers cannot affect another path. Preserve a
+/// shared version and give independent writes a fresh identity at the join.
 priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
+    if src.pc == "false" { return }
+    if dst.pc == "false" { dst = src.clone(); return }
     for s in 0..dst.slots.len() {
         let a = src.slots[s]
         let b = dst.slots[s]
@@ -406,46 +409,32 @@ priv fn enter(mut ex: Ex, ways: Vec<Way>) -> State {
 
 // --- graph shape ---
 
-priv fn targets(t: compiler.BirTerminator) -> Vec<u32> {
-    match t {
-        .Jump { target } => [target]
-        .Branch { then_bb, else_bb, .. } => [then_bb, else_bb]
-        .Switch { cases, default_bb, .. } => {
-            let out = [c.block for c in cases]
-            out.push(default_bb)
-            out
-        }
-        .Return | .Trap | .Interrupt => []
-    }
-}
-
 /// Reachable blocks in reverse postorder.
-priv fn order(f: compiler.BirFunction) -> Vec<u64> {
-    let n = f.blocks.len()
+priv fn order(edges: Vec<Vec<u32>>) -> Vec<u64> {
+    let n = edges.len()
     if n == 0 { return [] }
     let seen: Vec<bool> = [false for _ in 0..n]
     let post: Vec<u64> = []
     let stack: Vec<(u64, u64)> = [(0, 0)]
     seen[0] = true
     while (try stack.pop()).ok() is .Some((b, i)) {
-        let outs = targets(f.blocks[b].term)
-        if i >= outs.len() { post.push(b); continue }
+        if i >= edges[b].len() { post.push(b); continue }
         stack.push((b, i + 1))
-        let t = outs[i].to_u64()
+        let t = edges[b][i].to_u64()
         if t < n && !seen[t] { seen[t] = true; stack.push((t, 0)) }
     }
     [post[post.len() - 1 - i] for i in 0..post.len()]
 }
 
 /// Blocks from which a `requires` trap can still be reached: the ones that evaluate the clauses.
-priv fn clause_blocks(f: compiler.BirFunction, rpo: Vec<u64>) -> Vec<bool> {
+priv fn clause_blocks(f: compiler.BirFunction, edges: Vec<Vec<u32>>, rpo: Vec<u64>) -> Vec<bool> {
     let out = [b.term is .Trap { kind: .RequiresViolation, .. } for b in f.blocks]
     for _ in 0..rpo.len() {
         let changed = false
         for k in 0..rpo.len() {
             let b = rpo[rpo.len() - 1 - k]
             if out[b] { continue }
-            for t in targets(f.blocks[b].term) { if out[t.to_u64()] { out[b] = true; changed = true } }
+            for t in edges[b] { if out[t.to_u64()] { out[b] = true; changed = true } }
         }
         if !changed { break }
     }
@@ -1164,7 +1153,10 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     let pr = p.procs[at]
     let f = pr.f
     let top = stack.len() == 1
-    let rpo = order(f)
+    // One successor table for the walk, back edges and entry clauses. In
+    // particular, visiting a switch must not rebuild every case per edge.
+    let edges = [compiler.successors(b.term) for b in f.blocks]
+    let rpo = order(edges)
     if ex.probes.enabled() {
         if rpo.len() == 0 { witness_gap(mut ex, "missing function body") }
         if f.fails is .Some(_) { witness_gap(mut ex, "a typed failure may use the return ABI") }
@@ -1181,7 +1173,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     let pos: Vec<u64> = [0 for _ in 0..f.blocks.len()]
     for i in 0..rpo.len() { pos[rpo[i]] = i }
     let header: Vec<bool> = [false for _ in 0..f.blocks.len()]
-    for b in rpo { for t in targets(f.blocks[b].term) {
+    for b in rpo { for t in edges[b] {
         if t.to_u64() >= pos.len() {
             let why = "invalid control-flow target"
             witness_gap(mut ex, why)
@@ -1191,7 +1183,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         if pos[t.to_u64()] <= pos[b] { header[t.to_u64()] = true }
     } }
     let written = all_writes(pr.types, f)
-    let clauses: Vec<bool> = if blame is .Some(_) { clause_blocks(f, rpo) } else { [false for _ in 0..f.blocks.len()] }
+    let clauses: Vec<bool> = if blame is .Some(_) { clause_blocks(f, edges, rpo) } else { [false for _ in 0..f.blocks.len()] }
     let slots = [slot_value(mut ex, lost("a local with no value yet")) for _ in 0..f.slots.len()]
     for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = slot_value(mut ex, args[i].clone()) } }
     let fr = Frame { regs: [lost("an operation the prover does not model") for _ in 0..f.reg_types.len()], blame: .None }
@@ -1248,7 +1240,11 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                 }
                 go.push((default_bb, none))
             }
-            .Return { value, .. } => exits.push((st.clone(), fr.regs[value.to_u64()].clone()))
+            // Capture the return operand with the state at this exit. The
+            // remaining blocks may write locals but cannot change that value.
+            .Return { value, .. } => if st.pc != "false" {
+                exits.push((st.clone(), fr.regs[value.to_u64()].clone()))
+            }
             .Trap { kind, origin } => {
                 let from = ways[b][0].from.clone()
                 for i in 1..ways[b].len() { from = define_bool(mut ex, "(or $from ${ways[b][i].from})") }

@@ -1,0 +1,176 @@
+/// Compare the ordered BIR execution with the path predicates and values sent to SMT.
+namespace blood.smt;
+
+priv fn edge_const(dst: u32, bits: u64) -> compiler.BirOp {
+    .Const { dst, value: .Scalar { scalar: .U8, bits } }
+}
+
+priv fn edge_module(f: compiler.BirFunction) -> compiler.BirModule {
+    let m = blood.eval.interp_module([compiler.BirFunctionEntry { def: 0, function: f.clone() }])
+    m.types = et_types()
+    m
+}
+
+priv fn edge_bytes(f: compiler.BirFunction, expected: u64 -> u64) fails { blood.eval.Trap, blood.eval.Gap } {
+    let m = edge_module(f)
+    let ex = Ex {}
+    let x = scalar_input(mut ex, 2, "x")
+    let program = Program { procs: [et_proc("byte", f.clone(), [])] }
+    let result = run(mut ex, program, 0, [x], "true", .None, false, [0])
+    let terms = scalar_terms(ex, result.pc, result.value)
+    for n in 0u64..256 {
+        let h = blood.eval.heap_new()
+        let .Bits(r) = blood.eval.run(m, 0, [.Bits(n)], mut h, blood.eval.Budget { max_steps: 128 })? else {
+            assert false
+            return
+        }
+        assert r == expected(n)
+        assert terms_agree(mut terms, byte_bits(n), byte_bits(0), .Bits(r), 8)
+    }
+}
+
+test "the left operand and a nested early return survive later writes on other paths" {
+    // Save x before the RHS starts. At zero the RHS returns from the function.
+    // Otherwise it overwrites the local on both arms before the subtraction.
+    let f = et_fn(1, 1, 2, [2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 2], [
+        et_block(0, [et_load(0, 0), et_store(1, 0), edge_const(1, 0), et_bin(2, 2, .Eq, 0, 1),
+            edge_const(3, 19), edge_const(4, 37), edge_const(5, 128), et_load(7, 1)], et_branch(2, 1, 2))
+        et_block(1, [et_store(1, 5), et_load(8, 1), et_store(1, 3)], blood.eval.interp_ret(8))
+        et_block(2, [et_bin(6, 2, .Lt, 0, 5)], et_branch(6, 3, 4))
+        et_block(3, [et_store(1, 3)], .Jump { target: 5 })
+        et_block(4, [et_store(1, 4)], .Jump { target: 5 })
+        et_block(5, [et_load(9, 1), et_bin(10, 2, .IntSubWrap, 7, 9)], blood.eval.interp_ret(10))
+    ])
+    f.slots[0].kind = .ParamBorrow
+    edge_bytes(f, |x| if x == 0 { 128 } else { (x + 256 - (if x < 128 { 19 } else { 37 })) % 256 })?
+}
+
+test "shared switch targets still evaluate the pattern guard before falling through" {
+    // match x { 0 | 2 if x == 2 => 11, 1 => 19, _ => 23 }
+    let f = et_fn(1, 1, 2, [2, 2, 2, 2, 2, 1, 2], [
+        et_block(0, [et_load(0, 0), edge_const(1, 2), edge_const(2, 11), edge_const(3, 19),
+            edge_const(4, 23)], .Switch { discr: 0, discr_ty: .U8, cases: [
+                compiler.BirSwitchCase { case: 0, block: 1 }
+                compiler.BirSwitchCase { case: 1, block: 2 }
+                compiler.BirSwitchCase { case: 2, block: 1 }
+            ], default_bb: 3 })
+        et_block(1, [et_bin(5, 2, .Eq, 0, 1)], et_branch(5, 4, 3))
+        et_block(2, [], blood.eval.interp_ret(3))
+        et_block(3, [et_store(1, 4)], .Jump { target: 5 })
+        et_block(4, [et_store(1, 2)], .Jump { target: 5 })
+        et_block(5, [et_load(6, 1)], blood.eval.interp_ret(6))
+    ])
+    f.slots[0].kind = .ParamBorrow
+    edge_bytes(f, |x| if x == 2 { 11 } else if x == 1 { 19 } else { 23 })?
+}
+
+/// A short-circuit expression produces its Boolean in a local. The final
+/// requires branch reads it after both the bypass and evaluation edges.
+priv fn edge_guard(disjunction: bool, reverse: bool) -> compiler.BirFunction {
+    let compare: compiler.BirBinOp = if disjunction != reverse { .Eq } else { .Ne }
+    let f = et_fn(1, 1, 2, [2, 2, 1, 2, 2, 1, 1], [
+        et_block(0, [et_load(0, 0), edge_const(1, 0), et_bin(2, 2, compare, 0, 1)],
+            if disjunction { et_branch(2, 1, 2) } else { et_branch(2, 2, 1) })
+        et_block(1, [et_store(1, 2)], .Jump { target: 3 })
+        et_block(2, [et_bin(3, 2, .IntDivChecked, 0, 0), edge_const(4, 1),
+            et_bin(5, 2, .Eq, 3, 4), et_store(1, 5)], .Jump { target: 3 })
+        et_block(3, [et_load(6, 1)], et_branch(6, 4, 5))
+        et_block(4, [], blood.eval.interp_ret(0))
+        et_block(5, [], .Trap { kind: .RequiresViolation, origin: .Some(9) })
+    ])
+    f.slots[0].kind = .ParamBorrow
+    f.slots[1].ty = 1
+    f
+}
+
+test "reversing either short-circuit guard exposes the division fault only at zero" {
+    let caller = et_fn(1, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 0), .Call { dst: 1, callee: 0,
+            args: [.ByValue { reg: 0, convention: .Read }] }], blood.eval.interp_ret(1))
+    ])
+    for disjunction in [false, true] { for reverse in [false, true] {
+        let f = edge_guard(disjunction, reverse)
+        let m = edge_module(f)
+        let p = Program { procs: [et_proc("caller", caller.clone(), [.Some(1)]), et_proc("guard", f, [])] }
+        let enc = encode(p, 0, et_params(), Feasibility { normal_exit: true })
+        assert validate(enc) is .Ok(_) && enc.goals.len() == 4
+        assert enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        assert enc.goals.any(|g| g.kind is .RequiresTrap) && enc.goals.any(|g| g.kind is .Requires)
+        assert enc.goals.any(|g| g.kind is .CallEntry) && enc.goals.any(|g| g.kind is .NormalExit)
+        for x in 0u64..256 {
+            let rhs = (x == 0) == reverse
+            let fault = rhs && x == 0
+            let rejected = !rhs && !disjunction
+            let h = blood.eval.heap_new()
+            let live = try {
+                let r = blood.eval.run(m, 0, [.Bits(x)], mut h, blood.eval.Budget { max_steps: 128 })?
+                assert r is .Bits(n) && n == x
+                true
+            } catch {
+                blood.eval.Trap { kind: .DivisionByZero } => { assert fault; false }
+                blood.eval.Trap { kind: .RequiresViolation } => { assert rejected; false }
+                _ => ?
+            }
+            assert live == (!fault && !rejected)
+            for g in enc.goals {
+                let (reach, bad) = match g.kind {
+                    .RequiresTrap => (rhs, fault)
+                    .Requires => (!fault, rejected)
+                    .NormalExit => (live, false)
+                    .CallEntry => (true, false)
+                    _ => { assert false; return }
+                }
+                assert ev_holds(enc, [x], g.reach) == reach && ev_holds(enc, [x], g.bad) == bad
+            }
+        }
+    } }
+}
+
+test "a dead predecessor cannot supply an unknown value to a live join or return" {
+    for early in [false, true] { for forward in [false, true] {
+        let f = et_fn(0, 1, 1, [1, 1, 1, 1], [
+            et_block(0, [.Const { dst: 0, value: .Bool { value: forward } },
+                .Const { dst: 1, value: .Bool { value: true } }],
+                if forward { et_branch(0, 1, 2) } else { et_branch(0, 2, 1) })
+            et_block(1, [et_store(0, 1)], .Jump { target: 3 })
+            et_block(2, [.TargetLinux { dst: 2 }, et_store(0, 2)],
+                if early { blood.eval.interp_ret(2) } else { .Jump { target: 3 } })
+            et_block(3, [et_load(3, 0)], blood.eval.interp_ret(3))
+        ])
+        let ex = Ex { probes: BOTH_PROBES }
+        let result = run(mut ex, Program { procs: [et_proc("dead", f, [])] }, 0, [], "true", .None, false, [0])
+        assert ex.gap is .None && ex.term_error is .None
+        assert result.pc == "true" && result.value == .Bool { t: "true" }
+    } }
+}
+
+test "an impossible edge cannot consume a register or let a writer escape" {
+    let q = probe([], [2], [2])
+    feed(mut q, [edge_const(0, 17), et_store(0, 0)])
+    let dead = q.st.clone()
+    dead.pc = "false"
+    escape_slot(mut q.ex, mut dead, 0, "unreachable writer")
+    let _ = dead.consumed.insert(0)
+    for dead_first in [false, true] {
+        let joined = if dead_first { dead.clone() } else { q.st.clone() }
+        merge_state(mut q.ex, mut joined, if dead_first { q.st.clone() } else { dead.clone() })
+        assert joined.pc == "true" && joined.consumed.len() == 0
+        assert joined.slots[0].id == q.st.slots[0].id && joined.slots[0].escaped is .None
+    }
+}
+
+test "a check that passes is distinct from one whose entire predecessor is dead" {
+    let f = et_fn(0, 0, 1, [1], [
+        et_block(0, [.Const { dst: 0, value: .Bool { value: true } }], et_branch(0, 1, 2))
+        et_block(1, [], et_branch(0, 3, 4))
+        et_block(2, [], et_branch(0, 3, 5))
+        et_block(3, [], blood.eval.interp_ret(0))
+        et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(8) })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .Some(8) })
+    ])
+    let enc = encode(Program { procs: [et_proc("checks", f, [])] }, 0, [])
+    assert validate(enc) is .Ok(_) && enc.goals.len() == 2
+    assert enc.goals.all(|g| g.kind is .Ensures && g.bad == "false")
+    assert enc.goals.any(|g| g.key == ensures_key(4) && g.reach == "true")
+    assert enc.goals.any(|g| g.key == ensures_key(5) && g.reach == "false")
+}

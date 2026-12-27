@@ -32,6 +32,7 @@ its own build steps.
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`interval/`](interval/README.md) | Proving strict progress and a half-size bound from different midpoint contracts |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
+| [`sequence/`](sequence/README.md) | Proving interval partitions, order and per-key counts with reusable contracts |
 
 CI does not build this folder. Use the steps in each README to try it.
 

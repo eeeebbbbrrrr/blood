@@ -1,0 +1,62 @@
+/// Exact specification checks on a supplied finite value. These do not
+/// authorize quantifier instantiation or certify an executable algorithm.
+namespace blood.check;
+
+/// Check a sequence split by the cut and by extensional equality. Empty
+/// pieces retain their precise element type.
+pub fn LogicModel.split_agrees(xs: LogicModel, cut: u64, left: LogicModel, right: LogicModel) -> Option<bool> {
+    if xs.ty != left.ty || xs.ty != right.ty || !(xs.ty.sort is .Sequence) { return .None }
+    let .Ordered { fields, .. } = left.data else { return .None }
+    .Some(cut == fields.len() && left.concat(right)? == xs)
+}
+
+/// Equal frequencies quantify over the union of both supports. This also
+/// rules out an extra occurrence of a value already present on both sides.
+pub fn LogicModel.permutation(xs: LogicModel, other: LogicModel) -> Option<bool> {
+    if xs.ty != other.ty { return .None }
+    .Some(xs.frequencies(true)? == other.frequencies(true)?)
+}
+
+/// Restrict ordering to the canonical numeric sorts. Unknown element
+/// semantics stay unsupported even if an empty input has no adjacent pair.
+pub fn LogicModel.ordered(xs: LogicModel, strict: bool) -> Option<bool> {
+    let .Sequence { element } = xs.ty.sort else { return .None }
+    let info = logic_numeric_types().lookup(element)?
+    if !logic_number(info) { return .None }
+    let .Ordered { fields, .. } = xs.data else { return .None }
+    for i in 1..fields.len() {
+        let order = fields[i - 1].integer()?.cmp(fields[i].integer()?)
+        if order is .Greater || (strict && order is .Equal) { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// The lower bound is the first qualifying index. Each side of the cut
+/// has its own inequality, including when one of the sides is empty.
+pub fn LogicModel.lower_partition(xs: LogicModel, key: LogicModel, cut: u64) -> Option<bool> {
+    let .Sequence { element } = xs.ty.sort else { return .None }
+    if element != key.ty.key { return .None }
+    let needle = key.integer()?
+    let .Ordered { fields, .. } = xs.data else { return .None }
+    if cut > fields.len() || !xs.ordered(false)? { return .Some(false) }
+    for i in 0..fields.len() {
+        if (i < cut) != (fields[i].integer()?.cmp(needle) is .Less) { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// Independently check both membership implications and the strict order
+/// of each input and the output. No merge algorithm is used as the oracle.
+pub fn LogicModel.strict_intersection(xs: LogicModel, other: LogicModel, result: LogicModel) -> Option<bool> {
+    if xs.ty != other.ty || xs.ty != result.ty { return .None }
+    if !xs.ordered(true)? || !other.ordered(true)? || !result.ordered(true)? { return .Some(false) }
+    let .Ordered { fields, .. } = xs.data else { return .None }
+    let .Ordered { fields: matches, .. } = result.data else { return .None }
+    for item in matches {
+        if !xs.contains(item)? || !other.contains(item)? { return .Some(false) }
+    }
+    for item in fields {
+        if other.contains(item)? && !result.contains(item)? { return .Some(false) }
+    }
+    .Some(true)
+}

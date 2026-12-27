@@ -1,0 +1,26 @@
+namespace app;
+
+/// Deliberate counterexamples for the same shared contracts used in
+/// compose.blood. Each has valid executions and a false postcondition.
+pub fn duplicate_emit(head: u64, k: u64, left: bool, right: bool) -> u64
+    requires (!left || head < k) && (!right || head < k)
+    ensures { count => count <= 1 }
+{
+    let once = emit_equal(head, k, left, right)
+    count_step(head, k, once)
+}
+
+pub fn lose_repeat(a: u64, b: u64, probe: u64) -> bool
+    ensures { preserved => preserved }
+{
+    let first = count_step(a, probe, 0)
+    let both = count_step(b, probe, first)
+    let collapsed = if a == b { first } else { both }
+    collapsed == both
+}
+
+/// Skipping an equal pivot puts a qualifying value in the discarded prefix.
+pub fn skip_equal(lo: u64, hi: u64, p: u64, value: u64, key: u64) -> u64
+    requires lo <= p && p < hi && value <= key
+    ensures { start => start <= p || value < key }
+{ p + 1 }

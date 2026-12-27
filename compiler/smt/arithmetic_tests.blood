@@ -46,6 +46,12 @@ priv fn reference(op: compiler.BirBinOp, signed: bool, x: u64, y: u64) -> Expect
                 else if a < 0 { (a - scale + 1) / scale } else { a / scale }
             .Bits((n & 255).to_u64())
         }
+        .RotateLeft | .RotateRight => {
+            // Split the unsigned byte at the rotation boundary and exchange
+            // the two bit groups using division and remainder.
+            let cut = 1u64 << (if op is .RotateLeft { 8 - (y % 8) } else { y % 8 })
+            .Bits(x / cut + (x % cut) * (256 / cut))
+        }
         .BitAnd => .Bits(x & y)
         .BitOr => .Bits(x | y)
         .BitXor => .Bits(x ^ y)
@@ -82,6 +88,8 @@ priv fn byte_rules() -> Vec<(compiler.BirBinOp, Expected, Expected)> {
         (.ShrInRange, .Bits(1), .Bits(255))
         (.ShlWrap, .Bits(0), .Bits(0))
         (.ShrWrap, .Bits(1), .Bits(255))
+        (.RotateLeft, .Bits(125), .Bits(125))
+        (.RotateRight, .Bits(245), .Bits(245))
         (.BitAnd, .Bits(2), .Bits(2))
         (.BitOr, .Bits(255), .Bits(255))
         (.BitXor, .Bits(253), .Bits(253))
@@ -259,7 +267,7 @@ priv fn check_pairs(signed: bool) {
             }
         }
     }
-    assert checked == 28 * 256 * 256
+    assert checked == 30 * 256 * 256
     // Every checked trap has one undefined counterpart among the proved instructions.
     // Counts per operator family are add/sub, mul, div/rem and left/right shifts.
     let excluded: u64 = if signed { 2 * 16384 + 62463 + 2 * 257 + 2 * 63488 }

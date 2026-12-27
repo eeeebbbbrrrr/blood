@@ -1,0 +1,109 @@
+/// Run the same source with blood test --engine vm, --engine native and
+/// --engine native --release. The expected values use only wider arithmetic
+/// or an explicit case split at the width, independent of the SMT encoder.
+namespace blood.smt;
+
+@derive(Copy)
+priv struct WordRun {
+    word: u64, widened: i64, narrowed: i64
+    before: bool, signed_before: bool
+    left: u64, right: i64
+}
+
+@overflow(wrap)
+priv fn execute_word(bits: u64, raw: u64, other: u64, source: i64, count: u64) -> WordRun {
+    match bits {
+        8 => {
+            let x = raw.to_u8()
+            let y = other.to_u8()
+            let s = x.to_i8()
+            let n = count.to_u8()
+            WordRun { word: x.to_u64(), widened: s.to_i64(), narrowed: source.to_i8().to_i64(),
+                before: x < y, signed_before: s < y.to_i8(),
+                left: (x << n).to_u64(), right: (s >> n.to_i8()).to_i64() }
+        }
+        16 => {
+            let x = raw.to_u16()
+            let y = other.to_u16()
+            let s = x.to_i16()
+            let n = count.to_u16()
+            WordRun { word: x.to_u64(), widened: s.to_i64(), narrowed: source.to_i16().to_i64(),
+                before: x < y, signed_before: s < y.to_i16(),
+                left: (x << n).to_u64(), right: (s >> n.to_i16()).to_i64() }
+        }
+        32 => {
+            let x = raw.to_u32()
+            let y = other.to_u32()
+            let s = x.to_i32()
+            let n = count.to_u32()
+            WordRun { word: x.to_u64(), widened: s.to_i64(), narrowed: source.to_i32().to_i64(),
+                before: x < y, signed_before: s < y.to_i32(),
+                left: (x << n).to_u64(), right: (s >> n.to_i32()).to_i64() }
+        }
+        _ => {
+            assert bits == 64
+            let s = raw.to_i64()
+            WordRun { word: raw, widened: s, narrowed: source,
+                before: raw < other, signed_before: s < other.to_i64(),
+                left: raw << count, right: s >> count.to_i64() }
+        }
+    }
+}
+
+/// The position of the sign bit determines the order of the two halves.
+/// Derive the negative value by its distance from -1, including i64.MIN.
+priv fn signed_word(n: u64, sign: u64, mask: u64) -> i64 {
+    if n < sign { n.to_i64() } else { -1 - (mask - n).to_i64() }
+}
+
+test "integer cast boundaries and masked width-sized shifts execute at the operand width" {
+    for bits in [8u64, 16, 32, 64] {
+        let sign = 1u64 << (bits - 1)
+        let mask = sign | (sign - 1)
+        let inputs: Vec<u64> = [0, 1, 2, sign - 1, sign, sign + 1, mask - 1, mask,
+            mask.wrapping_add(1), mask.wrapping_add(2), std.u64.MAX]
+        for raw in inputs {
+            let x = raw & mask
+            let s = signed_word(x, sign, mask)
+            for other in inputs {
+                let y = other & mask
+                for count in [bits - 1, bits, bits + 1] {
+                    let r = execute_word(bits, std.u64.black_box(raw), std.u64.black_box(other),
+                        std.i64.black_box(raw.to_i64()), std.u64.black_box(count))
+                    assert r.word == x && r.widened == s && r.narrowed == s
+                    assert r.before == (x < y)
+                    assert r.signed_before == (s < signed_word(y, sign, mask))
+                    if count == bits {
+                        assert r.left == x && r.right == s
+                    } else if count > bits {
+                        assert r.left == (x % sign) * 2
+                        assert r.right == (if s >= 0 { s / 2 } else { -1 - ((-1 - s) / 2) })
+                    } else {
+                        assert r.left == (x % 2) * sign && r.right == (if s < 0 { -1 } else { 0 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "every byte pair distinguishes signed order from the unsigned mutation and checks both carry flags" {
+    let disagreements = 0u64
+    for i in 0u64..256 {
+        let x = std.u8.black_box(i.to_u8())
+        for j in 0u64..256 {
+            let y = std.u8.black_box(j.to_u8())
+            let expected = (i + 128) % 256 < (j + 128) % 256
+            assert (x.to_i8() < y.to_i8()) == expected
+            if (x < y) != expected { disagreements += 1 }
+            assert x.mul_hi(y).to_u64() == (i * j) / 256
+            for k in 0u64..2 {
+                let (low, carry) = std.u8.carrying_add(x, y, k != 0)
+                let (diff, borrow) = std.u8.borrowing_sub(x, y, k != 0)
+                assert low.to_u64() == (i + j + k) % 256 && carry == (i + j + k >= 256)
+                assert diff.to_u64() == (i + 256 - j - k) % 256 && borrow == (i < j + k)
+            }
+        }
+    }
+    assert disagreements == 32768
+}

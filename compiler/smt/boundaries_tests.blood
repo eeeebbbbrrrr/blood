@@ -135,7 +135,9 @@ test "a switch separates successful returns from a trap and interruption" {
 }
 
 test "unsupported arithmetic taints dependent goals and an explicit trap stops the path" {
-    let enc = encode(et_op_fn(2, .RotateLeft), 0, et_params())
+    let p = et_op_fn(2, .FloatAdd)
+    p.procs[0].types[2] = .Scalar { scalar: .F32 }
+    let enc = encode(p, 0, et_params())
     assert enc.goals.len() == 1 && enc.goals[0].inexact is .Some(_)
     assert enc.goals[0].bad != "false"
     let q = probe([], [2, 2], [])

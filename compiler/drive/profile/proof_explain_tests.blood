@@ -1,0 +1,142 @@
+namespace blood.drive;
+
+test "an explanation is a report view and cannot request an evidence export" {
+    let selector = "${blood.zero_hash().hex()}/caller/post/5"
+    for mode in ["--list", "--strict"] {
+        let cmd = parse_args(["proof", mode.clone(), "--explain", selector.clone(), "app"], "/db", .Compact)?.cmd
+        assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+            options.explain == selector && options.replay == "" && options.list == (mode == "--list")
+    }
+    for flag in ["--replay", "--minimize", "--reproduce"] {
+        let argv: Vec<str> = ["proof", flag.clone(), selector.clone(), "--explain", selector.clone(), "app"]
+        assert (try parse_args(argv, "/db", .Json)).ok() is .None
+    }
+    for bad in ["bad/g", "${blood.zero_hash().hex()}/", "${blood.zero_hash().hex()}:goal"] {
+        assert (try parse_args(["proof", "--explain", bad.clone(), "app"], "/db", .Json)).ok() is .None
+    }
+}
+
+test "a proved local goal names an outstanding implementation once even across repeated calls" {
+    let rep = discharge_fixture()
+    let edge = rep.scope[0].calls[0].clone()
+    rep.scope[0].calls.push(ContractCall { instruction: 2, ..edge })
+    rep.scope[1].name = "app.helper"
+    rep.defs[1].goals[1].verdict = "refuted"
+    rep.discharge = discharge_calls(rep)
+    let d = rep.defs[0].clone()
+    let .Some(view) = proof_explanation(rep, d, d.goals[1]) else { assert false; return }
+    assert view.goal.verdict == "proved" && view.discharge is .Some(row) && row.conditional && !row.closed
+    assert view.calls.len() == 1 && view.calls[0].name == "app.helper" && view.calls[0].outstanding
+    rep.defs[1].goals[1].verdict = "proved"
+    rep.discharge = discharge_calls(rep)
+    let .Some(done) = proof_explanation(rep, d, d.goals[1]) else { assert false; return }
+    assert done.discharge is .Some(row) && row.closed && !done.calls[0].outstanding
+}
+
+test "an explanation keeps scope failure, anchored destinations and explicit missing evidence" {
+    let rep = answer_fixture()
+    let span = ContractSpan { file: "example.blood", line: 2, col: 7, end_line: 2, end_col: 13, anchored: true, text: "r == x" }
+    rep.defs[0].goals[0].diagnostic.site = .Some(span.clone())
+    rep.defs[0].goals[0].diagnostic.original = .Some(ContractSpan { file: "origin.blood", ..span.clone() })
+    rep.defs[0].goals[1].diagnostic.site = .Some(ContractSpan { anchored: false, ..span.clone() })
+    rep.defs[0].goals[1].located = false
+    rep.scope[0].premises = ["typed inputs"]
+    contract_freeze(mut rep)
+    let job = answer_job([blood.smt.ensures_key(4), blood.smt.ensures_key(5)])
+    assert contract_resolve(mut rep, [job], [[.Proved, .Refuted { inputs: [] }]]) is .Ok
+    let selector = "${rep.manifest}/caller/post/4"
+    let shown = render_contract_report(rep, .Json, selector)
+    assert shown.code == 1 && !shown.text.contains("(check-sat)") && !shown.text.contains("caller/post/5")
+    let view = std.json.decode<ProofExplanation>(shown.text.trim())?
+    assert view.explanation_version == 1 && view.goal.id == "caller/post/4" && view.goal.verdict == "proved"
+    assert !view.scope_ok && view.premises.contains("typed inputs") && view.replay_selector == .Some(selector.clone())
+    assert view.navigation.len() == 2 && view.navigation[0].role == "check" && view.navigation[0].end_col == 13
+    assert view.navigation[1].role == "original" && view.navigation[1].file == "origin.blood"
+    let text = render_contract_report(rep, .Compact, selector)
+    assert text.code == shown.code && text.text.contains("example.blood:2:7-2:13") && text.text.contains("--replay $selector")
+    let relative = render_contract_report(rep, .Tty, "${rep.manifest}/caller/post/5")
+    assert relative.text.contains("item-relative") && relative.text.contains("failure path unavailable")
+    assert relative.text.contains("no anchored source range") && !relative.text.contains("example.blood:2:7")
+    let missing = render_contract_report(rep, .Json, "${rep.manifest}/caller/op/0/1/binary")
+    let gap = std.json.decode<ProofExplanation>(missing.text.trim())?
+    assert gap.goal.gap == "missing" && gap.replay_selector is .None && gap.meaning.contains("No usable")
+    assert render_contract_report(rep, .Compact, "${rep.manifest}/caller/post/9").code == 2
+    assert render_contract_report(rep, .Json, "${blood.zero_hash().hex()}/caller/post/4").code == 2
+}
+
+test "the listed selector survives a warm inspection without a solver and becomes stale after a source edit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-explain")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 162)?
+        let lib = "namespace app;\npub fn choose(x: u64) -> u64 ensures { r => r >= x } { x }\n"
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "app.blood", lib)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.choose"])?
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        let goals = [g.id.clone() for g in rep.defs[0].goals if g.clause == "ensures"]
+        assert goals.len() == 1
+        let selector = "${rep.manifest}/${goals[0]}"
+        let text = render_contract_report(rep, .Compact).text
+        assert text.contains(rep.manifest) && text.contains("goal ${goals[0]} ")
+        let args: Vec<str> = ["proof", "--list", "--solver", "$dir/absent", "--explain", selector, "app.choose"]
+        let shown = contract_inventory_run(dir, id, args)?
+        let view = std.json.decode<ProofExplanation>(shown.text.trim())?
+        assert shown.code == 0 && view.guarantee == "inventory" && view.goal.verdict == "unchecked"
+        assert view.goal.id == goals[0] && view.manifest == rep.manifest && view.goal.diagnostic.property.contains("r >= x")
+        assert !shown.text.contains("(check-sat)") && !shown.text.contains("queries")
+        b2b_put("$dir/ws", "app.blood", lib.replace("r >= x", "r == x"))
+        let stale = contract_inventory_run(dir, id, args)?
+        assert stale.code == 2 && stale.text.contains("invalid_scope") && stale.text.contains("inventory changed")
+    }
+}
+
+test "sequential and parallel reports agree and the selected replay exports the same goal" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-order")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let answer = "if grep -q '@bad 0' \"$$1\"; then echo '@bad 0'; if grep -q '(assert (not false))' \"$$1\"; then echo sat; else echo unsat; fi; fi; $SV_PROVED"
+        let solver = sv_solver(dir, "answer", answer)
+        let base = answer_fixture()
+        let other = ContractDef { id: "leaf", name: "app.leaf", file: "leaf.blood", goals: [] }
+        let site = ContractPoint { file: "leaf.blood", line: 0, col: 0, located: false }
+        contract_expect(mut other, site, blood.smt.ensures_key(6), .Ensures, "postcondition")
+        base.scope[0].dependencies = ["leaf"]
+        base.scope.push(ContractMember { id: "leaf", name: "app.leaf", file: "leaf.blood", package: "app",
+            root: false, kind: "function", expected: 1, coverage: "contract" })
+        base.defs.push(move other)
+        base.expected += 1
+        contract_freeze(mut base)
+        let first = answer_job([blood.smt.ensures_key(5), blood.smt.ensures_key(4)])
+        let last = answer_job([blood.smt.ensures_key(6)])
+        last.member = 1
+        last.enc.goals[0].bad = "(not false)"
+        let selector = "${base.manifest}/caller/post/4"
+        let outputs: Vec<str> = []
+        for width in [1u64, 2u64] {
+            let rep = base.clone()
+            let encs: Vec<blood.smt.Encoding> = [last.enc.clone(), first.enc.clone()]
+            let .Ok(rows) = solver_run([solver.clone()], dir, encs, width, mut rep.metrics) else { assert false; return }
+            assert rep.metrics.workers == width
+            assert contract_resolve(mut rep, [last.clone(), first.clone()], rows) is .Ok
+            assert rep.defs[1].goals[0].verdict == "refuted" && rep.defs[0].goals[0].verdict == "proved"
+            rep.metrics.workers = 0
+            rep.metrics.solve_ns = 0
+            rep.metrics.elapsed_ns = 0
+            let report = render_contract_report(rep, .Json)
+            let one = render_contract_report(rep, .Json, selector)
+            assert report.code == 1 && one.code == 1 && !report.text.contains("(check-sat)")
+            outputs.push(report.text)
+            outputs.push(one.text)
+        }
+        assert outputs[0] == outputs[2] && outputs[1] == outputs[3]
+        let view = std.json.decode<ProofExplanation>(outputs[1].trim())?
+        let result = render_proof_replay(view.goal.id, base, [first.clone()], [first], .Ok([solver]), blood.zero_hash())
+        let replay = std.json.decode<ReplayReport>(result.text.trim())?
+        assert result.code == 0 && replay.agrees && replay.manifest == view.manifest && replay.goal == view.goal.id
+        assert replay.queries.len() == 2 && replay.queries.all(|q| q.script.contains("(check-sat)") && q.verdict == "proved")
+    }
+}

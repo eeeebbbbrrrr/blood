@@ -1,0 +1,201 @@
+/// Explanations project the ordinary, reconciled report. They cannot select
+/// a smaller proof scope, run a replay or change a verdict.
+namespace blood.drive;
+
+priv fn proof_selector_valid(s: str) -> bool {
+    s.len() >= 66 && s.len() <= 4096 && s.byte(64) == '/' && prof_is_lower_hex(s[0..64])
+}
+
+priv fn proof_goal_position(rep: ContractReport, selector: str) -> Result<(u64, u64), str> {
+    if !proof_selector_valid(selector) || selector[0..64] != rep.manifest {
+        return .Err("proof inventory changed, run proof --list again with the same roots and target")
+    }
+    let id = selector[65..selector.len()]
+    for i in 0..rep.defs.len() {
+        let d = rep.defs[i]
+        for j in 0..d.goals.len() {
+            if d.goals[j].id == id { return .Ok((i, j)) }
+        }
+    }
+    .Err("unknown proof goal, use a goal ID from proof --list with this manifest")
+}
+
+/// Only anchored spans are editor destinations. Use native Blood locations
+/// (one-based Unicode scalar columns and a half-open end), never byte offsets.
+@derive(std.Json)
+priv struct ProofLocation {
+    role: str
+    file: str
+    line: u64
+    col: u64
+    end_line: u64
+    end_col: u64
+}
+
+priv fn proof_location(mut out: Vec<ProofLocation>, role: str, span: Option<ContractSpan>) {
+    let .Some(s) = span else { return }
+    if !s.anchored || s.file == "" || s.line == 0 || s.col == 0 || s.end_col == 0 ||
+        s.end_line < s.line || (s.end_line == s.line && s.end_col <= s.col) { return }
+    out.push(ProofLocation { role: role.clone(), file: s.file.clone(), line: s.line, col: s.col,
+        end_line: s.end_line, end_col: s.end_col })
+}
+
+@derive(std.Json)
+priv struct ProofPredecessor { id: str, property: str, verdict: str }
+
+@derive(std.Json)
+priv struct ProofCallSummary { target: str, name: str, interface_status: str, outstanding: bool }
+
+@derive(std.Json)
+priv struct ProofExplanation {
+    explanation_version: u64 = 1
+    manifest: str
+    target: str
+    guarantee: str
+    scope_ok: bool
+    member: str
+    function: str
+    goal: ContractGoal
+    meaning: str
+    premises: Vec<str>
+    limitation: str
+    dependency_chain: Vec<str>
+    discharge: Option<ContractDischarge> = .None
+    calls: Vec<ProofCallSummary> = []
+    preceding_guard: Option<ProofPredecessor> = .None
+    navigation: Vec<ProofLocation> = []
+    /// For an explicit --json proof --replay attempt only. The encoder
+    /// decides whether a standalone question is available at replay time.
+    replay_selector: Option<str> = .None
+}
+
+priv fn proof_meaning(g: ContractGoal) -> str {
+    match g.verdict {
+        "proved" => match g.clause {
+            "domain" => "At least one input satisfies the entry conditions."
+            "exit" => "At least one admitted input returns successfully."
+            _ => "The check holds on every modeled path that reaches it under the stated premises."
+        }
+        "unreachable" => "No admitted input reaches this check."
+        "empty-domain" => "No input satisfies all entry conditions. Check the preconditions and refinements."
+        "no-exit" => "No admitted input returns successfully. Check the domain, traps and failure exits."
+        "refuted" => "The model admits a violation. Execution of a concrete example has not been confirmed."
+        "unchecked" => "This inventory describes the obligation without attempting a proof."
+        _ => match g.gap {
+            "missing" => "No usable proof evidence was available for this obligation."
+            "timeout" => "The solver budget expired without a conclusive result."
+            _ => "The available evidence establishes neither a proof nor a counterexample."
+        }
+    }
+}
+
+priv fn proof_explanation(rep: ContractReport, d: ContractDef, g: ContractGoal) -> Option<ProofExplanation> {
+    let indices = Map.new<str, u64>()
+    for i in 0..rep.scope.len() { indices.insert(rep.scope[i].id.clone(), i) }
+    let index = indices.lookup(d.id)?
+    let m = rep.scope[index]
+    let chain: Vec<str> = []
+    for id in d.dependency_chain {
+        if indices.lookup(id) is .Some(i) { chain.push(rep.scope[i].name.clone()) }
+        else { chain.push(id.clone()) }
+    }
+    let premises = rep.premises.clone()
+    for premise in m.premises { premises.push(premise.clone()) }
+    let view = ProofExplanation {
+        manifest: rep.manifest.clone(), target: rep.target.clone(), guarantee: rep.guarantee.clone(),
+        scope_ok: rep.ok, member: d.id.clone(), function: d.name.clone(), goal: g.clone(),
+        meaning: proof_meaning(g), premises, limitation: m.limitation.clone(), dependency_chain: move chain,
+    }
+    // The order is the first call to each concrete target. A repeated
+    // call cannot erase an earlier unresolved edge to the same target.
+    if rep.interface_set != "" {
+        if index >= rep.discharge.len() || rep.discharge[index].member != m.id { return .None }
+        let row = rep.discharge[index]
+        view.discharge = .Some(row.clone())
+        let outstanding = Set.new<str>()
+        for id in row.outstanding { let _ = outstanding.insert(id.clone()) }
+        let seen = Set.new<str>()
+        for call in m.calls {
+            if !seen.insert(call.target.clone()) { continue }
+            let summary = ProofCallSummary { target: call.target.clone(), name: call.target.clone(),
+                interface_status: "unavailable", outstanding: outstanding.contains(call.target) }
+            if indices.lookup(call.target) is .Some(k) {
+                let dep = rep.scope[k]
+                summary.name = dep.name.clone()
+                if dep.interface_status != "" { summary.interface_status = dep.interface_status.clone() }
+            }
+            view.calls.push(move summary)
+        }
+    }
+    let x = g.diagnostic
+    proof_location(mut view.navigation, if g.callee_id == "" { "check" } else { "call" }, x.site)
+    proof_location(mut view.navigation, "clause", x.declaration)
+    proof_location(mut view.navigation, "original", x.original)
+    proof_location(mut view.navigation, "definition", d.declaration)
+    proof_location(mut view.navigation, "generated from", d.generated_from)
+    if g.after_guard is .Some(id) {
+        for prior in d.goals {
+            if prior.id != id { continue }
+            let check = prior.diagnostic
+            view.preceding_guard = .Some(ProofPredecessor {
+                id: prior.id.clone(), property: check.property.clone(), verdict: prior.verdict.clone(),
+            })
+            if check.original is .Some { proof_location(mut view.navigation, "preceding guard", check.original) }
+            else { proof_location(mut view.navigation, "preceding guard", check.site) }
+            break
+        }
+    }
+    for i in 0..g.failure.len() {
+        proof_location(mut view.navigation, if i + 1 == g.failure.len() { "failure" } else { "call step" }, g.failure[i].site)
+    }
+    if g.clause != "unsupported" && g.gap != "missing" {
+        view.replay_selector = .Some("${rep.manifest}/${g.id}")
+    }
+    .Some(move view)
+}
+
+priv fn render_proof_explanation(rep: ContractReport, fmt: blood.diag.RenderFormat, selector: str, code: u8) -> blood.diag.Rendered {
+    let (i, j) = match proof_goal_position(rep, selector) {
+        .Ok(pos) => pos
+        .Err(why) => return contract_error("invalid_scope", why, fmt)
+    }
+    let d = rep.defs[i]
+    let g = d.goals[j]
+    let view = proof_explanation(rep, d, g) ?? return contract_error("invalid_report", "missing owner of proof goal", fmt)
+    if fmt is .Json { return blood.diag.Rendered.json(view, code) }
+    let text = "${g.verdict.upper()}  ${d.name}  ${g.clause}  ${g.id}\n${view.meaning}\n"
+    if g.note != "" { text.push("${g.note}\n") }
+    contract_explain(mut text, g)
+    if g.inputs.len() != 0 {
+        text.push("    model  ${std.text.join(["${v.name} = ${v.value}" for v in g.inputs], ", ")}\n")
+    }
+    if view.preceding_guard is .Some(prior) {
+        text.push("    preceding guard ${prior.id}  ${prior.verdict}  ${prior.property}\n")
+    }
+    if g.diagnostic.site is .Some(s) && !s.anchored { text.push("    check  ${contract_location(s)}\n") }
+    for loc in view.navigation {
+        text.push("    ${loc.role}  ${loc.file}:${loc.line}:${loc.col}-${loc.end_line}:${loc.end_col}\n")
+    }
+    if view.navigation.len() == 0 { text.push("    no anchored source range available\n") }
+    if view.dependency_chain.len() > 1 { text.push("dependency chain  ${std.text.join(view.dependency_chain, " -> ")}\n") }
+    if !rep.listed && view.discharge is .Some(row) && !row.closed {
+        if row.conditional { text.push("The local proof remains conditional.\n") }
+        else { text.push("The function still has unresolved checks.\n") }
+        if !row.feasible { text.push("Successful return on an admitted input has not been established.\n") }
+    }
+    for call in view.calls {
+        let status = if call.interface_status == "missing" { "no contract clauses" } else { call.interface_status.clone() }
+        text.push("direct call  ${call.name}  $status")
+        if !rep.listed && call.outstanding { text.push("  implementation proof outstanding") }
+        text.push("\n")
+    }
+    if view.limitation != "" { text.push("limitation  ${view.limitation}\n") }
+    for p in view.premises { text.push("premise  $p\n") }
+    text.push("${view.guarantee} scope  exit $code  ${view.target}\n")
+    if rep.refuted > 0 { text.push("The scope contains ${rep.refuted} refuted checks.\n") }
+    else if !rep.ok { text.push("The selected scope lacks complete verification evidence.\n") }
+    if view.replay_selector is .Some(id) {
+        text.push("To request private solver scripts, use blood --json proof --replay $id with the same scope.\n")
+    }
+    .{ text, code }
+}

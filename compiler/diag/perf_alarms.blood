@@ -66,7 +66,7 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
         "--file" => verb == "map"
         "--pass" => verb == "rewrite"
         "--replay" => verb == "proof" || verb == "test"
-        "--solver" | "--instance" | "--no-wrap" | "--minimize" | "--exits" => verb == "proof"
+        "--solver" | "--instance" | "--no-wrap" | "--explain" | "--minimize" | "--reproduce" | "--exits" => verb == "proof"
         "-k" => verb == "test" || verb == "bench"
         "--target" => verb == "build" || verb == "run" || verb == "profile" || verb == "proof"
         "--samples" | "--warmup-ms" | "--min-ms" | "--twin" => verb == "bench"

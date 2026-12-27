@@ -1,0 +1,107 @@
+/// A deterministic executable transition on one input bit. All state that
+/// can affect the next call belongs in the u64 state word. A refusal
+/// leaves that word unchanged.
+namespace verify
+
+pub trait BitMachine<O> {
+    fn initial(m: Self) -> u64 from {};
+    fn transition(m: Self, s: u64, input: bool) -> Option<(u64, O)> from {};
+}
+
+pub trait BitInvariant {
+    fn holds(m: Self, s: u64) -> bool;
+}
+
+/// Both actions are offered at every state, including actions the abstract
+/// machine refuses everywhere. This gives the concrete refinement check a
+/// complete action alphabet without trusting a caller-supplied list.
+pub struct BitSpec<M, O> { pub machine: M }
+
+impl<M: BitMachine<O> + BitInvariant, O> Model<u64, bool> for BitSpec<M, O> {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(BitMachine.initial(m.machine)) }
+    fn actions(_m: Self, _s: u64, mut out: Vec<bool>) { out.push(false); out.push(true) }
+    fn step(m: Self, s: u64, input: bool) -> Option<u64> {
+        let .Some((next, _)) = BitMachine.transition(m.machine, s, input) else { return .None }
+        .Some(next)
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<FailureId>) {
+        if !BitInvariant.holds(m.machine, s) { broken.push(FailureId.invariant("safety", .Custom("invariant"))) }
+    }
+}
+
+impl<M, O> Named<bool> for BitSpec<M, O> {
+    fn action_name(_m: Self, input: bool) -> str { if input { "one" } else { "zero" } }
+}
+
+priv struct BitRun<T, O> {
+    priv machine: T
+    priv state: u64
+    priv output: Option<O> = .None
+}
+
+impl<T: BitMachine<O>, O> Sut<u64, bool> for BitRun<T, O> {
+    fn reset(mut r: Self) {
+        r.state = BitMachine.initial(r.machine)
+        r.output = .None
+    }
+    fn apply(mut r: Self, input: bool) fails { Refused } {
+        r.output = .None
+        let .Some((next, value)) = BitMachine.transition(r.machine, r.state, input) else { fail Refused {} }
+        r.state = next
+        r.output = .Some(move value)
+    }
+    fn observe(r: Self) -> u64 { r.state }
+}
+
+impl<T, O> Snapshot<u64> for BitRun<T, O> {
+    fn save(r: Self) -> u64 { r.state }
+    fn restore(mut r: Self, move snap: u64) { r.state = snap; r.output = .None }
+}
+
+/// First establish model safety. Then require the projection to commute
+/// with reset and every concrete transition, including equal outputs on
+/// acceptance and refusal of all actions outside the specification.
+/// Retain the complete concrete state even if projection erases part of it.
+pub fn refine_bits<
+    M: BitMachine<O> + BitInvariant, T: BitMachine<O>,
+    O: std.Eq
+>(move model: M, move implementation: T, project: |u64| -> u64 from {}, max_states: u64) -> Proof<bool> {
+    let machine = spec<BitSpec<M, O>, u64, bool>(BitSpec<M, O> { machine: move model })
+    let safe = machine.try_explore(.{ name: "bit safety", max_states: .Some(max_states) })
+    if !(safe.verdict is .Proved) { return safe.verdict.clone() }
+    let state = BitMachine.initial(implementation)
+    let sut = BitRun<T, O> { machine: move implementation, state }
+    machine.try_refine_out(safe.space, mut sut, .{ name: "bit refinement" }, project,
+        |s: u64, a: bool, current: BitRun<T, O>| -> bool {
+            let .Some((_, expected)) = BitMachine.transition(machine.model.machine, s, a) else { return false }
+            current.output is .Some(actual) && actual == expected
+        })
+}
+
+/// Emit the initial observation followed by the projected state and
+/// optional result at each step. A refused input still contributes a row.
+priv fn bit_run<T: BitMachine<O>, O>(m: T, inputs: Vec<bool>, project: |u64| -> u64 from {}) -> Vec<(u64, Option<O>)> {
+    let current = BitMachine.initial(m)
+    let out: Vec<(u64, Option<O>)> = [(project(current), .None)]
+    for input in inputs {
+        match BitMachine.transition(m, current, input) {
+            .Some((next, answer)) => {
+                current = next
+                out.push((project(current), .Some(move answer)))
+            }
+            .None => out.push((project(current), .None))
+        }
+    }
+    out
+}
+
+/// Samples, shrinks and replays the same pair of transition functions as
+/// refine_bits. Even a successful sample is only Proof.Sampled.
+pub fn compare_bits<
+    M: BitMachine<O>, T: BitMachine<O>, O: std.Eq + std.Show
+>(model: M, implementation: T, project: |u64| -> u64 from {}, gen: |mut std.Tape| -> Vec<bool> from {},
+  options: TrialOptions) -> Proof<()> {
+    check_compare<Vec<bool>, Vec<(u64, Option<O>)>>(options, gen,
+        |xs: Vec<bool>| -> Vec<(u64, Option<O>)> { bit_run<T, O>(implementation, xs, project) },
+        |xs: Vec<bool>| -> Vec<(u64, Option<O>)> { bit_run<M, O>(model, xs, |s: u64| -> u64 { s }) })
+}

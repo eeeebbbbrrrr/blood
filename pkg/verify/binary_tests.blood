@@ -1,0 +1,90 @@
+namespace verify.tests
+
+@derive(Copy)
+priv struct Parity { priv safe: bool = true }
+
+impl verify.BitMachine<bool> for Parity {
+    fn initial(_m: Self) -> u64 { 0 }
+    fn transition(_m: Self, s: u64, input: bool) -> Option<(u64, bool)> {
+        if input { return .None }
+        .Some((s ^ 1u64, s == 0u64))
+    }
+}
+
+impl verify.BitInvariant for Parity {
+    fn holds(m: Self, s: u64) -> bool { s <= 1u64 && (m.safe || s == 0u64) }
+}
+
+@derive(Copy)
+priv enum Counter { Exact, Reset, Extra, Drift, Refuse, Output, Large }
+
+/// Full state 2 has the same projection as 0 but differs on the mutant's
+/// third edge. Checking only the shortest path to each abstract state misses it.
+impl verify.BitMachine<bool> for Counter {
+    fn initial(m: Self) -> u64 { if m is .Reset { 1 } else { 0 } }
+    fn transition(m: Self, s: u64, input: bool) -> Option<(u64, bool)> {
+        if input {
+            if m is .Extra && s == 2u64 { return .Some((s, true)) }
+            return .None
+        }
+        if s == 2u64 && m is .Refuse { return .None }
+        let period = if m is .Large { 256u64 } else { 4u64 }
+        let next = if s == 2u64 && m is .Drift { s } else { (s + 1u64) % period }
+        let answer = next % 2u64 != 0u64
+        .Some((next, if s == 2u64 && m is .Output { !answer } else { answer }))
+    }
+}
+
+priv fn counter_relation(c: Counter, max_states: u64) -> verify.Proof<bool> {
+    verify.refine_bits<Parity, Counter, bool>(Parity {}, c, |v: u64| -> u64 { v % 2u64 }, max_states)
+}
+
+test "only a closed model with an exact concrete relation transfers safety" {
+    assert counter_relation(.Exact, 4) is .Proved
+    assert counter_relation(.Exact, 1) is .Bounded
+    assert counter_relation(.Large, 4) is .Unknown { reason: .BudgetExceeded, .. }
+    let unsafe_model = verify.refine_bits<Parity, Counter, bool>(
+        Parity { safe: false }, Counter.Exact, |v: u64| -> u64 { v % 2u64 }, 4)
+    assert unsafe_model is .Violated { id, .. } && id.op == "safety"
+    let cases: Vec<(Counter, verify.FailureKind)> = [
+        (.Reset, .ConformReset), (.Drift, .ConformDrift), (.Refuse, .ConformRefused), (.Output, .ConformOutput)
+    ]
+    for (change, expected) in cases {
+        let p = counter_relation(change, 4)
+        assert p is .Violated { id, .. } && id.kind == expected
+    }
+}
+
+test "passing model and sampled tests cannot certify a concrete action absent from the model" {
+    let m = verify.BitSpec<Parity, bool> { machine: Parity {} }
+    let sp = verify.spec<verify.BitSpec<Parity, bool>, u64, bool>(move m)
+    let walk = sp.try_explore(.{ max_states: .Some(4) })
+    assert walk.verdict is .Proved
+    let samples = verify.compare_bits<Parity, Counter, bool>(
+        Parity {}, Counter.Extra, |v: u64| -> u64 { v % 2u64 },
+        |mut t: std.Tape| -> Vec<bool> { [t.uint_span(0, 1) == 1] },
+        .{ name: "short inputs", trials: 16, seed: 5 })
+    assert samples is .Sampled { accepted: 16, .. }
+    let .Violated { id, witness: .Edge { steps, .. }, .. } = counter_relation(.Extra, 4)
+        else { assert false; return }
+    assert id.kind is .ConformAccepted && steps == [false, false, true]
+}
+
+priv fn compare_counter(replay: str) -> verify.Proof<()> {
+    verify.compare_bits<Parity, Counter, bool>(
+        Parity {}, Counter.Extra, |v: u64| -> u64 { v % 2u64 },
+        |mut t: std.Tape| -> Vec<bool> {
+            t.vec<bool>(16, |mut part: std.Tape| -> bool { part.uint_span(0, 1) == 1 })
+        },
+        .{ name: "counter transition", trials: 96, seed: 11, replay: replay.clone() })
+}
+
+test "the differing transition shrinks and replays through the ordinary comparison tape" {
+    let .Violated { id, witness: .Tape { witness: before }, .. } = compare_counter("") else { assert false; return }
+    assert id.kind is .DiffDiverge && before.shrink.replays > 0 && before.shrink.draws_after < before.shrink.draws_before
+    let .Some(tok) = before.token() else { assert false; return }
+    let .Violated { id: again, witness: .Tape { witness: after }, .. } = compare_counter(tok) else { assert false; return }
+    assert id == again && after.token() == .Some(tok)
+    assert before.rendered is .Some(.Diff { input, .. }) && input == "[false, false, true]"
+    assert after.rendered is .Some(.Diff { input, .. }) && input == "[false, false, true]"
+}

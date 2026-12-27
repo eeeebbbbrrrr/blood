@@ -44,7 +44,7 @@ pub fn CacheStamp.digest(pin: CacheStamp) -> blood_core.ContentDigest {
 
 /// Bump for changes to the proof publication format or its interpretation.
 /// This version also separates the producer from older Verify cache rows.
-priv const PROOF_WIRE: u32 = 3
+priv const PROOF_WIRE: u32 = 4
 
 /// Only the demand-only answer graph and its descriptors consume this schema.
 priv const PROOF_RESULT_WIRE: u32 = 2

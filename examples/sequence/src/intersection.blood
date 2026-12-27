@@ -1,0 +1,72 @@
+namespace app;
+
+/// These are the executable choices of the two-cursor merge.
+pub fn consume_head(a: u64, b: u64) -> bool
+    ensures { take => take == (a <= b) }
+{ a <= b }
+
+pub fn emit_head(a: u64, b: u64) -> bool
+    ensures { emit => emit == (a == b) }
+{ a == b }
+
+pub fn merge_cursor(i: u64, n: u64, a: u64, b: u64) -> u64
+    requires i < n
+    ensures { r => i <= r && r <= n }
+    ensures { r => (a > b && r == i) || (a <= b && r == i + 1u64) }
+{ if consume_head(a, b) { i + 1u64 } else { i } }
+
+/// Both current loads are legal. The output fits in either input, and
+/// the pair of remaining lengths decreases without adding them together.
+pub fn merge_width(n: u64, m: u64, i: u64, j: u64, used: u64, a: u64, b: u64) -> bool
+    requires i < n && j < m && used <= i && used <= j
+    ensures { valid => valid }
+{
+    let x = merge_cursor(i, n, a, b)
+    let y = merge_cursor(j, m, b, a)
+    let size = if emit_head(a, b) { used + 1u64 } else { used }
+    i <= x && x <= n && j <= y && y <= m && size <= x && size <= y &&
+        (x > i || (x == i && y > j))
+}
+
+/// For an arbitrary key k, seen means membership in the output prefix.
+/// The two tail flags omit the current heads. Strict input order bounds
+/// the value of every key which might still occur in either tail.
+pub fn merge_membership(a: u64, b: u64, k: u64, seen: bool, left: bool, right: bool) -> bool
+    requires (!left || a < k) && (!right || b < k)
+    requires !seen || (k < a && k < b)
+    ensures { valid => valid }
+{
+    let before = merge_step(a, b, k, left, right)
+    let append = emit_head(a, b) && k == a
+    let remaining_left = left || (!consume_head(a, b) && k == a)
+    let remaining_right = right || (!consume_head(b, a) && k == b)
+    let after = remaining_left && remaining_right
+    ((seen || before) == (seen || append || after)) && (!append || (!seen && !after))
+}
+
+/// Earlier denotes any already emitted value when present. The candidate
+/// comes from one of the two remaining inputs, either its head or its tail.
+/// Preserve the strict separation between the prefix and both new suffixes.
+pub fn merge_order(a: u64, b: u64, present: bool, earlier: u64, candidate: u64,
+                   from_left: bool, tail: bool) -> bool
+    requires !present || (earlier < a && earlier < b)
+    requires !from_left || (tail && a < candidate) || (!tail && candidate == a)
+    requires from_left || (tail && b < candidate) || (!tail && candidate == b)
+    ensures { valid => valid }
+{
+    let consumed = if from_left { consume_head(a, b) } else { consume_head(b, a) }
+    let keep = tail || !consumed
+    let append = emit_head(a, b)
+    (!append || !present || earlier < a) &&
+        (!keep || ((!present || earlier < candidate) && (!append || a < candidate)))
+}
+
+/// At least one suffix is empty. Both membership directions now hold for
+/// every probe, independently of the order and uniqueness obligations.
+pub fn merge_finish(n: u64, m: u64, i: u64, j: u64, seen: bool, left: bool, right: bool,
+                    original_left: bool, original_right: bool) -> bool
+    requires i <= n && j <= m && (i == n || j == m)
+    requires (!left || i < n) && (!right || j < m)
+    requires (original_left && original_right) == (seen || (left && right))
+    ensures { valid => valid }
+{ seen == (original_left && original_right) }

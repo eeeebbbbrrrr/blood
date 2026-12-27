@@ -1,0 +1,186 @@
+/// Exercise typed frame permissions against the ordinary encoder. The
+/// oracle counts actual mutations even when no final value changes.
+namespace blood.smt;
+
+priv fn frame_claims(mut pr: Proc, src: str) fails { blood.Rejected, blood.Unsupported, blood.check.LogicFault, std.Malformed } {
+    let unit = blood.check.check_closed_logic(src, blood.digest("frames", [1u8]))?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    load_scalar_claims(mut pr, bytes.view_of())
+    assert pr.logical_gap is .None && pr.logical.len() > 1
+}
+
+priv fn restored_parameter() -> Proc {
+    let f = et_fn(1, 0, 2, [2, 2, 2], [
+        et_block(0, [et_load(0, 0), edge_const(1, 9), et_store(0, 1), et_store(0, 0), et_load(2, 0)],
+            .Return { value: 2, origin: .None })
+    ])
+    f.params[0].convention = .Inout
+    f.slots[0].kind = .ParamInout
+    let pr = et_proc("change", move f, [])
+    pr.loan = .Some(blood.ProofLoan {
+        reads: [[path_input(0)]], changes: [[path_input(0)]], result_origins: [[]], escapes: []
+    })
+    move pr
+}
+
+test "an explicit empty frame rejects a write even after restoration" {
+    for word in ["", "x"] {
+        let pr = restored_parameter()
+        frame_claims(mut pr, "fn change(mut x: u8) -> u8 @proof { modifies($word); } { let a = x; x = 9u8; x = a; x }")?
+        let enc = sequence_encoding(pr)
+        let goal = safety_row(enc, "logical/0")
+        assert validate(enc) is .Ok && goal.blocked is .None && goal.inexact is .None
+        assert goal.reach == "true" && goal.bad == (if word == "" { "true" } else { "false" })
+    }
+}
+
+test "the callee writes the selected caller cell and unresolved effects do not prove preservation" {
+    let f = et_fn(2, 0, 2, [2], [
+        et_block(0, [.Call { dst: 0, callee: 0, args: [.ByPlace { place: et_place(1), convention: .Inout }] }],
+            .Return { value: 0, origin: .None })
+    ])
+    for k in 0..2 {
+        f.params[k].convention = .Inout
+        f.slots[k].kind = .ParamInout
+    }
+    for mode in 0..6 {
+        let callee = restored_parameter()
+        let word = if mode == 0 || mode == 4 { "x" } else { "y" }
+        if mode == 2 { callee.loan = .None }
+        if mode == 3 { callee.f.blocks = [] }
+        if mode >= 4 {
+            let u = LogicalSort.Machine { bits: 8, signed: false }
+            callee.contract = .Some(CallSpec { params: [u], result: u })
+        }
+        let pr = et_proc("outer", f.clone(), [.Some(1)])
+        frame_claims(mut pr, "fn outer(mut x: u8, mut y: u8) -> u8 @proof { modifies($word); ensures { r => y == old(y) }; } { y }")?
+        let probes = Feasibility { safety: true, domain: true, normal_exit: true, modular: mode >= 4 }
+        let enc = encode(Program { procs: [pr, callee] }, 0, et_params(), probes)
+        let goal = safety_row(enc, "logical/0")
+        if mode < 2 {
+            assert validate(enc) is .Ok && goal.blocked is .None && goal.inexact is .None
+            assert goal.bad == (if mode == 0 { "true" } else { "false" })
+            assert safety_row(enc, "logical/1").blocked is .None
+        } else if mode >= 4 {
+            assert validate(enc) is .Ok && goal.blocked is .None
+            if mode == 4 { assert goal.inexact == .Some(ABSTRACT_EXIT) && goal.bad != "false" }
+            else { assert goal.inexact is .None && goal.bad == "false" }
+            // The body restores y but that fact is absent from its contract.
+            assert safety_row(enc, "logical/1").inexact == .Some(ABSTRACT_EXIT)
+            assert safety_row(enc, "exit").blocked is .None
+        } else {
+            assert goal.blocked is .Some
+            if mode == 3 {
+                assert !enc.goals.any(|g| g.key == "logical/1" && g.blocked is .None && g.inexact is .None)
+            }
+        }
+    }
+}
+
+test "an error cleanup write is checked on precisely the path excluded by success" {
+    let src = """
+        namespace cases;
+        struct Bad { code: u8 }
+        fn change(mode: u8, mut log: u8) -> u8 fails { Bad } {
+            if mode == 1u8 { return 7u8 }
+            errdefer { log = 3u8 }
+            fail Bad { code: 8u8 }
+        }
+        fn entry() -> u8 { let x = 0u8; change(1u8, mut x) ?? 9u8 }
+        """
+    for word in ["", "log"] {
+        let marked = src.replace("fails { Bad }", "fails { Bad } @proof { modifies($word); }")
+        let p = failure_program(blood.check.check_k2_link([], marked, "cases.entry")?)
+        let at = for i in 0..p.procs.len() { if p.procs[i].f.fails is .Some { break i } } else { assert false; return }
+        frame_claims(mut p.procs[at], marked)?
+        let enc = encode(p, at, et_params(), Feasibility { safety: true, domain: true, normal_exit: true })
+        let goal = safety_row(enc, "logical/0")
+        let exit = safety_row(enc, "exit")
+        assert validate(enc) is .Ok && goal.blocked is .None && goal.inexact is .None
+        for mode in [0u64, 1, 2] {
+            assert ev_holds(enc, [mode, 0], goal.reach)
+            assert ev_holds(enc, [mode, 0], goal.bad) == (mode != 1 && word == "")
+            assert ev_holds(enc, [mode, 0], exit.reach) == (mode == 1)
+        }
+    }
+}
+
+test "the loop header forgets every mutable helper argument but retains an unrelated scalar" {
+    let f = et_fn(3, 0, 2, [2], [
+        et_block(0, [.Call { dst: 0, callee: 0, args: [
+            .ByPlace { place: et_place(1), convention: .Inout },
+            .ByPlace { place: et_place(2), convention: .Inout }
+        ] }], .Jump { target: 0 })
+    ])
+    let pr = et_proc("twice", move f, [.Some(1)])
+    let cut = blood.cfg.LoopCut { origin: 1, head: 0, members: [0] }
+    let frame = loop_frame(pr, cut).get()?
+    assert frame.slots == [false, true, true] && frame.regs == [true]
+}
+
+/// Borrow xs[1..4], increment its first element through the view and read
+/// it through xs. The frame is expressed in the owner's coordinates.
+priv fn frame_window() -> Proc {
+    let f = et_fn(1, 1, 4, [2, 2, 2, 5, 2, 2, 2], [
+        et_block(0, [
+            edge_const(0, 0), edge_const(1, 1), edge_const(2, 4)
+            .BufSlice { dst: 3, place: et_place(0), elem_ty: 2, start: 1, end: 2, writable: true, bounds: .Checked }
+            et_store(1, 3), window_read(4, 1, 0), et_bin(5, 2, .IntAddChecked, 4, 1),
+            edit_at(1, 0, 5), window_read(6, 0, 1)
+        ], .Return { value: 6, origin: .None })
+    ])
+    f.params[0].convention = .Inout
+    f.slots[0].kind = .ParamInout
+    f.slots[1].ty = 5
+    f.return_type = 2
+    let pr = et_proc("bump", move f, [])
+    pr.types.push(.Array { elem: 2, len: 4 })
+    pr.types.push(.Slice { elem: 2 })
+    move pr
+}
+
+test "an alias writes one absolute cell and the old view remains at entry" {
+    let pr = frame_window()
+    let ex = Ex { probes: Feasibility { safety: true, domain: true, normal_exit: true } }
+    ex.trace.enabled = true
+    let st = State { pc: "true", slots: [] }
+    let seven = Val.Int { t: bv(7, 8), bits: 8, signed: false }
+    let input = array_window(mut ex, pr, mut st, 4, 4, [seven.clone()])
+    let p = Program { procs: [pr.clone()] }
+    let out = run(mut ex, p, 0, [input.clone()], "true", .None, false, [0])
+    assert ex.trace.gap is .None && ex.trace.events.len() == 1
+    let event = ex.trace.events[0]
+    assert event.path == path_input(0, [.Element]) && event.offset == .Some(bv(1, 64))
+    assert out.value is .Int { t, .. } && t == bv(8, 8)
+    let saved = frozen_array(ex, pr, 4, input, 0)
+    assert sequence_item(mut ex, pr, saved, 2, bv(1, 64)) == seven
+    assert sequence_item(mut ex, pr, out.finals[0], 2, bv(1, 64)) == out.value
+    assert sequence_item(mut ex, pr, out.finals[0], 2, bv(0, 64)) == seven
+    ex.bindings.mathematical = true
+    let old = bound_sequence(mut ex, pr, 4, input, true).get()?
+    let now = bound_sequence(mut ex, pr, 4, out.finals[0], false).get()?
+    assert old.items[1] != now.items[1] && old.items[0] == now.items[0]
+    assert ex.term_error is .None
+}
+
+test "typed frame and snapshot expressions refer to the same array versions" {
+    let pr = frame_window()
+    let src = """
+        fn bump(mut xs: [u8; 4]) -> u8 @proof {
+            modifies(xs[math.nat(1)]);
+            ensures { r => math.int(xs[math.nat(1)]) == math.int(old(xs[math.nat(1)])) + 1 };
+        } { xs[1] = xs[1] + 1u8; xs[1] }
+        """
+    frame_claims(mut pr, src)?
+    let enc = sequence_encoding(pr)
+    assert enc.inputs.len() == 4 && enc.mathematical && validate(enc) is .Ok
+    for key in ["logical/0", "logical/1"] {
+        let goal = safety_row(enc, key)
+        assert goal.blocked is .None && goal.inexact is .None
+    }
+    let ex = Ex {}
+    let event = FrameWrite { path: path_input(0, [.Element]), offset: .Some(bv(1, 64)), pc: "true", block: 0 }
+    let sibling = WritePermission { path: path_input(0, [.Field { index: 1 }]) }
+    assert allows_write(mut ex, sibling, event) == "false"
+    assert allows_write(mut ex, WritePermission { path: path_input(0) }, event) == "true"
+}

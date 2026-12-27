@@ -73,6 +73,15 @@ priv struct LoopWrites {
     priv roots: Set<blood.LocalId> = Set.new<blood.LocalId>()
     priv locals: Vec<blood.LocalId> = []
     priv opaque: bool = false
+    priv fixed_arrays: bool = false
+}
+
+/// Only scalar elements have no further owner behind a projected write.
+/// Replay also verifies the final storage and every BIR instruction.
+pub fn Cfg.loop_array_type(g: Cfg, t: blood.TyNode) -> bool {
+    let .Array { elem, .. } = t else { return false }
+    let k = elem.index()
+    k < g.types.nodes.len() && g.types.nodes[k] is .Int | .Bool
 }
 
 impl RoleSink for LoopWrites {
@@ -109,7 +118,12 @@ impl RoleSink for LoopWrites {
         }
         if root is .Local { local, projected } {
             if s.roots.insert(local) { s.locals.push(local) }
-            if projected { s.opaque = true }
+            if projected {
+                let i = blood.Ordinal.index(local)
+                if !s.fixed_arrays || i < g.header.param_count.to_u64() || i >= g.locals.rows.len() { s.opaque = true; return }
+                let k = g.locals.rows[i].ty.index()
+                if k >= g.types.nodes.len() || !g.loop_array_type(g.types.nodes[k]) { s.opaque = true }
+            }
         } else { s.opaque = true }
     }
 }
@@ -119,13 +133,15 @@ impl RoleSink for LoopWrites {
 /// until a later alias and frame check can bound it. Only a replay that
 /// has checked the final scalar signatures and direct call targets may
 /// discharge the conservative call marker. Keep every operand effect.
-pub fn LoopSite.collect_writes(mut site: LoopSite, g: Cfg, scalar_calls: bool = false) {
-    let writes = LoopWrites {}
+pub fn LoopSite.collect_writes(mut site: LoopSite, g: Cfg, scalar_calls: bool = false, fixed_arrays: bool = false,
+                               framed_calls: bool = false) {
+    let writes = LoopWrites { fixed_arrays }
     for bb in site.members {
         for id in g.blocks.rows[blood.Ordinal.index(bb)].ops {
             let op = g.ops.rows[blood.Ordinal.index(id)]
             if op is .Call | .Intrinsic | .Closure | .SpliceMut {
-                if !(scalar_calls && op is .Call { callee: .Slot, conventions, .. } && conventions.all(|a| a is .View)) {
+                if !(scalar_calls && op is .Call { callee: .Slot, conventions, .. } &&
+                    conventions.all(|a| a is .View || (framed_calls && a is .Mut))) {
                     writes.opaque = true
                 }
             }

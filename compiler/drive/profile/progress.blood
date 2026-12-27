@@ -36,7 +36,7 @@ priv fn progress_plan(pr: blood.smt.Proc) -> ProgressPlan {
             plan.loops.push(ProgressLoop { head: cut.head, continuations: cut.back.len() })
         }
         for row in induction.rows {
-            if row.measure { plan.loops[row.cut].measure = .Some(row.index) }
+            if row.kind is .Measure { plan.loops[row.cut].measure = .Some(row.index) }
         }
     }
     move plan

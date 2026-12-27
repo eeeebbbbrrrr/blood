@@ -1,0 +1,49 @@
+namespace blood.smt;
+
+test "the row frame excludes success-only writes but includes cleanup on each distinct error return" {
+    let source = """
+        namespace cases;
+        struct Bad { code: u8 }
+        fn change(mode: u8, mut log: u8) -> u8 fails { Bad }
+            @proof { modifies(log); fails { Bad as err => true modifies() }; }
+        {
+            if mode == 1u8 { log = 7u8; return 7u8 }
+            if mode == 0u8 { fail Bad { code: 4u8 } }
+            errdefer { log = 3u8 }
+            fail Bad { code: 8u8 }
+        }
+        fn entry() -> u8 { let x = 0u8; change(1u8, mut x) ?? 9u8 }
+        """
+    let p = failure_program(blood.check.check_k2_link([], source, "cases.entry")?)
+    let at = for i in 0..p.procs.len() { if p.procs[i].f.fails is .Some { break i } } else { assert false; return }
+    for mode in 0..4 {
+        let clause = match mode {
+            0 => "err => true modifies()"
+            1 => "err => true modifies(log)"
+            2 => "err when (false) => true modifies(log)"
+            _ => "err => false modifies(log)"
+        }
+        let text = source.replace("err => true modifies()", clause)
+        let unit = blood.check.check_closed_logic(text, blood.digest("error row", [1u8]))?
+        let d = unit.proof.definition
+        let key = for n in d.attachments[0].nodes { if n.code is .ErrorPost { break n.resolved.ty } }
+            else { assert false; return }
+        let bytes = blood.codec.encode_proofs(d)?
+        load_scalar_claims(mut p.procs[at], bytes.view_of(), .Some(blood.digest("another error", [2u8])))
+        assert p.procs[at].logical_gap is .Some && p.procs[at].logical.len() == 0
+        load_scalar_claims(mut p.procs[at], bytes.view_of(), .Some(key))
+        assert p.procs[at].logical_gap is .None && p.procs[at].logical.len() > 0
+        let enc = encode(p, at, et_params(), Feasibility { safety: true, domain: true, normal_exit: true })
+        assert validate(enc) is .Ok
+        let whole = safety_row(enc, "logical/0")
+        let row = safety_row(enc, "logical/1")
+        assert whole.blocked is .None && whole.inexact is .None && row.blocked is .None && row.inexact is .None
+        for value in [0u64, 1, 2, 255] {
+            let inputs: Vec<u64> = [value, 0]
+            assert !ev_holds(enc, inputs, whole.bad)
+            assert ev_holds(enc, inputs, row.reach) == (value != 1)
+            let bad = if mode == 0 { value > 1 } else { mode > 1 && value != 1 }
+            assert ev_holds(enc, inputs, row.bad) == bad
+        }
+    }
+}

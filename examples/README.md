@@ -29,7 +29,7 @@ its own build steps.
 | [`arithmetic/`](arithmetic/README.md) | Checking search widths, overflow bounds, bit positions and signed and unsigned conversions |
 | [`bitmap/`](bitmap/README.md) | Checking search steps for the scalar bitmap array kernel and testing its actual entry points |
 | [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
-| [`c-host/`](c-host/README.md) | Calling a Blood library from a C program: buffers, callbacks, threads and traps |
+| [`compaction/`](compaction/README.md) | Preserving committed prefixes through overlapping moves and checking spare capacity |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`interval/`](interval/README.md) | Proving strict progress and a half-size bound from different midpoint contracts |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |

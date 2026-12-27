@@ -1,0 +1,63 @@
+namespace app;
+
+/// Commit [0,1), move [2,5) left to extend that prefix to [0,4),
+/// then move [6,8) to [4,6). The last two slots are outside both writes.
+pub fn compact(xs: [u8; 8]) -> [u8; 8]
+    @proof {
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 0, 1), seq_u8.slice(old(xs), 0, 1)) };
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 1, 4), seq_u8.slice(old(xs), 2, 5)) };
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 4, 6), seq_u8.slice(old(xs), 6, 8)) };
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 6, 8), seq_u8.slice(old(xs), 6, 8)) };
+    }
+{
+    let a = xs
+    a[1] = a[2]
+    a[2] = a[3]
+    a[3] = a[4]
+    a[4] = a[6]
+    a[5] = a[7]
+    a
+}
+
+/// A right move needs the other traversal direction.
+pub fn move_right(xs: [u8; 4]) -> [u8; 4]
+    @proof {
+        ensures { r => seq_u8.at(r, 0) == seq_u8.at(old(xs), 0) };
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 1, 4), seq_u8.slice(old(xs), 0, 3)) };
+    }
+{
+    let a = xs
+    a[3] = a[2]
+    a[2] = a[1]
+    a[1] = a[0]
+    a
+}
+
+/// Deliberate error. Taking the middle source after the first write
+/// destroys its old value. The contract still names the original input.
+pub fn late_image(xs: [u8; 4]) -> [u8; 4]
+    @proof {
+        requires seq_u8.at(xs, 0) != seq_u8.at(xs, 1);
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 1, 4), seq_u8.slice(old(xs), 0, 3)) };
+    }
+{
+    let a = xs
+    let last = a[2]
+    a[1] = a[0]
+    let late = a[1]
+    a[2] = late
+    a[3] = last
+    a
+}
+
+test "both compaction frontiers and the untouched suffix survive" {
+    let a = compact([0, 1, 2, 3, 4, 5, 6, 7])
+    assert a[0] == 0 && a[1] == 2 && a[2] == 3 && a[3] == 4
+    assert a[4] == 6 && a[5] == 7 && a[6] == 6 && a[7] == 7
+    let b = move_right([1, 2, 3, 4])
+    assert b[0] == 1 && b[1] == 1 && b[2] == 2 && b[3] == 3
+    let c = late_image([1, 2, 3, 4])
+    assert c[2] != b[2]
+    assert initialized(4, 8, 3, 0) == 4
+    assert initialized(4, 8, 4, 4) == 8
+}

@@ -5,7 +5,7 @@ namespace blood.drive;
 
 priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.NominalLayout>,
                             types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.link.LayoutId>>,
-                            ty: u32, mut fuel: u64, depth: u64) -> bool {
+                            ty: u32, mut fuel: u64, depth: u64, sole_field: bool = false) -> bool {
     if depth >= 64 || fuel == 0 || ty.to_u64() >= types.len() { return false }
     fuel -= 1
     let t = types[ty.to_u64()]
@@ -20,6 +20,10 @@ priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.Nominal
         }
         .Array { elem, .. } | .Slice { elem } => elem.to_u64() < types.len() &&
             (types[elem.to_u64()] is .Bool || (types[elem.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))
+        // A locally initialized owner or its single-field Vec/Box wrapper.
+        // Hidden owners inside arbitrary aggregates still require drop glue.
+        .Buf { elem } => (depth == 0 || (depth == 1 && sole_field)) && elem.to_u64() < types.len() &&
+            (types[elem.to_u64()] is .Bool || (types[elem.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))
         .Struct { def } | .Enum { def } => {
             if def.to_u64() >= refs.len() { return false }
             let id = refs[def.to_u64()] ?? return false
@@ -30,7 +34,7 @@ priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.Nominal
                     fuel -= defs.len()
                     let next = [Option<blood.link.LayoutId>.Some(x) for x in defs]
                     for f in fields {
-                        if !contract_value_type(layouts, local, next, f.ty, mut fuel, depth + 1) { return false }
+                        if !contract_value_type(layouts, local, next, f.ty, mut fuel, depth + 1, fields.len() == 1) { return false }
                     }
                     true
                 }
@@ -65,7 +69,7 @@ priv fn contract_values(prog: blood.query.ClosedBundle, pr: blood.smt.Proc) -> S
     }
     let fuel = 65536u64
     for k in 0..pr.types.len() {
-        if !(pr.types[k] is .Struct | .Enum | .Tuple | .Array | .Slice) { continue }
+        if !(pr.types[k] is .Struct | .Enum | .Tuple | .Array | .Slice | .Buf) { continue }
         if contract_value_type(prog.nominals, pr.types, refs, k.to_u32(), mut fuel, 0) {
             let _ = out.insert(k.to_u32())
         }

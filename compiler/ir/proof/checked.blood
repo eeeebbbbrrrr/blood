@@ -145,7 +145,13 @@ priv fn proof_checked_at(s: Surface, body: SurfaceExprId, seat: ProofSeat, check
     if params.len() != func.params.len() || params.len() != raw.params.len() || params.len() != g.header.param_count.to_u64() ||
         params.len() > p.presentation.locals.len() { fail proof_scope_gap("unmatched checked parameters") }
     proof_checked_catalog(g, types)?
-    let out = ProofHostOwner { body, seat, params: [], result: proof_checked_key(g, types, g.header.ret)? }
+    let out = proof_host_owner(body, seat, [], proof_checked_key(g, types, g.header.ret)?)
+    for i in 0..g.locals.rows.len() {
+        let k = g.locals.rows[i].ty.index()
+        if types.contains(k) && k < g.types.nodes.len() && g.loop_array_type(g.types.nodes[k]) {
+            let _ = out.fixed_arrays.insert(Ordinal.of(i))
+        }
+    }
     for i in 0..params.len() {
         let slot = g.locals.rows[i]
         if slot.pres_local != .Some(i.to_u32()) || slot.binder != params[i].binder || p.presentation.locals[i] != params[i].name {

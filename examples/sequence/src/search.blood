@@ -1,0 +1,60 @@
+namespace app;
+
+/// The executable midpoint is only used on nonempty intervals.
+pub fn search_probe(lo: u64, hi: u64, n: u64) -> u64
+    requires lo < hi && hi <= n
+    ensures { p => lo <= p && p < hi && p < n }
+{ lo + (hi - lo) / 2u64 }
+
+/// Compute either new endpoint from the same old interval. The pivot is
+/// itself a witness in whichever part of the sequence gets discarded.
+pub fn search_endpoint(lo: u64, hi: u64, p: u64, pivot: u64, key: u64, upper: bool) -> u64
+    requires lo <= p && p < hi
+    ensures { r => lo <= r && r <= hi }
+    ensures { r => pivot >= key || (upper && r == hi) || (!upper && r == p + 1u64) }
+    ensures { r => pivot < key || (upper && r == p) || (!upper && r == lo) }
+{
+    if pivot < key {
+        if upper { hi } else { lower_left(lo, hi, p, p, pivot, pivot, key) }
+    } else {
+        if upper { lower_right(lo, hi, p, p, pivot, pivot, key) } else { lo }
+    }
+}
+
+/// At an arbitrary valid index i, x is the value and pivot is the value
+/// at p. The first two value premises are the old partition, the next two
+/// are the comparisons supplied by nondecreasing order.
+pub fn search_step(n: u64, lo: u64, hi: u64, p: u64, pivot: u64, i: u64, x: u64, key: u64) -> bool
+    requires lo <= p && p < hi && hi <= n && i < n
+    requires (lo <= i || x < key) && (i < hi || key <= x)
+    requires (i > p || x <= pivot) && (i < p || pivot <= x)
+    ensures { valid => valid }
+{
+    let start = search_endpoint(lo, hi, p, pivot, key, false)
+    let end = search_endpoint(lo, hi, p, pivot, key, true)
+    lo <= start && start <= end && end <= hi && (lo < start || end < hi) &&
+        (start <= i || x < key) && (i < end || key <= x)
+}
+
+/// A missing key uses n as its sentinel. The caller reads head only
+/// after checking the cut, and passes an unused zero at the endpoint.
+pub fn search_result(cut: u64, n: u64, head: u64, key: u64) -> u64
+    requires cut <= n
+    ensures { r => r == n || (r == cut && cut < n && head == key) }
+    ensures { r => r != n || cut == n || head != key }
+{ if cut < n && head == key { cut } else { n } }
+
+/// On exit lo == hi == cut. An arbitrary witness on the right cannot be
+/// smaller than the head. Choosing i outside the slice covers empty input.
+pub fn search_finish(cut: u64, n: u64, head: u64, key: u64, i: u64, x: u64) -> bool
+    requires cut <= n && (cut == n || key <= head)
+    requires i >= n || ((i < cut) == (x < key))
+    requires i >= n || i < cut || head <= x
+    requires i >= n || i != cut || x == head
+    ensures { valid => valid }
+{
+    let found = lower_done(cut, n, i, x, head, key)
+    let r = search_result(cut, n, head, key)
+    r <= n && ((r < n) == found) && (!found || r == cut) &&
+        (i >= n || ((i != r || x == key) && (x != key || (r < n && r <= i))))
+}

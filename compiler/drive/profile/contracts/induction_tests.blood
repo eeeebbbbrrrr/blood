@@ -49,5 +49,15 @@ test "the loop manifest distinguishes initialization, both latches and ordered d
         assert raw.code == 0
         let plain = std.json.decode<ContractReport>(raw.text.trim())?
         assert plain.manifest != saved && plain.defs[0].goals.any(|g| g.clause == "unsupported" && g.operation == "control-flow loop")
+        let framed = text.replace("decreases(math.nat(i));", "decreases(math.nat(i)); modifies();")
+        b2b_put("$dir/ws", "src/count.blood", framed)
+        let result = contract_inventory_run(dir, id, ["proof", "--list", "app.count"])?
+        assert result.code == 0
+        let rows = std.json.decode<ContractReport>(result.text.trim())?
+        assert rows.manifest != saved && rows.defs.len() == 1 && contract_reconciled(rows)
+        let claims = [g.clone() for g in rows.defs[0].goals if g.id.contains("/logical/2/")]
+        assert claims.len() == 2 && claims.all(|g| g.clause == "ensures" && g.located && g.origin != "")
+        assert claims.any(|g| g.id.ends_with("/logical/2/entry")) && claims.any(|g| g.id.ends_with("/logical/2/writes"))
+        assert rows.defs[0].goals.any(|g| g.id.ends_with("/logical/1/head"))
     }
 }

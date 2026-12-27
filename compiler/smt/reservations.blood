@@ -1,0 +1,82 @@
+/// A deferred receiver is a place until the call activates. Earlier
+/// argument instructions have already saved any scalar observations in
+/// registers. A register that still holds a reference is different.
+namespace blood.smt;
+
+priv fn refers_to(ex: Ex, value: Val, dst: Location, depth: u64 = 0) -> bool {
+    if depth >= 128 { return true }
+    match value {
+        .Borrow { ticket } => ticket >= ex.lenders.len() || overlaps(ex.lenders[ticket].owner, dst)
+        .Rec { fields } => fields.any(|x| refers_to(ex, x, dst, depth + 1))
+        .Var { alts, .. } => alts.any(|a| a.fields.any(|x| refers_to(ex, x, dst, depth + 1)))
+        .Upd { sets, .. } => sets.any(|s| refers_to(ex, s.now, dst, depth + 1))
+        _ => false
+    }
+}
+
+/// Inspect all arguments in source order before consuming any. The
+/// ownership pass rejects later use of a moved value and live overlaps.
+/// Repeat the check at the BIR seam so synthetic or missing facts cannot
+/// turn an overlapping call into an independent copy-in/copy-out.
+priv fn reservations(ex: Ex, pr: Proc, st: State, args: Vec<compiler.BirCallArg>, vals: Vec<Val>) -> bool {
+    let moves = Set.new<u32>()
+    let moved: Vec<compiler.BirPlace> = []
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg, convention } => {
+                if moves.contains(reg) { return false }
+                if convention is .Move { let _ = moves.insert(reg) }
+            }
+            .ByPlace { place, convention } => {
+                if moved.any(|p| blood.place.bir_places_alias(p, place)) { return false }
+                if convention is .Move {
+                    if !place.projections.all(|hop| hop is .Field | .Variant) { return false }
+                    for j in 0..i {
+                        if args[j] is .ByPlace { place: earlier, .. } &&
+                            blood.place.bir_places_alias(earlier, place) { return false }
+                    }
+                    moved.push(place.clone())
+                }
+                if convention is .Read || ex.lenders.len() == 0 { continue }
+                let dst = location(pr, st, place) ?? return false
+                for j in 0..vals.len() {
+                    if j != i && refers_to(ex, vals[j], dst) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn actual_arguments(mut ex: Ex, pr: Proc, mut fr: Frame, mut st: State, args: Vec<compiler.BirCallArg>) -> Vec<Val> {
+    let vals: Vec<Val> = []
+    for arg in args {
+        match arg {
+            .ByValue { reg, convention } => vals.push(if convention is .Inout { lost("a `mut` argument") } else { fr.regs[reg.to_u64()].clone() })
+            .ByPlace { place, .. } => {
+                vals.push(read_place(mut ex, pr, fr, mut st, place))
+                fr.place += 1
+            }
+        }
+    }
+    vals
+}
+
+/// Closure dispatch and allocation remain unsupported. Preserve the
+/// evaluation of captured places and the ownership transitions that
+/// precede the gap. Never execute a captured callback or infer purity.
+priv fn captured_arguments(mut ex: Ex, pr: Proc, mut fr: Frame, mut st: State, captures: Vec<compiler.BirCallArg>) {
+    let vals = actual_arguments(mut ex, pr, mut fr, mut st, captures)
+    if !reservations(ex, pr, st, captures, vals) { uncertain_path(mut ex, mut st, "overlapping closure capture") }
+    for arg in captures {
+        match arg {
+            .ByValue { reg, convention: .Move } => { let _ = st.consumed.insert(reg) }
+            .ByPlace { place, convention: .Move } => replace_place(mut ex, pr, mut st, place, .Uninit)
+            .ByPlace { place, convention: .Inout } => {
+                ex.elements_retired = true
+                escape_slot(mut ex, mut st, place.root.to_u64(), "a mutable closure capture")
+            }
+            _ => ()
+        }
+    }
+}

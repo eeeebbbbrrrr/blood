@@ -23,7 +23,7 @@ priv fn logic_from_host(host: blood.ProofHost, seat: blood.ProofSeat, mut frame:
                         prior: Map<u32, LogicExports>, seats: Vec<blood.ProofSeat>, span: blood.TextSpan) fails { LogicFault } {
     for item in host.visible {
         frame.names.push(LogicName { word: item.name.clone(), binding: item.binding, available: item.available,
-            at_entry: item.entry, writable: item.mode is .Mut })
+            at_entry: item.entry, writable: item.mode is .Mut, versioned_input: item.versioned_input() })
     }
     let visible = host.prior.clone()
     if host.header is .Some(index) { visible.push(index) }

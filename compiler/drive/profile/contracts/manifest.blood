@@ -55,7 +55,8 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
         .Binary => "binary"
         .RtTrap => "trap"
         .TestCheck => "test"
-        .CheckBounds | .BufSlice | .SliceSub | .MakeArrayRepeat => "bounds"
+        .CheckBounds | .BufSlice | .SliceSub | .MakeArrayRepeat | .BufFilled | .BufPush | .BufPop
+        | .BufGet | .BufSet | .BufTruncate | .BufGrowU8 | .BufCopyBytes => "bounds"
         _ => return false
     }
     let id = "${d.id}/$key/$role"
@@ -225,7 +226,8 @@ priv fn contract_discover(
         f.reg_types.any(|t| !contract_local(pr, t) && !values.contains(t) && !failure_types.contains(t)) ||
         f.slots.any(|s| !contract_local(pr, s.ty) && !values.contains(s.ty) && !failure_types.contains(s.ty)) { limitation = "body outside the scalar model" }
     for param in f.params {
-        if !contract_scalar(pr, param.ty) && !(param.convention is .Read && blood.smt.fixed_model_input(pr, param.ty)) {
+        if !contract_scalar(pr, param.ty) && !(param.convention is .Read | .Inout && blood.smt.fixed_model_input(pr, param.ty)) &&
+            !(param.convention is .Read && blood.smt.slice_model_input(pr, param.ty)) {
             limitation = "input outside the scalar model"
         }
         if param.convention is .Inout { needs_exit = true }
@@ -249,6 +251,8 @@ priv fn contract_discover(
         }
     }
     let ownership = false
+    let buffers = false
+    let bulk = false
     let domain = pr.induction is .Some || pr.ghosts.len() > 0 || blood.smt.recurrence_group(pr) is .Some ||
         pr.promises is .Some || pr.logical.len() > 0 || pr.logical_gap is .Some
     contract_exit_checks(mut d, body, member, pr, .None)
@@ -278,6 +282,16 @@ priv fn contract_discover(
         let block = f.blocks[b]
         for i in 0..block.insts.len() {
             let inst = block.insts[i]
+            if !bulk && inst.op is .BufCopyBytes {
+                bulk = true
+                needs_exit = true
+                assumptions.push("buf_copy_bytes preserves the pre-copy source image on overlap and only writes the requested destination range.")
+            }
+            if !buffers && (inst.op is .BufNew | .BufFilled | .BufPush | .BufGrowU8) {
+                buffers = true
+                needs_exit = true
+                assumptions.push("Allocation succeeds and preserves initialized primitive elements. Only requested capacity is guaranteed.")
+            }
             if inst.op is .UnwindBegin | .UnwindEnd { needs_exit = true }
             if inst.ownership is .Some(_) { ownership = true }
             let p = contract_point(d.file, inst.origin, ctx)
@@ -290,10 +304,13 @@ priv fn contract_discover(
                 .Call { callee, args, .. } if rule is .Evidence { need: .Call } => {
                     // call_muts is a summary table. A row exists even for calls
                     // whose actual arguments are all passed by value or read.
-                    if !blood.smt.scalar_inout(pr, args) { limitation = "unresolved mutable call argument" }
                     if args.any(|a| a is .ByPlace { convention: .Inout, .. }) { needs_exit = true }
                     let n = callee.to_u64()
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
+                        if !blood.smt.scalar_inout(pr, args) &&
+                            !blood.smt.projected_inout(pr, bodies.program.procs[t], args) {
+                            limitation = "unresolved mutable call argument"
+                        }
                         if calls.comp[at] == calls.comp[t] { recursive_edge(mut d, p, "$key/recursive", member, pr) }
                         let called = rep.scope[units[t].member]
                         if rep.interface_set != "" {

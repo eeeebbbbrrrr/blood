@@ -15,6 +15,10 @@ priv fn complete_value(v: Val, depth: u64 = 0) -> bool {
 }
 
 priv fn initialized_value(mut ex: Ex, mut st: State, move value: Val) -> Val {
+    if !live_borrows(ex, value) {
+        uncertain_path(mut ex, mut st, "read of a stale borrow")
+        return lost("a stale borrow")
+    }
     if complete_value(value) { return value }
     uncertain_path(mut ex, mut st, "read of storage without a value on every incoming path")
     lost("an uninitialized projection")

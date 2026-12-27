@@ -26,6 +26,7 @@ priv fn finite_bound(mut ex: Ex, seq: FiniteSequence, index: NumericTerm) -> str
 /// Equal lengths and agreement at every live position. Both upper bounds
 /// are complete finite expansions, so no sampling fact enters the solver.
 priv fn finite_equal(mut ex: Ex, a: FiniteSequence, b: FiniteSequence) -> Option<NumericTerm> {
+    if a.source is .Some || b.source is .Some { return .None }
     if a.ty != b.ty || a.elem != b.elem { return .None }
     let same = define_bool(mut ex, "(= ${a.length} ${b.length})")
     for k in 0..std.num.min(a.items.len(), b.items.len()) {
@@ -49,10 +50,14 @@ priv fn sequence_expr(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.code
         return .Some(move before)
     }
     if n.code is .Name {
-        let .Binding { role, scope: 0, index } = n.resolved.referent else { return .None }
+        let .Binding { role, scope, index } = n.resolved.referent else { return .None }
+        if role is .Local {
+            if entry { return .None }
+        } else if scope != 0 || !(role is .Parameter | .Result) { return .None }
         if role is .Result && (entry || frame.result != .Some(n.resolved)) { return .None }
         for binding in frame.sequences {
             if binding.role != role || binding.entry != entry || (role is .Parameter && index != binding.index) { continue }
+            if role is .Local && binding.local != .Some(n.resolved) { continue }
             if binding.value.ty != n.resolved.ty || binding.value.items.len() > frame.fuel { return .None }
             frame.fuel -= binding.value.items.len()
             return .Some(binding.value.clone())
@@ -63,7 +68,7 @@ priv fn sequence_expr(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.code
     if op != "store" && op != "slice" { return .None }
     frame.at += 1
     let seq = sequence_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
-    if seq.ty != n.resolved.ty { return .None }
+    if seq.ty != n.resolved.ty || seq.source is .Some { return .None }
     let pos = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
     let arg = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
     if !(pos.ty is .Natural) { return .None }
@@ -118,6 +123,14 @@ priv fn sequence_observation(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blo
         let pos = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
         if !(pos.ty is .Natural || (node.code is .Index && pos.ty is .Machine { signed: false, .. })) { return .None }
         let valid = finite_bound(mut ex, seq, pos)
+        if seq.source is .Some(id) {
+            // The valid domain is below the machine capacity limit, so
+            // conversion of a valid natural index to u64 is injective.
+            let index = define_bv(mut ex, 64, "((_ int_to_bv 64) ${pos.value})")
+            let cell = slice_read(mut ex, id, seq.elem, index)
+            let value = integer_bound(mut ex, cell, ty)?
+            return .Some(NumericTerm { ty, value: move value.value, valid })
+        }
         return .Some(NumericTerm { ty, value: finite_at(mut ex, seq, pos.value), valid })
     }
     if op == "equals" && ty is .Bool {

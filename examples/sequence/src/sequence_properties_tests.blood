@@ -1,0 +1,87 @@
+namespace app;
+
+/// Draw keys in increasing order. Check all three search results against
+/// a direct count of smaller keys and the first matching position.
+test "search projections agree with direct counting on generated multisets" (seed: u64, mut t: std.Tape) {
+    let keys: Vec<u8> = []
+    let values: Vec<u64> = []
+    let limit = t.pick(17)
+    for i in 0u64..limit {
+        let k = i * 17u64
+        let copies = t.pick(4)
+        for _ in 0..copies {
+            keys.push(k.to_u8())
+            values.push(k)
+        }
+    }
+    let n = keys.len()
+    let query = t.pick(256)
+    let key = if n > 0 && t.pick(2) == 0 { keys[t.pick(n)] } else { query.to_u8() }
+    let cut = 0u64
+    let found = n
+    for i in 0..n {
+        if keys[i] < key { cut += 1 }
+        if keys[i] == key && found == n { found = i }
+    }
+    assert lower_bound(values.view_of(), key.to_u64()) == cut
+    assert binary_search(values.view_of(), key.to_u64()) == found
+    for witness in 0..(n + 1) {
+        let r = slice_search(keys.view_of(), n, key, witness)
+        assert r[0] == cut && r[1] == found && r[2] == n
+    }
+    let two = std.num.min(n, 2u64)
+    let prefix: [u8; 2] = [255u8; 2]
+    for i in 0..two { prefix[i] = keys[i] }
+    assert array_search(prefix, two, key, false) == std.num.min(cut, two)
+    assert array_search(prefix, two, key, true) == std.num.min(found, two)
+}
+
+/// Build the expected output from the generator's two inclusion bits.
+/// No search, comparisons or merge cursor updates participate in the oracle.
+test "generated subset pairs give exact merge positions and result cells" (seed: u64, mut t: std.Tape) {
+    let xs: Vec<u8> = []
+    let ys: Vec<u8> = []
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let expected: Vec<u64> = []
+    let small: Vec<u8> = []
+    let limit = t.pick(17)
+    for i in 0u64..limit {
+        let k = i * 17u64
+        let a = t.pick(2) == 1
+        let b = t.pick(2) == 1
+        if a && b {
+            left.push(xs.len())
+            right.push(ys.len())
+            expected.push(k)
+            if xs.len() < 2 && ys.len() < 2 { small.push(k.to_u8()) }
+        }
+        if a { xs.push(k.to_u8()) }
+        if b { ys.push(k.to_u8()) }
+    }
+    let wide_x: Vec<u64> = [x.to_u64() for x in xs]
+    let wide_y: Vec<u64> = [y.to_u64() for y in ys]
+    assert intersection(wide_x.view_of(), wide_y.view_of()) == expected
+    let n = xs.len()
+    let m = ys.len()
+    let end = expected.len()
+    for i in 0..(end + 1) {
+        let l = if i < end { left[i] } else { n }
+        let r = if i < end { right[i] } else { m }
+        let row = slice_merge(xs.view_of(), n, ys.view_of(), m, l, r, i)
+        assert row[0] == end && row[1] == l && row[2] == r
+        assert i == 0 || row[3] == left[i - 1]
+        assert i == end || row[4] == i
+        assert row[5] == n && row[6] == m && row[7] == n
+    }
+    let a: [u8; 2] = [0u8; 2]
+    let b: [u8; 2] = [0u8; 2]
+    let p = std.num.min(n, 2u64)
+    let q = std.num.min(m, 2u64)
+    for i in 0..p { a[i] = xs[i] }
+    for i in 0..q { b[i] = ys[i] }
+    let probe = t.pick(256).to_u8()
+    let out = array_merge(a, p, b, q, probe)
+    assert out[0].to_u64() == small.len()
+    for i in 0..small.len() { assert out[i + 1] == small[i] }
+}

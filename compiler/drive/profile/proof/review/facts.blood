@@ -115,7 +115,10 @@ priv fn review_member(mut rows: Vec<ReviewFact>, m: ContractMember) {
     if m.body != "" && (m.kind != "function" || m.coverage == "unsupported" || m.reason != "") {
         review_fact(mut rows, id, "unclassified-implementation", "", m.body)
     }
-    if m.source is .Some(s) { review_fact(mut rows, id, "overflow", "", s.overflow) }
+    if m.source is .Some(s) {
+        review_fact(mut rows, id, "overflow", "", s.overflow)
+        if s.logical_interface != "" { review_fact(mut rows, id, "logical-contract", "", s.logical_interface) }
+    }
     if m.interface_status != "" {
         review_fact(mut rows, id, "call-interface", "", "${m.interface_status} ${m.interface_digest}")
     }
@@ -136,7 +139,7 @@ priv fn review_inventory(mut rows: Vec<ReviewFact>, r: ProofReviewRequest, rep: 
     review_fact(mut rows, "", "selection", "", if r.explicit { "explicit" } else { "discovery" })
     review_fact(mut rows, "", "limits", "", review_digest(blood_core.packed(ProofResources {})))
     let policy = ProofPolicy { target: rep.target.clone(), ptr_width: r.width, modular: rep.interface_set != "" }
-    review_fact(mut rows, "", "model", "QF_BV", review_digest(blood_core.packed(policy)))
+    review_fact(mut rows, "", "model", "BV+Int", review_digest(blood_core.packed(policy)))
     for i in 0..r.targets.len() { review_fact(mut rows, "", "selector", "$i", r.targets[i]) }
     for i in 0..r.tools.len() {
         let info = solver_usage(r.tools[i])

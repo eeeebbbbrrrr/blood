@@ -17,9 +17,9 @@ priv fn call_fresh(mut ex: Ex, sort: LogicalSort) -> Val {
 /// Feasibility needs a real execution. Only a disjoint set of fresh
 /// definitions may be appended to the universal proof. Never import
 /// assertions or body-derived verification conditions from this walk.
-priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>) {
+priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, prefix: bool = false) {
     let probes = Feasibility { normal_exit: true, safety: true, rewrites: .Raw, ptr_width: ex.probes.ptr_width }
-    let probe = Ex { probes, bindings: ex.bindings.clone(), inputs: ex.inputs.clone(),
+    let probe = Ex { probes, concrete_prefix: prefix, bindings: ex.bindings.clone(), inputs: ex.inputs.clone(),
         next_value: ex.next_value, taint: ex.taint.clone(), gap: ex.gap.clone() }
     let exact = run(mut probe, p, at, move args, "true", .None, false, [at])
     if probe.term_error is .Some || probe.exhausted || probe.inputs.len() != ex.inputs.len() ||
@@ -30,16 +30,32 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>) {
         return
     }
     recover_call_entries(mut ex, probe)
-    let why = taint_of(probe, exact.pc)
+    let reach = exact.pc.clone()
+    if prefix {
+        // This underapproximation may prove existence only. Preserve
+        // logical entry restrictions in addition to the executable ones.
+        for g in ex.goals {
+            if g.kind is .Domain { reach = both(mut probe, reach, g.reach) }
+        }
+    }
+    let why = taint_of(probe, reach)
     ex.text.push(probe.text)
     ex.bindings = move probe.bindings
-    push_goal(mut ex, .NormalExit, .None, .None, exact.pc, "false", 0, why)
+    push_goal(mut ex, .NormalExit, .None, .None, reach, "false", 0, why)
+    if prefix {
+        let why = if recurrence_group(p.procs[at]) is .Some { "no successful path before the first recursive call" }
+                  else { "no successful path before the first loop continuation" }
+        ex.goals[ex.goals.len() - 1].inexact = .Some(why)
+    }
 }
 
 /// Only reachability is existential. Keep the published guard count
 /// and every universal formula intact. The key includes the root call
 /// block and instruction, so two calls to the same callee stay distinct.
 priv fn recover_call_entries(mut ex: Ex, probe: Ex) {
+    // A missing call in a prefix says nothing about later iterations or
+    // the code after a recursive return. Keep the full walk's guard open.
+    if probe.concrete_prefix { return }
     let by_key = Map.new<str, u64>()
     let guards = Map.new<str, u64>()
     for i in 0..probe.goals.len() {

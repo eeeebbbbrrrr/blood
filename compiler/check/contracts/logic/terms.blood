@@ -131,7 +131,14 @@ priv fn logic_term(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofB
         .Name { word } => {
             let binding = logic_name(frame, word.name) ?? fail logic_fault(word.span, "unavailable logical observation")
             reference = binding.referent
-            logic_get(env, binding.ty, word.span)?
+            let ty = logic_get(env, binding.ty, word.span)?
+            // Check every root under old(), including roots in an index.
+            // Only writable scalars already have a versioned value.
+            if (frame.entry || frame.capture is .Some) && !(ty.sort is .Bool | .Machine) &&
+                frame.names.any(|v| v.binding == binding && v.writable) {
+                fail logic_fault(word.span, "a mutable region snapshot requires a versioned value")
+            }
+            ty
         }
         .Literal { spelling } => logic_literal(spelling, expected, e.span)?
         .Group { term } => return logic_term(tree, env, mut out, mut frame, term, expected, depth + 1)?
@@ -152,7 +159,21 @@ priv fn logic_term(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofB
             logic_branch(tree, env, mut out, mut frame, no, LogicGuard { term: cond, positive: false }, .Some(y), depth)?
         }
         .Math { op, arg } => {
-            let t = logic_term(tree, env, mut out, mut frame, arg, .None, depth + 1)?
+            // A bare literal has a unique sort here. Other operands retain
+            // their own type, including checked machine intermediates.
+            let hint: Option<LogicType> = .None
+            if op is .Int | .Nat {
+                let child = arg
+                for _ in 0..96 {
+                    let part = logic_node(tree, child)?
+                    if part.kind is .Group { term } { child = term; continue }
+                    if part.kind is .Literal { spelling } && logic_literal_sort(spelling) is .None {
+                        hint = .Some(logic_math(op is .Nat))
+                    }
+                    break
+                }
+            }
+            let t = logic_term(tree, env, mut out, mut frame, arg, hint, depth + 1)?
             match op {
                 .Int if logic_number(t) => logic_math(false)
                 .Nat if logic_number(t) => {

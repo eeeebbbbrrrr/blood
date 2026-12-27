@@ -1,0 +1,102 @@
+/// The stored declaration only supplies a measure. A separate check over
+/// all closed call targets activates a single joint induction group.
+namespace blood.smt;
+
+pub struct Recurrence {
+    priv nodes: Vec<blood.codec.ProofNode>
+    priv group: Option<blood.Hash> = .None
+}
+
+pub fn recurrence_group(pr: Proc) -> Option<blood.Hash> {
+    let .Some(r) = pr.recurrence else { return .None }
+    r.group
+}
+
+/// This fragment admits one pure header and direct, read-only scalar calls.
+/// Refuse modular arithmetic until the entire group carries its own checked
+/// no-wrap scope. A native checked operation retains its ordinary guard.
+pub fn load_recurrence(mut pr: Proc, raw: [u8]) -> bool {
+    pr.recurrence = .None
+    let d = blood.codec.function_proofs(raw) ?? return false
+    if d.attachments.len() != 1 || pr.f.fails is .Some || pr.f.needs.len() != 0 ||
+        pr.f.params.any(|p| !(p.convention is .Read)) { return false }
+    let nodes = d.attachments[0].nodes
+    if nodes.len() < 3 || !(nodes[0].code is .Header) || nodes[0].arity != 1 ||
+        !(nodes[1].code is .Decreases) || nodes[1].arity == 0 { return false }
+    for i in 2..nodes.len() {
+        match nodes[i].code {
+            .Name if nodes[i].resolved.referent is .Binding { role: .Parameter, scope: 0, index } &&
+                index.to_u64() < pr.f.params.len() => ()
+            .Literal | .Nat | .Int | .Unary | .Binary | .If | .Narrow => ()
+            _ => return false
+        }
+    }
+    for block in pr.f.blocks {
+        if block.loop_origin is .Some { return false }
+        for inst in block.insts {
+            match inst.op {
+                .Binary { op: .IntAddWrap | .IntSubWrap | .IntMulWrap | .ShlWrap | .ShrWrap, .. }
+                | .Unary { op: .IntNegWrap, .. } | .CarryArith | .Cast { kind: .IntTrunc | .Bitcast, .. } => return false
+                _ => {}
+            }
+        }
+    }
+    pr.recurrence = .Some(Recurrence { nodes: nodes.clone() })
+    true
+}
+
+pub fn recurrence_ready(pr: Proc, width: u64) -> bool {
+    pr.recurrence is .Some(r) && width == r.nodes[1].arity && pr.contract is .Some && pr.promises is .None &&
+        pr.induction is .None && pr.logical_gap is .None && pr.logical.len() == 0
+}
+
+pub fn select_recurrence(mut pr: Proc, group: blood.Hash) {
+    let .Some(r) = pr.recurrence else { return }
+    if group != blood.zero_hash() { pr.recurrence = .Some(Recurrence { group: .Some(group), ..r.clone() }) }
+}
+
+priv fn recurrence_value(mut ex: Ex, pr: Proc, args: Vec<Val>) -> Option<MeasureValue> {
+    let .Some(rank) = pr.recurrence else { return .None }
+    let frame = NumericFrame { at: 2 }
+    let out = Outcome { value: .Unit, pc: "true", finals: [] }
+    let valid = "true"
+    let values: Vec<str> = []
+    ex.bindings.mathematical = true
+    for _ in 0..rank.nodes[1].arity {
+        let term = numeric_expr(mut ex, mut frame, rank.nodes, args, out, true)?
+        if !(term.ty is .Natural) { return .None }
+        let lower = integer_range(mut ex, .Natural, term.value)
+        valid = both(mut ex, valid, term.valid)
+        valid = both(mut ex, valid, lower)
+        values.push(move term.value)
+    }
+    if ex.exhausted || ex.term_error is .Some || frame.at != rank.nodes.len() { return .None }
+    .Some(MeasureValue { valid, values })
+}
+
+priv fn recurrence_peer(caller: Proc, callee: Proc) -> bool {
+    recurrence_group(caller) is .Some(key) && recurrence_group(callee) == .Some(key)
+}
+
+/// Evaluate the substituted callee measure before obtaining its relation.
+/// No choice of a return value can make a stalled edge disappear.
+priv fn recurrence_step(mut ex: Ex, callee: Proc, args: Vec<Val>, st: State, site: Option<u32>) -> Option<str> {
+    let after = recurrence_value(mut ex, callee, args)?
+    let before = ex.rank.clone()?
+    let strict = measure_descends(mut ex, before, after)?
+    let ok = both(mut ex, after.valid, strict)
+    let bad = both(mut ex, st.pc, negate(ok))
+    push_goal(mut ex, .Ensures, site, .None, st.pc, bad, 0, st.uncertain, st.prior)
+    ex.goals[ex.goals.len() - 1].key = "op/${ex.root_block}/${ex.root_inst}/recursive"
+    .Some(both(mut ex, st.pc, ok))
+}
+
+priv fn recurrence_entry(mut ex: Ex) -> Option<bool> {
+    let valid = ex.rank.clone()?.valid
+    let pc = for g in ex.goals { if g.kind is .Domain { break g.reach.clone() } } else { return .None }
+    let bad = both(mut ex, pc, negate(valid))
+    let blocked = ex.gap.clone()
+    push_goal(mut ex, .Ensures, .None, .None, pc, bad, 0, blocked)
+    ex.goals[ex.goals.len() - 1].key = "logical/0/recursive"
+    .Some(true)
+}

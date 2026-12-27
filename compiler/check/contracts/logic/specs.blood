@@ -1,0 +1,153 @@
+/// Pure proof declarations are checked as a closed library. A
+/// declaration may depend on a statement without exposing its equation.
+/// These records identify conditional obligations and never certify them.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub struct SpecReveal {
+    pub caller: blood.Hash
+    pub node: u64
+    pub target: blood.Hash
+}
+
+@derive(Eq)
+pub struct SpecDependency {
+    pub node: u64
+    pub target: blood.Hash
+    pub statement: blood.Hash
+    pub actuals: Vec<u64>
+    pub definition: Option<blood.Hash> = .None
+}
+
+@derive(Eq)
+pub struct SpecEntry {
+    pub owner: blood.Hash
+    pub attachment: u64
+    pub statement: blood.Hash
+    pub implementation: blood.Hash
+    pub obligations: Vec<u64> = []
+    pub calls: Vec<SpecDependency> = []
+}
+
+/// Formal occurrences in the body refer to the callee. Actual roots are
+/// offsets in the caller. Do not rebind a quantified name by spelling.
+pub struct SpecEquation {
+    pub owner: blood.Hash
+    pub key: blood.Hash
+    pub formals: Vec<blood.ProofUse>
+    pub actuals: Vec<u64>
+    pub body: Vec<blood.codec.ProofNode>
+}
+
+pub struct SpecBook {
+    priv unit: LogicalUnit
+    priv local: Map<blood.Hash, u64>
+    priv entries: Vec<SpecEntry>
+}
+
+pub fn SpecBook.checked_unit(book: SpecBook) -> view LogicalUnit from { book } { book.unit }
+
+pub fn SpecBook.entry(book: SpecBook, index: u64) -> Option<SpecEntry> {
+    if index >= book.entries.len() { return .None }
+    .Some(book.entries[index].clone())
+}
+
+pub fn SpecBook.equation(book: SpecBook, caller: blood.Hash, node: u64) -> Option<SpecEquation> {
+    let entry = book.entries[book.local.lookup(caller)?]
+    for call in entry.calls {
+        if call.node != node { continue }
+        let key = call.definition?
+        let target = book.entries[book.local.lookup(call.target)?]
+        if target.implementation != key { return .None }
+        let nodes = book.unit.proof.definition.attachments[target.attachment].nodes
+        if !(nodes[0].code is .Spec) { return .None }
+        let formals: Vec<blood.ProofUse> = []
+        for j in 0..nodes[1].arity { formals.push(nodes[2 + j].resolved) }
+        let body: Vec<blood.codec.ProofNode> = []
+        for i in 0..nodes.len() {
+            if !(nodes[i].code is .Body) { continue }
+            for j in (i + 1)..nodes.len() { body.push(nodes[j].clone()) }
+            return .Some(SpecEquation { owner: call.target, key, formals: move formals,
+                actuals: call.actuals.clone(), body: move body })
+        }
+    }
+    .None
+}
+
+priv struct SpecBuild {
+    priv local: Map<blood.Hash, u64> = Map.new()
+    priv recursive: Map<u64, blood.Hash> = Map.new()
+    priv ranks: Map<u64, Vec<SpecRank>> = Map.new()
+    priv reveals: Map<(blood.Hash, u64), blood.Hash> = Map.new()
+    priv consumed: u64 = 0
+    priv active: Set<u64> = Set.new()
+    priv done: Map<u64, SpecEntry> = Map.new()
+    priv parts: Vec<blood.codec.ProofDeclarationParts>
+    priv ends: Vec<Vec<u64>> = []
+    priv requires_at: Vec<Vec<u64>> = []
+    priv rows: Vec<Vec<u64>> = []
+    priv budget: u64 = 4194304
+}
+
+priv fn spec_charge(mut budget: u64, cost: u64, span: blood.TextSpan) fails { LogicFault } {
+    if cost > budget { fail logic_fault(span, "specification dependency budget exceeded") }
+    budget -= cost
+}
+
+/// Every declaration is re-resolved from source before any reveal can be
+/// consumed. Host obligations are preserved for their own proof pass.
+pub fn check_spec_library(tree: blood.Surface, module: blood.Hash, env: LogicCatalog, reveals: Vec<SpecReveal> = [],
+                          owners: Vec<blood.ProofHostOwner> = []) -> SpecBook fails { LogicFault } {
+    let unit = check_logical_module(tree, module, owners, env.clone())?
+    checked_specs(tree, move unit, env, reveals)?
+}
+
+priv fn checked_specs(tree: blood.Surface, move unit: LogicalUnit, env: LogicCatalog,
+                      reveals: Vec<SpecReveal>) -> SpecBook fails { LogicFault } {
+    let root = tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }
+    let d = unit.proof.definition
+    let .Ok(parts) = (try blood.codec.proof_declaration_parts(d)) else {
+        fail logic_fault(root, "invalid proof declaration")
+    }
+    if parts.len() != tree.proofs.items.len() { fail logic_fault(root, "missing proof declaration") }
+    let build = SpecBuild { parts: move parts }
+    for reveal in reveals {
+        let site = (reveal.caller, reveal.node)
+        if build.reveals.contains(site) { fail logic_fault(root, "repeated specification reveal") }
+        build.reveals.insert(site, reveal.target)
+    }
+    for j in 0..build.parts.len() {
+        let a = build.parts[j].attachment
+        let owner = d.attachments[a].seat.owner
+        if build.local.contains(owner) { fail logic_fault(root, "duplicate specification owner") }
+        build.local.insert(owner, j)
+        let nodes = d.attachments[a].nodes
+        let predicates: Vec<u64> = []
+        for i in 0..nodes.len() {
+            if nodes[i].code is .Requires { predicates.push(i + 1) }
+            // A phase-sensitive or variant projection needs independent
+            // state evidence before it can become a total expression.
+            if nodes[i].code is .Old | .Field | .Size {
+                fail logic_fault(unit.proof.origins[a][i].span, "unsupported observation in a proof declaration")
+            }
+        }
+        build.requires_at.push(move predicates)
+        build.ends.push(logic_subtree_ends(nodes))
+        build.rows.push([])
+    }
+    for c in env.calls {
+        if build.local.contains(c.id) { fail logic_fault(root, "conflicting specification identity") }
+    }
+    for i in 0..unit.obligations.len() {
+        let a = unit.obligations[i].attachment
+        if build.local.lookup(d.attachments[a].seat.owner) is .Some(j) { build.rows[j].push(i) }
+    }
+    spec_induction(tree, unit, env, mut build)?
+    let entries: Vec<SpecEntry> = []
+    for j in 0..build.parts.len() {
+        spec_visit(tree, unit, env, mut build, j, 0)?
+        entries.push(build.done.lookup(j) ?? fail logic_fault(root, "missing specification summary"))
+    }
+    if build.consumed != reveals.len() { fail logic_fault(root, "unmatched specification reveal") }
+    SpecBook { unit: move unit, local: move build.local, entries: move entries }
+}

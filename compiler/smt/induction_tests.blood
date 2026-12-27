@@ -1,0 +1,48 @@
+namespace blood.smt;
+
+test "a missing prefix witness cannot establish no successful return even on a reach-only retry" {
+    let g = Goal { kind: .NormalExit, site: .None, known: 0, reach: "false", bad: "false", inexact: .Some("prefix only") }
+    let enc = st_enc([g.clone()])
+    let direct = st_answer(script(enc, [0]), "@reach 0\nunsat\n@end\n")
+    let .Some(single) = checked_response(enc, [0], direct, 0) else { assert false; return }
+    assert single.evidence(0).verdict is .Unknown { why } && why == "prefix only"
+    let full = st_answer(script(enc, []), "@all\nunsat\n@end\n")
+    let .Some(one) = checked_response(enc, [], full, 0) else { assert false; return }
+    assert one.evidence(0).verdict is .Unknown
+    enc.goals.push(Goal { kind: .Domain, site: .None, known: 0, reach: "true", bad: "false" })
+    let no = st_answer(script(enc, []), "@all\nunsat\n@end\n")
+    let .Some(both) = checked_response(enc, [], no, 0) else { assert false; return }
+    assert both.pending() == [0, 1]
+    let follow = reaches(enc, both.pending())
+    let split = st_answer(follow, "@reach 0\nunsat\n@reach 1\nsat\n@end\n")
+    let .Some(finals) = checked_reaches(enc, both, split, 0) else { assert false; return }
+    assert finals.evidence(0).verdict is .Unknown && finals.evidence(0).reach is .Some(.Unsat)
+    assert finals.evidence(1).verdict is .Proved
+    enc.goals[0].inexact = .None
+    let retry = st_answer(script(enc, [0]), "@reach 0\nunsat\n@end\n")
+    let .Some(real) = checked_response(enc, [0], retry, 0) else { assert false; return }
+    assert real.evidence(0).verdict is .Unreachable
+}
+
+test "an induction countermodel remains hypothetical after simplification removes the fresh value" {
+    let ex = Ex {}
+    let st = State { pc: "true", slots: [] }
+    iteration_goal(mut ex, 4, "entry", st, "false")
+    iteration_goal(mut ex, 4, "back/0", st, "false")
+    assert ex.goals[0].inexact is .None
+    assert ex.goals[1].inexact == .Some(ITERATION_REASON)
+    assert ex.goals[1].key == "logical/4/back/0"
+}
+
+test "an exit prefix cannot hide a later call with an unresolved precondition guard" {
+    let ex = Ex {}
+    let probe = Ex { concrete_prefix: true }
+    let kind = GoalKind.CallEntry { callee: "helper", expected: 1 }
+    push_goal(mut ex, kind.clone(), .None, .None, "true", "false", 0, .Some(ABSTRACT_EXIT))
+    push_goal(mut probe, move kind, .None, .None, "false", "false")
+    recover_call_entries(mut ex, probe)
+    assert ex.goals[0].blocked == .Some(ABSTRACT_EXIT) && ex.goals[0].reach == "true"
+    probe.concrete_prefix = false
+    recover_call_entries(mut ex, probe)
+    assert ex.goals[0].blocked is .None && ex.goals[0].reach == "false"
+}

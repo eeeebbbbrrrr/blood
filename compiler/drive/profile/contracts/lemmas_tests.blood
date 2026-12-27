@@ -1,0 +1,95 @@
+namespace blood.drive;
+
+test "checked lemma rows retain source order and never close an executable attachment" {
+    let src = "spec fn ok() -> bool { true }\nlemma fn pass() @proof { ensures true; } {}\nfn f() @proof { requires true; } {}\nlemma fn bad() @proof { ensures false; } {}"
+    let tree = blood.resolve.parse_for_path("claims.blood", src)?
+    let raw = tree.items[0].logical
+    let steps = contract_logic(raw)
+    let rows = blood.check.check_function_lemmas(raw.view_of())?
+    assert steps.len() == 4 && steps[0].lemma is .None && steps[2].lemma is .None
+    assert rows.len() == 2 && rows[0].attachment == 1 && rows[1].attachment == 3
+    assert rows[0].status is .Established && rows[0].evidence is .Some
+    assert rows[1].status is .Refuted && rows[1].reason != "" && rows[1].evidence is .None
+    assert rows[1].failed_rank == .Some(0) && rows[1].total == 1
+    let truncated: Option<Vec<blood.check.LemmaReport>> = try blood.check.check_function_lemmas(raw[0..raw.len() - 1])
+    assert truncated is .None
+}
+
+/// This solver stub always accepts the ordinary scalar questions. It
+/// cannot authorize a false lemma, even after a successful cached run.
+test "finite proofs retain their prerequisites, ghost checks and independent executable obligations" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "finite-lemmas")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 297)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "app" }"#)
+        let src = """
+            namespace app;
+            lemma fn base() @proof { ensures forall (b: bool) { b || !b }; } {}
+            pub fn id(x: u8) -> u8 @proof { ensures { r => r == x }; } {
+                @proof { ghost v = x; snapshot at_entry; set v = 0u8; assert old[at_entry](v) == x; };
+                x
+            }
+            lemma fn both(x: bool) @proof { ensures x || !x; } {
+                ghost y = x; snapshot prior; set y = !y; assert old[prior](y) == x; apply base();
+            }
+            """
+        b2b_put(ws, "src/lib.blood", src)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "--solver", "$dir/missing", "app.id"])?
+        let inventory = std.json.decode<ContractReport>(listed.text.trim())?
+        assert listed.code == 0 && inventory.listed && contract_reconciled(inventory)
+        assert inventory.proved == 0 && inventory.expected == 9 && inventory.unchecked == 9
+        let goals = inventory.defs[0].goals
+        for i in 0..7 {
+            let kind = if i == 0 || i == 6 { "lemma" } else { "ensures" }
+            assert goals.any(|g| g.id.ends_with("/logical/$i") && g.clause == kind && g.lemma is .None)
+        }
+        let solver = sv_solver(dir, "ok", RECEIPT_PROVED)
+        let flags: Vec<str> = ["proof", "--strict", "--solver", solver.path.clone(), "app.id"]
+        let cli = contract_inventory_run(dir, id, flags)?
+        let rep = std.json.decode<ContractReport>(cli.text.trim())?
+        assert cli.code == 0 && rep.ok && rep.strict && rep.manifest == inventory.manifest
+        assert rep.proved == 9 && contract_reconciled(rep)
+        let .Some(base) = rep.defs[0].goals[0].lemma else { assert false; return }
+        let .Some(client) = rep.defs[0].goals[6].lemma else { assert false; return }
+        assert base.total == 1 && client.total == 2 && client.admitted == 2
+        assert client.dependencies == [base.key.clone()] && base.key != "" && client.key != ""
+        let .Some(view) = proof_explanation(rep, rep.defs[0], rep.defs[0].goals[6]) else { assert false; return }
+        assert view.replay_selector is .None && view.meaning.contains("finite domain")
+        let forged = rep.clone()
+        forged.defs[0].goals[6].lemma = .Some(base.clone())
+        assert !contract_reconciled(forged)
+        let stale = rep.clone()
+        stale.defs[0].goals[6].lemma = .Some(ContractLemmaEvidence { dependencies: [], ..client.clone() })
+        assert !contract_reconciled(stale)
+        stale.defs[0].goals[6].lemma = .Some(ContractLemmaEvidence { admitted: 1, ..client.clone() })
+        assert !contract_reconciled(stale)
+        for _ in 0..2 {
+            let advisory = contract_inventory_run(dir, id, ["proof", "--solver", solver.path.clone(), "app.id"])?
+            let result = std.json.decode<ContractReport>(advisory.text.trim())?
+            assert advisory.code == 0 && !result.metrics.report_hit && !result.metrics.query_receipt
+            assert result.defs[0].goals[6].lemma == .Some(client.clone())
+        }
+        b2b_put(ws, "src/lib.blood", src.replace("b || !b", "b"))
+        let broken = contract_inventory_run(dir, id, flags)?
+        let bad = std.json.decode<ContractReport>(broken.text.trim())?
+        assert broken.code == 1 && !bad.ok && bad.manifest != rep.manifest && contract_reconciled(bad)
+        assert bad.refuted == 1 && bad.unknown == 1 && bad.proved == 7
+        assert bad.defs[0].goals[0].lemma is .Some(row) && row.failed_rank == .Some(0) && row.key == ""
+        assert bad.defs[0].goals[6].note.contains("unproved")
+        b2b_put(ws, "src/lib.blood", src.replace("both(x: bool)", "both(x: bool, n: u64)"))
+        let open = contract_inventory_run(dir, id, flags)?
+        let wide = std.json.decode<ContractReport>(open.text.trim())?
+        assert open.code == 1 && wide.refuted == 0 && wide.unknown == 1 && wide.proved == 8
+        assert wide.defs[0].goals[6].note.contains("unbounded")
+        b2b_put(ws, "src/lib.blood", "$src\npub spec fn unrelated() -> bool { true }")
+        let extra = contract_inventory_run(dir, id, flags)?
+        let unsupported = std.json.decode<ContractReport>(extra.text.trim())?
+        assert extra.code == 1 && !unsupported.ok && unsupported.proved == 9 && unsupported.unknown == 1
+        assert unsupported.defs[0].goals.any(|g| g.clause == "unsupported" && g.operation.contains("specification"))
+    }
+}

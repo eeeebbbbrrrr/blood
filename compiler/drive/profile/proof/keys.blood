@@ -11,7 +11,7 @@ priv struct ProofPolicy {
     strict: bool = false
     modular: bool = false
     verifier: u32 = 1
-    theory: u32 = 1
+    theory: u32 = 5
     model: u32 = 1
     axioms: Vec<blood_core.ContentDigest> = []
 }
@@ -43,6 +43,7 @@ priv fn proof_job_observations(tools: Vec<u8>, jobs: Vec<ContractJob>, answers: 
 priv struct ProofResources {
     protocol: u32 = 1
     header: str = blood.smt.SCRIPT_HEADER
+    mixed_header: str = blood.smt.INTEGER_HEADER
     first_ms: u64 = SOLVER_FIRST_MS
     retry_ms: u64 = SOLVER_RETRY_MS
     request: u64 = SOLVER_SCRIPT_BYTES

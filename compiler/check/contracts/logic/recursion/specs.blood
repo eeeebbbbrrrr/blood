@@ -1,0 +1,91 @@
+/// Induction for a closed group of total pure equations. A measure can
+/// select formal naturals or lengths of formal sequences. Every call in
+/// the same group must decrease, even a nested or syntactically dead call.
+namespace blood.check;
+
+@derive(Copy)
+priv struct SpecRank { priv index: u64, priv length: bool }
+
+priv fn spec_rank(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, width: u64) -> Option<Vec<SpecRank>> {
+    if !(nodes[0].code is .Spec) || nodes[0].arity != 4 { return .None }
+    let header = ends[1] + 1
+    if nodes[header].arity != 1 || !(nodes[header + 1].code is .Decreases) ||
+        nodes[header + 1].arity != width { return .None }
+    let result: Vec<SpecRank> = []
+    let i = header + 2
+    for _ in 0..width {
+        if nodes[i].resolved.ty != blood.proof_math_type(true) { return .None }
+        let length = nodes[i].code is .Len
+        let name = if length { i + 1 } else { i }
+        if !(nodes[name].code is .Name) { return .None }
+        let .Binding { role: .Formal, index, .. } = nodes[name].resolved.referent else { return .None }
+        let k = index.to_u64()
+        if k >= nodes[1].arity || nodes[name].resolved != nodes[2 + k].resolved { return .None }
+        result.push(SpecRank { index: k, length })
+        i = ends[i]
+    }
+    .Some(move result)
+}
+
+priv fn spec_positive(n: blood.codec.ProofNode) -> bool {
+    n.code is .Literal && n.resolved.ty == blood.proof_math_type(true) &&
+        numeric_literal(n.literal, .Natural) is .Exact { value } && value.is_pos()
+}
+
+/// The ordinary specification domain checks still have to establish
+/// subtraction and slice bounds on this exact branch. Only after those
+/// checks can a positive subtrahend or removed prefix witness descent.
+priv fn spec_descends(env: LogicCatalog, nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, args: Vec<u64>,
+                      before: Vec<SpecRank>, after: Vec<SpecRank>) -> bool {
+    if before.len() != after.len() { return false }
+    for j in 0..before.len() {
+        let a = before[j]
+        let b = after[j]
+        if b.index >= args.len() || a.length != b.length { return false }
+        let k = args[b.index]
+        let formal = nodes[2 + a.index].resolved
+        if nodes[k].code is .Name && nodes[k].resolved == formal { continue }
+        if a.length {
+            if !(nodes[k].code is .Call) || nodes[k].arity != 4 || spec_model(env, nodes[k]) != .Some("slice") { return false }
+            let xs = k + 2
+            if !(nodes[xs].code is .Name) || nodes[xs].resolved != formal { return false }
+            return spec_positive(nodes[ends[xs]])
+        }
+        if !(spec_op(nodes[k]) is .Some(.Sub)) || !(nodes[k + 1].code is .Name) ||
+            nodes[k + 1].resolved != formal { return false }
+        return spec_positive(nodes[ends[k + 1]])
+    }
+    false
+}
+
+/// Reserve the group identity while checking it. Only checked_specs can
+/// publish entries, and only after every member's domain obligations pass.
+priv fn spec_induction(tree: blood.Surface, unit: LogicalUnit, env: LogicCatalog, mut build: SpecBuild)
+    fails { LogicFault } {
+    let root = tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }
+    let groups = declaration_groups(unit, [], env) ?? fail logic_fault(root, "incomplete proof declaration graph")
+    for group in groups {
+        if group.rule is .Acyclic { continue }
+        let .Descent { width } = group.rule else {
+            fail logic_fault(root, "recursive declarations need aligned nonempty measures")
+        }
+        for j in group.members {
+            let nodes = unit.proof.definition.attachments[build.parts[j].attachment].nodes
+            let rank = spec_rank(nodes, build.ends[j], width) ?? fail logic_fault(tree.proofs.items[j].span, "unsupported recursive proof declaration")
+            build.recursive.insert(j, group.key)
+            build.ranks.insert(j, move rank)
+        }
+    }
+}
+
+priv fn spec_siblings(build: SpecBuild, j: u64, target: u64) -> bool {
+    build.recursive.lookup(j) is .Some(key) && build.recursive.lookup(target) == .Some(key)
+}
+
+priv fn recursive_statement(build: SpecBuild, j: u64) -> Option<blood.Hash> {
+    let key = build.recursive.lookup(j)?
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(key, mut bytes.items)
+    bind.Pack.pack(build.parts[j].header_key, mut bytes.items)
+    .Some(blood.digest("blood.spec.induction.v1", bytes.view_of()))
+}

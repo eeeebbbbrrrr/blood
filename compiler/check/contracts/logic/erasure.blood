@@ -1,0 +1,47 @@
+/// An executable host is checked once with a separate proof tree and no
+/// logical trailer. That graph contains only ordinary binders and operations.
+/// Keep its identity together with the complete per-host inventory, including
+/// local declarations. This is a correspondence check, never proof evidence.
+namespace blood.check;
+
+priv fn erasure_key(d: blood.codec.ProofDefinition) -> blood.Hash fails { std.Malformed } {
+    let bytes = blood.codec.encode_proofs(d)?
+    blood.digest("blood.proof.erasure.v1", bytes.view_of())
+}
+
+/// While binding, each executable seat names the stripped graph. Once
+/// partitioned by host, all such seats carry the same erasure key. Seats
+/// for specifications and lemmas retain their zero body sentinel.
+priv fn seal_erasure(move d: blood.codec.ProofDefinition) -> Vec<u8> fails { std.Malformed } {
+    let key = erasure_key(d)?
+    for a in mut d.attachments {
+        if a.seat.body != blood.zero_hash() { a.seat.body = key }
+    }
+    blood.codec.encode_proofs(d)?
+}
+
+/// Pin the trailer across filling and sealing, including its presence.
+priv fn erasure_inventory(d: blood.Def) -> Option<blood.Hash> {
+    if d.kind is .Fn { func } && func.logical.len() != 0 {
+        return .Some(blood.digest("blood.proof.inventory.v1", func.logical.view_of()))
+    }
+    .None
+}
+
+/// Only valid at the original, unexpanded graph. No rebinding, rechecking,
+/// or lookup of facts from the surrounding compilation is needed. The
+/// function reader checks there is exactly one host and a single body key.
+pub fn erasure_matches(g: blood.cfg.Cfg, d: blood.Def) -> bool {
+    let .Fn { func } = d.kind else { return true }
+    if func.logical.len() == 0 { return true }
+    if func.params.len() != g.header.param_count.to_u64() || (try g.validate()) is .Err { return false }
+    let proof = blood.codec.function_proofs(func.logical.view_of()) ?? return false
+    let body = g.compute_hash()
+    let key = blood.zero_hash()
+    for a in mut proof.attachments {
+        if a.seat.body == blood.zero_hash() { continue }
+        key = a.seat.body
+        a.seat.body = body
+    }
+    key == (erasure_key(proof) ?? return false)
+}

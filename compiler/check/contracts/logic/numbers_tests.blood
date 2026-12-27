@@ -1,0 +1,163 @@
+namespace blood.check;
+
+priv fn numeric_case(term: str, result: str = "math.int", args: str = "", stored: Option<Vec<u8>> = .None)
+    -> LogicalUnit fails { blood.Rejected, LogicFault }
+{
+    let tree = blood.parse_proof_source("spec fn number($args) -> $result { $term }")?
+    check_logical_module(tree, blood.digest("numbers", [5u8]), [], LogicCatalog {}, stored)?
+}
+
+priv fn numeric_body(unit: LogicalUnit) -> u64 {
+    let nodes = unit.proof.definition.attachments[0].nodes
+    for i in 0..nodes.len() {
+        if nodes[i].code is .Body { return i + 1 }
+    }
+    assert false
+    0
+}
+
+priv fn numeric_value(term: str, result: str = "math.int") -> LogicNumeric fails { blood.Rejected, LogicFault } {
+    let unit = numeric_case(term, result)?
+    logic_numeric_value(unit, 0, numeric_body(unit))?
+}
+
+priv fn numeric_rejected(term: str, result: str = "math.int") -> bool fails { blood.Rejected } {
+    try { let _ = numeric_case(term, result)?; false } catch { LogicFault { .. } => true, _ => ? }
+}
+
+test "exact lifts and checked projections exhaust signed and unsigned small words" {
+    for width in 1..9 {
+        let bits = width.to_u8()
+        let count = 1u64 << width
+        for signed in [false, true] {
+            for raw in 0..count {
+                let n = if signed && raw >= count / 2 { raw.to_i64() - count.to_i64() } else { raw.to_i64() }
+                let .Some(v) = logic_lift_bits(raw, bits, signed) else { assert false; return }
+                assert v.to_i64_checked()? == n
+                assert logic_narrow_bits(v, bits, signed) == .Some(raw)
+            }
+            // Independently try every candidate value in the next wider range.
+            for k in 0..2 * count + 1 {
+                let n = k.to_i64() - count.to_i64()
+                let lower = if signed { -(count.to_i64() / 2) } else { 0i64 }
+                let value = std.bigint.BigInt.from_i64(n)
+                let got = logic_narrow_bits(value, bits, signed)
+                if n < lower || n >= lower + count.to_i64() {
+                    assert got is .None
+                } else {
+                    let want = if n < 0 { (count.to_i64() + n).to_u64() } else { n.to_u64() }
+                    assert got == .Some(want)
+                }
+            }
+            assert logic_lift_bits(count, bits, signed) is .None
+        }
+    }
+    for bits in [16u8, 32u8, 64u8] {
+        let mask = std.u64.MAX >> (64 - bits.to_u64())
+        for raw in [0u64, mask / 2, mask / 2 + 1, mask] {
+            for signed in [false, true] {
+                let .Some(v) = logic_lift_bits(raw, bits, signed) else { assert false; return }
+                assert logic_narrow_bits(v, bits, signed) == .Some(raw)
+            }
+        }
+    }
+    for bits in [0u8, 65u8] {
+        assert logic_lift_bits(0, bits, false) is .None
+        assert logic_narrow_bits(std.bigint.BigInt.zero(), bits, true) is .None
+    }
+}
+
+test "unbounded logical literals preserve sign and radix while ordinary sources keep their limits" {
+    let huge = "18446744073709551616"
+    for word in [huge.clone(), "18_446_744_073_709_551_616", "0x1_0000_0000_0000_0000", "0o2000000000000000000000",
+                 "0b1_00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000"] {
+        let got = numeric_value("math.int(($word))")?
+        assert got is .Exact { value } && value.to_str() == huge
+        assert (try blood.parse_lex(word)) is .Err
+        assert (try blood.parse("fn f() -> u64 { $word }")) is .Err
+        assert (try blood.parse_proof_source("fn f() -> u64 @proof { requires math.int($word) > 0; } { $word }")) is .Err
+        assert numeric_rejected(word, "u64")?
+    }
+    assert numeric_value("- 18446744073709551616")? is .Exact { value } && value.to_str() == "-18446744073709551616"
+    for word in ["18446744073709551616u64", "18446744073709551616_", "0x10000000000000000u64"] {
+        assert (try blood.parse_proof_source("spec fn f() -> math.int { $word }")) is .Err
+    }
+    assert numeric_value("18446744073709551615u64", "u64")? is .Exact { value } && value.to_u64_checked()? == std.u64.MAX
+}
+
+test "math arithmetic orders wide values and truncates quotients toward zero" {
+    for claim in [
+        "math.int(-7) / 3 == -2", "math.int(-7) % 3 == -1",
+        "math.int(7) / -3 == -2", "math.int(7) % -3 == 1",
+        "math.int(-7) / -3 == 2", "math.int(-7) % -3 == -1",
+        "math.int(-9223372036854775808i64) / -1 == 9223372036854775808",
+        "math.int(-9223372036854775808i64) % -1 == 0",
+        "math.int(18446744073709551615u64) + 1 == 18446744073709551616",
+        "math.int(18446744073709551616) * 18446744073709551616 == 340282366920938463463374607431768211456",
+        "math.nat(18446744073709551616) > 18446744073709551615",
+        "-math.int(18446744073709551616) < -9223372036854775808",
+        "math.narrow<i64>(math.int(-9223372036854775808)) == -9223372036854775808i64",
+        "math.narrow<u64>(math.nat(18446744073709551615)) == 18446744073709551615u64"
+    ] {
+        assert numeric_value(claim, "bool")? is .Truth { value: true }
+    }
+    for bad in ["math.int(1) / 0", "math.int(-1) % 0", "math.int(-128i8 / -1i8)", "math.int(-128i8 % -1i8)",
+                "math.int(255u8 + 1)", "math.int(math.nat(1) - 2)", "math.int(math.nat(-1i8))",
+                "math.int(math.narrow<u8>(math.int(-1)))", "math.int(math.narrow<i64>(math.int(9223372036854775808)))",
+                "math.int(math.narrow<u64>(math.nat(18446744073709551616)))"] {
+        assert numeric_value(bad)? is .Undefined
+    }
+}
+
+test "mathematical casts supply no implicit coercions or proof on an unknown input" {
+    for term in ["math.int(1) + 1u8", "math.nat(1)", "math.int(1) + math.nat(0)", "math.int(1) << 2",
+                 "math.int(math.nat(-1))", "math.narrow<i8>(math.int(0))", "math.int(0.5)"] {
+        assert numeric_rejected(term)?
+    }
+    assert numeric_rejected("-1", "math.nat")?
+    let x = numeric_case("math.nat(x)", "math.nat", "x: i8")?
+    assert x.obligations.len() == 1 && x.obligations[0].check is .Natural
+    assert logic_numeric_value(x, 0, numeric_body(x))? is .Unknown
+    let wide = std.text.repeat("9", NUMERIC_FOLD_LITERAL_BYTES + 1)
+    let large = numeric_case("$wide / 2")?
+    assert large.obligations.len() == 1 && large.obligations[0].check is .Arithmetic
+    assert logic_numeric_value(large, 0, numeric_body(large))? is .Unknown
+    assert numeric_value("false && (math.int(1) / 0 == 4)", "bool")? is .Truth { value: false }
+    assert numeric_value("if false { math.int(8) % 0 } else { 3 }")? is .Exact { value } && value.to_str() == "3"
+}
+
+test "checked numeric keys bind operators, sorts and exact nested guard paths after storage" {
+    let term = "if true { false || math.narrow<u8>(math.nat(-1i8) - 1) == 0u8 } else { math.int(1) / 0 == 0 }"
+    let unit = numeric_case(term, "bool")?
+    assert unit.obligations.len() == 4
+    assert unit.obligations[0].check is .Natural && unit.obligations[1].check is .Arithmetic &&
+        unit.obligations[2].check is .Narrow && unit.obligations[3].check is .Arithmetic
+    for i in 0..3 {
+        let path = unit.obligations[i].guards
+        assert path.len() == 2 && path[0].positive && !path[1].positive
+    }
+    assert unit.obligations[3].guards.len() == 1 && !unit.obligations[3].guards[0].positive
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let back = numeric_case("\n$term", "bool", "", .Some(bytes))?
+    assert back.obligations == unit.obligations && back.numeric_key == unit.numeric_key
+    assert logic_numeric_value(back, 0, numeric_body(back))? is .Undefined
+    let other = numeric_case("math.int(1) + 1")?
+    assert other.numeric_key != numeric_case("math.int(1) - 1")?.numeric_key
+    assert other.numeric_key != numeric_case("math.nat(1) + 1", "math.nat")?.numeric_key
+    let body = numeric_body(other)
+    other.proof.definition.attachments[0].nodes[body + 2].literal = "2"
+    assert (try logic_numeric_value(other, 0, body)) is .Err
+    for changed in 0..6 {
+        let bad = unit.clone()
+        if changed == 0 { bad.obligations.truncate(3) }
+        if changed == 1 { bad.obligations.push(unit.obligations[0].clone()) }
+        if changed == 2 { bad.obligations[0].guards[1].positive = true }
+        if changed == 3 { bad.obligations[1].guards[0].node += 1 }
+        if changed == 4 { bad.obligations[2].check = .Natural }
+        if changed == 5 {
+            bad.obligations[0] = unit.obligations[1].clone()
+            bad.obligations[1] = unit.obligations[0].clone()
+        }
+        assert (try check_logic_numbers(bad)) is .Err
+    }
+}

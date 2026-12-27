@@ -51,7 +51,7 @@ priv fn contract_call_type(sigs: blood.Sigs, row: u32, p: blood.query.ProofInter
 }
 
 priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, row: u32,
-    pr: blood.smt.Proc, source: ContractSource, p: blood.query.ProofInterface) -> Option<blood.smt.CallSpec>
+    pr: blood.smt.Proc, source: ContractSource, p: blood.query.ProofInterface, declared: bool) -> Option<blood.smt.CallSpec>
 {
     let f = pr.f
     let sig = prog.sigs.sig_view(row.to_u64())
@@ -83,6 +83,9 @@ priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, 
         fields.push(move payload)
     }
     let d = p.header()?
+    let .Fn { func } = d.kind else { return .None }
+    let logical = blood.codec.ProofHeaderProjection.published(move func.logical.clone())?
+    if logical.key() != source.logical_interface || blood.query.proof_declared(d) != declared { return .None }
     blood.smt.call_spec(pr, d, fields)
 }
 
@@ -103,10 +106,8 @@ priv fn contract_call_relation(prog: blood.query.ClosedBundle, content: blood.Ha
             if external && !p.exported { return ("inaccessible", .None) }
             let declared = publication.result is .Declared
             let .Some(source) = member.source else { return ("unsupported", .None) }
-            if source.owner != owner || declared != (p.requires_count != 0 || p.ensures_count != 0) {
-                return ("unsupported", .None)
-            }
-            let spec = contract_call_spec(prog, content, row, pr, source, p)
+            if source.owner != owner { return ("unsupported", .None) }
+            let spec = contract_call_spec(prog, content, row, pr, source, p, declared)
             if spec is .None { return ("unsupported", .None) }
             (if declared { "declared" } else { "missing" }, move spec)
         }

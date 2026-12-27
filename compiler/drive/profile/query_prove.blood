@@ -674,7 +674,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
-            let source_names = try { contract_sources(mut cs, units, bodies, sites, mut contract_rep)? } catch {
+            let source_names = try { contract_sources(mut cs, prog, units, mut bodies, sites, mut contract_rep)? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }
             if exit_source is .Some(source) &&
@@ -691,7 +691,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 }
                 .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
-            let (origins, components) = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
+            let (origins, components) = try { contract_manifest(mut cs, prog, units, mut bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }
             if origins.len() != 0 {
@@ -735,6 +735,9 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             }
             kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: bodies.ptr_width, strict,
                 modular: contract_rep.interface_set != "" }
+            // The answer receipt covers SMT jobs only. Recheck finite cases
+            // on every attempt, retaining reusable independent solver answers.
+            if !opts.list && bodies.lemma_bytes.len() != 0 { kept.reports = .None }
             if kept.reports is .Some {
                 let .Some(obligations) = proof_scope_keys(kept, prog, units, bodies, contract_rep, evidence, components) else {
                     return qv2_b2b_host_fault("proof: incomplete implementation dependencies", fmt)

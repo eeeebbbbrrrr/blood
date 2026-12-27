@@ -76,7 +76,8 @@ test "a checked declaration cannot be rebound to an incompatible type or a leake
             let .Fn { func } = d.kind else { assert false; return }
             let broken = blood.DefFn { pre: func.post.clone(), post: [], ..func.clone() }
             let leaked = blood.Def { kind: .Fn { func: broken }, ..d.clone() }
-            assert proof_declaration(move leaked) is .None
+            let .Some(empty) = blood.codec.ProofHeaderProjection.checked([]) else { assert false; return }
+            assert proof_declaration(move leaked, move empty) is .None
             let .Fn { params, .. } = shell.row.sig.node else { assert false; return }
             let at = blood.Ordinal.index(params[0].ty)
             shell.row.sig.types.nodes[at] = .Bool

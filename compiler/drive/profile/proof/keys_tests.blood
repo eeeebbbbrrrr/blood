@@ -107,7 +107,7 @@ test "compiler theory model target and axiom versions reach obligations and answ
         let answer = proof_answer_key(raw, sv_enc())
         let changes: Vec<ProofPolicy> = [
             ProofPolicy { verifier: 2 }
-            ProofPolicy { theory: 2 }
+            ProofPolicy { theory: 6 }
             ProofPolicy { model: 2 }
             ProofPolicy { target: "wasm32-unknown-unknown" }
             ProofPolicy { ptr_width: .B32 }

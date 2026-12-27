@@ -116,6 +116,7 @@ priv fn discharge_calls(rep: ContractReport) -> Vec<ContractDischarge> {
             if pending[i] == 0 && result[i].conditional && result[i].feasible { ready.push(i) }
         }
     }
+    discharge_recursive(rep, mut result, by_id, defs)
     for i in 0..n {
         if pending[i] == 0 { continue }
         for edge in rep.scope[i].calls {

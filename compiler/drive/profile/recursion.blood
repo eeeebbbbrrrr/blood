@@ -1,0 +1,102 @@
+/// Bind the current executable closure to the same group inventory used
+/// for logical declarations. An instance key and every call occurrence
+/// participate independently of the human-readable function names.
+namespace blood.drive;
+
+priv fn recursion_width(m: ContractMember) -> u64 {
+    let .Some(source) = m.source else { return 0 }
+    if source.logical.len() != 1 || source.logical[0].role != "decreases" { return 0 }
+    source.logical[0].width
+}
+
+priv fn recursion_inventory(rep: ContractReport) -> Option<Vec<blood.check.RecursionGroup>> {
+    if rep.interface_set == "" || !rep.scope.any(|m| recursion_width(m) != 0) { return .None }
+    let indices = Map.new<str, u64>()
+    for i in 0..rep.scope.len() {
+        let id = rep.scope[i].id
+        if id == "" || indices.contains(id) { return .None }
+        indices.insert(id.clone(), i)
+    }
+    let rows: Vec<blood.check.RecursionMember> = []
+    for m in rep.scope {
+        let raw = blood_core.packed(m.signature)
+        bind.Pack.pack(m.interface_digest, mut raw.items)
+        if m.source is .Some(source) { bind.Pack.pack(source.logical_interface, mut raw.items) }
+        let statement = blood.digest("blood.recursion.statement.v1", raw.view_of())
+        let id = blood.check.RecursionId {
+            module: blood.digest("blood.recursion.package.v1", std.bytes.of_str(m.package))
+            owner: blood.digest("blood.recursion.owner.v1", std.bytes.of_str(m.id))
+            instance: blood.digest("blood.recursion.instance.v1", std.bytes.of_str(m.signature))
+        }
+        let calls: Vec<blood.check.RecursionEdge> = []
+        for edge in m.calls {
+            calls.push(blood.check.RecursionEdge { block: edge.block, at: edge.instruction, target: indices.lookup(edge.target)? })
+        }
+        bind.Pack.pack(m.body, mut raw.items)
+        bind.Pack.pack(m.calls, mut raw.items)
+        if m.source is .Some(source) { bind.Pack.pack(source.key, mut raw.items) }
+        let definition = blood.digest("blood.recursion.body.v1", raw.view_of())
+        rows.push(blood.check.RecursionMember { id, kind: .Executable, statement, definition, calls, width: recursion_width(m) })
+    }
+    blood.check.recursion_groups(rows)
+}
+
+/// The manifest is derived independently of the SCC computation over
+/// closed BIR. Require both the same component and exact call coordinates.
+priv fn recursive_member(rep: ContractReport, units: Vec<ContractUnit>, bodies: ContractBodies, at: u64, width: u64) -> bool {
+    let m = rep.scope[units[at].member]
+    let pr = bodies.program.procs[at]
+    if !usable_promise(m) || !blood.smt.recurrence_ready(pr, width) || m.kind != "function" { return false }
+    let count = 0u64
+    for b in 0..pr.f.blocks.len() {
+        let block = pr.f.blocks[b]
+        for i in 0..block.insts.len() {
+            let .Call { callee, .. } = block.insts[i].op else { continue }
+            if count >= m.calls.len() || callee.to_u64() >= pr.callees.len() { return false }
+            let .Some(t) = pr.callees[callee.to_u64()] else { return false }
+            if t >= units.len() { return false }
+            let target = rep.scope[units[t].member]
+            let e = m.calls[count]
+            if e.block != b || e.instruction != i || e.target != target.id || e.promise != target.interface_digest ||
+                e.witness_body != target.body || !usable_promise(target) || bodies.program.procs[t].contract is .None {
+                return false
+            }
+            count += 1
+        }
+    }
+    count == m.calls.len()
+}
+
+priv fn recursive_selection(rep: ContractReport, units: Vec<ContractUnit>, mut bodies: ContractBodies, calls: compiler.CsrScc) {
+    let .Some(groups) = recursion_inventory(rep) else { return }
+    let positions = Map.new<u64, u64>()
+    for i in 0..units.len() {
+        if positions.contains(units[i].member) { return }
+        positions.insert(units[i].member, i)
+    }
+    for group in groups {
+        let .Descent { width } = group.rule else { continue }
+        let .Some(first) = positions.lookup(group.members[0]) else { continue }
+        let c = calls.comp[first]
+        if calls.at[c + 1] - calls.at[c] != group.members.len() { continue }
+        let checked: Vec<u64> = []
+        for index in group.members {
+            let .Some(at) = positions.lookup(index) else { break }
+            if calls.comp[at] != c || !recursive_member(rep, units, bodies, at, width) { break }
+            checked.push(at)
+        }
+        if checked.len() != group.members.len() { continue }
+        for at in checked { blood.smt.select_recurrence(mut bodies.program.procs[at], group.key) }
+    }
+}
+
+priv fn recursive_origin(source: ContractSource, key: blood.Hash, path: str) -> str {
+    contract_origin(source.key, path, key.hex())
+}
+
+priv fn recursive_edge(mut d: ContractDef, point: ContractPoint, location: str, caller: ContractMember, pr: blood.smt.Proc) {
+    if blood.smt.recurrence_group(pr) is .Some(key) && caller.source is .Some(source) {
+        contract_expect(mut d, point, location, .Ensures, "strict recursive descent and definedness")
+        d.goals[d.goals.len() - 1].origin = recursive_origin(source, key, location)
+    } else { contract_expect(mut d, point, location, .Unsupported, "recursive call") }
+}

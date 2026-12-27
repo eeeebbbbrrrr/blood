@@ -1,0 +1,98 @@
+namespace blood.smt;
+
+/// Form the same symbolic sum through two constructors. The discriminant
+/// is either switched directly or compared after it has been copied.
+priv fn tag_program(mode: u64) -> Program {
+    let dispatch: Vec<compiler.BirOp> = [et_load(5, 1)]
+    let term = if mode == 0 || mode == 3 {
+        dispatch.push(.ReadRecTag { dst: 6, enum_hash: 0, place: et_place(1) })
+        compiler.BirTerminator.Switch { discr: 6, discr_ty: .U8,
+            cases: [compiler.BirSwitchCase { case: 0, block: 4 }], default_bb: if mode == 3 { 4 } else { 5 } }
+    } else {
+        dispatch.push(.ExtractEnumTag { dst: 6, enum_hash: 0, src: 5 })
+        dispatch.push(.Copy { dst: 7, src: 6 })
+        dispatch.push(.Const { dst: 8, value: .Scalar { scalar: .U8, bits: 1 } })
+        dispatch.push(et_bin(9, 2, if mode == 1 { .Eq } else { .Ne }, 8, 7))
+        if mode == 1 { et_branch(9, 5, 4) }
+        else if mode == 2 { et_branch(9, 4, 5) }
+        else { et_branch(9, 5, 4) }
+    }
+    let place = compiler.BirPlace { root: 1, projections: [.Variant { variant_idx: 1, field_idx: 0, field_ty: 2 }] }
+    let f = et_fn(1, 1, 1, [1, 2, 2, 4, 4, 4, 2, 2, 2, 1, 2, 2], [
+        et_block(0, [et_load(0, 0),
+            .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
+            .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 23 } }
+        ], et_branch(0, 1, 2))
+        et_block(1, [.MakeEnum { dst: 3, enum_hash: 0, variant_idx: 0, fields: [1] }, et_store(1, 3)], .Jump { target: 3 })
+        et_block(2, [.MakeEnum { dst: 4, enum_hash: 0, variant_idx: 1, fields: [2] }, et_store(1, 4)], .Jump { target: 3 })
+        et_block(3, dispatch, term)
+        et_block(4, [.ExtractEnumField { dst: 10, enum_hash: 0, variant_idx: 0, field_idx: 0, src: 5 }],
+            .Return { value: 10, origin: .None })
+        et_block(5, [.LoadPlace { dst: 11, place }], .Return { value: 11, origin: .None })
+    ])
+    f.slots[1].ty = 4
+    f.return_type = 2
+    let pr = et_proc("select", f, [])
+    pr.types.push(.Enum { def: 0 })
+    Program { procs: [pr] }
+}
+
+test "pattern bindings require the active tag on every incoming edge" {
+    for mode in 0u64..5 {
+        let p = tag_program(mode)
+        let ex = Ex { probes: Feasibility { normal_exit: true, safety: true } }
+        let cond = oracle_symbol(mut ex, "x", 0)
+        let out = run(mut ex, p, 0, [.Bool { t: cond }], "true", .None, false, [0])
+        assert ex.term_error is .None
+        if mode == 3 || mode == 4 {
+            // Both switch successors enter the same block, or the equality
+            // arms were reversed. Neither licenses the requested read.
+            assert ex.incomplete is .Some && ex.gap is .Some && out.value is .Lost
+            continue
+        }
+        assert ex.incomplete is .None && ex.gap is .None
+        let terms = scalar_terms(ex, out.pc, out.value)
+        for x in [true, false] {
+            assert terms_agree(mut terms, .B(x), .B(false), .Bits(if x { 17 } else { 23 }), 8)
+        }
+    }
+}
+
+test "a lazy input never supplies an unguarded payload or a nonexistent field" {
+    for mode in 0u64..5 {
+        let q = probe([.Enum { def: 0 }], [4, 2, 2, 2, 4], [])
+        let counts: Vec<u64> = if mode == 3 { [] } else { [1, 1] }
+        q.program.procs[0].nominals.insert(0, Nominal { variants: ["A", "B"], payloads: counts })
+        q.fr.regs[0] = object(mut q.ex, "first", false)
+        q.fr.regs[4] = object(mut q.ex, "other", false)
+        if mode != 0 {
+            feed(mut q, [.ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }])
+            let switch = compiler.BirTerminator.Switch { discr: 1, discr_ty: .U8,
+                cases: [compiler.BirSwitchCase { case: 1, block: 1 }], default_bb: 2 }
+            edge_tag(mut q.st, q.fr, switch, 0)
+        }
+        let src: u32 = if mode == 4 { 4 } else { 0 }
+        let field: u64 = if mode == 2 { 1 } else { 0 }
+        feed(mut q, [.ExtractEnumField { dst: 2, enum_hash: 0, variant_idx: 1, field_idx: field, src }])
+        if mode == 1 {
+            assert q.fr.regs[2] is .Int && q.st.uncertain is .None && q.ex.inputs.len() == 2
+        } else {
+            assert q.fr.regs[2] is .Lost && q.st.uncertain is .Some && q.ex.inputs.len() <= 1
+        }
+    }
+}
+
+test "a narrow tag collision, a stale choice and a write through the wrong variant grant no payload" {
+    let q = probe([.Enum { def: 0 }], [4, 2, 2, 2], [4])
+    let symbol = oracle_symbol(mut q.ex, "x", 32)
+    let value = Val.Var { tag: symbol.clone(), alts: [Alt { variant: 0, fields: [] }, Alt { variant: 256, fields: [] }] }
+    assert tag_source(q.program.procs[0], 4, value, symbol, .Int { t: bv(0, 8), bits: 8, signed: false }) is .None
+    let bad = compiler.BirPlace { root: 0, projections: [.Variant { variant_idx: 0, field_idx: 0, field_ty: 2 }] }
+    feed(mut q, [
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 5 } }
+        .MakeEnum { dst: 0, enum_hash: 0, variant_idx: 1, fields: [1] }
+        et_store(0, 0)
+        .StorePlace { place: bad, src: 1 }
+    ])
+    assert q.st.uncertain is .Some && q.st.slots[0].value is .Lost
+}

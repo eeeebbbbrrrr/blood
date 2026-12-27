@@ -1,0 +1,111 @@
+namespace blood.check;
+
+/// Same resolver, type checker and join lowering as the ordinary body.
+priv fn observed_loop_source(src: str) -> (blood.Surface, blood.resolve.Presented, blood.Checked)
+    fails { blood.Unsupported, blood.Rejected } {
+    let tree = blood.parse_proof_source(src)?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let p = blood.resolve.resolve_presented(tree, 0, names)?
+    let env = blood.Sigs.empty()
+    let sig = sig_of(p.draft.def, env)?
+    let (checked, _) = check_subject_with_sig(move p.draft.clone(), move env, .None, sig, "f", "", .None,
+        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, true)?
+    (tree, p, checked)
+}
+
+test "checked while keeps the false guard apart from break, continue and early return" {
+    let src = """
+        fn f(mut n: u8) -> u8 {
+            while n > 0u8 @proof { invariant true; } {
+                if n == 9u8 { return n }
+                if n == 7u8 { break }
+                n = n - 1u8
+                if n == 2u8 { continue }
+            }
+            n
+        }
+        """
+    let (tree, p, checked) = observed_loop_source(src)?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    assert trace.sites.len() == 1 && trace.dropped.len() == 0
+    let site = trace.sites[0]
+    assert site.form is .Conditional && site.parent is .None && site.state.len() == 0
+    assert site.incoming.len() == 1 && site.back.len() == 2
+    assert site.exits.len() == 3 && site.exits.any(|e| e.kind is .GuardFalse)
+    assert site.exits.any(|e| e.kind is .Return && e.target is .None && e.value is .Some)
+    assert site.exits.any(|e| e.kind is .Break && e.target == site.join)
+    assert site.writes.contains(blood.Ordinal.of<blood.LocalId>(0))
+    let .Fn { body, .. } = tree.items[0].kind else { assert false; return }
+    let seat = blood.ProofSeat { module: blood.digest("module", [1u8]), owner: blood.digest("owner", [2u8]),
+        signature: blood.digest("signature", [3u8]), body: checked.cfg.header.hash }
+    let .Ok(host) = blood.proof_checked_owner(tree, body, seat, checked, p) else { assert false; return }
+    let .Ok(inv) = blood.proof_inventory(tree, [host], []) else { assert false; return }
+    let .Some(attached) = loop_attachments(tree, p, seat, inv.bindings, trace) else { assert false; return }
+    assert attached.len() == 1 && attached[0].head == site.head && attached[0].seat.site > 0
+    let stale = p.clone()
+    stale.expr_ends[site.origin.to_u64()] -= 1
+    assert loop_attachments(tree, stale, seat, inv.bindings, trace) is .None
+    assert loop_attachments(tree, p, seat, inv.bindings, blood.cfg.LoopTrace {}) is .None
+    inv.bindings.sections[0].owner = blood.digest("another owner", [4u8])
+    assert loop_attachments(tree, p, seat, inv.bindings, trace) is .None
+}
+
+test "zero length range still has an initial cursor, a guard exit and two distinct step paths" {
+    let (_, _, checked) = observed_loop_source("fn f(mut n: u64) { for i in 0u64..0u64 { if i == n { continue }; n = i } }")?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let site = trace.sites[0]
+    assert site.form is .Range && site.state.len() == 1
+    assert site.incoming.len() == 1 && site.incoming[0].args.len() == 1
+    assert site.back.len() == 1 && site.back[0].args.len() == 1 && site.steps.len() == 2
+    assert site.steps[0].target == site.steps[1].target && site.steps[0].from_block != site.steps[1].from_block
+    assert site.exits.len() == 1 && site.exits[0].kind is .Exhausted
+    assert site.exits[0].from_block == site.head && site.exits[0].edge == 1
+    assert !site.members.contains(site.incoming[0].from_block)
+    assert site.writes.contains(site.state[0])
+}
+
+test "two carried values retain the parallel next inputs and typed break value" {
+    let (_, _, checked) = observed_loop_source("fn f(n: u64) -> u64 { loop (a: u64 = n, b: u64 = 1u64) { if a == 0u64 { break b }; continue(b, a) } }")?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let site = trace.sites[0]
+    assert site.form is .General && site.state.len() == 2 && site.state[0] != site.state[1]
+    assert site.incoming.len() == 1 && site.incoming[0].args.len() == 2
+    assert site.back.len() == 1 && site.back[0].args.len() == 2
+    let ix = cfg_pass_index(checked.cfg, .None)
+    for i in 0..2 {
+        let .Some(id) = ix.defs[blood.Ordinal.index(site.back[0].args[i])] else { assert false; return }
+        let .Read { site: use_id, .. } = checked.cfg.op(id) else { assert false; return }
+        let p = checked.cfg.places.rows[blood.Ordinal.index(checked.cfg.use_site(use_id).place)]
+        assert p.root is .Local { local } && local == site.state[1 - i]
+    }
+    assert site.exits.len() == 1 && site.exits[0].kind is .Break && site.exits[0].target == site.join
+    let .Some(value) = site.exits[0].value else { assert false; return }
+    assert checked.cfg.temp_ty(value) == checked.cfg.header.ret
+}
+
+test "nested exit-only loops still own their breaks and contribute their writes to the parent" {
+    let (_, _, checked) = observed_loop_source("fn f(mut n: u64) { while n > 0u64 { loop { n = n - 1u64; break } } }")?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    assert trace.sites.len() == 2
+    let a = trace.sites[0]
+    let b = trace.sites[1]
+    assert a.parent is .None && b.parent == .Some(a.head) && a.members.contains(b.head)
+    assert a.back.len() == 1 && b.back.len() == 0 && b.incoming.len() == 1
+    assert a.exits.len() == 1 && a.exits[0].kind is .GuardFalse
+    assert b.exits.len() == 1 && b.exits[0].kind is .Break
+    let .Some(join) = b.join else { assert false; return }
+    assert a.members.contains(join) && !b.members.contains(join)
+    let n = blood.Ordinal.of<blood.LocalId>(0)
+    assert a.writes.contains(n) && b.writes.contains(n)
+}
+
+test "cleanup writes on both continue and break stay in the iteration" {
+    let src = "fn f(mut n: u64) { for i in 0u64..4u64 { defer { n = n + 1u64 }; if i == 2u64 { continue }; break } }"
+    let (_, _, checked) = observed_loop_source(src)?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let site = trace.sites[0]
+    assert site.steps.len() == 1 && site.back.len() == 1
+    assert site.exits.len() == 2 && site.exits.any(|e| e.kind is .Break)
+    assert site.exits.any(|e| e.kind is .Exhausted)
+    assert site.writes.contains(blood.Ordinal.of<blood.LocalId>(0)) && site.opaque_writes
+}

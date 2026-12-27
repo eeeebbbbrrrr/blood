@@ -1,0 +1,104 @@
+/// A logical interface exposes the checked function header and identifies
+/// its specification dependencies without disclosing their equations.
+/// Executable seals and local steps belong to the implementation only.
+namespace blood.codec;
+
+pub struct ProofHeaderProjection { priv wire: Vec<u8> = [] }
+
+pub fn ProofHeaderProjection.key(p: ProofHeaderProjection) -> str {
+    if p.wire.len() == 0 { return "" }
+    blood.digest(PROOF_SIDECAR_DOMAIN, p.wire.view_of()).hex()
+}
+
+pub fn ProofHeaderProjection.into_wire(move p: ProofHeaderProjection) -> Vec<u8> { move p.wire }
+
+priv struct HeaderReferences {
+    priv parts: Map<blood.Hash, ProofDeclarationParts> = Map.new()
+    priv active: Set<blood.Hash> = Set.new()
+    priv done: Set<blood.Hash> = Set.new()
+    priv order: Vec<u64> = []
+    priv bytes: Vec<u8> = []
+}
+
+priv fn header_supported(nodes: Vec<ProofNode>) -> bool {
+    for n in nodes {
+        match n.resolved.referent {
+            .Plain | .Binding => ()
+            .Spec => if n.evidence != blood.proof_no_evidence() { return false }
+            .Lemma | .Constant | .Field => return false
+        }
+        if n.code is .TypeArg { return false }
+    }
+    true
+}
+
+/// First reference order is independent of the file's declaration order.
+/// Hash each reachable declaration once. The checked library accepts at
+/// most 64 levels. Reject cycles even on restored, structurally valid input.
+priv fn header_dependencies(d: ProofDefinition, a: ProofAttachment, mut refs: HeaderReferences, depth: u64) -> bool {
+    if !header_supported(a.nodes) { return false }
+    for n in a.nodes {
+        let .Spec { id } = n.resolved.referent else { continue }
+        let part = refs.parts.lookup(id) ?? return false
+        let target = d.attachments[part.attachment]
+        if target.visibility != 1 || target.seat.module != a.seat.module || !(target.nodes[0].code is .Spec) ||
+            n.arity != target.nodes[1].arity || target.nodes[2 + n.arity].resolved.ty != n.resolved.ty { return false }
+        if refs.done.contains(id) { continue }
+        if depth >= 64 || !refs.active.insert(id) { return false }
+        if !header_dependencies(d, target, mut refs, depth + 1) { return false }
+        let _ = refs.active.remove(id)
+        let _ = refs.done.insert(id)
+        refs.order.push(part.attachment)
+        put_hash(mut refs.bytes, part.full_key)
+    }
+    true
+}
+
+/// One dependency walk for publication and for closed scalar expansion.
+/// The returned attachment indices are the reachable definitions in
+/// dependency order, so shared helpers can be costed once per definition.
+pub fn header_definitions(d: ProofDefinition, i: u64) -> Option<(blood.Hash, Vec<u64>)> {
+    let parts = proof_declaration_parts(d) ?? return .None
+    if i >= d.attachments.len() || !(d.attachments[i].nodes[0].code is .Header) { return .None }
+    let refs = HeaderReferences {}
+    for part in parts {
+        let id = d.attachments[part.attachment].seat.owner
+        if refs.parts.contains(id) { return .None }
+        refs.parts.insert(id, part)
+    }
+    if !header_dependencies(d, d.attachments[i], mut refs, 0) { return .None }
+    let key = if refs.bytes.len() == 0 { blood.proof_no_evidence() }
+        else { blood.digest("blood.proof.header-dependencies.v1", refs.bytes.view_of()) }
+    .Some((key, move refs.order))
+}
+
+/// Project a validated implementation. The original mapping of result,
+/// quantifier and ghost binders is retained and checked again by the writer.
+/// Only lexical scope zero can be referenced from a declaration header.
+pub fn ProofHeaderProjection.checked(raw: [u8]) -> Option<ProofHeaderProjection> {
+    if raw.len() == 0 { return .Some(ProofHeaderProjection {}) }
+    let d = function_proofs(raw) ?? return .None
+    let i = for i in 0..d.attachments.len() {
+        if d.attachments[i].nodes[0].code is .Header { break i }
+    } else { return .Some(ProofHeaderProjection {}) }
+    let header = d.attachments[i].clone()
+    let (key, _) = header_definitions(d, i)?
+    header.seat.body = key
+    let root = blood.ProofOwnerScopes { module: header.seat.module, owner: header.seat.owner, parents: [.None] }
+    let projected = ProofDefinition { scopes: [root], attachments: [header] }
+    let wire = encode_proofs(projected) ?? return .None
+    .Some(ProofHeaderProjection { wire })
+}
+
+/// The decoder can check form, not dependency truth. A call consumer must
+/// match this key to a projection of the live, independently checked source.
+pub fn ProofHeaderProjection.published(move wire: Vec<u8>) -> Option<ProofHeaderProjection> {
+    if wire.len() != 0 {
+        let d = function_proofs(wire.view_of()) ?? return .None
+        if d.attachments.len() != 1 || d.scopes.len() != 1 || d.scopes[0].parents.len() != 1 { return .None }
+        let a = d.attachments[0]
+        if !(a.nodes[0].code is .Header) || !header_supported(a.nodes) ||
+            a.nodes.any(|n| n.code is .Call) == (a.seat.body == blood.proof_no_evidence()) { return .None }
+    }
+    .Some(ProofHeaderProjection { wire })
+}

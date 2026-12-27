@@ -1,0 +1,81 @@
+namespace blood.smt;
+
+priv fn spec_proc(source: str) -> Proc fails { blood.Rejected } {
+    let tree = blood.resolve.parse_for_path("input.blood", source)?
+    let pr = narrow_identity()
+    load_scalar_claims(mut pr, tree.items[0].logical.view_of())
+    move pr
+}
+
+priv fn spec_encoding(pr: Proc) -> Encoding {
+    encode(Program { procs: [pr.clone()] }, 0, et_params(),
+        Feasibility { safety: true, domain: true, normal_exit: true })
+}
+
+test "a scalar header and a direct caller expand the same checked public specifications" {
+    let text = """
+        pub spec fn positive(n: u8) -> bool { pass(n) > 0 }
+        pub fn id(x: u8) -> u8 @proof { requires positive(x); ensures { r => positive(r) }; } { x }
+        pub spec fn pass(y: u8) -> u8 { y }
+        pub spec fn unused() -> bool { false }
+        """
+    let pr = spec_proc(text)?
+    assert pr.logical.len() > 0 && header_nodes(pr.logical).len() == 0
+    assert modeled_spec(pr.specs, 0) && modeled_spec(pr.specs, 3)
+    assert !modeled_spec(pr.specs, 1) && !modeled_spec(pr.specs, 4)
+    let enc = spec_encoding(pr)
+    let direct = spec_encoding(scalar_fixture("requires x > 0; ensures { r => r > 0 };")?)
+    assert validate(enc) is .Ok && enc.mathematical && enc.goals.len() == 4
+    assert enc.text == direct.text && enc.goals.len() == direct.goals.len()
+    for i in 0..enc.goals.len() {
+        assert enc.goals[i].blocked is .None
+        assert enc.goals[i].reach == direct.goals[i].reach && enc.goals[i].bad == direct.goals[i].bad
+    }
+    assert enc.goals[1].key == "logical/1" && enc.goals[2].key == "logical/2"
+    let f = et_fn(1, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 0), .Call { dst: 1, callee: 0, args: [
+            .ByValue { reg: 0, convention: .Read }
+        ] }], blood.eval.interp_ret(1))
+    ])
+    let program = Program { procs: [et_proc("caller", f, [.Some(1)]), pr.clone()] }
+    let caller = encode(program, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+    assert validate(caller) is .Ok && caller.goals.len() == 2
+    assert caller.goals[0].key == logical_call_key(0, 1, 1) && caller.goals[0].blocked is .None
+    assert caller.goals[0].bad != "false" && caller.goals[0].reach == "true"
+}
+
+test "even an unused actual owes the specification domain when reached" {
+    let text = """
+        pub spec fn never() -> bool @proof { requires false; } { true }
+        pub spec fn ignore(p: bool) -> bool { true }
+        pub fn id(x: u8) -> u8 @proof { requires ignore(never()); } { x }
+        """
+    let reached = spec_encoding(spec_proc(text)?)
+    assert validate(reached) is .Ok && reached.goals.len() == 3
+    assert reached.goals[0].reach == "false" && reached.goals[1].bad == "true"
+    let bypass = spec_encoding(spec_proc(text.replace("requires ignore", "requires true || ignore"))?)
+    assert validate(bypass) is .Ok && bypass.goals[0].reach == "true" && bypass.goals[1].bad == "false"
+}
+
+test "callee formals cannot shadow the remaining caller actuals, even inside a quantifier" {
+    let text = """
+        pub spec fn choose(a: bool, b: bool) -> bool { b }
+        pub spec fn swap(a: bool, b: bool) -> bool { choose(b, a) }
+        pub fn id(x: u8) -> u8 @proof { ensures { r => forall (b: bool) { swap(true, b) } }; } { x }
+        """
+    let good = spec_encoding(spec_proc(text)?)
+    assert validate(good) is .Ok && good.goals.len() == 3 && good.goals[1].bad == "false"
+    let bad = spec_encoding(spec_proc(text.replace("swap(true, b)", "swap(b, true)"))?)
+    assert validate(bad) is .Ok && bad.goals[1].bad == "true"
+}
+
+test "spec guarantees, private dependencies and unbounded domains remain unresolved" {
+    for decl in [
+        "pub spec fn ok() -> bool @proof { ensures { r => r }; } { false }",
+        "priv spec fn secret() -> bool { true }\npub spec fn ok() -> bool { secret() }",
+        "pub spec fn ok() -> bool { forall (i: math.nat) { i == i } }"
+    ] {
+        let pr = spec_proc("$decl\npub fn id(x: u8) -> u8 @proof { requires ok(); } { x }")?
+        assert pr.logical.len() == 0 && !modeled_spec(pr.specs, 0)
+    }
+}

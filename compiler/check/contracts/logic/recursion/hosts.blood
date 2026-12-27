@@ -1,0 +1,57 @@
+/// Bind only the written, closed signatures of measured sibling functions
+/// in this source. Every body still goes through the ordinary checker and
+/// the stored proof still has to match the final typed CFG.
+namespace blood.check;
+
+priv struct LogicPeer {
+    priv ns: str
+    priv sig: blood.Sig
+    priv slots: u64
+}
+
+priv struct LogicPeers {
+    priv ids: Map<u64, blood.Hash> = Map.new()
+    priv declarations: Map<blood.Hash, LogicPeer> = Map.new()
+}
+
+priv fn logic_host_id(module: blood.Hash, home: str) -> blood.Hash {
+    let material: Vec<u8> = []
+    bind.Pack.pack(module, mut material.items)
+    bind.Pack.pack(home, mut material.items)
+    blood.digest("blood.proof.host.v1", material.view_of())
+}
+
+priv fn logic_recursive_peers(tree: blood.Surface, module: blood.Hash, mut names: blood.Names)
+    -> LogicPeers fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    let measured = Set.new<u64>()
+    for s in tree.proofs.sections {
+        if s is .Header { body, header } && header.clauses.len() == 1 && header.clauses[0].kind is .Decreases {
+            let _ = measured.insert(blood.Ordinal.index(body))
+        }
+    }
+    let peers = LogicPeers {}
+    if measured.len() <= 1 { return peers }
+    for i in 0..tree.items.len() {
+        let item = tree.items[i]
+        let .Fn { body, generics, .. } = item.kind else { continue }
+        if !measured.contains(blood.Ordinal.index(body)) || generics.len() != 0 { continue }
+        let home = logic_path_name(item.ns, item.name)
+        if names.bindings.contains(home) { fail logic_fault(item.span, "ambiguous measured function") }
+        let id = logic_host_id(module, home)
+        names.bind(home, id)
+        peers.ids.insert(i, id)
+    }
+    for i in 0..tree.items.len() {
+        let .Some(id) = peers.ids.lookup(i) else { continue }
+        let item = tree.items[i]
+        let p = blood.resolve.resolve_presented_at(tree, i.to_u32(), names, "")?
+        let d = p.draft.def
+        if d.slots.any(|s| s.iface || !s.calls) { fail logic_fault(item.span, "expected only direct calls to measured peers") }
+        let sig = sig_of(d, blood.Sigs.empty())?
+        if !(sig.node is .Fn { needs, fails: errors, forwards_fails: false, .. } && needs.len() == 0 && errors.len() == 0) {
+            fail logic_fault(item.span, "expected a closed measured function")
+        }
+        peers.declarations.insert(id, LogicPeer { ns: item.ns.clone(), sig, slots: d.slots.len() })
+    }
+    move peers
+}

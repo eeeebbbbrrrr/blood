@@ -1,0 +1,34 @@
+namespace blood.smt;
+
+test "entry ghost versions survive writes, repeated snapshots and ordinary postconditions" {
+    let source = """
+        pub fn id(x: u8) -> u8 @proof { requires x < 254; ensures { r => r == x }; } {
+            @proof { ghost v = x; snapshot first; set v = v + 1u8; };
+            @proof { snapshot second; set v = v + 1u8; assert old[first](v) == x && old[second](v) + 1u8 == v; };
+            x
+        }
+        """
+    let pr = spec_proc(source)?
+    assert pr.ghosts.len() == 2 && pr.logical.len() > 0
+    let enc = spec_encoding(pr)
+    assert validate(enc) is .Ok && enc.goals.len() == 10
+    assert enc.goals.all(|g| g.blocked is .None)
+    for i in 0..8 { assert enc.goals.any(|g| g.key == "logical/$i") }
+    let wrong = spec_encoding(spec_proc(source.replace("old[first](v)", "old[second](v)"))?)
+    assert question_stamp(enc) != question_stamp(wrong) && wrong.goals.len() == enc.goals.len()
+    let changed = spec_encoding(spec_proc(source.replace("r == x", "r != x"))?)
+    assert changed.goals[8].bad == enc.goals[8].bad
+}
+
+test "a local assertion can never justify a machine check or shrink the function domain" {
+    let a = spec_encoding(spec_proc("fn id(x: u8) -> u8 { @proof { assert false; }; x }")?)
+    assert a.goals.len() == 3 && a.goals[1].key == "logical/0"
+    assert a.goals[0].kind is .Domain && a.goals[0].reach == "true"
+    assert a.goals[2].kind is .NormalExit && a.goals[2].reach == "true"
+    assert a.goals[1].bad != "false" && !a.text.contains("(assert ")
+    for body in ["if x > 0u8 { @proof { assert x > 0u8; }; x } else { x }",
+                 "let y = x; @proof { assert y == x; }; x"] {
+        let pr = spec_proc("fn id(x: u8) -> u8 { $body }")?
+        assert pr.ghosts.len() == 0
+    }
+}

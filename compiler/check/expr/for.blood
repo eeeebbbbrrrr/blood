@@ -859,6 +859,7 @@ pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u
     // The source exhausted: the loop leaves with unit, or with its `else`'s value when it breaks
     // with one.
     s.b.at = Option.None
+    if s.b.loop_log.enabled { loop_note_range(mut s.b, ef.head, turn.cont, turn.exhausted) }
     s.b.enter(turn.exhausted)?
     // A walk that ran out took every item: where no defer gives the vector up, this does.
     if drain is .Some(d) && d.defer_depth is .None { for_release(env, mut s, d.saved, d.taken, d.vec, r.expr)? }

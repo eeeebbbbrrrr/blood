@@ -262,6 +262,7 @@ priv fn leaf(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, key: str, va
     if ex.leaves.get_cloned(source) is .Some(v) {
         let compatible = match (shape, v) {
             (.Bool, .Bool) | (.Unit, .Unit) => true
+            (.Scalar { scalar }, .Floating { width, .. }) => compiler.is_float(scalar) && width == compiler.bit_width(scalar)
             (.Scalar { scalar }, .Int { bits, signed, .. }) => machine_sort(scalar) == .Machine { bits, signed }
             (_, .Obj) => !(shape is .Unit | .Bool | .Scalar)
             _ => false
@@ -275,6 +276,11 @@ priv fn leaf(mut ex: Ex, types: Vec<compiler.BirTypeNode>, ty: u32, key: str, va
     let v: Val = match shape {
         .Unit => .Unit
         .Bool => .Bool { t: input(mut ex, key, "Bool", 0, false, vague, []) }
+        .Scalar { scalar } if scalar is .F32 | .F64 => {
+            let width = compiler.bit_width(scalar)
+            let t = input(mut ex, "$key (f$width bits)", "(_ BitVec $width)", width, false, vague, [])
+            .Floating { t, width }
+        }
         .Scalar { scalar } => {
             let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point values") }
             .Int { t: input(mut ex, key, "(_ BitVec $bits)", bits, signed, vague, []), bits, signed }
@@ -503,6 +509,8 @@ priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
     match (a, b) {
         (.Uninit, _) | (_, .Uninit) => .Uninit
         (.Bool { t: x }, .Bool { t: y }) => .Bool { t: define_bool(mut ex, "(ite $cond $x $y)") }
+        (.Floating { t: x, width }, .Floating { t: y, width: other }) if width == other =>
+            .Floating { t: define_bv(mut ex, width, "(ite $cond $x $y)"), width }
         (.Int { t: x, bits, signed }, .Int { t: y, bits: other, signed: sign }) if bits == other && signed == sign =>
             .Int { t: define_bv(mut ex, bits, "(ite $cond $x $y)"), bits, signed }
         (.Int, .Int) | (.Int, .Bool) | (.Bool, .Int) => {
@@ -1037,6 +1045,7 @@ priv fn binary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: comp
             .Bool { t: define_bool(mut ex, expr) }
         }
         .Scalar { scalar } => {
+            if compiler.is_float(scalar) { return fp_binary(mut ex, compiler.bit_width(scalar), op, lhs, rhs) }
             let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point arithmetic") }
             let a = as_bits(mut ex, lhs, bits, signed)
             let b = as_bits(mut ex, rhs, bits, signed)
@@ -1088,6 +1097,12 @@ priv fn unary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: compi
         return .Bool { t: define_bool(mut ex, "(not $a)") }
     }
     let .Scalar { scalar } = node(pr.types, ty) else { return lost("an unsupported unary operation") }
+    if op is .FloatNeg {
+        let w = compiler.bit_width(scalar)
+        if !compiler.is_float(scalar) { return lost("invalid floating negation") }
+        let x = fp_bits(src, w) ?? return lost("floating negation")
+        return fp_define(mut ex, w, "(bfp${w}_neg $x)")
+    }
     let .Machine { bits, signed } = machine_sort(scalar) else { return lost("floating-point arithmetic") }
     let a = as_bits(mut ex, src, bits, signed)
     let recheck = ex.probes.safety
@@ -1103,7 +1118,7 @@ priv fn unary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: compi
 priv fn cast(mut ex: Ex, pr: Proc, kind: compiler.BirCastKind, src_ty: u32, dst_ty: u32, src: Val) -> Val {
     let .Scalar { scalar: s } = node(pr.types, src_ty) else { return lost("an unsupported cast") }
     let .Scalar { scalar: d } = node(pr.types, dst_ty) else { return lost("an unsupported cast") }
-    if compiler.is_float(s) || compiler.is_float(d) { return lost("a floating-point conversion") }
+    if compiler.is_float(s) || compiler.is_float(d) { return fp_cast(mut ex, kind, s, d, src) }
     let from = compiler.bit_width(s)
     let bits = compiler.bit_width(d)
     let signed = compiler.is_signed_int(d)
@@ -1271,7 +1286,9 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             .Bool { value: b } => .Bool { t: if b { "true" } else { "false" } }
             .Scalar { scalar, bits } => {
                 let w = compiler.bit_width(scalar)
-                if compiler.is_float(scalar) { lost("floating-point values") }
+                if scalar is .F32 | .F64 {
+                    .Floating { t: bv(if w == 32 { bits & 0xffffffff } else { bits }, w), width: w }
+                } else if compiler.is_float(scalar) { lost("floating-point values") }
                 else { .Int { t: bv(if w == 64 { bits } else { bits & ((1u64 << w) - 1) }, w), bits: w, signed: compiler.is_signed_int(scalar) } }
             }
         }
@@ -1692,7 +1709,7 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
         .TargetLinux { dst } => fr.regs[dst.to_u64()] is .Bool
         .TestCheck | .StrConst | .StrSlice | .StrLen | .StrByte => ex.probes.safety
         .LoadLe { src, .. } => ex.probes.safety && readable_window(ex, fr.regs[src.to_u64()])
-        .LaneSplat | .LaneBinary | .LaneGet | .LaneOp { kind: .Load | .Movemask | .Compress, .. } => ex.probes.safety
+        .LaneSplat | .LaneBinary | .LaneGet | .LaneOp { kind: .Load | .Movemask | .Compress | .Fma, .. } => ex.probes.safety
         .LaneOp { kind: .Store, place: .Some(place), .. } | .StoreLe { place, .. } =>
             ex.probes.safety && !ex.elements_retired && place.projections.len() == 0 &&
             concrete_window(st.slots[place.root.to_u64()].value)
@@ -1999,7 +2016,7 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
             slice_model_input(pr, q.ty) {
             v = slice_input(mut ex, pr, q.ty, v)
         }
-        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool) && !readable_window(ex, v)) ||
+        if vague || q.ty.to_u64() >= pr.types.len() || (!(v is .Unit | .Int | .Bool | .Floating) && !readable_window(ex, v)) ||
             (rule is .Span && !(v is .Int)) { witness_gap(mut ex, "no exact input domain for `$name`") }
         if rule is .Span { lo, hi, .. } && v is .Int { t, bits, signed } {
             if bits < 64 && (lo >= (1u64 << bits) || hi >= (1u64 << bits)) { witness_gap(mut ex, "input range exceeds its width") }

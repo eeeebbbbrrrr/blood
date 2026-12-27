@@ -52,8 +52,8 @@ test "only well-formed integer casts are eligible including exact-width reinterp
         (.IntExtendUnsigned, 0, 2, true), (.IntExtendUnsigned, 5, 2, false),
         (.IntTrunc, 2, 5, true), (.IntTrunc, 0, 2, false), (.IntTrunc, 2, 7, false),
         (.Bitcast, 2, 4, true), (.Bitcast, 0, 4, false), (.Bitcast, 6, 2, false),
-        (.IntToFloatSigned, 2, 6, false), (.IntToFloatUnsigned, 4, 6, false),
-        (.FloatToIntSatSigned, 6, 2, false), (.FloatToIntSatUnsigned, 6, 4, false),
+        (.IntToFloatSigned, 2, 6, true), (.IntToFloatUnsigned, 4, 6, true),
+        (.FloatToIntSatSigned, 6, 2, true), (.FloatToIntSatUnsigned, 6, 4, true),
         (.FloatExtend, 0, 4, false), (.FloatTrunc, 4, 0, false), (.Bitcast, 1, 1, false)
     ]
     for (kind, src_ty, dst_ty, eligible) in cases {
@@ -69,7 +69,7 @@ test "changing a suboperation or type changes its proof requirements" {
         (.IntAddChecked, 3, .Evidence { need: .Guard }), (.IntAddNoWrap, 3, .Evidence { need: .Guard }),
         (.IntAddWrap, 3, .Modeled), (.ShlWrap, 0, .Modeled), (.ShlInRange, 0, .Evidence { need: .Guard }),
         (.IntRemNonZero, 3, .Evidence { need: .Guard }), (.IntDivChecked, 2, .Evidence { need: .Guard }),
-        (.Eq, 1, .Modeled), (.Eq, 6, .Unsupported), (.Lt, 1, .Unsupported), (.Eq, 99, .Unsupported),
+        (.Eq, 1, .Modeled), (.Eq, 6, .Modeled), (.FloatRem, 6, .Unsupported), (.FloatAdd, 6, .Modeled), (.Lt, 1, .Unsupported), (.Eq, 99, .Unsupported),
         (.IntMulHigh, 3, .Modeled), (.IntMulHigh, 2, .Unsupported), (.RotateLeft, 3, .Modeled), (.RotateRight, 3, .Modeled),
         (.Clmul, 4, .Modeled), (.Clmul, 3, .Unsupported), (.Clmul, 2, .Unsupported)
     ]
@@ -79,7 +79,7 @@ test "changing a suboperation or type changes its proof requirements" {
     let unary: Vec<(compiler.BirUnaryOp, u32, ProofRule)> = [
         (.BoolNot, 1, .Modeled), (.BoolNot, 3, .Unsupported), (.BitNot, 1, .Unsupported),
         (.IntNegChecked, 2, .Evidence { need: .Guard }), (.IntNegNoWrap, 2, .Evidence { need: .Guard }),
-        (.IntNegWrap, 2, .Modeled), (.FloatNeg, 6, .Unsupported), (.PopCount, 3, .Modeled),
+        (.IntNegWrap, 2, .Modeled), (.FloatNeg, 6, .Modeled), (.PopCount, 3, .Modeled),
         (.TrailingZeros, 2, .Modeled), (.LeadingZeros, 0, .Modeled), (.SwapBytes, 5, .Modeled),
         (.PopCount, 6, .Unsupported), (.SwapBytes, 1, .Unsupported)
     ]
@@ -142,7 +142,7 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         let want: ProofRule = match ids[i] {
             .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
             .RotateLeft | .RotateRight | .BufNew => .Modeled
-            .SimdSplat | .SimdCompress | .SimdMovemask => .Modeled
+            .SimdFma | .SimdSplat | .SimdCompress | .SimdMovemask => .Modeled
             .SimdLane | .SimdStore | .SimdLoad => .Evidence { need: .Guard }
             .LeadingZeros | .TrailingZeros | .Popcount | .SwapBytes | .MulHi | .ClmulU64 | .CarryingAdd | .BorrowingSub => .Modeled
             .SliceSub | .BufSlice | .BufSliceMut | .RtTrap | .BufFilled | .BufGet | .BufSet | .BufPop

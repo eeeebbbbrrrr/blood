@@ -57,6 +57,8 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         .BufLen => n == 1 && r.args[0] is .BufRead && r.types[0] is .Buf && r.ret is .Index
         .SliceLen => n == 1 && r.args[0] is .SliceRead && r.types[0] is .Slice && r.ret is .Index
         .StrLen => n == 1 && r.args[0] is .Text && r.types[0] is .Text && r.ret is .Index
+        .SimdFma => n == 3 && r.args[0] is .AnyView && r.args[1] is .AnyView && r.args[2] is .AnyView &&
+            r.types[0] is .Simd && r.types[1] is .Simd && r.types[2] is .Simd && r.ret is .Simd
         .SimdSplat => n == 1 && r.args[0] is .AnyView && r.types[0] is .Elem && r.ret is .Simd
         .SimdMovemask => n == 1 && r.args[0] is .AnyView && r.types[0] is .SimdMask && r.ret is .MaskBits
         .SimdCompress => n == 2 && r.args[0] is .AnyView && r.args[1] is .AnyView &&
@@ -101,7 +103,7 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .TestCheck | .WakeAllU32 | .WakeOneU32 | .WallNs | .SiteHere | .BufTake
         | .BufDropFrom | .HeapBytes | .BufferCopies | .Steps | .VolatileZeroBytes | .RtSliceFromParts
         | .SimdLoadSlice | .SimdSelect | .SimdSwizzle
-        | .SimdAlignr | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount
+        | .SimdAlignr | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount
         | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .SimdStoreSlice | .RtRootAddr
         | .RtTlsAddr | .CurrentTid | .TargetOs | .TypeIdLo | .TypeIdHi | .StateAbiLo | .StateAbiHi
         | .RtSlicePtr | .RtSliceMutAt | .TargetOsEnum | .SimdUdot | .SimdSdot | .SimdMadd

@@ -168,7 +168,7 @@ priv fn contract_call_checks(
 
 priv fn contract_scalar(pr: blood.smt.Proc, ty: u32) -> bool {
     let i = ty.to_u64()
-    i < pr.types.len() && (pr.types[i] is .Unit | .Bool || (pr.types[i] is .Scalar { scalar } && !compiler.is_float(scalar)))
+    i < pr.types.len() && (pr.types[i] is .Unit | .Bool || (pr.types[i] is .Scalar { scalar } && !(scalar is .F16)))
 }
 
 /// A carry pair is a possible intermediate or return value. Accepting an
@@ -267,6 +267,17 @@ priv fn contract_discover(
         }
     }
     let ownership = false
+    if f.reg_types.any(|ty| ty.to_u64() < pr.types.len() && match pr.types[ty.to_u64()] {
+        .Scalar { scalar } | .Simd { lane: scalar, .. } => compiler.is_float(scalar)
+        _ => false
+    }) {
+        if blood.link.portable_lanes(f, prog.target, bodies.ptr_width) &&
+            (prog.target == "aarch64-apple-darwin" || prog.target == "x86_64-unknown-linux-gnu") {
+            assumptions.push("IEEE binary32/64 on ${prog.target}. Nearest ties to even, gradual underflow, no implicit contraction. NaN payloads are opaque.")
+        } else {
+            limitation = "target outside the strict floating-point profile"
+        }
+    }
     let vectors = false
     let buffers = false
     let bulk = false
@@ -323,7 +334,7 @@ priv fn contract_discover(
             if !vectors && inst.op is .LaneGet | .LaneOp | .LaneBinary | .LaneSplat {
                 vectors = true
                 if blood.link.portable_lanes(f, prog.target, bodies.ptr_width) {
-                    assumptions.push("Portable u8x16 BIR on ${prog.target}. Both scalar and vector choices must satisfy the contract. ISA lowering is trusted.")
+                    assumptions.push("Portable lane BIR on ${prog.target}. Both scalar and vector choices must satisfy the contract. ISA lowering is trusted.")
                 } else {
                     contract_expect(mut d, p, "$key/vector-target", .Unsupported, "target outside the portable vector profile")
                 }
@@ -520,7 +531,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v12", raw).hex()
+    blood.digest("blood.proof.manifest.v13", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be

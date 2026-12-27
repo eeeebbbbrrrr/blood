@@ -1,0 +1,31 @@
+namespace blood.drive;
+
+test "the guard and a conditional postcondition need separate matching answers" {
+    let p = blood.smt.SafetyPoint { block: 0, inst: .Some(1), role: .Binary }
+    let guard = blood.smt.Goal { key: p.key(), kind: .Safety { point: p }, site: .Some(3), known: 0, reach: "true", bad: "true" }
+    let job = answer_job([blood.smt.ensures_key(4), blood.smt.ensures_key(5)])
+    job.enc.goals[0].prior = .Some(p.key())
+    let rep = answer_fixture()
+    assert contract_resolve(mut rep, [job.clone()], [[.Unreachable, .Proved]]) is .Err(_)
+    job.enc.goals = [guard.clone(), job.enc.goals[0].clone(), job.enc.goals[1].clone()]
+    let broken = job.clone()
+    broken.enc.goals[0].kind = .Safety { point: blood.smt.SafetyPoint { role: .Neg, ..p } }
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [broken], [[.Proved, .Proved, .Proved]]) is .Err(_)
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [job.clone()], [[.Refuted { inputs: [] }, .Unreachable, .Proved]]) is .Ok(_)
+    assert contract_reconciled(rep) && !rep.ok && rep.proved == 1 && rep.unreachable == 1 && rep.refuted == 1
+    assert rep.defs[0].goals[0].after_guard == .Some(rep.defs[0].goals[2].id)
+    assert rep.defs[0].goals[2].verdict == "refuted"
+    rep.defs[0].goals[0].after_guard = .Some(rep.defs[0].goals[1].id.clone())
+    assert !contract_reconciled(rep)
+    rep = answer_fixture()
+    job.enc.goals[0].bad = "false"
+    assert contract_resolve(mut rep, [job], [[.Proved, .Proved, .Proved]]) is .Ok(_)
+    assert contract_reconciled(rep) && rep.ok && rep.proved == 3
+}
+
+test "the built in test assertion has a separate predicate at its emitted location" {
+    let rows = guard_fixture(.TestCheck { site: 0, ok: 1 }, .None)
+    assert rows.len() == 1 && rows[0].clause == "safety" && rows[0].id == "f/op/1/2/test"
+}

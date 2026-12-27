@@ -182,8 +182,15 @@ pub fn validate(enc: Encoding) -> Result<(), str> {
     }
     if start != enc.text.len() { return .Err("unterminated SMT line $line") }
     if scope.inputs != enc.inputs.len() { return .Err("missing SMT input declaration") }
+    let guards = Set.new<str>()
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
+        if g.prior is .Some(key) && !guards.contains(key) { return .Err("missing preceding guard for goal $i") }
+        if g.kind is .Safety { point } {
+            if g.key == "" || g.key != point.key() || !guards.insert(g.key.clone()) {
+                return .Err("inconsistent or duplicate guard at goal $i")
+            }
+        }
         if g.known > scope.inputs { return .Err("invalid SMT input count for goal $i") }
         // Feasibility probes never request a model. Every other question
         // must be expressible using only its advertised prefix of inputs.

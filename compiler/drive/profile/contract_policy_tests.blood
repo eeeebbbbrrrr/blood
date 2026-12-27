@@ -113,7 +113,7 @@ test "strict policy rejects an extra trust premise, absent dependency or a forge
     policy_codes(empty, 2)
 }
 
-test "strict proof handles trivial functions, unresolved guards and missing selectors or solvers without running SMT" {
+test "strict proof handles trivial functions, guard discovery and missing selectors or solvers without running SMT" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-policy")?)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
@@ -147,8 +147,7 @@ test "strict proof handles trivial functions, unresolved guards and missing sele
         assert method.scope.any(|m| m.name == "app.plain" && m.coverage == "trivial")
         let rows: Vec<(Vec<str>, u8, str)> = [
             (["proof", "--strict", "app.idle"], 0, "trivial")
-            (["proof", "--strict", "app.step"], 1, "unknown")
-            (["proof", "app.step"], 0, "unknown")
+            (["proof", "--list", "app.step"], 0, "safety")
             (["proof", "--strict", "app.generic"], 1, "specialization")
             (["proof", "--strict", "app.absent"], 2, "not_found")
             (["proof", "--strict", "--instance", "absent", "app.idle"], 2, "invalid_scope")

@@ -193,6 +193,7 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
     bind.Pack.pack(enc.goals.len(), mut out.items)
     for g in enc.goals {
         let (role, callee) = match g.kind {
+            .Safety => ("safety", "")
             .Ensures => ("ensures", "")
             .Domain => ("domain", "")
             .NormalExit => ("exit", "")
@@ -201,6 +202,8 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
             .CallEntry { callee } => ("entry", callee.clone())
         }
         bind.Pack.pack((role, callee), mut out.items)
+        if g.kind is .Safety { point } { bind.Pack.pack(point, mut out.items) }
+        bind.Pack.pack(g.prior, mut out.items)
         bind.Pack.pack(g.key, mut out.items)
         bind.Pack.pack(g.site, mut out.items)
         bind.Pack.pack(g.clause, mut out.items)

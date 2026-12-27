@@ -1,0 +1,91 @@
+namespace blood.drive;
+
+priv fn answer_fixture() -> ContractReport {
+    let d = ContractDef { id: "caller", name: "app.wrap", file: "example.blood", goals: [] }
+    let p = ContractPoint { file: "example.blood", line: 2, col: 7, located: true }
+    contract_expect(mut d, p, blood.smt.ensures_key(4), "ensures", "postcondition")
+    contract_expect(mut d, p, blood.smt.ensures_key(5), "ensures", "postcondition")
+    contract_expect(mut d, p, "op/0/1/binary", "safety", "int_add", "checked")
+    let m = ContractMember {
+        id: d.id.clone(), name: d.name.clone(), file: d.file.clone(), package: "app",
+        root: true, kind: "function", coverage: "contract", expected: 3,
+    }
+    let rep = ContractReport { ok: true, targets: ["app.wrap"], scope: [m], defs: [d], expected: 3 }
+    contract_freeze(mut rep)
+    rep
+}
+
+priv fn answer_job(keys: Vec<str>) -> ContractJob {
+    let goals: Vec<blood.smt.Goal> = []
+    for key in keys {
+        goals.push(blood.smt.Goal { key: key.clone(), site: .Some(3), kind: .Ensures, known: 0, reach: "true", bad: "false" })
+    }
+    ContractJob { member: 0, enc: blood.smt.Encoding { text: "", inputs: [], goals } }
+}
+
+test "proof answers match BIR coordinates despite shared source spans, a changed order and omitted encodings" {
+    let rep = answer_fixture()
+    let key = blood.smt.ensures_key(5)
+    let first = blood.smt.ensures_key(4)
+    assert contract_reconciled(rep)
+    assert contract_resolve(mut rep, [answer_job([key.clone(), first])], [[.Refuted { inputs: [] }, .Proved]]) is .Ok(_)
+    assert contract_reconciled(rep) && !rep.ok && rep.unknown == 1 && rep.refuted == 1 && rep.proved == 1
+    assert rep.defs[0].goals[0].verdict == "proved" && rep.defs[0].goals[1].verdict == "refuted"
+    let partial = answer_fixture()
+    assert contract_resolve(mut partial, [answer_job([key])], [[.Proved]]) is .Ok(_)
+    assert contract_reconciled(partial) && partial.proved == 1 && partial.unknown == 2
+    assert partial.defs[0].goals[0].note.contains("no check") && partial.defs[0].goals[2].note.contains("safety")
+}
+
+test "proof refuses duplicate and extraneous solver goals and truncated answer batches" {
+    let key = blood.smt.ensures_key(4)
+    let rep = answer_fixture()
+    assert contract_resolve(mut rep, [answer_job([key.clone(), key.clone()])], [[.Proved, .Proved]]) is .Err(_)
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [answer_job(["unknown"])], [[.Proved]]) is .Err(_)
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [answer_job([key.clone()])], [[]]) is .Err(_)
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [answer_job([key.clone()])], []) is .Err(_)
+    rep = answer_fixture()
+    assert contract_resolve(mut rep, [answer_job([key.clone()]), answer_job([key])], [[.Proved], [.Proved]]) is .Err(_)
+}
+
+test "vector operations cannot inherit the support status of scalar instructions" {
+    let pr = blood.smt.Proc {
+        name: "app.complement", f: contract_missing_body(), refs: [], callees: [],
+        types: [.Bool, .Scalar { scalar: .U8 }, .Simd { lane: .U8, width: 16 }, .Array { elem: 0, len: 16 }],
+    }
+    assert contract_modeled(pr, .Unary { op: .BoolNot, ty: 0, src: 0, dst: 1 })
+    assert contract_modeled(pr, .Unary { op: .BitNot, ty: 1, src: 0, dst: 1 })
+    assert !contract_modeled(pr, .Unary { op: .BitNot, ty: 2, src: 0, dst: 1 })
+    assert !contract_modeled(pr, .Unary { op: .BoolNot, ty: 3, src: 0, dst: 1 })
+    assert !contract_modeled(pr, .Unary { op: .BitNot, ty: 4, src: 0, dst: 1 })
+}
+
+test "unavailable scope members count as skipped even when the manifest is rebuilt" {
+    let rep = answer_fixture()
+    rep.scope.push(ContractMember {
+        id: "absent", name: "app.absent", file: "", package: "app",
+        kind: "unavailable", root: false, reason: "no unit for dependency",
+    })
+    contract_freeze(mut rep)
+    assert !contract_reconciled(rep)
+    rep.skipped = 1
+    contract_freeze(mut rep)
+    assert contract_reconciled(rep)
+}
+
+test "static bits do not establish support for a floating point constant" {
+    let f = contract_missing_body()
+    f.reg_types = [1, 0, 2]
+    let pr = blood.smt.Proc {
+        name: "app.value", f, refs: [], callees: [],
+        types: [.Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }, .Bool],
+    }
+    assert !contract_modeled(pr, .Const { value: .Scalar { scalar: .F32, bits: 0 }, dst: 0 })
+    assert !contract_modeled(pr, .LoadConstDef { dst: 0, def_hash: 0 })
+    assert contract_modeled(pr, .LoadConstDef { dst: 1, def_hash: 0 })
+    assert contract_modeled(pr, .LoadConstDef { dst: 2, def_hash: 0 })
+    assert !contract_modeled(pr, .LoadConstDef { dst: 3, def_hash: 0 })
+}

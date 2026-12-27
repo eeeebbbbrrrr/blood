@@ -1,0 +1,154 @@
+/// Hand-count the package independently of the manifest producer, including the
+/// lifted body sharing its parent's name and the test that needs a harness.
+namespace blood.drive;
+
+priv fn manifest_inventory(rep: ContractReport) {
+    let expected: Vec<(str, str, str, Vec<str>)> = [
+        ("app.add", "function", "safety", ["safety"])
+        ("app.idle", "function", "trivial", [])
+        ("app.apply", "function", "unsupported", ["unsupported"])
+        ("app.capture", "function", "unsupported", ["unsupported"])
+        ("app.capture", "closure", "safety", ["safety"])
+        ("app.bounded", "function", "contract", ["domain", "ensures"])
+        ("app.caller", "function", "contract", ["requires", "requires-safety"])
+        ("app.harness", "test", "excluded", [])
+    ]
+    assert rep.scope.len() == expected.len() && rep.skipped == 1
+    assert rep.manifest != ""
+    assert rep.premises.any(|p| p.contains("linked BIR"))
+    assert rep.premises.any(|p| p.contains("Runtime checks remain enabled"))
+    assert rep.defs.len() == 6 && rep.expected == 8 && rep.unchecked == rep.expected
+    assert rep.proved == 0 && rep.refuted == 0 && rep.unreachable == 0 && rep.unknown == 0
+    let members: Set<str> = []
+    let goals: Set<str> = []
+    for (name, kind, coverage, clauses) in expected {
+        let hits = [i for i in 0..rep.scope.len() if rep.scope[i].name == name && rep.scope[i].kind == kind]
+        assert hits.len() == 1
+        let member = rep.scope[hits[0]]
+        assert member.id != "" && members.insert(member.id.clone())
+        assert member.coverage == coverage && member.expected == clauses.len()
+        assert member.root == (kind != "closure")
+        if kind == "closure" { assert member.premises.any(|p| p.contains("captures")) }
+        if name == "app.bounded" { assert member.premises.any(|p| p.contains("requires")) }
+        if kind == "test" { assert member.reason == "test harness required" }
+        else { assert member.reason == "" }
+        let rows = [i for i in 0..rep.defs.len() if rep.defs[i].id == member.id]
+        if clauses.len() == 0 { assert rows.len() == 0; continue }
+        assert rows.len() == 1
+        let d = rep.defs[rows[0]]
+        assert d.name == name && d.goals.len() == clauses.len()
+        for clause in clauses { assert d.goals.any(|g| g.clause == clause) }
+        for g in d.goals {
+            assert g.id != "" && goals.insert(g.id.clone())
+            assert g.verdict == "unchecked" && g.inputs.len() == 0
+            if g.clause == "safety" { assert g.operation == "int_add" && g.mode == "checked" }
+            if name == "app.apply" { assert g.operation == "CallFn" }
+            if name == "app.capture" && kind == "function" {
+                assert g.operation == "MakeFn" || g.operation == "MakeStackFn"
+            }
+            if g.clause == "requires" || g.clause == "requires-safety" {
+                assert g.callee == "app.bounded" && rep.scope.any(|m| m.name == g.callee && m.id == g.callee_id)
+            }
+        }
+    }
+    assert goals.len() == 8
+}
+
+/// Exercise deletion and duplication separately. Also replace one entry with a
+/// duplicate so checking the total alone cannot detect the corruption.
+priv fn manifest_damage(rep: ContractReport) {
+    assert contract_reconciled(rep)
+    for i in 0..rep.scope.len() {
+        let broken = rep.clone()
+        broken.scope = [m.clone() for m in rep.scope if m.id != rep.scope[i].id]
+        assert !contract_reconciled(broken)
+        broken = rep.clone()
+        broken.scope.push(rep.scope[i].clone())
+        assert !contract_reconciled(broken)
+    }
+    for i in 0..rep.defs.len() {
+        let d = rep.defs[i]
+        for goal in d.goals {
+            let broken = rep.clone()
+            broken.defs[i].goals = [g.clone() for g in d.goals if g.id != goal.id]
+            broken.unchecked -= 1
+            assert !contract_reconciled(broken)
+            broken = rep.clone()
+            broken.defs[i].goals.push(goal.clone())
+            broken.unchecked += 1
+            assert !contract_reconciled(broken)
+        }
+        if d.goals.len() > 1 {
+            let replaced = rep.clone()
+            replaced.defs[i].goals[1] = d.goals[0].clone()
+            // Even a duplicate emitted before the fingerprint was computed is invalid.
+            replaced.manifest = contract_fingerprint(replaced)
+            assert !contract_reconciled(replaced)
+        }
+    }
+    let replaced = rep.clone()
+    replaced.scope[1] = rep.scope[0].clone()
+    replaced.manifest = contract_fingerprint(replaced)
+    assert !contract_reconciled(replaced)
+    let omitted = rep.clone()
+    omitted.premises = []
+    assert !contract_reconciled(omitted)
+}
+
+/// Keep the counters consistent with each edited goal. A partial list and a
+/// successful proof of an unsupported operation must still be rejected.
+priv fn manifest_outcomes(rep: ContractReport) {
+    assert !contract_reconciled(ContractReport { ok: false, ..rep.clone() })
+    let mixed = ContractReport { unchecked: rep.expected - 1, unknown: 1, ..rep.clone() }
+    mixed.defs[0].goals[0].verdict = "unknown"
+    assert !contract_reconciled(mixed)
+    let attempted = ContractReport { unchecked: 0, unknown: rep.expected, ..rep.clone() }
+    for i in 0..rep.defs.len() {
+        for j in 0..rep.defs[i].goals.len() { attempted.defs[i].goals[j].verdict = "unknown" }
+    }
+    assert contract_reconciled(attempted)
+    for i in 0..rep.defs.len() {
+        if rep.defs[i].goals[0].clause != "unsupported" { continue }
+        let wrong = ContractReport { unknown: rep.expected - 1, proved: 1, ..attempted.clone() }
+        wrong.defs[i].goals[0].verdict = "proved"
+        assert !contract_reconciled(wrong)
+    }
+}
+
+test "proof list accounts for every body and obligation without a solver and rejects a damaged inventory" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-manifest")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 105)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub fn add(a: u64, b: u64) -> u64 { a + b }
+            pub fn idle() {}
+            pub fn apply(n: u64, f: |u64| -> u64) -> u64 { f(n) }
+            pub fn capture(b: u64) -> u64 { apply(b, |n: u64| -> u64 { n + b }) }
+            pub fn bounded(x: u64) -> u64 requires x < 10 ensures { r => r == x } { x }
+            pub fn caller(x: u64) -> u64 { bounded(x) }
+            """)
+        b2b_put("$dir/ws", "src/lib_tests.blood", "namespace app;\ntest \"harness\" { () }\n")
+        let missing = "$dir/no-such-solver"
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "--solver", missing.clone(), "app"])?
+        if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        assert rep.ok && rep.targets == ["app"]
+        manifest_inventory(rep)
+        manifest_damage(rep)
+        manifest_outcomes(rep)
+        let shown = render_contract_report(rep, .Compact)
+        assert shown.code == 0
+        for m in rep.scope { assert shown.text.contains(m.id) && shown.text.contains(m.name) }
+        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "8 obligations, none tried"] {
+            assert shown.text.contains(word)
+        }
+        // The missing solver really does prevent a run when list mode is off.
+        let run = contract_inventory_run(dir, id, ["proof", "--solver", missing, "app.caller"])?
+        assert run.code != 0 && run.text.contains("no-such-solver")
+    }
+}

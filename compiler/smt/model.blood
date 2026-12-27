@@ -79,10 +79,17 @@ pub enum GoalKind {
     RequiresTrap { callee: str }
 }
 
+/// BIR coordinates within one concrete procedure. A call can check several clauses at
+/// the same source span. A source location is therefore insufficient for matching results.
+pub fn ensures_key(block: u64) -> str { "post/$block" }
+pub fn requires_key(block: u64, inst: u64, clause_block: u64) -> str { "pre/$block/$inst/$clause_block" }
+pub fn evaluation_key(block: u64, inst: u64) -> str { "eval/$block/$inst" }
+
 /// One contract violation to rule out. `bad` holds exactly when an input reaches the violation, and
 /// `reach` when an input reaches the check at all.
 pub struct Goal {
     kind: GoalKind
+    key: str = ""
     /// The expression to report: the clause for `Ensures`, the call for the others.
     site: Option<u32>
     /// For a callee's `requires`: its index in `Program.procs`, and the clause's expression there.

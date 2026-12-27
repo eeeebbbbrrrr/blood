@@ -41,7 +41,9 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
         let rep = ContractReport { ok: true, targets: ["app.main"], target: prog.target.clone() }
         let .Ok(units) = contract_scope(link, prog, sites, mut rep) else { assert false; return }
         let .Ok(bodies) = contract_bodies(prog, units, sites, mut rep) else { assert false; return }
-        let jobs = contract_jobs(prog, units, bodies, sites, rep)
+        contract_manifest(prog, units, bodies, sites, mut rep)
+        assert contract_reconciled(rep)
+        let jobs = contract_jobs(units, bodies, sites, rep)
         let wrappers: Set<str> = []
         let instances: Set<str> = []
         let closures = 0u64
@@ -49,9 +51,9 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
             if member.name == "app.keep" && member.kind == "specialization" { assert instances.insert(member.id.clone()) }
         }
         for job in jobs {
-            let name = job.def
+            let name = rep.scope[job.member].name
             let lifted = rep.scope[job.member].kind == "closure"
-            if !lifted && name.label != "keep_flag" && name.label != "keep_byte" { continue }
+            if !lifted && name != "app.keep_flag" && name != "app.keep_byte" { continue }
             let enc = job.enc
             assert enc.goals.len() == 1
             let g = enc.goals[0]
@@ -63,7 +65,7 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
                 assert blood.smt.verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
                 closures += 1
             } else {
-                assert wrappers.insert(name.label.clone())
+                assert wrappers.insert(name.clone())
                 assert g.kind is .Ensures && g.inexact is .None && g.bad == "false" && g.reach == "true"
             }
         }

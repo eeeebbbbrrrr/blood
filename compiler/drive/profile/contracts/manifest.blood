@@ -536,7 +536,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v13", raw).hex()
+    blood.digest("blood.proof.manifest.v14", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be

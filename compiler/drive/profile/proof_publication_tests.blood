@@ -1,5 +1,37 @@
 namespace blood.drive;
 
+test "a malformed or ambiguous report generation cannot feed a lookup or a merge" {
+    let rep = ContractReport { ok: true, targets: ["app"] }
+    let item = ProofReportRow { key: blood_core.input_digest(b"current"), report: rep }
+    let other = ProofReportRow { key: blood_core.input_digest(b"other"), ..item.clone() }
+    let rows: Vec<ProofReportRow> = [item.clone(), other.clone(), other]
+    let duplicate = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(rows).view_of())
+    assert proof_report_envelope(duplicate.view_of()) is .Err("duplicate-key")
+    let big = Vec.filled(PROOF_REPORT_MAX + 1, item.clone())
+    let oversized = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(big).view_of())
+    assert proof_report_envelope(oversized.view_of()) is .Err("invalid-envelope")
+    let empty: Vec<ProofReportRow> = [ProofReportRow { key: blood_core.ContentDigest.zero(), ..item }]
+    let malformed = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(empty).view_of())
+    assert proof_report_envelope(malformed.view_of()) is .Err("invalid-envelope")
+}
+
+test "a late interrupt vetoes rendering both a warm and a fresh proof" {
+    provide { std.sys.Signals.Test } {
+        for hit in [false, true] {
+            let watcher = std.sys.Signals.open([.Int, .Term])?
+            defer { std.sys.Signals.close(move watcher) ?? () }
+            provide { ProofSignals(watcher) } {
+                let rep = policy_case(false, "proved", "proved", "proved")
+                rep.metrics.report_hit = hit
+                assert proof_render(rep, .Json).code == 0
+                std.sys.Signals.Test.inject(.Term)
+                let stopped = proof_render(rep, .Json)
+                assert stopped.code != 0 && stopped.text.contains("proof cancelled")
+            }
+        }
+    }
+}
+
 priv fn cache_generation(dir: str) -> ProofCache {
     ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 100000 }),
         reports: .Some(CheckoutFile { path: "$dir/reports", limit: 100000 }), write: true, compiler: blood.zero_hash() }

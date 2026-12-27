@@ -1,5 +1,22 @@
 namespace blood.drive;
 
+test "a receipt applies one cumulative budget and every answer must have valid fields" {
+    let key = blood_core.input_digest(b"held")
+    let q = proof_observation_key(key, 0)
+    let row = ProofCacheRow { key, answers: [.Answer { question: q, observed: .Proved }] }
+    let rows: Vec<Vec<blood.query.ProofRecord>> = [row.answers.clone(), row.answers.clone()]
+    assert proof_receipt_fits(rows, 2) && !proof_receipt_fits(rows, 1)
+    rows[1].clear()
+    assert !proof_receipt_fits(rows, 2) && !proof_receipt_fits([], 1)
+    assert proof_cached_answers(row, 1) is .Some
+    for pair in [("", "1"), ("x", "")] {
+        row.answers[0] = .Answer { question: q, observed: .Refuted { inputs: [pair.clone()] } }
+        assert proof_cached_answers(row, 1) is .None
+    }
+    row.answers[0] = .Answer { question: q, observed: .Refuted { inputs: [] } }
+    assert proof_cached_answers(row, 1) is .Some
+}
+
 /// The first request can ask shared or individual reachability. Reply
 /// once per marker in the exact order emitted by the driver.
 priv const RECEIPT_PROVED: str = "awk -F'\"' '/^[(]echo \"@(bad |reach |all)/ { print $$2; print ($$2 ~ /^@bad / ? \"unsat\" : \"sat\") }' \"$$1\"; echo \"$$end\""

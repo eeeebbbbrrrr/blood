@@ -102,6 +102,14 @@ priv fn proof_record_shape(r: ProofRecord) -> bool {
     }
 }
 
+/// Apply the same validation to a cached observation as to a pinned query
+/// input. A verdict by itself does not identify the question it answered.
+pub fn ProofRecord.answer_for(r: ProofRecord, expected: blood_core.ContentDigest) -> Option<blood.smt.Verdict> {
+    let .Answer { question, observed } = r else { return .None }
+    if expected.is_zero() || question != expected || !proof_record_shape(r) { return .None }
+    .Some(observed.clone())
+}
+
 /// Pinned by the proof driver, never fetched by a producer from disk or a solver.
 priv fn proof_result_input(p: blood_core.Product) -> blood_core.InputKey {
     blood_core.InputKey { subject: p.subject, kind: .Environment, argument: p.specialization }

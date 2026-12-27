@@ -51,6 +51,20 @@ priv fn proof_inputs_current(cs: blood.query.QuerySession, root: str, sources: b
     } else if opts.exits != "" { return false }
     cs.complete_selection()
 }
+
+/// A malformed generation must not be merged into the next successful
+/// write, even when the duplicate addressed some other selection.
+priv fn proof_report_envelope(raw: [u8]) -> Result<Vec<ProofReportRow>, str> from {} {
+    let records = blood.store_v2.open_envelope<Vec<ProofReportRow>>(PROOF_REPORT_TAG, raw) ?? return .Err("invalid-envelope")
+    if records.len() > PROOF_REPORT_MAX { return .Err("invalid-envelope") }
+    let seen = Set.new<blood_core.ContentDigest>()
+    for row in records {
+        if row.key.is_zero() { return .Err("invalid-envelope") }
+        if !seen.insert(row.key) { return .Err("duplicate-key") }
+    }
+    .Ok(move records)
+}
+
 priv fn proof_cache_status(cache: ProofCache, listed: bool, key: blood_core.ContentDigest, mut status: str)
     -> Option<ProofReportRow> needs { std.sys.Fs }
 {
@@ -58,21 +72,27 @@ priv fn proof_cache_status(cache: ProofCache, listed: bool, key: blood_core.Cont
     let file = cache.reports ?? return .None
     status = if (try std.sys.Fs.lstat(file.path)).ok() is .Some { "unreadable" } else { "cold" }
     let raw = file.read() ?? return .None
-    status = "invalid-envelope"
-    let records = blood.store_v2.open_envelope<Vec<ProofReportRow>>(PROOF_REPORT_TAG, raw.view_of()) ?? return .None
-    if records.len() > PROOF_REPORT_MAX { return .None }
+    let records = match proof_report_envelope(raw.view_of()) {
+        .Ok(rows) => move rows
+        .Err(why) => { status = move why; return .None }
+    }
     status = "different-key"
-    let at: Option<u64> = .None
-    for i in 0..records.len() {
-        if records[i].key != key { continue }
-        if at is .Some { status = "duplicate-key"; return .None }
-        at = .Some(i)
+    for row in move records {
+        if row.key != key { continue }
+        status = "invalid-report"
+        if row.report.strict || row.report.listed != listed || row.report.unknown != 0 ||
+            row.report.unchecked != (if listed { row.report.expected } else { 0 }) {
+            return .None
+        }
+        return .Some(move row)
     }
-    let index = at ?? return .None
-    status = "invalid-report"
-    let rep = records[index].report
-    if rep.strict || rep.listed != listed || rep.unknown != 0 || rep.unchecked != (if rep.listed { rep.expected } else { 0 }) {
-        return .None
-    }
-    .Some(records[index].clone())
+    .None
+}
+
+/// Recheck after source and tool validation or a potentially slow atomic
+/// write. The command watcher also checks for cancellation during rendering.
+priv fn proof_render(rep: ContractReport, fmt: blood.diag.RenderFormat, explain: str = "") -> blood.diag.Rendered
+    needs { ProofInterrupt } {
+    if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+    render_contract_report(rep, fmt, explain)
 }

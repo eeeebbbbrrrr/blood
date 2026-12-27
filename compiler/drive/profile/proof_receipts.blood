@@ -8,6 +8,17 @@ priv struct ProofReceipt {
     rows: Vec<Vec<blood.query.ProofRecord>>
 }
 
+/// A receipt cannot exceed the aggregate question budget of a fresh run.
+/// Check it before cloning any request parameters or pinning a single row.
+priv fn proof_receipt_fits(rows: Vec<Vec<blood.query.ProofRecord>>, budget: u64) -> bool {
+    let left = budget
+    for batch in rows {
+        if batch.len() == 0 || batch.len() > left { return false }
+        left -= batch.len()
+    }
+    rows.len() != 0
+}
+
 /// One settled plain function per job. Neither an omitted root nor an
 /// unrepresentable edge can be turned into an empty successful receipt.
 priv fn proof_receipt_eligible(units: Vec<ContractUnit>, evidence: blood.query.ProofUnitFacts,
@@ -69,7 +80,8 @@ priv fn proof_receipt_root(cs: blood.query.QuerySession, owner: blood.store_v2.S
     wanted: Option<blood.query.ProofRef>,
 ) -> Option<blood.query.ProofRef> needs { std.sys.Fs, std.sys.Process } {
     if !proof_receipt_eligible(units, evidence, calls, rep) || !contract_reconciled(rep) ||
-        rows.len() != units.len() || key.is_zero() || !cs.is_clean() || !cs.complete_selection() ||
+        rows.len() != units.len() || !proof_receipt_fits(rows, SOLVER_GOALS) || key.is_zero() ||
+        !cs.is_clean() || !cs.complete_selection() ||
         blood.query.CacheStamp.of(owner) != cs.result.evaluated || owner.owner() != cs.result.owner { return .None }
     let replay = request.clone()
     let members: Vec<blood.query.ProofRef> = []
@@ -77,7 +89,7 @@ priv fn proof_receipt_root(cs: blood.query.QuerySession, owner: blood.store_v2.S
     for i in calls.members {
         let b = evidence.bindings[i]
         let m = rep.scope[units[i].member]
-        if rows[i].len() < m.expected || rows[i].len() > SOLVER_GOALS { return .None }
+        if rows[i].len() < m.expected { return .None }
         let promise: Option<blood.Hash> = .None
         if m.interface_digest != "" {
             let digest = blood.Hash.from_hex(m.interface_digest) ?? return .None

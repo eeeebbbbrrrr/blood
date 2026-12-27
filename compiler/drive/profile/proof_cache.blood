@@ -55,7 +55,7 @@ priv fn proof_cache_rows(cache: ProofCache) -> Vec<ProofCacheRow> needs { std.sy
     let rows = blood.store_v2.open_envelope<Vec<ProofCacheRow>>(PROOF_CACHE_TAG, raw.view_of()) ?? return []
     if rows.len() > PROOF_CACHE_MAX { return [] }
     let seen = Set.new<blood_core.ContentDigest>()
-    for r in rows { if !seen.insert(r.key) { return [] } }
+    for r in rows { if r.key.is_zero() || r.answers.len() > SOLVER_GOALS || !seen.insert(r.key) { return [] } }
     move rows
 }
 
@@ -73,14 +73,13 @@ priv fn proof_cache_tools(cache: ProofCache, solvers: Vec<Solver>) -> Option<Vec
 }
 
 priv fn proof_cached_answers(row: ProofCacheRow, count: u64) -> Option<Vec<blood.smt.Verdict>> {
-    if row.answers.len() != count { return .None }
+    if row.answers.len() != count || count > SOLVER_GOALS || row.key.is_zero() { return .None }
     let out: Vec<blood.smt.Verdict> = []
     for i in 0..count {
-        let .Answer { question, observed } = row.answers[i] else { return .None }
-        if question != proof_observation_key(row.key, i) { return .None }
-        out.push(observed.clone())
+        let observed = row.answers[i].answer_for(proof_observation_key(row.key, i)) ?? return .None
+        out.push(move observed)
     }
-    if proof_settled(out) { .Some(move out) } else { .None }
+    .Some(move out)
 }
 
 /// Ask only questions without cached answers. Hold any new answers for the final input check.
@@ -209,7 +208,7 @@ priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, selected: Res
 priv fn proof_report_rows(cache: ProofCache) -> Vec<ProofReportRow> needs { std.sys.Fs } {
     let file = cache.reports ?? return []
     let raw = file.read() ?? return []
-    blood.store_v2.open_envelope<Vec<ProofReportRow>>(PROOF_REPORT_TAG, raw.view_of()) ?? []
+    match proof_report_envelope(raw.view_of()) { .Ok(rows) => move rows, .Err(_) => [] }
 }
 
 /// Keeps `report` first, then the older ones while there is room. A failed write only costs the work.

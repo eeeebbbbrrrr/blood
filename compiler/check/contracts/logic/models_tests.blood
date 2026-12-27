@@ -74,7 +74,7 @@ test "record and sparse discriminant projections require the selected typed payl
     assert changed.field(.Some(0), 0) is .None && changed.with_field(.None, 1, b) is .None
     let empty = ModelCase { tag: .Some(5) }
     let payload = ModelCase { tag: .Some(251), fields: [key] }
-    let cases = logic_layout(owner, [empty.clone(), payload.clone()]).get()?
+    let cases = logic_layout(owner, [empty, payload.clone()]).get()?
     let x = LogicModel.product(cases, .Some(251), [b.clone()]).get()?
     assert x.active(251) == .Some(true) && x.field(.Some(251), 0).get()? == b
     assert x.field(.Some(5), 0) is .None && x.field(.Some(1), 0) is .None

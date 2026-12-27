@@ -240,7 +240,12 @@ pub fn load_scalar_claims(mut pr: Proc, bytes: [u8]) {
 /// disappear. Thus we restrict only the logical questions and the two
 /// non-vacuity probes, after executing the body with its original domain.
 priv fn scalar_goals(mut ex: Ex, pr: Proc, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome) -> Option<str> {
-    if ex.used_contract || !ex.probes.domain || !ex.probes.normal_exit || !ex.probes.safety { return .None }
+    if !ex.probes.domain || !ex.probes.normal_exit || !ex.probes.safety { return .None }
+    // A checked loop has an independent concrete exit prefix which also
+    // requires the logical input domain. The abstract walk contributes
+    // only universal obligations, guarded by its admitted return paths.
+    // An ordinary modular witness does not yet enforce that domain.
+    if ex.used_contract && (pr.induction is .None || recurrence_group(pr) is .Some || !ex.probes.modular) { return .None }
     let domain = for i in 0..ex.goals.len() {
         if ex.goals[i].kind is .Domain { break i }
     } else { return .None }

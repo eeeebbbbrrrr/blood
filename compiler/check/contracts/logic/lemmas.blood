@@ -55,7 +55,7 @@ priv fn lemma_parts(unit: LogicalUnit) -> Vec<blood.codec.ProofDeclarationParts>
 
 /// Export only the checked statement. The consumer still requires the
 /// current producer unit, including all of that producer's dependencies.
-pub fn lemma_reference(tree: blood.Surface, unit: LogicalUnit, item: u64, env: LogicCatalog = LogicCatalog {})
+priv fn lemma_reference(tree: blood.Surface, unit: LogicalUnit, item: u64, env: LogicCatalog = LogicCatalog {})
     -> LogicCall fails { LogicFault }
 {
     let parts = lemma_parts(unit)?

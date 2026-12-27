@@ -109,7 +109,7 @@ priv fn numeric_node(n: blood.codec.ProofNode, sort: LogicSort, values: Vec<Logi
 /// Observe one canonical node in isolation. Callers inspecting a partial
 /// subterm must still account for its path. Evaluating its enclosing Boolean
 /// expression respects the original short-circuit and conditional branches.
-pub fn logic_numeric_value(unit: LogicalUnit, attachment: u64, node: u64) -> LogicNumeric fails { LogicFault } {
+priv fn logic_numeric_value(unit: LogicalUnit, attachment: u64, node: u64) -> LogicNumeric fails { LogicFault } {
     let root = blood.TextSpan { lo: 0, hi: 0 }
     if unit.numeric_key != check_logic_numbers(unit)? || attachment >= unit.proof.definition.attachments.len() {
         fail logic_fault(root, "stale logical arithmetic request")

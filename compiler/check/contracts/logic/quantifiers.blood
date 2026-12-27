@@ -114,7 +114,7 @@ priv fn logic_subtree_ends(nodes: Vec<blood.codec.ProofNode>) -> Vec<u64> {
     ends
 }
 
-pub fn logic_quant_plan(unit: LogicalUnit, attachment: u64, node: u64, options: QuantOptions = QuantOptions {})
+priv fn logic_quant_plan(unit: LogicalUnit, attachment: u64, node: u64, options: QuantOptions = QuantOptions {})
     -> QuantPlan fails { LogicFault }
 {
     let root = blood.TextSpan { lo: 0, hi: 0 }

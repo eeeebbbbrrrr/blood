@@ -131,7 +131,7 @@ pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTra
     loop_header_rows(unit.proof.definition, inventory, links)
 }
 
-pub fn loop_invariants(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,
+priv fn loop_invariants(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,
                        inherited: str = "") -> Option<Vec<LoopInvariant>> {
     .Some(loop_headers(item_text, cfg, trace, logical, inherited)?.invariants)
 }

@@ -1181,7 +1181,9 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         if ex.probes.enabled() && projected && (!split || !vals.all(|v| exact_product(v))) {
             witness_gap(mut ex, "a projected call argument")
         }
-        if top && !ex.probes.modular { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
+        // A pinned local callback walks its body even in modular mode.
+        // Its relay and closure share the budget of the outermost call.
+        if top && (!ex.probes.modular || local) { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
         // The proved function's direct calls answer for the callee's `requires`. Further down, that
         // is the callee's own proof, unless the call is itself part of a clause being blamed.
         let blame: Option<Blame> = if top { .Some(Blame { callee: label.clone(), at: t, site: origin }) } else if clause { fr.blame.clone() } else { .None }

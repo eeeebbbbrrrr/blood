@@ -27,6 +27,8 @@ pub struct ContractOptions {
     list: bool = false
     /// Require complete, fresh evidence for the whole selected scope.
     strict: bool = false
+    /// Require a logarithmic byte comparison bound and no BIR heap allocation.
+    search_bound: bool = false
     /// Restrict the selected graph to a concrete instance listed by a prior inventory.
     instance: str = ""
     /// Optional absence of overflow at specific wrapping operations.

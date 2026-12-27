@@ -27,6 +27,7 @@ priv fn review_kind(facet: str, before: Option<str>, after: Option<str>) -> str 
         "target" | "selector" | "instance" => if after is .None { "target-removed" } else { "target-changed" }
         "solver" => if after is .None { "solver-removed" } else { "solver-changed" }
         "selection" | "limits" => "solver-scope-changed"
+        "search-bound" => if after is .None { "search-bound-removed" } else { "search-bound-changed" }
         "member" => if after is .None { "member-removed" } else { "member-changed" }
         "root" => if after is .None { "root-removed" } else { "root-added" }
         "visibility" => if before == .Some("public") { "export-removed" } else { "visibility-changed" }

@@ -1,0 +1,194 @@
+namespace blood.drive;
+
+test "provider evidence needs the admitted revision, target options, model and compiler" {
+    let h = blood.Hash { a: 1, b: 0, c: 2, d: 0 }
+    let z = blood_core.ContentDigest.zero()
+    let current = blood.query.as_digest(h)
+    let meta = blood.PkgMeta { id: blood.PackageId { hi: 1, lo: 2 }, root: "std", entry: "",
+        name: "std", trust: .Std, allow_ffi: false }
+    let .Some((origin, upstream)) = provider_revision(meta, true, .Some(current), .None) else { assert false; return }
+    assert origin == "sysroot" && upstream == h.hex()
+    assert provider_revision(meta, true, .None, .Some(h)) is .None
+    assert provider_revision(meta, true, .Some(z), .Some(h)) is .None
+    meta.trust = .User
+    assert provider_revision(meta, true, .Some(current), .Some(h)) is .None
+    assert provider_revision(meta, false, .Some(current), .None) is .None
+    meta.is_external = true
+    let .Some((source, revision)) = provider_revision(meta, false, .None, .Some(h)) else { assert false; return }
+    assert source == "locked" && revision == h.hex()
+    let domain = blood_core.DomainDigest { space: blood_core.CacheSpace { toolchain: current, format: 1 }, policy: current }
+    let model = ProofPolicy { target: "x86_64-unknown-linux-gnu" }
+    let options = blood.query.CloseOptions {}
+    let initial = provider_context(domain, h, model, options)
+    let other = blood.hash_from_bytes([2u8; 32])
+    assert provider_context(domain, other, model, options) != initial
+    model.model += 1
+    assert provider_context(domain, h, model, options) != initial
+    model.model -= 1
+    options.unchecked_bounds = true
+    assert provider_context(domain, h, model, options) != initial
+    options.unchecked_bounds = false
+    domain.policy = blood.query.as_digest(other)
+    assert provider_context(domain, h, model, options) != initial
+}
+
+test "a sealed standard library supplies a checked contract but cannot supply proof by declaration" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-provider")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 171 }, "")?
+        assert staged_std_source("import proof", dir, """
+            namespace std;
+            pub fn echo(x: u64) -> u64 ensures { r => r == x } { x }
+            pub fn wrong(x: u64) -> u64 ensures { r => r == x } { 0u64 }
+            namespace std.rt;
+            pub fn rt_leaf() {}
+            pub fn buf_flush() { rt_leaf() }
+            """) == 0u8
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "front" }"#)
+        b2b_put(ws, "src/lib.blood", """
+            namespace front;
+            pub fn correct(x: u64) -> u64 ensures { r => r == x } { std.echo(x) }
+            pub fn stale(x: u64) -> u64 ensures { r => r == x } { std.wrong(x) }
+            """)
+        let args: Vec<str> = ["proof", "--list", "front.correct"]
+        let listed = contract_inventory_run(dir, id, args)?
+        if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        assert rep.listed && rep.proved == 0 && contract_reconciled(rep)
+        assert rep.scope.len() == 2 && rep.scope[0].provider is .None
+        let m = rep.scope[1]
+        let .Some(row) = m.provider else { assert false; return }
+        assert row.source == "sysroot" && provider_valid(m, rep.target, row)
+        assert !provider_valid(m, "different-target", row)
+        let broken = rep.clone()
+        broken.scope[1].provider = .None
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        broken.scope[1].provider = .Some(ProofProvider { version: row.version + 1, ..row.clone() })
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        broken.scope[1].provider = .Some(ProofProvider { checked: blood.zero_hash().hex(), ..row.clone() })
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        broken.scope[1].provider = .None
+        broken.scope[0].models = []
+        assert broken.scope[0].calls.len() == 1
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        // Unsupported imports remain inspectable, but must carry a boundary.
+        broken.scope[1].interface_status = "unavailable"
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        let opaque = boundary_opaque("package", m.name, rep.target)
+        boundary_stamp(mut opaque)
+        broken.scope[0].models.push(move opaque)
+        contract_freeze(mut broken)
+        assert contract_reconciled(broken) && !broken.discharge[0].closed
+        let warm = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        assert warm.scope[1].provider == m.provider && warm.manifest == rep.manifest
+
+        let solver = blood.drive_core.env_text("BLOOD_TEST_SOLVER")
+        if solver == "" && solver_find("z3", ws) is .Ok(found) { solver = found[0].path.clone() }
+        if solver == "" { return }
+        let ok = contract_inventory_run(dir, id, ["proof", "--strict", "--solver", solver.clone(), "front.correct"])?
+        if ok.code != 0 { let _ = dbg(ok.text.clone()); assert false; return }
+        let solved = std.json.decode<ContractReport>(ok.text.trim())?
+        assert solved.ok && solved.strict && solved.discharge.all(|d| d.closed)
+        assert solved.scope[1].provider == m.provider
+        let bad = contract_inventory_run(dir, id, ["proof", "--strict", "--solver", solver, "front.stale"])?
+        assert bad.code == 1
+        let invalid = std.json.decode<ContractReport>(bad.text.trim())?
+        assert invalid.defs.any(|d| d.name == "std.wrong" && d.goals.any(|g| g.verdict == "refuted"))
+        assert invalid.discharge.all(|d| !d.closed)
+    }
+}
+
+test "publication reopens the current SDK and refuses a different valid seal" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-sdk")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_STD_STORE"])
+        defer { bp_restore_env(env) }
+        blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
+        let disk = blood.drive_core.system_disk()
+        let id = contract_inventory_seed(dir, 173)?
+        let args: Vec<str> = ["proof", "--list", "front.run"]
+        let inv = parse_args(args, "$dir/db", .Json)?
+        let disabled = qv2_load_std(mut disk, inv, id.image)?
+        assert disabled.proof_db == .Some(inv.db.clone()) && proof_sdk_current(disabled)
+        assert proof_sdk_current(QueryStd {})
+        let lib = staged_open_std("first SDK", mut disk, dir, id)
+        assert proof_sdk_current(lib)
+        assert !proof_sdk_current(QueryStd { proof_db: disabled.proof_db.clone(), ..lib.clone() })
+        assert proof_sdk_current(QueryStd { dir: "${lib.dir}/.", ..lib.clone() })
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", r#"Package { name: "front" }"#)
+        b2b_put(ws, "src/lib.blood", "namespace front;\npub fn run(n: u64) -> u64 { std.std_helper(n) }\n")
+        let listed = contract_inventory_run(dir, id, args)?
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        let sources = blood.Hash.from_hex(rep.snapshot)?
+        let opts = ContractOptions { list: true }
+        let review = ProofReviewRequest {}
+        assert proof_files_current(ws, sources, false, lib, opts, .None, review)
+        assert staged_std_source("second SDK", "$dir/b", "namespace std;\npub fn std_helper(x: u64) -> u64 { x }\n") == 0u8
+        let other = staged_open_std("replacement SDK", mut disk, "$dir/b", id)
+        assert proof_sdk_current(other) && other.key != lib.key
+        let manifest = "${lib.dir}/$K2_MANIFEST_NAME"
+        let original = std.sys.Fs.read(manifest)?
+        std.sys.Fs.rename("${other.dir}/$K2_MANIFEST_NAME", manifest)?
+        assert !proof_files_current(ws, sources, false, lib, opts, .None, review)
+        std.sys.Fs.remove(manifest)?
+        assert !proof_sdk_current(lib)
+        std.sys.Fs.write(manifest, [0u8])?
+        assert !proof_sdk_current(lib)
+        std.sys.Fs.write(manifest, original)?
+        assert proof_files_current(ws, sources, false, lib, opts, .None, review)
+    }
+}
+
+test "a downstream proof separates dependency version, contract, target and implementation" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-version")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 172)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "workspace.blood", r#"Workspace { members: ["app", "lib"] }"#)
+        b2b_put(ws, "app/package.blood", r#"Package { name: "front", deps: [Dep { name: "support" }] }"#)
+        b2b_put(ws, "app/entry.blood", "namespace front;\npub fn run(n: u64) -> u64 { support.input(n) }\n")
+        let package = r#"Package { name: "support", version: "0.1.0" }"#
+        b2b_put(ws, "lib/package.blood", package)
+        let source = "namespace support;\npub fn input(n: u64) -> u64 requires n < 99 { n / 2 }\n"
+        b2b_put(ws, "lib/lib.blood", source)
+        let args: Vec<str> = ["proof", "--list", "front.run"]
+        let before = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        let .Some(first) = before.scope[1].provider else { assert false; return }
+        assert first.source == "workspace"
+        b2b_put(ws, "lib/package.blood", package.replace("0.1.0", "0.1.1"))
+        let newer = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        let .Some(next) = newer.scope[1].provider else { assert false; return }
+        assert next.revision != first.revision && next.promise != first.promise && newer.manifest != before.manifest
+        assert newer.scope[1].interface_digest == before.scope[1].interface_digest
+        b2b_put(ws, "lib/lib.blood", source.replace("n / 2", "n / 3"))
+        let body = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        let .Some(changed) = body.scope[1].provider else { assert false; return }
+        assert changed.promise == next.promise && changed.implementation != next.implementation
+        b2b_put(ws, "lib/lib.blood", source.replace("n / 2", "n / 3").replace("n < 99", "n < 98"))
+        let claim = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        let .Some(updated) = claim.scope[1].provider else { assert false; return }
+        assert updated.promise != changed.promise && updated.revision == changed.revision
+        let wasm = contract_inventory_run(dir, id, ["proof", "--list", "--target", "wasm32", "front.run"])?
+        if wasm.code != 0 { let _ = dbg(wasm.text.clone()); assert false; return }
+        let cross = std.json.decode<ContractReport>(wasm.text.trim())?
+        let .Some(other) = cross.scope[1].provider else { assert false; return }
+        assert other.promise != updated.promise && other.revision == updated.revision
+    }
+}

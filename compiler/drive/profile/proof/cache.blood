@@ -7,7 +7,7 @@
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v19"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v20"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, answers: Vec<blood.query.ProofRecord> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v40"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v41"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -231,6 +231,7 @@ priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, selected: Res
     let .Ok(solvers) = selected else { return .None }
     let raw = proof_cache_tools(cache, solvers) ?? return .None
     bind.Pack.pack(opts.list, mut raw.items)
+    bind.Pack.pack(opts.search_bound, mut raw.items)
     bind.Pack.pack(opts.instance, mut raw.items)
     bind.Pack.pack(opts.no_wrap, mut raw.items)
     bind.Pack.pack(facts, mut raw.items)

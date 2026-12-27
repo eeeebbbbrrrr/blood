@@ -35,6 +35,7 @@ pub struct InductionRow {
 }
 
 pub struct Induction {
+    pub search_bound: bool = false
     pub cuts: Vec<blood.cfg.LoopCut>
     pub rows: Vec<InductionRow>
     pub no_wrap: Vec<(u64, u64)>
@@ -142,7 +143,7 @@ priv fn iteration_goal(mut ex: Ex, index: u64, phase: str, st: State, ok: str) {
     push_goal(mut ex, .Ensures, .None, .None, st.pc, bad, 0, st.uncertain)
     let last = ex.goals.len() - 1
     ex.goals[last].key = "logical/$index/$phase"
-    if phase != "entry" { ex.goals[last].inexact = .Some(ITERATION_REASON) }
+    if phase != "entry" && phase != "cost/entry" { ex.goals[last].inexact = .Some(ITERATION_REASON) }
 }
 
 priv fn iteration_predicate(mut ex: Ex, pr: Proc, plan: Induction, row: InductionRow, args: Vec<Val>, st: State) -> Option<str> {
@@ -168,7 +169,14 @@ priv fn iteration_enter(mut ex: Ex, pr: Proc, plan: Induction, k: u64, args: Vec
     for row in plan.rows {
         if row.cut != k { continue }
         let ok = match row.kind {
-            .Measure => iteration_measure(mut ex, plan, row, args, st)?.valid
+            .Measure => {
+                let rank = iteration_measure(mut ex, plan, row, args, st)?
+                if plan.search_bound {
+                    let start = search_start(mut ex, args, rank)?
+                    iteration_goal(mut ex, row.index, "cost/entry", st, start)
+                }
+                rank.valid.clone()
+            }
             .Invariant => iteration_predicate(mut ex, pr, plan, row, args, st)?
             .Frame => iteration_permission(mut ex, pr, plan, row, args, st, mut walk)?
         }
@@ -231,6 +239,10 @@ priv fn iteration_back(mut ex: Ex, pr: Proc, plan: Induction, k: u64, b: u64, ed
             let before = walk.previous.lookup(row.index)?
             let after = iteration_measure(mut ex, plan, row, args, st)?
             let less = measure_descends(mut ex, before, after)?
+            if plan.search_bound {
+                let half = search_half(mut ex, before, after)?
+                iteration_goal(mut ex, row.index, "cost/back/$j", st, half)
+            }
             both(mut ex, after.valid, less)
         } else { iteration_predicate(mut ex, pr, plan, row, args, st)? }
         iteration_goal(mut ex, row.index, "back/$j", st, ok)

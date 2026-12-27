@@ -60,6 +60,7 @@ priv fn proof_run_receipt(rep: ContractReport, r: ProofReviewRequest, cache: Pro
     }
     let request = blood_core.packed(opts.strict)
     bind.Pack.pack(opts.list, mut request.items)
+    bind.Pack.pack(opts.search_bound, mut request.items)
     bind.Pack.pack(opts.cache_mode, mut request.items)
     bind.Pack.pack(opts.solver != "", mut request.items)
     bind.Pack.pack(rep.targets, mut request.items)
@@ -103,7 +104,7 @@ priv fn proof_run_receipt_matches(rep: ContractReport, expected: Option<ProofRun
 /// Issue only after final synchronization. Stored reports are unsigned
 /// observations and never supply a receipt on a later invocation.
 priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest, cache: ProofCache,
-                      opts: ContractOptions, sources: blood.Hash, fmt: blood.diag.RenderFormat)
+                      opts: ContractOptions, sources: blood.Hash, fmt: blood.diag.RenderFormat, lib: QueryStd)
     -> blood.diag.Rendered needs { ProofInterrupt, std.os.Libc } {
     if fmt is .Json && opts.explain == "" {
         rep.status = proof_status(rep)
@@ -111,6 +112,7 @@ priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest
     }
     let rendered = proof_render(rep, fmt, opts.explain)
     if !proof_policy_current(root, r) { return qv2_b2b_host_fault("proof policy changed before reporting", fmt) }
+    if !proof_sdk_current(lib) { return qv2_b2b_host_fault("proof standard library changed before reporting", fmt) }
     rendered
 }
 

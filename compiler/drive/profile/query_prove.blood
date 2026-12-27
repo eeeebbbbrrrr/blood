@@ -459,6 +459,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
     kept.resources = review.resources.clone()
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
+        metrics: ProofMetrics { first_limit_ms: kept.resources.first_ms, retry_limit_ms: kept.resources.retry_ms },
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
         no_wrap: if contracts is .Some(o) { o.no_wrap.clone() } else { [] },
     }

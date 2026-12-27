@@ -129,6 +129,19 @@ encoder follows the lowered saved result and the state at each clause, including
 that join after different assignments. Missing, repeated or bypassed checks prevent strict
 acceptance.
 
+For a function declaring `fails`, [lowering](../cfg/lower_bir/failures.blood) wraps a
+successful result in tag zero. Only that tag can witness a successful exit or owe a
+result refinement. Each error tag skips success clauses. Calls carry both the selected
+payload and the final state into the caller's handler, default or propagation path.
+An ordinary enum returned as a value counts as success for every variant.
+
+The walk follows the emitted `defer` and `errdefer` copies in execution order.
+A trap ends the path immediately. A mutable scalar keeps its writes on both success
+and failure, and owes its refinement on both paths. The supported cases use distinct
+unprojected mutable arguments, scalar results and flat error records with scalar
+fields. Unsupported payloads, projected destruction, inconsistent cleanup masks
+and cooperative interruption leave verification incomplete.
+
 Strict success covers the recorded obligations under the stated scalar BIR premises. The driver
 trusts the front end, typed scalar ownership bookkeeping, lowering and solver. External services,
 native boundaries and non-scalar state can prevent strict acceptance even without clauses.

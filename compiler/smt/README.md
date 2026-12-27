@@ -4,10 +4,27 @@
 
 See [Verification claims and evidence](verification.md) for the limits of current advice and the proposed strict policy.
 
-`blood proof [FILE|DIR|SYM...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
+`blood proof [ROOT...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
 any input. `compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood`) and reads the
 answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` finds the functions and
 `solvers.blood` runs the solvers.
+
+## Choosing the scope
+
+Use `blood --json proof --list [ROOT...]` for a solver-free inventory. Roots default to `.`.
+Select a file, directory, package or exact symbol. Qualify a symbol as `pkg:ns.symbol` when
+several declarations match, including private ones. Overlapping roots select each member once.
+Use `--target TRIPLE` to override `BLOOD_NATIVE_TARGET` or the host target. The report identifies
+the target and source snapshot. Run separate commands for packages with different FFI grants
+or native callbacks. A shared proof link requires the same permissions at every root.
+
+The `scope` array lists roots and linked dependencies, even functions with no contract. Follow
+`dependencies` by `id`, inspect `premises` for external inputs and `reason` for exclusions. Tests need
+a harness and generic declarations need concrete instantiations. To select a linked specialization
+or closure, copy its `id` into `blood proof --instance ID [ROOT...]` with the same roots and target.
+This selects that instance and its dependencies, including native callbacks required by the link.
+An absent ID fails the command. Each entry in
+`defs` associates reported clauses with its scope member by ID.
 
 ## Invariants and trust boundaries
 
@@ -20,8 +37,8 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
   picks them.
 - **Settled answers are kept.** `proof_cache.blood` keeps a function's verdicts in the store, under
   everything its solvers are told, the solvers themselves and the compiler. A question that ran out of
-  time is not kept. A finished report is kept whole, under the sources, library, settings and targets
-  it was made from, so repeating an unchanged run reads no function. `BLOOD_NO_VERDICT_CACHE=1` asks
+  time is not kept. A finished report is keyed by the sources, library, settings, target, selected
+  exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
   everything again.
 - **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
   start one. `--list` shows the clauses without a solver.
@@ -40,8 +57,8 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
 - **Rewrites keep every value.** `fold.blood` may only replace a term with one that is equal for every
   input, and `fold_tests.blood` tries each rule on every value of a small width. Slicing a script
   drops definitions no question uses, and never an `assert`.
-- **Skip only on a clear answer.** Most functions have no contract and are never linked. One whose body,
-  closures or callees could not be read is kept, so the list never misses a clause to save time.
+- **Inventory before encoding.** Walk the selected link before looking for contract clauses. A body
+  without a clause stays in the inventory. An unavailable body needs an explicit reason.
 
 ## What a verdict covers
 
@@ -52,10 +69,10 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
   ends there. Other traps, such as an overflow in the body, are not reported.
 - **Not followed yet:** loops (a local a loop writes becomes unknown), recursion, floating point, the
   elements of arrays and slices (lengths are exact), calls through function values, and generic
-  functions.
+  templates without a concrete instance.
 - **Struct inputs are any field values.** A counterexample may name a value that no public function can
   build. State the invariant in `requires`, or read the verdict as "this function alone does not
   ensure it".
-- A closure is checked under the function that holds it. What it is called with is not tracked, so its
+- A closure has its own ID under the function that holds it. What it is called with is not tracked, so its
   clauses are `proved` or `unknown`.
 - A clause called through a function value is not listed, and neither is a trap inside an `ensures`.

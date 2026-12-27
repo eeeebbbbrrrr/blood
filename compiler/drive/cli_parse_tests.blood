@@ -1355,7 +1355,12 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--in" { return ["rewrite", "--pass", "namespace-semicolon", "--in", "src"] }
         return ["rewrite", "--pass", "namespace-semicolon", flag.clone()]
     }
-    if verb == "proof" && flag == "--solver" { return ["proof", "--solver", "z3", "app.main"] }
+    if verb == "proof" {
+        if flag == "--solver" { return ["proof", "--solver", "z3", "app.main"] }
+        if flag == "--target" { return ["proof", "--target", "wasm32", "app.main"] }
+        if flag == "--instance" { return ["proof", "--instance", "abc", "app.main"] }
+        return ["proof", flag.clone(), "app.main"]
+    }
     if verb == "bench" {
         if flag == "-k" { return ["bench", "-k", "sum"] }
         if flag == "--samples" || flag == "--warmup-ms" || flag == "--min-ms" { return ["bench", flag.clone(), "3"] }
@@ -2036,8 +2041,30 @@ test "cli_parse: build accepts optional ENTRY and -o, keeps --std-store, and rej
     }
 }
 
-test "cli_parse: build, run, and profile refuse a blank --target instead of reading it as the host" {
-    for verb in ["build", "run", "profile"] {
+test "cli_parse: proof preserves package, instance and target selectors" {
+    match pa(["proof", "--list", "--target", "wasm32", "--instance=abc", "lib:app.run", "src/"])?.cmd {
+        .Profile { req } => {
+            assert req.target == "wasm32" && req.entry == "lib:app.run"
+            assert req.mode is .Contracts { targets, options } && options.list && options.instance == "abc" && targets == ["lib:app.run", "src/"]
+        }
+        _ => assert false
+    }
+    assert pa(["proof"])?.cmd is .Profile { req } && req.target == "" && req.mode is .Contracts { targets, options } && targets == ["."] && options.instance == ""
+    assert try { let _ = pa(["proof", "--target=unknown-platform"])?; false } catch {
+        e => e is CliError.BadOperand { verb: "proof", arg: "unknown-platform", .. }
+    }
+    for blank in ["", " ", "\t"] {
+        assert try { let _ = pa(["proof", "--instance=$blank"])?; false } catch {
+            e => e is CliError.BadOperand { verb: "proof", arg: "--instance", .. }
+        }
+    }
+    assert try { let _ = pa(["profile", "--prove", "--instance", "abc", "app.run"])?; false } catch {
+        e => e is CliError.UnknownFlag { flag: "--instance" }
+    }
+}
+
+test "cli_parse: build, run, profile and proof refuse a blank --target instead of reading it as the host" {
+    for verb in ["build", "run", "profile", "proof"] {
         for blank in ["", "  ", "\t"] {
             let argvs: Vec<Vec<str>> = [[verb.clone(), "--target", blank.clone(), "my.main"], [verb.clone(), "my.main", "--target=$blank"]]
             for argv in argvs {

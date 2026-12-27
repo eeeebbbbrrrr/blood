@@ -175,8 +175,8 @@ priv fn qv2_b2b_entry(decls: [V2Decl], name: str) -> Result<u64, Qv2Miss> {
 /// declarations. A generated file the capture supplied has no project path to inspect for
 /// native inputs, so it links with the empty spec its own source requires. `takes_tests` controls
 /// whether `PkgNativeResolver.resolve` includes `allow_ffi: true` local `test_deps` (derived from
-/// the loaded program's `LoadPurpose`).
-fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, mut request: blood.query.QueryRequest, roots: Qv2Roots, decls: [V2Decl], injected: str, fmt: blood.diag.RenderFormat, takes_tests: bool) -> Result<Vec<V2Root>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+/// the loaded program's `LoadPurpose`). A shared proof link requires identical grants at every root.
+priv fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, mut request: blood.query.QueryRequest, roots: Qv2Roots, decls: [V2Decl], injected: str, fmt: blood.diag.RenderFormat, takes_tests: bool, proof_link: bool = false) -> Result<Vec<V2Root>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
     let picked: Vec<u64> = match roots {
         Qv2Roots.Defs(wanted) => {
             if wanted.len() == 0 { return Result<Vec<V2Root>, blood.diag.Rendered>.Ok([]) }
@@ -230,8 +230,8 @@ fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.st
             let l = try {
                 resolver.resolve(mut disk, d.path, target.triple, takes_tests)?
             } catch { err => return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: qv2_workspace_fault_text(err) }, fmt, 1u8)) }
-            let rf: Vec<str> = if l.native_callbacks.len() != 0 { std.mem.take(mut l.ffi_packages) } else { [] }
-            let rc: Vec<str> = if l.native_callbacks.len() != 0 { std.mem.take(mut l.native_callbacks) } else { [] }
+            let rf: Vec<str> = if proof_link || l.native_callbacks.len() != 0 { std.mem.take(mut l.ffi_packages) } else { [] }
+            let rc = std.mem.take(mut l.native_callbacks)
             (move rf, move rc, blood.emit.native_link_from_spec(move l))
         }
         if !scope_seen {
@@ -239,6 +239,10 @@ fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.st
             shared_ffi_pkgs = move root_ffi
             shared_native_cbs = move root_cbs
         } else if scope_uniform && (shared_ffi_pkgs != root_ffi || shared_native_cbs != root_cbs) {
+            if proof_link {
+                let first = decls[picked[0]].name.pkg
+                return .Err(qv2_b2b_refusal("proof", "invalid_scope", "packages `$first` and `${d.name.pkg}` have different FFI grants or native callbacks. Run `blood proof` separately for each package.", fmt))
+            }
             scope_uniform = false
             shared_ffi_pkgs = []
             shared_native_cbs = []
@@ -246,7 +250,7 @@ fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.st
         selected.push(V2Root { product, name: move full, native })
     }
     if products.len() == 0 { return Result<Vec<V2Root>, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "no matching definitions", reason: .EmptySelection }, fmt, 1u8)) }
-    if scope_uniform && shared_native_cbs.len() != 0 {
+    if scope_uniform && (shared_native_cbs.len() != 0 || (proof_link && shared_ffi_pkgs.len() != 0)) {
         qv2_set_native_target(mut request, move target, move shared_ffi_pkgs, move shared_native_cbs)
     }
     request.scope = blood.query.QueryScope.Roots(products)

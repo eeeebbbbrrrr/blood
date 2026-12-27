@@ -41,6 +41,7 @@ pub struct Feasibility {
 pub struct Proc {
     name: str
     pub laws: Refinements = Refinements {}
+    pub promises: Option<ExitPromises> = .None
     f: compiler.BirFunction
     types: Vec<compiler.BirTypeNode>
     refs: Vec<Option<blood.Hash>>
@@ -133,6 +134,7 @@ pub enum GuardCondition {
     Utf8
     TestCheck
     Refinement
+    Exit
     Trap
 }
 

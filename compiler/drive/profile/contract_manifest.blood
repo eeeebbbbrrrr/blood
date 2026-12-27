@@ -241,7 +241,8 @@ priv fn contract_discover(
         }
     }
     let ownership = false
-    let domain = false
+    let domain = pr.promises is .Some
+    contract_exit_checks(mut d, body, member, pr, .None)
     if member.kind == "closure" {
         assumptions.push("Closure arguments and captures have no known relationship")
         limitation = "unverified closure environment"
@@ -343,6 +344,7 @@ priv fn contract_discover(
                 let p = contract_point(d.file, origin, ctx)
                 let first = d.goals.len()
                 contract_crossings(mut d, p, pr, b, .None, member.source, origin)
+                contract_exit_checks(mut d, p, member, pr, .Some(b.to_u32()))
                 for j in first..d.goals.len() {
                     if d.goals[j].origin == "" { limitation = "unresolved refined return" }
                 }
@@ -398,6 +400,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
     bind.Pack.pack(rep.targets, mut raw.items)
     bind.Pack.pack(rep.instance, mut raw.items)
     bind.Pack.pack(rep.no_wrap, mut raw.items)
+    bind.Pack.pack(rep.exit_digest, mut raw.items)
     bind.Pack.pack(rep.premises, mut raw.items)
     bind.Pack.pack(rep.scope, mut raw.items)
     bind.Pack.pack(rep.expected, mut raw.items)
@@ -429,16 +432,16 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v4", raw).hex()
+    blood.digest("blood.proof.manifest.v5", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be
 /// in the linked graph after expansion, so their text may need another read.
 priv fn contract_manifest(
     mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
-    bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport,
+    bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport, move prepared: Option<Map<str, blood_core.DefName>> = .None,
 ) -> Map<str, blood_core.DefName> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let names = contract_sources(mut cs, units, bodies, sites, mut rep)?
+    let names = prepared ?? contract_sources(mut cs, units, bodies, sites, mut rep)?
     let calls = contract_call_components(bodies)
     let selected: Set<str> = []
     for origin in rep.no_wrap { let _ = selected.insert(origin.clone()) }

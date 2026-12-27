@@ -1,0 +1,118 @@
+namespace blood.smt;
+
+priv fn exit_spec(expr: str, post: bool) -> ExitPredicate fails { blood.Rejected, InvalidExit } {
+    let (tree, id) = blood.parse_data_expr(expr)?
+    let ty = compiler.BirTypeNode.Scalar { scalar: .U64 }
+    let params: Vec<ExitField> = [ExitField { name: "mode", ty: ty.clone() }, ExitField { name: "log", ty: ty.clone() }]
+    let fields: Option<Vec<ExitField>> = if post { .Some([ExitField { name: "code", ty }]) } else { .None }
+    exit_predicate(tree, id, params, fields)?
+}
+
+test "one successful execution is distinct from required success and allowed failure" {
+    let src = """
+        namespace cases;
+        struct Bad { code: u64 }
+        fn choose(mode: u64, mut log: u64) -> u64 fails { Bad } {
+            if mode == 1u64 { return 7u64 }
+            errdefer { log = 3u64 }
+            fail Bad { code: 17u64 }
+        }
+        fn entry() -> u64 { let x = 0u64; choose(1u64, mut x) ?? 9u64 }
+        """
+    let p = failure_program(blood.check.check_k2_link([], src, "cases.entry")?)
+    let at = for i in 0..p.procs.len() { if p.procs[i].f.fails is .Some { break i } } else { assert false; return }
+    for (required, allowed) in [("true", false), ("old(mode) == 1", true)] {
+        let permit = FailurePromise {
+            variant: 1, permitted: .Some(exit_spec("mode != 1", false)?),
+            post: .Some(exit_spec("log == 3 && error.code == 17", true)?),
+            writes: .Some(if allowed { [1u32] } else { [] }),
+        }
+        p.procs[at].promises = .Some(ExitPromises { stamp: blood.zero_hash(), success: .Some(exit_spec(required, false)?), errors: .Some([permit]) })
+        let enc = encode(p, at, et_params(), Feasibility { domain: true, normal_exit: true, safety: true })
+        assert request_fits(enc)
+        for mode in [0u64, 1, 2] {
+            let answers = 0u64
+            for g in enc.goals {
+                if g.blocked is .Some(why) { let _ = dbg(why.clone()); assert false; return }
+                if g.kind is .NormalExit {
+                    answers += 1
+                    assert ev_holds(enc, [mode, 0], g.reach) == (mode == 1)
+                }
+                if g.kind is .Safety { point } && point.role is .Exit { claim, .. } {
+                    answers += 1
+                    if claim is .Permit | .Writes | .Post {
+                        assert g.route.len() == 1 && g.route[0].inst is .None
+                        assert g.route[0].block == point.block.to_u64()
+                        assert g.route[0].guard is .Some((role, .Exit)) && role == point.role
+                    } else { assert g.route.len() == 0 }
+                    let bad = ev_holds(enc, [mode, 0], g.bad)
+                    match claim {
+                        .Total | .Conditional => assert bad == (mode != 1 && required == "true")
+                        .Writes => assert bad == (mode != 1 && !allowed)
+                        .Permit | .Post => assert !bad
+                        .ErrorsOnly => assert false
+                    }
+                }
+            }
+            assert answers == 5
+        }
+    }
+}
+
+test "a restored value still records the actual nested write before a permitted error" {
+    let src = """
+        namespace cases;
+        struct Bad { code: u64 }
+        fn update(mode: u64, mut log: u64) {
+            if mode == 0u64 { let save = log; log = 3u64; log = save }
+        }
+        fn deny(mode: u64, mut log: u64) -> u64 fails { Bad } {
+            update(mode, mut log)
+            fail Bad { code: 13u64 }
+        }
+        fn entry() -> u64 { let x = 0u64; deny(1u64, mut x) ?? 9u64 }
+        """
+    let p = failure_program(blood.check.check_k2_link([], src, "cases.entry")?)
+    let at = for i in 0..p.procs.len() { if p.procs[i].f.fails is .Some { break i } } else { assert false; return }
+    for errors_only in [true, false] {
+        let policy = ExitPromises { stamp: blood.zero_hash(), only_errors: errors_only }
+        if errors_only {
+            policy.errors = .Some([FailurePromise { variant: 1, writes: .Some([]),
+                post: .Some(exit_spec("old(log) == log && error.0 == 13", true)?) }])
+        } else {
+            policy.success = .Some(exit_spec("true", false)?)
+            policy.errors = .Some([])
+        }
+        p.procs[at].promises = .Some(move policy)
+        let enc = encode(p, at, et_params(), Feasibility { domain: true, normal_exit: true, safety: true })
+        assert enc.goals.any(|g| g.kind is .NormalExit && g.reach == "false")
+        let count = 0u64
+        for g in enc.goals {
+            if g.blocked is .Some(why) { let _ = dbg(why.clone()); assert false; return }
+            if g.kind is .Safety { point } && point.role is .Exit { claim, .. } {
+                count += 1
+                for mode in [0u64, 1] {
+                    let bad = ev_holds(enc, [mode, 5], g.bad)
+                    match claim {
+                        .Total | .Permit => assert bad == !errors_only
+                        .Writes => assert bad == (mode == 0)
+                        .Post | .ErrorsOnly => assert !bad
+                        .Conditional => assert false
+                    }
+                }
+            }
+        }
+        assert count == (if errors_only { 4u64 } else { 2u64 })
+    }
+}
+
+test "exit predicate typing rejects wrong fields and untyped or partial expressions" {
+    for expr in ["log == -1", "log == 18446744073709551616", "log == true", "error.code == 3", "old(log) / 0 > 1", "missing(mode)", "mode + 2"] {
+        let invalid: Option<ExitPredicate> = try exit_spec(expr, false)
+        assert invalid is .None
+    }
+    for expr in ["error.foreign == 3", "error.1 == 2", "old(error.code) == 1"] {
+        let invalid: Option<ExitPredicate> = try exit_spec(expr, true)
+        assert invalid is .None
+    }
+}

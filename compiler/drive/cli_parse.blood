@@ -87,7 +87,7 @@ pub const VERB_SPECS: [VerbSpec; 20] = [
     VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target=", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
-    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list|--strict|--replay MANIFEST/ID] [--solver NAME,...] [--target TRIPLE] [--instance ID] [--no-wrap ORIGIN,...] [FILE|DIR|PKG|SYM|PKG:SYM...]", flags: "--list --strict --solver= --target= --instance= --no-wrap= --replay=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list|--strict|--replay MANIFEST/ID] [--solver NAME,...] [--target TRIPLE] [--instance ID] [--no-wrap ORIGIN,...] [--exits FILE] [FILE|DIR|PKG|SYM|PKG:SYM...]", flags: "--list --strict --solver= --target= --instance= --no-wrap= --replay= --exits=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Guide, verb: "guide", args_help: "[topic|list]", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -954,7 +954,11 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                 replay.byte(64) != '/' || !prof_is_lower_hex(replay[0..64])) {
                 fail CliError.BadOperand { verb: verb.clone(), arg: "--replay", want: "MANIFEST/ID from the JSON inventory, without --list or --strict", refusal: true }
             }
-            let options = ContractOptions { solver, instance, list, strict, no_wrap, replay }
+            let exits = split.values.lookup("--exits") ?? ""
+            if split.values.contains("--exits") && (exits.trim() == "" || checkout_rel_fault(exits) is .Some) {
+                fail CliError.BadOperand { verb: verb.clone(), arg: exits.clone(), want: "a normalized workspace-relative file for --exits", refusal: true }
+            }
+            let options = ContractOptions { solver, instance, list, strict, no_wrap, replay, exits }
             Command.Profile { req: ProfileRequest { entry: targets[0].clone(), target, mode: .Contracts { targets, options } } }
         }
         CommandVerb.Pkg => parse_pkg_command(mut pos, split)?
@@ -1416,6 +1420,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
             "--strict requires complete evidence for the selected roots and their dependencies. Incomplete verification exits with status 1.",
             "--list shows the obligations without running a solver. Choose either --list or --strict.",
             "--replay MANIFEST/ID requires --json. Recheck one goal and emit its private SMT scripts and tool identities.",
+            "--exits FILE adds proof-only failure policies and required-success claims from a workspace-relative file.",
             "--no-wrap ORIGIN,... checks selected wrapping arithmetic. Use guard origins with can_check_wrap in the JSON inventory.",
             "--solver accepts a comma-separated list of solver names or paths. Omit it to use installed solvers. Invalid options exit with status 2.",
         ]

@@ -20,6 +20,9 @@ priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
     differences: Vec<str> = []
+    frames: bool = false
+    /// Paths known to end at a typed failure of the root, after cleanup.
+    typed_errors: str = "false"
     probes: Feasibility = Feasibility {}
     /// A missing execution can bypass every return site. Check this after
     /// the whole walk, independent of the order in which arms were visited.
@@ -58,6 +61,8 @@ priv struct Blame { callee: str, at: u64, site: Option<u32> }
 priv struct SlotValue { id: ValueId, value: Val, escaped: Option<str> }
 
 priv struct State {
+    /// Paths on which each mutable parameter was written, including nested calls.
+    written: Vec<str> = []
     slots: Vec<SlotValue>
     pc: str
     consumed: Set<u32> = Set.new()
@@ -102,6 +107,7 @@ priv struct Frame {
 
 priv struct Outcome {
     pc: str, value: Val, finals: Vec<Val>
+    written: Vec<str> = []
     uncertain: Option<str> = .None
     priv entry_gap: Option<str> = .None
 }
@@ -508,6 +514,16 @@ priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
         let escaped = if a.escaped is .Some(_) { a.escaped.clone() } else { b.escaped.clone() }
         let v = join(mut ex, src.pc, a.value, b.value)
         dst.slots[s] = slot_value(mut ex, move v, escaped)
+    }
+    if ex.frames {
+        if dst.written.len() != src.written.len() { witness_gap(mut ex, "incomplete write history") }
+        else {
+            for k in 0..dst.written.len() {
+                if dst.written[k] != src.written[k] {
+                    dst.written[k] = define_bool(mut ex, "(or ${dst.written[k]} ${src.written[k]})")
+                }
+            }
+        }
     }
     for r in src.consumed.items_view() { let _ = dst.consumed.insert(r) }
     if src.prior != dst.prior { dst.prior = .None }
@@ -1056,7 +1072,13 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         fr.regs[dst.to_u64()] = out.value
         for i in 0..args.len() {
             if args[i] is .ByPlace { place, convention } {
-                if convention is .Inout { replace_place(mut ex, pr, mut st, place, out.finals[i]) }
+                if convention is .Inout {
+                    if ex.frames && st.pc != "false" {
+                        if i >= out.written.len() { witness_gap(mut ex, "missing callee write history") }
+                        else { record_write(mut ex, pr.f, mut st, place.root, out.written[i]) }
+                    }
+                    replace_place(mut ex, pr, mut st, place, out.finals[i])
+                }
                 else if convention is .Move { replace_place(mut ex, pr, mut st, place, lost("a moved value")) }
             }
         }
@@ -1408,6 +1430,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     let edges = [compiler.successors(b.term) for b in f.blocks]
     let rpo = order(edges)
     let entry = State { slots: [], pc: pc.clone() }
+    if ex.frames { entry.written = Vec.filled(f.params.len(), "false") }
     if rpo.len() == 0 { uncertain_path(mut ex, mut entry, "missing function body") }
     if f.fails is .Some(_) && !failure_abi(pr) { uncertain_path(mut ex, mut entry, "unrecognized typed failure ABI") }
     if f.budget is .Some(_) || f.needs.len() != 0 || f.wired.len() != 0 || f.uses_arena {
@@ -1467,6 +1490,12 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             let site = GoalSite { proc: at, block: b, inst: .Some(i) }
             ex.route.push(site)
             step(mut ex, p, at, mut fr, mut st, f.blocks[b].insts[i], in_clause, stack)
+            if ex.frames && st.pc != "false" && !(f.blocks[b].insts[i].op is .Call) {
+                if writes(pr.types, f, f.blocks[b].insts[i].op) is .Some(roots) {
+                    let pc_at_write = st.pc.clone()
+                    for slot in roots { record_write(mut ex, f, mut st, slot, pc_at_write) }
+                } else { witness_gap(mut ex, "missing instruction write history") }
+            }
             if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
             // A dead call can have no symbolic return value. There is no result
             // to lose when the execution has already stopped.
@@ -1519,6 +1548,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
                 if st.masks.len() != 0 { uncertain_path(mut ex, mut st, "return inside cleanup mask") }
                 if fr.safety {
                     ex.route.push(GoalSite { proc: at, block: b, inst: .None })
+                    check_failure(mut ex, pr, args, st, b, origin, fr.regs[value.to_u64()])
                     refined_return(mut ex, st, pr, b, origin, args, fr.regs[value.to_u64()])
                     if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
                 }
@@ -1568,6 +1598,12 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         }
     }
     if top && ex.probes.domain { push_goal(mut ex, .Domain, .None, .None, admitted, "false", 0, entry_gap) }
+    let out = finish_exits(mut ex, f, move exits, move entry_gap, move interrupted)
+    if top && fr.safety { check_success(mut ex, pr, args, admitted, out.pc) }
+    out
+}
+
+priv fn finish_exits(mut ex: Ex, f: compiler.BirFunction, move exits: Vec<(State, Val)>, move entry_gap: Option<str>, move interrupted: str) -> Outcome {
     // An interrupt transfers control back to the caller's InterruptTake.
     // Preserve those paths for cleanup checks without treating them as
     // normal exits or trusting any value across the unmodelled transfer.
@@ -1589,7 +1625,7 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         let s = q.slot.to_u64()
         finals.push(end.slots[s].value.clone())
     }
-    Outcome { pc: end.pc.clone(), value, finals: move finals, uncertain: end.uncertain, entry_gap }
+    Outcome { pc: end.pc.clone(), value, finals: move finals, written: move end.written, uncertain: end.uncertain, entry_gap }
 }
 
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`
@@ -1599,6 +1635,9 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     let ex = Ex { probes }
     for pair in no_wrap { let _ = ex.no_wrap.insert(pair) }
     let pr = p.procs[at]
+    if pr.promises is .Some(policy) && policy.errors is .Some(errors) {
+        ex.frames = errors.any(|r| r.writes is .Some)
+    }
     let args: Vec<Val> = []
     for i in 0..pr.f.params.len() {
         let q = pr.f.params[i]
@@ -1617,6 +1656,16 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     }
     let result = run(mut ex, p, at, move args, "true", .None, false, [at])
     if probes.normal_exit { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
+    if pr.promises is .Some {
+        if !probes.domain || !probes.normal_exit || !probes.safety {
+            term_fault(mut ex, "exit policies require complete domain, safety and return probes")
+        }
+        if ex.gap is .Some(why) {
+            for g in mut ex.goals {
+                if g.kind is .Safety { point } && point.role is .Exit && g.blocked is .None { g.blocked = .Some(why.clone()) }
+            }
+        }
+    }
     if ex.incomplete is .Some(why) {
         for g in mut ex.goals {
             if g.kind is .Ensures && g.blocked is .None { g.blocked = .Some(why.clone()) }

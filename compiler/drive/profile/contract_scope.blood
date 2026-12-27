@@ -17,6 +17,7 @@ pub struct ContractMember {
     limitation: str = ""
     source: Option<ContractSource> = .None
     guards: Vec<ContractGuard> = []
+    failure_rows: Vec<ContractFailureRow> = []
     signature: str = ""
     body: str = ""
     dependencies: Vec<str> = []

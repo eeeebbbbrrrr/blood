@@ -51,7 +51,7 @@ priv fn manifest_inventory(rep: ContractReport) {
             }
         }
     }
-    assert goals.len() == 10
+    assert goals.len() == 12
 }
 
 /// Exercise deletion and duplication separately. Also replace one entry with a
@@ -144,7 +144,7 @@ test "proof list accounts for every body and obligation without a solver and rej
         let shown = render_contract_report(rep, .Compact)
         assert shown.code == 0
         for m in rep.scope { assert shown.text.contains(m.id) && shown.text.contains(m.name) }
-        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "10 obligations, none tried"] {
+        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "12 obligations, none tried"] {
             assert shown.text.contains(word)
         }
         // The missing solver really does prevent a run when list mode is off.

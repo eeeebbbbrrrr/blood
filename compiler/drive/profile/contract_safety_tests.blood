@@ -15,7 +15,7 @@ test "the guard and a conditional postcondition need separate matching answers" 
     rep = answer_fixture()
     assert contract_resolve(mut rep, [job.clone()], [[.Refuted { inputs: [] }, .Unreachable, .Proved]]) is .Ok(_)
     assert contract_reconciled(rep) && !rep.ok && rep.proved == 1 && rep.unreachable == 1 && rep.refuted == 1
-    assert rep.defs[0].goals[0].after_guard == .Some(rep.defs[0].goals[2].id)
+    assert rep.defs[0].goals[0].after_guard == .Some(rep.defs[0].goals[2].id.clone())
     assert rep.defs[0].goals[2].verdict == "refuted"
     rep.defs[0].goals[0].after_guard = .Some(rep.defs[0].goals[1].id.clone())
     assert !contract_reconciled(rep)

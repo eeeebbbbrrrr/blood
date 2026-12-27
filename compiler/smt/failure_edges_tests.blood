@@ -218,7 +218,7 @@ test "only success owes the refined result while failure still owes refined muta
         let pr = et_proc("checked", f, [])
         pr.types.push(.Enum { def: 7 })
         pr.laws = Refinements { result: .Span { lo: 1, hi: 8, exact: true }, params: [.Span { lo: 8, hi: 12, exact: true }] }
-        let params = [Param { name: "x", rule: pr.laws.params[0] }]
+        let params: Vec<Param> = [Param { name: "x", rule: pr.laws.params[0] }]
         let enc = encode(Program { procs: [pr] }, 0, params, Feasibility { normal_exit: true, safety: true })
         let results = 0u64
         let writes = 0u64

@@ -11,6 +11,12 @@ test "report hits retain backend identity and never replay the old charges" {
     assert hit.solvers[0].request_bytes == 0 && hit.solvers[0].attempts == 0 && hit.solvers[0].timeouts == 0
     assert std.json.decode<ProofMetrics>(std.json.encode(hit))? == hit
     assert solver_version_line("Z3 version 4.16.0\nignored") == .Some("Z3 version 4.16.0")
+    original.solvers[0].version = .Some("broken\nmetadata")
+    let fresh = Solver { path: "z3", args: ["-memory:512"] }
+    assert report_reused(original, std.rt.monotonic_ns(), [fresh.clone()]).solvers[0].version is .None
+    original.solvers[0].flags = ["stale"]
+    assert report_reused(original, std.rt.monotonic_ns(), [fresh.clone()]).solvers[0].flags == fresh.args
+    assert report_reused(original, std.rt.monotonic_ns(), []).solvers.len() == 0
     assert solver_version_line(" \n") is .None && solver_version_line("Z3\tbad") is .None
 }
 

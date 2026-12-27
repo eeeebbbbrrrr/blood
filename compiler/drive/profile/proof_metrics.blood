@@ -44,9 +44,14 @@ priv fn solver_usage(s: Solver) -> SolverUsage {
 /// A cached report keeps its tool identities, never the charges of the
 /// original invocation. Reading cache entries does not start any process.
 priv fn report_reused(old: ProofMetrics, start: u64, selected: Vec<Solver>) -> ProofMetrics {
-    let tools = [SolverUsage { name: s.name.clone(), flags: s.flags.clone(), version: s.version.clone() } for s in old.solvers]
-    if selected.len() == tools.len() {
-        for i in 0..tools.len() { tools[i].name = solver_usage(selected[i]).name }
+    let tools = [solver_usage(s) for s in selected]
+    if old.solvers.len() == tools.len() {
+        for i in 0..tools.len() {
+            if old.solvers[i].flags == tools[i].flags && old.solvers[i].version is .Some(raw) {
+                let version = solver_version_line(raw)
+                if version == old.solvers[i].version { tools[i].version = move version }
+            }
+        }
     }
     ProofMetrics { cache_status: "report-hit", report_hit: true, elapsed_ns: std.rt.monotonic_ns() - start, solvers: move tools }
 }

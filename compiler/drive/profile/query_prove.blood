@@ -677,7 +677,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 if !opts.replay.starts_with("${contract_rep.manifest}/") {
                     return contract_error("invalid_scope", "replay inventory changed, list this scope again", fmt)
                 }
-                let id = opts.replay[contract_rep.manifest.len() + 1..opts.replay.len()]
+                let id = opts.replay[contract_rep.manifest.len() + 1..opts.replay.len()].clone()
                 if opts.minimize {
                     let jobs = contract_jobs(units, bodies, sites, contract_rep, .Raw, id, true)
                     let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)

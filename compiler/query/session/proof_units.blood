@@ -1,0 +1,250 @@
+/// Replay only final products of the selected query fence. A positive answer
+/// contains the same unmodified bodies used for structural and proof checks.
+namespace blood.query;
+
+/// A loan can be visible while an SCC is settling. Only a final Access unit
+/// can endorse the summary, and its own identity must match the signature.
+priv fn proof_access(
+    id: blood_core.DefId, def: blood.Hash, facts: BodyFactsSig, access: AccessUnit, body: InstanceBody,
+) -> bool {
+    let .Some(sig) = facts.sig else { return false }
+    if facts.is_deferred || facts.deferred_for_caller || facts.handoff_target is .Some ||
+        sig.hash != blood.own.sig_hash(sig) { return false }
+    match access {
+        .Value(v) => v.lin == as_lineage(id) && v.def_hash == def
+        .Solved(s) => {
+            if s.lin != as_lineage(id) || s.def_hash != def || blood_core.packed(s.facts_sig) != blood_core.packed(facts) {
+                return false
+            }
+            match s.kind {
+                .Concrete { unit, .. } => body.origin is .Lifted || unit.hash == body.unit.hash
+                .ImplOps | .Template => !(body.origin is .Plain)
+                .Header | .Intrinsic | .Deferred => false
+            }
+        }
+    }
+}
+
+/// A named type's slot must resolve to its own declaration, even when a
+/// different type has the same representation and a stricter refinement.
+priv fn proof_signature(env: blood.Sigs, index: u64, fresh: FrontSigRow) -> bool {
+    if index >= env.sig_count() || index >= env.edges.len() || index >= env.lineages.len() { return false }
+    let id = as_id(fresh.lin)
+    let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    if env.lineages[index] != subject || blood_core.packed(env.sig_view(index)) != blood_core.packed(fresh.sig) {
+        return false
+    }
+    let edges = env.edges[index]
+    if edges.len() != fresh.edges.len() { return false }
+    for i in 0..edges.len() {
+        let .Some(next) = edges[i] else { continue }
+        let .Some(lin) = fresh.edges[i] else { return false }
+        let target = as_id(lin)
+        let wanted = blood.DefSubject.Definition { hi: target.hi, lo: target.lo }
+        if next.to_u64() >= env.lineages.len() || env.lineages[next.to_u64()] != wanted { return false }
+    }
+    true
+}
+
+/// Check the source's types, effects and loan against the settled Access
+/// facets. Never run a producer, construct an initial loan or trust a shell.
+priv fn proof_source(
+    mut cs: QuerySession, prog: ClosedBundle, id: blood_core.DefId, body: InstanceBody, mut evidence: Vec<u8>,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if cs.member_refused(id) { return false }
+    let header = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return false
+    let shell = signature_row_bytes(id, header.view_of()) ?? return false
+    let row = prog.def_rows.lookup(close_identity(id)) ?? return false
+    if !proof_signature(prog.sigs, row.to_u64(), shell.row) { return false }
+    let typed = cs.output_nocache(member_product(id, .Check), .TypedCore)? ?? return false
+    let core = decode_answer<CheckCore>(typed.view_of()) ?? return false
+    let .Checked { cfg, body_kind, .. } = core.types else { return false }
+    if body_kind is .Fn && (try cfg.validate_shape()) is .Err { return false }
+    let product = member_product(id, .Access)
+    let loans = cs.output_nocache(product, .ControlFlowLoan)? ?? return false
+    let facts = decode_answer<BodyFactsSig>(loans.view_of()) ?? return false
+    let sealed = cs.output_nocache(product, .CheckedUnit)? ?? return false
+    let access = decode_answer<AccessUnit>(sealed.view_of()) ?? return false
+    if !proof_access(id, shell.row.def_hash, facts, access, body) { return false }
+    bind.Pack.pack(blood_core.ready_digest(.Signature, header.view_of()), mut evidence.items)
+    bind.Pack.pack(blood_core.ready_digest(.TypedCore, typed.view_of()), mut evidence.items)
+    bind.Pack.pack(blood_core.ready_digest(.ControlFlowLoan, loans.view_of()), mut evidence.items)
+    bind.Pack.pack(blood_core.ready_digest(.CheckedUnit, sealed.view_of()), mut evidence.items)
+    true
+}
+
+/// Compare both coordinate spaces. The solved hash alone does not name the
+/// binding, its specialization, its resolved dispatch edges or any layout.
+priv fn proof_binding(cu: FinalUnit, row: DevRow, raw: InstanceBody) -> bool {
+    let lu = cu.unit
+    if cu.id != row.id || cu.id != blood.link.unit_id_of(lu) || cu.content != lu.id ||
+        cu.content != row.memo || cu.content != raw.id || cu.content_digest != raw_unit_content_digest(lu.unit) ||
+        raw.refs != lu.refs || raw.inst_digest != lu.inst_digest ||
+        blood_core.packed(raw.nominals) != blood_core.packed(lu.nominals) ||
+        blood_core.packed(raw.origin) != blood_core.packed(close_origin_wire_owned(lu.origin.clone())) { return false }
+    blood_core.packed(raw.unit) == blood_core.packed(lu.unit)
+}
+
+/// Bind each selected unit to its projection, its final checked bytes and its
+/// concrete calls in this fence. Read the same facets on a warm close.
+priv fn proof_instance(
+    mut cs: QuerySession, prog: ClosedBundle, row: DevRow, cu: FinalUnit, by_key: Map<DevKey, blood.Hash>,
+    mut evidence: Vec<u8>,
+) -> Result<blood.link.LinkUnit, str> needs { std.sys.Fs } fails { QueryFault } {
+    let projection = cs.output_nocache(row.key.projection(row.counted), .DevRow)? ?? return .Err("missing final unit projection")
+    let record = decode_answer<UnitRecord>(projection.view_of()) ?? return .Err("malformed final unit projection")
+    if blood_core.packed(record.row) != blood_core.packed(row) { return .Err("stale final unit projection") }
+    let key = row.key.instance()
+    let bytes = cs.output_nocache(key, .CheckedUnit)? ?? return .Err("missing checked instance")
+    let raw = decode_instance_body(bytes.view_of()) ?? return .Err("malformed checked instance")
+    if !proof_binding(cu, row, raw) { return .Err("stale or inconsistent checked instance") }
+    let edges = cs.output_nocache(key, .Calls)? ?? return .Err("missing checked calls")
+    let calls = decode_answer<Vec<UnitCall>>(edges.view_of()) ?? return .Err("malformed checked calls")
+    for call in calls {
+        if by_key.lookup(call.key) != .Some(call.id) { return .Err("unresolved or stale checked call") }
+    }
+    if !proof_source(mut cs, prog, row.key.id, raw, mut evidence)? {
+        return .Err("missing or inconsistent final types, effects or loan")
+    }
+    bind.Pack.pack(row, mut evidence.items)
+    bind.Pack.pack(blood_core.ready_digest(.CheckedUnit, bytes.view_of()), mut evidence.items)
+    bind.Pack.pack(blood_core.ready_digest(.Calls, edges.view_of()), mut evidence.items)
+    .Ok(blood.link.LinkUnit {
+        id: raw.id, unit: move raw.unit, refs: move raw.refs, nominals: move raw.nominals,
+        origin: close_origin_owned(move raw.origin), symbol: cu.unit.symbol.clone(), inst_digest: raw.inst_digest,
+    })
+}
+
+/// Reconstruct the linked layouts from checked nominal declarations. Merely
+/// validating type indices would let a field change to another valid type.
+priv fn proof_nominals(mut cs: QuerySession, prog: ClosedBundle) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if prog.nominals.len() != prog.nominal_order.len() { return false }
+    if prog.nominal_order.len() == 0 { return true }
+    let env = prog.sigs.clone()
+    let rows = prog.def_rows.clone()
+    let declarations: Set<blood.Hash> = []
+    for i in 0..env.sig_count() {
+        let sig = env.sig_view(i)
+        if !(sig.node is .Struct | .Enum) { continue }
+        if env.lineages[i] is .Definition { hi, lo } {
+            let id = blood_core.DefId { hi, lo }
+            let bytes = cs.output_nocache(member_product(id, .Contract), .Fields)? ?? return false
+            let fresh = fields_row(id, bytes) ?? return false
+            if !proof_signature(env, i, fresh) { return false }
+            if sig.generics.len() == 0 { let _ = declarations.insert(close_identity(id)) }
+        }
+    }
+    let keys: Vec<blood.link.CanonInstKey> = []
+    let roots: Vec<blood.link.LayoutId> = []
+    let used: Set<blood.link.LayoutId> = []
+    let seen: Set<blood.link.LayoutId> = []
+    finish_collect_nominals(prog.units.view_of(), declarations, std.u64.MAX, mut used, mut seen, mut keys, mut roots) ?? return false
+    for c in prog.consts {
+        blood.link.nominal_field_keys(c.baked.ty.types, c.baked.ty.root, c.row, env, mut keys, 0) ?? return false
+        for id in c.slice.defs { if seen.insert(id) { roots.push(id) } }
+    }
+    let rebuilt = blood.link.nominal_closure_mut(roots, keys, mut env, mut rows, .AllowWithProof) ?? return false
+    let expected = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
+    for layout in move rebuilt { expected.insert(blood.link.nominal_layout_id(layout), move layout) }
+    for cu in prog.units {
+        let callbacks = blood.link.unit_callback_results(cu.unit.unit, cu.unit.refs) ?? return false
+        for layout in move callbacks {
+            if !blood.link.direct_env_register_callback_nominal(mut expected, layout) { return false }
+        }
+    }
+    if expected.len() != prog.nominals.len() { return false }
+    for id in prog.nominal_order {
+        let found = prog.nominals.get_view(id) ?? return false
+        let want = expected.remove(id) ?? return false
+        if blood_core.packed(want) != blood_core.packed(found) { return false }
+    }
+    expected.len() == 0
+}
+
+/// Validate a selection in one clean session. The digest identifies checked
+/// evidence for advisory reports only. No emitter consumes it.
+pub fn QuerySession.validate_proof_units(
+    mut cs: QuerySession, inputs: LinkInputs, prog: ClosedBundle, selected: Vec<u64>,
+) -> Result<(blood.Hash, Vec<compiler.BirFunction>), str> needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    if !cs.is_clean() || prog.target != inputs.request.target { return .Err("unsettled proof session or mismatched target") }
+    if inputs.graph.len() != prog.graph_nodes.len() || inputs.native_roots != prog.native_roots {
+        return .Err("inconsistent closed proof graph")
+    }
+    for i in 0..inputs.graph.len() {
+        let a = inputs.graph[i]
+        let b = prog.graph_nodes[i]
+        if a.node != b.node || a.summary != b.summary { return .Err("stale closed proof graph") }
+    }
+    let env = prog.sigs
+    if env.row_map.len() != 0 || env.shells.any(|v| v is .Some) || env.sig_count() != env.defs.len() ||
+        env.lineages.len() != env.defs.len() || env.edges.len() != env.defs.len() {
+        return .Err("unfinalized signature table")
+    }
+    for id in prog.def_rows.values_view() {
+        if id.to_u64() >= env.sig_count() { return .Err("invalid signature index") }
+    }
+    let rows = Map.with_capacity<blood.link.UnitId, u64>(inputs.units.len())
+    let by_key = Map.with_capacity<DevKey, blood.Hash>(inputs.units.len())
+    for i in 0..inputs.units.len() {
+        let row = inputs.units[i]
+        if rows.contains(row.id) || by_key.contains(row.key) { return .Err("duplicate proof unit identity") }
+        rows.insert(row.id, i)
+        by_key.insert(row.key, row.memo)
+    }
+    let evidence = blood_core.packed(inputs.request)
+    bind.Pack.pack(inputs.graph, mut evidence.items)
+    bind.Pack.pack(inputs.native_roots, mut evidence.items)
+    for i in 0..env.sig_count() {
+        if !(env.sig_view(i).node is .Refined) { continue }
+        let .Definition { hi, lo } = env.lineages[i] else { return .Err("unresolved refined declaration") }
+        let id = blood_core.DefId { hi, lo }
+        let bytes = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return .Err("missing refinement")
+        let fresh = signature_row_bytes(id, bytes.view_of()) ?? return .Err("malformed refinement")
+        if !proof_signature(env, i, fresh.row) { return .Err("stale refinement") }
+        bind.Pack.pack(blood_core.ready_digest(.Signature, bytes.view_of()), mut evidence.items)
+    }
+    let units = Vec.with_capacity<blood.link.LinkUnit>(selected.len())
+    for i in selected {
+        if i >= prog.units.len() { return .Err("unknown proof unit") }
+        let cu = prog.units[i]
+        if prog.unit_by_id.lookup(cu.id) != .Some(i) || prog.unit_by_hash.lookup(cu.content) != .Some(i) {
+            return .Err("inconsistent closed unit index")
+        }
+        let r = rows.lookup(cu.id) ?? return .Err("unselected proof unit")
+        match proof_instance(mut cs, prog, inputs.units[r], cu, by_key, mut evidence)? {
+            .Ok(lu) => units.push(move lu)
+            .Err(why) => return .Err("${inputs.units[r].owner} $why")
+        }
+    }
+    let scalars = Map.new<blood.Hash, blood.link.UnitConstSlice>()
+    for c in prog.consts {
+        if c.row >= prog.sigs.sig_count() || c.id != c.slice.id || scalars.contains(c.baked.def) {
+            return .Err("invalid closed constant")
+        }
+        let .Definition { hi, lo } = env.lineages[c.row] else { return .Err("unresolved constant declaration") }
+        let id = blood_core.DefId { hi, lo }
+        let bytes = cs.output_nocache(member_product(id, .Bake), .BakedValue)? ?? return .Err("missing baked constant")
+        let wire = decode_answer<BakedWire>(bytes.view_of()) ?? return .Err("malformed baked constant")
+        if wire.def != sig_identity(id) || wire.def != c.baked.def || wire.root != c.baked.root ||
+            blood_core.packed(wire.ty) != blood_core.packed(c.baked.ty) || blood_core.packed(wire.refs) != blood_core.packed(c.baked.refs) ||
+            blood_core.packed(wire.nodes) != blood_core.packed(c.baked.nodes) { return .Err("stale baked constant") }
+        let value = blood.link.const_slice_from_baked(c.id, c.baked, c.row, prog.sigs) ?? return .Err("invalid constant layout")
+        if blood_core.packed(value) != blood_core.packed(c.slice) { return .Err("stale constant layout") }
+        bind.Pack.pack(c.baked.def, mut evidence.items)
+        bind.Pack.pack(value, mut evidence.items)
+        scalars.insert(c.baked.def, move value)
+    }
+    if !proof_nominals(mut cs, prog)? { return .Err("inconsistent nominal layouts") }
+    for id in prog.nominal_order {
+        let n = prog.nominals.get_view(id) ?? return .Err("missing nominal layout")
+        bind.Pack.pack(n, mut evidence.items)
+    }
+    let bodies = match blood.link.replay_proof_units(units, prog.nominals, move scalars) {
+        .Ok(fs) => move fs
+        .Err(why) => return .Err(why.clone())
+    }
+    live_fence(cs)?
+    .Ok((blood.digest("blood.proof.final-units.v1", evidence), move bodies))
+}

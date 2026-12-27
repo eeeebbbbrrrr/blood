@@ -156,9 +156,9 @@ priv struct ContractBodies {
     rules: Vec<Vec<blood.smt.ParamRule>> = []
 }
 
-/// Decode a member using only the frozen inventory to bind calls. Layouts and constants
+/// Bind a validated member using only the frozen inventory to resolve calls. Layouts and constants
 /// share the reference table, but only units may bind to an SMT procedure.
-priv fn contract_body(prog: blood.query.ClosedBundle, u: ContractUnit, index: Map<blood.Hash, u64>) -> Result<blood.smt.Proc, str> {
+priv fn contract_body(prog: blood.query.ClosedBundle, u: ContractUnit, index: Map<blood.Hash, u64>, move f: compiler.BirFunction) -> Result<blood.smt.Proc, str> {
     let cu = prog.units[u.ui]
     let name = blood.declared_join(u.def.ns, u.def.label)
     let nominals: Map<u32, blood.smt.Nominal> = Map.new()
@@ -171,26 +171,23 @@ priv fn contract_body(prog: blood.query.ClosedBundle, u: ContractUnit, index: Ma
                 return .Err("unit reference ${h.hex()} from `$name` is outside the ready proof scope")
             }
             match prog.nominals.get_view(blood.link.layout_id_content(h)) {
-                .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [f.name.clone() for f in fields] })
+                .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [field.name.clone() for field in fields] })
                 .Some(.Enum { variants, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { variants: [v.name.clone() for v in variants] })
                 .None => ()
             }
         }
         callees.push(target)
     }
-    // `blood.smt` treats a body without blocks as unknown code.
-    let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
-        blood.Unsupported { .. } => contract_missing_body()
-        std.Malformed { .. } => contract_missing_body()
-    }
+    if f.blocks.len() == 0 { return .Err("missing validated body for `$name`") }
     .Ok(blood.smt.Proc { name, f, types: cu.unit.unit.types.clone(), refs: cu.unit.refs.clone(), callees, nominals })
 }
 
 /// Bind the whole inventory before collecting obligations. Preassign slots so forward
 /// calls, cycles and shared callees need no further graph traversal.
 priv fn contract_bodies(
-    prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, sites: ImportSites, mut rep: ContractReport,
+    prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, move verified: Vec<compiler.BirFunction>, sites: ImportSites, mut rep: ContractReport,
 ) -> Result<ContractBodies, str> {
+    if verified.len() != units.len() { return .Err("incomplete validated proof scope") }
     let index = Map.with_capacity<blood.Hash, u64>(units.len())
     for at in 0..units.len() {
         let hash = prog.units[units[at].ui].content
@@ -199,16 +196,13 @@ priv fn contract_bodies(
     }
     let bodies = ContractBodies {}
     for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
-    for u in units {
-        let body = match contract_body(prog, u, index) {
+    for f in move verified {
+        let u = units[bodies.program.procs.len()]
+        let body = match contract_body(prog, u, index, move f) {
             .Ok(p) => p
             .Err(why) => return .Err(why)
         }
         rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
-        if body.f.blocks.len() == 0 {
-            rep.skipped += 1
-            rep.scope[u.member].reason = "no decodable body"
-        }
         // A lifted closure has no independent caller signature. Its parameters stay vague.
         let rules = if rep.scope[u.member].kind == "closure" { [] }
             else { contract_rules(prog, prog.units[u.ui].content, body.f.params.len()) }

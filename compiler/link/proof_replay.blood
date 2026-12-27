@@ -1,0 +1,32 @@
+/// Read-only replay in linked coordinates. No VerifiedUnit or emission input
+/// crosses this boundary and the bodies returned retain their original IDs.
+namespace blood.link;
+
+/// Validate the entire selected set before exposing any function to a proof
+/// consumer. Use the same concrete layout and ownership checks as a rewritten
+/// link unit, with no additional references and no attached optimization leaves.
+pub fn replay_proof_units(
+    units: Vec<LinkUnit>, nominals: Map<LayoutId, NominalLayout>, move scalars: Map<blood.Hash, UnitConstSlice>,
+) -> Result<Vec<compiler.BirFunction>, str> {
+    let deep_im = Set.new<LayoutId>()
+    let inputs = SinkInputs { units, nominals, deep_im, scalars }
+    let bodies = Vec.with_capacity<compiler.BirFunction>(units.len())
+    for i in 0..units.len() {
+        let lu = units[i]
+        if inputs.by_id.contains(lu.id) { return .Err("duplicate unit in proof replay") }
+        inputs.by_id.insert(lu.id, i)
+        let u = lu.unit
+        let actual = solved_hash(u.strings, u.types, u.refs, u.body, u.type_args, u.group, u.forwarded_caps)
+            ?? return .Err("invalid type table in proof unit ${lu.id.hex()}")
+        if actual != u.hash { return .Err("stale solved unit ${lu.id.hex()}") }
+        let body = decode_unit_body(lu) ?? return .Err("malformed BIR in proof unit ${lu.id.hex()}")
+        if body.blocks.len() == 0 { return .Err("empty proof body ${lu.id.hex()}") }
+        bodies.push(move body)
+    }
+    for i in 0..units.len() {
+        if !sink_verified(units[i], bodies[i], inputs, []) {
+            return .Err("invalid BIR, ownership or deterministic proof evidence in ${units[i].id.hex()}")
+        }
+    }
+    .Ok(move bodies)
+}

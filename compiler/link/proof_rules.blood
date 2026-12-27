@@ -1,0 +1,170 @@
+/// Eligibility for symbolic execution of a validated linked body. These rules
+/// confer no emission authority. The caller still checks projections, operand
+/// provenance, the function signature and the evidence named by each rule.
+namespace blood.link;
+
+@derive(Copy, Eq)
+pub enum ProofRule { Modeled, Evidence { need: ProofNeed }, Unsupported }
+
+@derive(Copy, Eq)
+pub enum ProofNeed { Call, Constant, Guard, Entry, Post }
+
+priv fn proof_when(ok: bool) -> ProofRule {
+    if ok { .Modeled } else { .Unsupported }
+}
+
+priv fn proof_integer(types: Vec<compiler.BirTypeNode>, id: u32) -> Option<compiler.BirScalar> {
+    if id.to_u64() >= types.len() { return .None }
+    let .Scalar { scalar } = types[id.to_u64()] else { return .None }
+    match scalar {
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 => .Some(scalar)
+        .F16 | .F32 | .F64 => .None
+    }
+}
+
+priv fn proof_cast(types: Vec<compiler.BirTypeNode>, a: u32, b: u32, kind: compiler.BirCastKind) -> ProofRule {
+    let from = proof_integer(types, a) ?? return .Unsupported
+    let to = proof_integer(types, b) ?? return .Unsupported
+    if !compiler.bir_cast_ok(kind, from, to) { return .Unsupported }
+    match kind {
+        .IntExtendSigned | .IntExtendUnsigned | .IntTrunc | .Bitcast => proof_builtin(.Cast)
+        .IntToFloatSigned | .IntToFloatUnsigned | .FloatToIntSatSigned | .FloatToIntSatUnsigned
+        | .FloatExtend | .FloatTrunc => .Unsupported
+    }
+}
+
+priv fn proof_unary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.BirUnaryOp) -> ProofRule {
+    if ty.to_u64() >= types.len() { return .Unsupported }
+    let integer = proof_integer(types, ty) is .Some(_)
+    match op {
+        .BoolNot => proof_when(types[ty.to_u64()] is .Bool)
+        .IntNegChecked | .IntNegNoWrap => if integer { .Evidence { need: .Guard } } else { .Unsupported }
+        .BitNot | .IntNegWrap => proof_when(integer)
+        .FloatNeg | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes => .Unsupported
+    }
+}
+
+priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.BirBinOp) -> ProofRule {
+    if ty.to_u64() >= types.len() { return .Unsupported }
+    let integer = proof_integer(types, ty) is .Some(_)
+    if !integer && !(types[ty.to_u64()] is .Bool) { return .Unsupported }
+    if !compiler.bir_binary_accepts(op, types[ty.to_u64()]) { return .Unsupported }
+    match op {
+        .IntAddChecked | .IntSubChecked | .IntMulChecked | .IntDivChecked | .IntRemChecked
+        | .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero
+        | .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange => .Evidence { need: .Guard }
+        .IntAddWrap => proof_builtin(.WrappingAdd)
+        .IntSubWrap => proof_builtin(.WrappingSub)
+        .IntMulWrap => proof_builtin(.WrappingMul)
+        .ShlWrap | .ShrWrap | .BitAnd | .BitOr | .BitXor | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .Modeled
+        .IntMulHigh | .RotateRight | .RotateLeft | .Clmul
+        | .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => .Unsupported
+    }
+}
+
+/// An integer-only Bitcast in BIR can implement a same-width numeric conversion.
+/// The source unsafe bitcast intrinsic has a wider domain and no such rule.
+pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> ProofRule {
+    match op {
+        .Const { value, .. } => match value {
+            .Unit | .Bool => .Modeled
+            .Scalar { scalar, .. } => proof_when(compiler.is_int(scalar))
+        }
+        .LoadConstDef { dst, .. } => {
+            if dst.to_u64() >= f.reg_types.len() { return .Unsupported }
+            let ty = f.reg_types[dst.to_u64()]
+            if ty.to_u64() >= types.len() { return .Unsupported }
+            if types[ty.to_u64()] is .Bool || proof_integer(types, ty) is .Some(_) {
+                .Evidence { need: .Constant }
+            } else { .Unsupported }
+        }
+        .Unary { ty, op: u, .. } => proof_unary(types, ty, u)
+        .Binary { operand_ty, op: b, .. } => proof_binary(types, operand_ty, b)
+        .Cast { src_ty, dst_ty, kind, .. } => proof_cast(types, src_ty, dst_ty, kind)
+        .BlackBox { ty, .. } => if proof_integer(types, ty) is .Some(_) { proof_builtin(.BlackBox) } else { .Unsupported }
+        .Copy | .ContractBegin | .ContractEnd | .MakeStruct | .MakeTuple | .MakeEnum
+        | .ExtractField | .ExtractEnumField | .ExtractEnumTag | .ReadRecTag | .StrConst
+        | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot => .Modeled
+        .Call => .Evidence { need: .Call }
+        .CheckBounds => .Evidence { need: .Guard }
+        .BufLen { source, .. } => match source {
+            .Place => proof_builtin(.BufLen)
+            .Const => .Unsupported
+        }
+        .StrLen => proof_builtin(.StrLen)
+        .SliceLen => proof_builtin(.SliceLen)
+        .SliceSub => proof_builtin(.SliceSub)
+        .BufSlice { writable, .. } => proof_builtin(if writable { .BufSliceMut } else { .BufSlice })
+        .RtTrap => proof_builtin(.RtTrap)
+        .MathUnary { op: m, .. } => match m { .Sqrt | .Abs | .Floor | .Ceil | .Trunc => .Unsupported }
+        .CarryArith { op: carry, .. } => match carry { .Add | .Sub => .Unsupported }
+        .TraceFail { step } => match step { .Raise | .Propagate => .Unsupported }
+        .PerfCounter { counter, .. } => match counter {
+            .HeapAllocs | .NowNs | .HeapBytes | .BufferCopies | .Steps => .Unsupported
+        }
+        .HostIo { op: io, .. } => match io {
+            .FsRead | .FsReadText | .FsWrite | .FsList | .FsStat | .FsRemove | .FsRename
+            | .FsMkdir | .FsReadlink | .ProcessRun => .Unsupported
+        }
+        .LaneOp { kind, .. } => match kind {
+            .Load | .LoadSlice | .Store | .StoreSlice | .Movemask | .Select | .Swizzle | .Alignr
+            | .Fma | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot | .SDot | .Madd
+            | .WidenU8 | .WidenI8 | .UsDot | .Compress => .Unsupported
+        }
+        .StoreLe { width, .. } => match width { .U16 | .U32 | .U64 => .Unsupported }
+        .Park { op: park, .. } => match park { .Wait | .WakeOne | .WakeAll => .Unsupported }
+        .AtomicRmw { op: rmw, .. } => match rmw { .Xchg | .Add | .Sub | .And | .Or | .Xor => .Unsupported }
+        .AtomicLoad { width, .. } | .AtomicStore { width, .. } | .AtomicCmpXchg { width, .. } =>
+            match width { .U8 | .U16 | .U32 | .U64 => .Unsupported }
+        .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
+        .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
+        .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .UnwindBegin | .UnwindEnd | .MonotonicNs
+        | .WallNs | .TestCheck | .TargetLinux | .SiteHere | .MakeArrayRepeat | .ConstructRec | .TakeRec
+        | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
+        | .LoadLe | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
+        | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufStrView | .ArenaSave | .ArenaRestore
+        | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn | .MakeStackFn | .CallFn | .CCall
+        | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
+        | .RtAlloc | .RtFree | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet
+        | .RtStateSet | .RtStrParts | .RtStrFromParts | .AtomicFence | .AtomicAddr | .CellLoad
+        | .CellStore | .SwapPlaces | .LendPlace | .BufIntoStr | .VolatileZero | .RtSliceFromParts
+        | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .CurrentTid | .TargetOs | .RtSlicePtr
+        | .Crc32Ieee | .CryptoAesCtrXor | .CryptoGhashBlocks | .CryptoSha512Blocks | .RtFreeGuarded
+        | .CryptoSha1Blocks | .RtBindBorrow | .InterruptTake | .CpuHas | .BufPushWithinCap => .Unsupported
+    }
+}
+
+/// The deterministic verifier already checked field layouts and the indexed
+/// element type. Every index still takes its own evidence, including on a view.
+pub fn proof_projection(types: Vec<compiler.BirTypeNode>, ty: u32, hop: compiler.BirProj, writes: bool) -> ProofRule {
+    if ty.to_u64() >= types.len() || compiler.proj_ty(hop).to_u64() >= types.len() { return .Unsupported }
+    match hop {
+        .Field => .Modeled
+        .Variant => proof_when(!writes)
+        .UnionField => .Unsupported
+        .Deref { mutable, elem_ty } => proof_when(!mutable && types[ty.to_u64()] is .View { elem } && elem == elem_ty)
+        .Index { bounds, .. } => match bounds {
+            .Checked | .IndexMax | .Proved => .Evidence { need: .Guard }
+        }
+    }
+}
+
+pub fn proof_trap(kind: compiler.BirTrapKind) -> ProofRule {
+    match kind {
+        .RequiresViolation => .Evidence { need: .Entry }
+        .EnsuresViolation => .Evidence { need: .Post }
+        .IntegerOverflow | .DivisionByZero | .ShiftOutOfBounds | .BoundsCheck
+        | .AssertionFailed | .Utf8Boundary => .Evidence { need: .Guard }
+        .ArenaOutOfMemory | .StepBudgetExceeded | .HeapBudgetExceeded | .HostMemoryLimit
+        | .HostDepthLimit | .CallbackOffThread | .Deadlock => .Unsupported
+    }
+}
+
+pub fn proof_term(t: compiler.BirTerminator) -> ProofRule {
+    match t {
+        .Jump | .Branch | .Return => .Modeled
+        .Switch { discr_ty, .. } => proof_when(compiler.is_int(discr_ty))
+        .Trap { kind, .. } => proof_trap(kind)
+        .Interrupt => .Unsupported
+    }
+}

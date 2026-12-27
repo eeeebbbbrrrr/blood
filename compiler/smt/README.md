@@ -223,6 +223,24 @@ parser](protocol.blood) validates the whole transcript. For an unsatisfiable
 query Z3 4.16.0 can exit 1 when the next command requests a model. Blood accepts
 that specific missing-model response only in the matching request context.
 
+## What enters the encoder
+
+After selecting the proof scope the driver reads the linked units and the matching
+type, effect and ownership products from one live query session. It checks the
+binding, concrete call targets, layouts and signatures against that snapshot.
+A deferred loan, changed layout or invalid body is an input failure. This check
+also runs for a report cache hit. The report key includes the final evidence and
+the newly computed inventory.
+
+The [replay](../link/proof_replay.blood) invokes the existing deterministic
+checks on those bodies, before release-specific specialization. Only the checked
+BIR goes to the proof driver. The return value cannot authorize native emission.
+The [operation rules](../link/proof_rules.blood) distinguish modeled behavior,
+operations needing a particular inventory entry or binding, and unsupported
+behavior. The [intrinsic rules](../link/proof_intrinsics.blood) check the
+registered calling conventions of the supported operations. These checks still
+trust the compiler and its query store.
+
 ## Invariants and trust boundaries
 
 - **Runtime checks stay enabled.** Builds ignore solver verdicts. `requires` and `ensures`

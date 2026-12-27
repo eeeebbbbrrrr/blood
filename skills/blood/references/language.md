@@ -193,6 +193,9 @@ and unspecialized generic declarations carry a reason when skipped. Select a con
 or closure by passing its reported `id` to `--instance ID` with the same roots. The link retains native
 callbacks as dependencies. Run separate commands for packages with different FFI grants or callbacks.
 Use `--target TRIPLE` to override `BLOOD_NATIVE_TARGET` or the host target.
+The inventory starts at linked BIR. Each member's `expected` count includes safety and domain
+checks. Match `defs` by member ID. Checks in list mode are `unchecked`. A solve keeps unsupported
+obligations visible as `unknown`. An `ensures` verdict alone does not establish overflow safety.
 Remove `--list` to check clauses, optionally choosing
 solvers with `--solver NAME,...`. `blood profile --prove` inspects the compiler's own BIR checks.
 

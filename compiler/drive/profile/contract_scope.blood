@@ -10,6 +10,8 @@ pub struct ContractMember {
     file: str
     kind: str
     root: bool
+    coverage: str = "excluded"
+    expected: u64 = 0
     reason: str = ""
     signature: str = ""
     body: str = ""

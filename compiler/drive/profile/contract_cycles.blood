@@ -1,0 +1,64 @@
+/// Structural limits of the advisory encoder. Only actual direct calls form call
+/// edges. A reference to a function as a value does not itself invoke the function.
+namespace blood.drive;
+
+priv fn contract_call_components(bodies: ContractBodies) -> compiler.CsrScc {
+    let n = bodies.program.procs.len()
+    let starts: Vec<u64> = Vec.with_capacity(n + 1)
+    let edges: Vec<u64> = []
+    for pr in bodies.program.procs {
+        starts.push(edges.len())
+        for block in pr.f.blocks {
+            for inst in block.insts {
+                if inst.op is .Call { callee, .. } && callee.to_u64() < pr.callees.len() &&
+                    pr.callees[callee.to_u64()] is .Some(t) && t < n { edges.push(t) }
+            }
+        }
+    }
+    starts.push(edges.len())
+    compiler.csr_sccs(starts.view_of(), edges.view_of())
+}
+
+/// A loop is one cyclic component, including a single block that jumps to itself.
+/// Components come in reverse topological order, so every exit's return reachability
+/// is available before the component that uses it. This checks graph reachability
+/// from entry only. Feasibility under a particular input needs a separate proof.
+priv fn contract_control_flow(mut d: ContractDef, f: compiler.BirFunction, body: ContractPoint) {
+    let n = f.blocks.len()
+    if n == 0 || (n == 1 && f.blocks[0].term is .Return) { return }
+    let starts: Vec<u64> = Vec.with_capacity(n + 1)
+    let edges: Vec<u64> = []
+    let successors: Vec<u32> = []
+    for b in 0..n {
+        starts.push(edges.len())
+        successors.clear()
+        compiler.term_push_succs(f.blocks[b].term, mut successors)
+        for target in successors.view_of() {
+            if target.to_u64() >= n {
+                contract_expect(mut d, body, "invalid-edge/$b", "unsupported", "invalid control-flow target")
+                return
+            }
+            edges.push(target.to_u64())
+        }
+    }
+    starts.push(edges.len())
+    let scc = compiler.csr_sccs(starts.view_of(), edges.view_of())
+    let count = scc.at.len() - 1
+    let returns: Vec<bool> = Vec.filled(count, false)
+    for c in 0..count {
+        let first = n
+        let cyclic = false
+        for i in scc.at[c]..scc.at[c + 1] {
+            let b = scc.members[i]
+            if b < first { first = b }
+            if f.blocks[b].term is .Return { returns[c] = true }
+            for j in starts[b]..starts[b + 1] {
+                let next = scc.comp[edges[j]]
+                if next == c { cyclic = true }
+                else if returns[next] { returns[c] = true }
+            }
+        }
+        if cyclic { contract_expect(mut d, body, "loop/$first", "unsupported", "control-flow loop") }
+    }
+    if !returns[scc.comp[0]] { contract_expect(mut d, body, "no-return", "unsupported", "no normal return") }
+}

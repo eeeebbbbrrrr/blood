@@ -4,7 +4,9 @@
 
 ## What the current report means
 
-The [advisory encoder](README.md) asks whether a reached contract check can fail. It checks a
+The [advisory encoder](README.md) asks whether a reached contract check can fail. The driver
+inventories linked BIR checks first, including functions without clauses, unresolved safety
+obligations, input domains, unsupported operations and exclusions. The encoder checks a
 function's own postconditions and selected direct calls' preconditions, including some traps while
 evaluating those preconditions. It follows bodies to a limit. It assumes no callee postconditions.
 Other traps can end a path before a goal, including a trap inside a postcondition.

@@ -23,8 +23,27 @@ The `scope` array lists roots and linked dependencies, even functions with no co
 a harness and generic declarations need concrete instantiations. To select a linked specialization
 or closure, copy its `id` into `blood proof --instance ID [ROOT...]` with the same roots and target.
 This selects that instance and its dependencies, including native callbacks required by the link.
-An absent ID fails the command. Each entry in
-`defs` associates reported clauses with its scope member by ID.
+An absent ID fails the command.
+
+## Reading the inventory
+
+The driver walks every block of each selected, decoded BIR body before it chooses solver jobs.
+Each scope member has a coverage classification and an expected count. An unavailable member
+needs a reason. A trivial member has no checks at this level. A zero count on an excluded
+member says nothing about its behavior.
+
+Follow each member ID to its entry in `defs` when the count is positive. A check ID includes
+the member and its BIR coordinates. Two returns can have separate checks even when they quote
+one source clause. Each direct call with preconditions also has an obligation for safe evaluation
+of those preconditions. A single trap refutes it. The advisory encoder can miss guards, so the
+absence of such a counterexample leaves safety open.
+
+The `manifest` fingerprint covers the inventory and premises before solving. Both commands
+use that inventory. Listing stops before encoding. A solve gives an explicit unknown for any
+check that cannot be answered. New, repeated or mismatched clause results fail reconciliation.
+The fingerprint detects accidental omissions, including the loss of a member with no checks.
+Its IDs are local to this snapshot and target. It cannot guarantee that earlier lowering
+preserved source obligations or authenticate a stored verdict.
 
 ## Invariants and trust boundaries
 
@@ -65,8 +84,9 @@ An absent ID fails the command. Each entry in
 - `ensures` is proved for the function's own body, assuming its `requires` and its parameters' refined
   types. `requires` is proved at each direct call in the function's body. Calls are followed into their
   bodies up to a limit, so a callee's `ensures` is not needed and not assumed.
-- Integers are exact at machine width: wrapping, overflow traps, shifts and division. A path that traps
-  ends there. Other traps, such as an overflow in the body, are not reported.
+- Integer terms use machine widths. A path that traps ends there. Arithmetic and bounds guards
+  have their own inventory entries, including guards the earlier BIR pass marked proved.
+  A proved postcondition still permits an arithmetic trap before the function returns.
 - **Not followed yet:** loops (a local a loop writes becomes unknown), recursion, floating point, the
   elements of arrays and slices (lengths are exact), calls through function values, and generic
   templates without a concrete instance.
@@ -75,4 +95,5 @@ An absent ID fails the command. Each entry in
   ensure it".
 - A closure has its own ID under the function that holds it. What it is called with is not tracked, so its
   clauses are `proved` or `unknown`.
-- A clause called through a function value is not listed, and neither is a trap inside an `ensures`.
+- A call through a function value has an unsupported entry. Its target clauses can be unknown.
+  Resource limits, effect behavior and termination remain outside the advisory claim.

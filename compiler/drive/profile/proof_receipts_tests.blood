@@ -51,15 +51,18 @@ test "advisory cache rechecks public call receipts against every final verdict a
         let cache = proof_cache("$dir/db", false, id.image)
         let stored = proof_report_rows(cache)
         assert stored.len() == 1
+        assert rep.receipt is .Some && rep.status == "advisory"
+        assert stored[0].report.receipt is .None && stored[0].report.status == ""
         let .Some(receipt) = stored[0].receipt else { assert false; return }
         assert receipt.rows.len() == 2 && receipt.rows.all(|r| r.len() != 0 && r.all(|cell| cell is .Answer))
         let warm = contract_inventory_run(dir, id, flags)?
         let hit = std.json.decode<ContractReport>(warm.text.trim())?
         assert warm.code == 0 && hit.metrics.query_receipt && hit.metrics.report_hit && hit.defs == rep.defs
+        assert hit.receipt == rep.receipt && hit.status == rep.status
 
         // The manifest deliberately excludes verdicts. Substitute a different
         // terminal outcome and internally consistent totals under the old key.
-        let altered = rep.clone()
+        let altered = stored[0].report.clone()
         let changed = false
         for d in mut altered.defs {
             if changed { break }
@@ -83,11 +86,11 @@ test "advisory cache rechecks public call receipts against every final verdict a
 
         let damaged = receipt.clone()
         damaged.rows[0].clear()
-        proof_report_keep(cache, stored[0].key, rep, .Some(move damaged))
+        proof_report_keep(cache, stored[0].key, stored[0].report, .Some(move damaged))
         let retry = contract_inventory_run(dir, id, flags)?
         let recovered = std.json.decode<ContractReport>(retry.text.trim())?
         assert recovered.metrics.cache_status == "invalid-receipt" && recovered.metrics.query_receipt
-        proof_report_keep(cache, stored[0].key, rep)
+        proof_report_keep(cache, stored[0].key, stored[0].report)
         let stripped = contract_inventory_run(dir, id, flags)?
         let missing = std.json.decode<ContractReport>(stripped.text.trim())?
         assert missing.metrics.cache_status == "invalid-receipt" && !missing.metrics.report_hit
@@ -95,6 +98,7 @@ test "advisory cache rechecks public call receipts against every final verdict a
         let strict = contract_inventory_run(dir, id, ["proof", "--strict", "--solver", solver.path.clone(), "app.run"])?
         let fresh = std.json.decode<ContractReport>(strict.text.trim())?
         assert strict.code == 0 && !fresh.metrics.query_receipt && !fresh.metrics.report_hit && fresh.metrics.answer_hits == 0
+        assert fresh.status == "verified" && fresh.receipt is .Some && fresh.receipt != rep.receipt
         let list = contract_inventory_run(dir, id, ["proof", "--list", "app.run"])?
         assert !std.json.decode<ContractReport>(list.text.trim())?.metrics.query_receipt
         let idle = contract_inventory_run(dir, id, ["proof", "--solver", solver.path.clone(), "app.idle"])?

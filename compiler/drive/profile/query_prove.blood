@@ -333,6 +333,15 @@ priv fn prof_k2_report_facts(owner: blood.store_v2.Session, request: blood.query
 /// `--profdata PATH`. These counts come before LLVM, so `checked` can go up when more code is
 /// inlined while fewer traps are emitted; `--static` counts the emitted ones.
 priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { ProofInterrupt, std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let reply = profile_prove_dispatch(inv, root, mut lib, identity, req, mut prof)?
+    if inv.format is .Json && reply.code != 0 && req.mode is .Contracts { options, .. } &&
+        options.explain == "" && options.replay == "" && options.reproduce == "" {
+        return proof_failure_status(move reply)
+    }
+    reply
+}
+
+priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { ProofInterrupt, std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
     if req.mode is .Contracts { .. } && qv2_unknown_target_refusal(qv2_target_triple(inv.cmd)) is .Some(why) {
         return contract_error("invalid_target", why, fmt)
@@ -345,6 +354,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     // Share one resolution between the cache key and execution. A missing
     // default installation matters only when there are questions to ask.
     let solvers: Result<Vec<Solver>, str> = .Ok([])
+    let review = ProofReviewRequest {}
     if req.mode is .Contracts { options, .. } {
         if options.explain != "" && (!proof_selector_valid(options.explain) || options.replay != "" ||
             options.minimize || options.reproduce != "") {
@@ -364,6 +374,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if !options.list && options.reproduce == "" {
             solvers = solver_find(options.solver, root)
             if options.solver != "" && solvers is .Err(why) { return contract_error("solver_unavailable", why, fmt) }
+        }
+        review = match open_proof_review(root, targets, options, solvers, fmt) {
+            .Ok(value) => move value
+            .Err(why) => return contract_error("invalid_review", why, fmt)
         }
     }
     let profdata_path: Option<str> = match req.mode {
@@ -417,6 +431,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), targets.view_of(), contracts is .Some(_)) {
         .Ok(value) => value
         .Err(miss) if contracts is .Some(_) && miss.starts_with("ambiguous:") => return contract_error("ambiguous_target", "ambiguous proof target ${miss[10..miss.len()]}, qualify it with its package", fmt)
+        .Err(miss) if review.baseline is .Some => return review_missing(review, root, miss, fmt)
         .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { contract_error("not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
     }
     let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
@@ -504,6 +519,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         } catch {
             blood.Unsupported { .. } => Option<blood.Def>.None
             blood.drive_core.Corrupt { .. } => return qv2_b2b_qfault(blood.query.QueryFault.Invalid, fmt)
+        }
+        if review.active && !(def_opt is .Some(d) && d.kind is .Fn { func } && func.intrinsic is .None && func.type_params.len() == 0) {
+            review_opaque(mut review.opaque, id, input)
         }
         let .Some(def) = def_opt else {
             if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "unsupported", "unsupported source form") }
@@ -664,10 +682,13 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 return contract_error("invalid_exits", why, fmt)
             }
             let bindings = try {
-                contract_bind_calls(mut cs, prog, units, mut bodies, contract_rep, owner.clone(), request)?
+                contract_bind_calls(mut cs, prog, units, mut bodies, contract_rep, owner.clone(), request, review.active)?
             } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-            match bindings {
-                .Ok(rows) => contract_premises(units, bodies, rows, mut contract_rep)
+            let policy = match bindings {
+                .Ok(rows) => {
+                    contract_premises(units, bodies, rows, mut contract_rep)
+                    move rows.policy
+                }
                 .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
             let (origins, components) = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
@@ -684,6 +705,20 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 return contract_error("invalid_scope", "--no-wrap needs a unique wrapping arithmetic origin in this scope", fmt)
             }
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
+            if review.active {
+                review.width = bodies.ptr_width
+                for i in 0..units.len() {
+                    if bodies.program.procs[i].promises is .Some(p) {
+                        review_exits(mut policy, contract_rep.scope[units[i].member].id, p)
+                    }
+                }
+                if proof_review_response(review, contract_rep, move policy, fmt) is .Some(out) {
+                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                        return qv2_b2b_host_fault("proof inputs changed during policy review", fmt)
+                    }
+                    return out
+                }
+            }
             if opts.explain != "" {
                 if proof_goal_position(contract_rep, opts.explain) is .Err(why) {
                     return contract_error("invalid_scope", why, fmt)
@@ -693,7 +728,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
             if opts.reproduce != "" {
                 let rendered = reproduce_witness(root, opts.reproduce, contract_rep, prog, units, bodies, sites, identity.image)
-                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }
                 return rendered
@@ -716,7 +751,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)
                     let sig = witness_signature(prog, units, jobs[0].member)
                     let rendered = render_minimized(id, contract_rep, move enc, sig, units, bodies, jobs[0], solvers, identity.image)
-                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
                         return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                     }
                     return rendered
@@ -724,7 +759,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
                 let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)
-                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) {
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }
                 return rendered
@@ -745,14 +780,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                     }
                     if valid {
                         if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-                        if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) ||
+                        if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) ||
                             proof_report_key(kept, opts, solvers, report_facts) != report_key {
                             return qv2_b2b_host_fault("proof inputs changed during cache lookup", fmt)
                         }
                         let reused = rep.clone()
                         reused.metrics = report_reused(rep.metrics, observed_at, tools)
                         reused.metrics.query_receipt = required
-                        return proof_render(reused, fmt, opts.explain)
+                        return proof_deliver(move reused, root, review, kept, opts, sources, fmt)
                     }
                     status = "invalid-receipt"
                 }
@@ -771,7 +806,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 proof_receipt(cs, owner, request, units, evidence, components, contract_rep, key, pending.claims)
             } else { Option<ProofReceipt>.None }
             contract_rep.metrics.query_receipt = receipt is .Some
-            if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source) ||
+            if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) ||
                 proof_report_key(kept, opts, solvers, report_facts) != report_key {
                 return qv2_b2b_host_fault("proof inputs changed during verification", fmt)
             }
@@ -781,7 +816,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if settled && kept.write && (!needs_receipt || receipt is .Some) && report_key is .Some(key) {
                 proof_report_keep(kept, key, contract_rep, receipt)
             }
-            return proof_render(contract_rep, fmt, opts.explain)
+            return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -827,7 +862,18 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
-        return proof_render(contract_rep, fmt)
+        if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+        let destination = compiler.target_from_triple(contract_rep.target) ?? return contract_error("invalid_target", "unrecognized proof target", fmt)
+        review.width = compiler.target_ptr_width(destination)
+        if review.active || fmt is .Json {
+            let out: Option<blood.diag.Rendered> = if review.active { proof_review_response(review, contract_rep, [], fmt) } else { .None }
+            if !proof_files_current(root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                return qv2_b2b_host_fault("proof inputs changed during policy review", fmt)
+            }
+            if out is .Some(result) { return result }
+        }
+        kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: review.width, strict }
+        return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
     }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None

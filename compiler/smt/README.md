@@ -381,6 +381,8 @@ that specific missing-model response only in the matching request context.
 
 ## Replaying one private question
 
+For a concrete regression input, see [Reproducing a counterexample in the interpreter](witness_replay.md).
+
 Run `blood --json proof --list ROOT`. Copy the top-level `manifest` and the
 chosen goal's `id`. Keep the root set, target, instance and additional
 overflow selectors the same. For example, set the two shell variables

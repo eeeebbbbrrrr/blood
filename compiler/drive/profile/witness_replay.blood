@@ -1,0 +1,94 @@
+/// A minimized counterexample is also its regression input. Reruns
+/// reconstruct the selected unit and never deserialize executable code.
+namespace blood.drive;
+
+priv const REGRESSION_BYTES: u64 = 65536
+
+/// Bind the entire report, including the symbol order and concrete
+/// failure. This detects accidental edits. It grants no execution rights.
+priv fn stamp_regression(mut row: MinimizedReport) {
+    row.checksum = ""
+    if !(row.reproduction is .Some(run) && run.status == "reproduced") { return }
+    let text = std.json.encode(row)
+    if text.len() + 65 <= REGRESSION_BYTES {
+        row.checksum = blood.digest("blood.proof.regression.v1", std.bytes.of_str(text)).hex()
+    }
+}
+
+priv fn regression_input(text: str, rep: ContractReport, compiler_id: blood.Hash) -> Option<MinimizedReport> {
+    if text.len() > REGRESSION_BYTES { return .None }
+    let row = (try std.json.decode<MinimizedReport>(text)).ok()?
+    if row.witness_version != 1 || row.compiler_id != compiler_id.hex() || row.manifest != rep.manifest ||
+        row.status != "checked-scalars" || !row.executed || row.goal == "" || row.checksum.len() != 64 ||
+        row.reduced is .None || row.decoded is .None || std.json.encode(row) != text.trim() { return .None }
+    let .Some(run) = row.reproduction else { return .None }
+    if run.status != "reproduced" || run.target != rep.target || run.step_limit != REPRODUCE_STEPS ||
+        run.steps > REPRODUCE_STEPS || run.body == "" || run.route.len() == 0 { return .None }
+    let checksum = row.checksum.clone()
+    stamp_regression(mut row)
+    if row.checksum != checksum { return .None }
+    .Some(move row)
+}
+
+priv fn replay_allowed(m: ContractMember) -> bool {
+    m.kind == "function" && m.reason == "" && m.limitation == "" && m.body != "" &&
+        (m.coverage == "contract" || m.coverage == "safety" || m.coverage == "trivial")
+}
+
+priv fn reproduction_site(rep: ContractReport, job: ContractJob, g: blood.smt.Goal) -> Option<Reproduction> {
+    if job.member >= rep.scope.len() || !replay_allowed(rep.scope[job.member]) { return .None }
+    let i = job.enc.goals.find_index(|x: blood.smt.Goal| x.key == g.key)?
+    if i >= job.routes.len() || job.routes[i].len() == 0 || job.routes[i].len() != g.route.len() { return .None }
+    let member = rep.scope[job.member]
+    if job.routes[i][0].member != member.id { return .None }
+    for j in 0..g.route.len() {
+        let step = job.routes[i][j]
+        if step.block != g.route[j].block || step.inst != g.route[j].inst { return .None }
+    }
+    .Some(Reproduction { target: rep.target.clone(), body: member.body.clone(), route: job.routes[i].clone() })
+}
+
+priv fn witness_replay(rep: ContractReport, units: Vec<ContractUnit>, bodies: ContractBodies, job: ContractJob,
+                       enc: blood.smt.Encoding, sig: Option<Vec<WitnessType>>, w: blood.smt.Witness) -> Reproduction {
+    let unsupported = Reproduction { target: rep.target.clone(), body: "" }
+    if enc.goals.len() != 1 || !witness_constructible(sig, w) || units.len() != bodies.program.procs.len() { return unsupported }
+    let g = enc.goals[0]
+    let result = reproduction_site(rep, job, g) ?? return unsupported
+    let root = units.find_index(|u: ContractUnit| u.member == job.member) ?? return unsupported
+    let pairs = [(v.key.clone(), v.value.clone()) for v in w.fields]
+    if !(blood.smt.decode_witness(enc, g, pairs) is .Some(decoded) && decoded == w) { return unsupported }
+    let traps = replay_traps(g)
+    if traps.len() == 0 { return unsupported }
+    let allowed = [u.member < rep.scope.len() && replay_allowed(rep.scope[u.member]) for u in units]
+    let m = replay_program(bodies.program, allowed, root, g.route) ?? return unsupported
+    replay_execute(m, w, traps, mut result)
+    result
+}
+
+priv fn reproduce_witness(root: str, path: str, rep: ContractReport, prog: blood.query.ClosedBundle,
+                          units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, compiler_id: blood.Hash) -> blood.diag.Rendered
+    needs { std.os.Libc } {
+    let bytes = match checkout_read_under(root, path, .Some(REGRESSION_BYTES)) {
+        .Bytes { bytes } => bytes
+        _ => return contract_error("invalid_reproduction", "expected a bounded workspace-relative case", .Json)
+    }
+    let text = (try std.text.from_utf8(bytes)).ok() ?? return contract_error("invalid_reproduction", "expected UTF-8 JSON", .Json)
+    let row = regression_input(text, rep, compiler_id) ?? return contract_error("invalid_reproduction", "missing, stale or malformed reproduction case", .Json)
+    let jobs = contract_jobs(units, bodies, sites, rep, .Raw, row.goal, true)
+    let enc = replay_one(row.goal, rep, jobs) ?? return contract_error("invalid_reproduction", "unavailable counterexample goal", .Json)
+    let .Some(expected) = row.reproduction else { return contract_error("invalid_reproduction", "missing reproduction", .Json) }
+    let .Some(w) = row.reduced else { return contract_error("invalid_reproduction", "missing concrete arguments", .Json) }
+    let sig = witness_signature(prog, units, jobs[0].member)
+    let original = [(v.name.clone(), v.value.clone()) for v in row.original]
+    let g = enc.goals[0]
+    if blood.smt.decode_witness(enc, g, original) != row.decoded ||
+        !(reproduction_site(rep, jobs[0], g) is .Some(now) && now.body == expected.body && now.route == expected.route) {
+        return contract_error("invalid_reproduction", "changed operation, body or model", .Json)
+    }
+    let run = witness_replay(rep, units, bodies, jobs[0], enc, sig, w)
+    if run.status == "unsupported" { return contract_error("invalid_reproduction", "expected a concrete scalar case in the supported subset", .Json) }
+    if run.status == "reproduced" && run != expected {
+        return contract_error("invalid_reproduction", "the concrete failure has changed", .Json)
+    }
+    blood.diag.Rendered.json(run, if run.status == "reproduced" { 0 } else { 1 })
+}

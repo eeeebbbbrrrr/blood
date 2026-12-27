@@ -1,0 +1,164 @@
+namespace blood.drive;
+
+test "reproduction accepts only an explicit single workspace-relative artifact" {
+    let cmd = parse_args(["proof", "--reproduce", "cases/bad.json", "app"], "/db", .Json)?.cmd
+    assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+        options.reproduce == "cases/bad.json" && options.replay == "" && !options.minimize
+    for path in ["../case", "/case", "a/../case", ""] {
+        assert (try parse_args(["proof", "--reproduce", path.clone(), "app"], "/db", .Json)).ok() is .None
+    }
+    let id = "${blood.zero_hash().hex()}/member/post/3"
+    for flag in ["--replay", "--minimize"] {
+        assert (try parse_args(["proof", "--reproduce", "case", flag.clone(), id.clone(), "app"], "/db", .Json)).ok() is .None
+    }
+    for flag in ["--list", "--strict"] {
+        assert (try parse_args(["proof", "--reproduce", "case", flag.clone(), "app"], "/db", .Json)).ok() is .None
+    }
+    assert (try parse_args(["proof", "--solver", "z3", "--reproduce", "case", "app"], "/db", .Json)).ok() is .None
+}
+
+priv fn replay_fixture(m: compiler.BirModule) -> blood.smt.Program {
+    let callees: Vec<Option<u64>> = [if v is .Some(n) { .Some(n.to_u64()) } else { .None } for v in blood.eval.eval_callees(m)]
+    let procs: Vec<blood.smt.Proc> = []
+    for row in m.functions {
+        procs.push(blood.smt.Proc { name: "unit${row.def}", f: row.function.clone(), refs: [], callees: callees.clone(), types: m.types.clone() })
+    }
+    blood.smt.Program { procs }
+}
+
+priv fn replay_midpoint(wrap: bool) -> blood.smt.Program
+    fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let mode = if wrap { "@overflow(wrap)" } else { "" }
+    let src = """
+        namespace app;
+        $mode
+        fn midpoint(lo: u32, hi: u32) -> u32 requires lo < hi ensures { r => lo <= r && r < hi } {
+            (lo + hi) / 2u32
+        }
+        fn entry() -> u32 { midpoint(1u32, 2u32) }
+        """
+    replay_fixture(blood.check.check_k2_link([], src, "app.entry")?)
+}
+
+priv fn replay_trap(p: blood.smt.Program, root: u64, g: blood.smt.Goal, w: blood.smt.Witness) -> Reproduction {
+    let result = Reproduction { target: "x86_64-unknown-linux-gnu", body: "body" }
+    let allowed = [true for _ in p.procs]
+    let .Some(m) = replay_program(p, allowed, root, g.route) else { return result }
+    replay_execute(m, w, replay_traps(g), mut result)
+    result
+}
+
+test "the same midpoint inputs reproduce an overflow or a wrapped postcondition at their exact sites" {
+    for wrap in [true, false] {
+        let p = replay_midpoint(wrap)?
+        let root = p.procs.find_index(|pr: blood.smt.Proc| pr.f.params.len() == 2) ?? { assert false; return }
+        let enc = blood.smt.encode(p, root, [blood.smt.Param { name: "lo", rule: .Any }, blood.smt.Param { name: "hi", rule: .Any }],
+            blood.smt.Feasibility { normal_exit: true, safety: true, rewrites: .Raw })
+        let at = for i in 0..enc.goals.len() {
+            let g = enc.goals[i]
+            if wrap && g.kind is .Ensures { break i }
+            if !wrap && g.kind is .Safety { point } && point.inst is .Some(index) &&
+                p.procs[root].f.blocks[point.block.to_u64()].insts[index.to_u64()].op is .Binary { op: .IntAddChecked } { break i }
+        } else { assert false; return }
+        let g = enc.goals[at]
+        let pairs: Vec<(str, str)> = [("lo", "2147483648"), ("hi", "2147483649")]
+        let w = blood.smt.decode_witness(enc, g, pairs) ?? { assert false; return }
+        let run = replay_trap(p, root, g, w)
+        if run.status != "reproduced" { let _ = dbg((run.status.clone(), run.trap.clone())) }
+        assert run.status == "reproduced" && run.steps <= run.step_limit
+        assert run.trap == (if wrap { "ensures_violation" } else { "integer_overflow" })
+        let bad = blood.smt.decode_witness(enc, g, [("lo", "3"), ("hi", "2")]) ?? { assert false; return }
+        assert replay_trap(p, root, g, bad).status == "bad-precondition"
+        let ok = blood.smt.decode_witness(enc, g, [("lo", "1"), ("hi", "2")]) ?? { assert false; return }
+        assert replay_trap(p, root, g, ok).status == "returned"
+        let partial = w.clone()
+        partial.complete_scalars = false
+        assert replay_trap(p, root, g, partial).status == "unsupported"
+        let wrong = g.clone()
+        wrong.route[0].block = 9999
+        assert replay_trap(p, root, wrong, w).status == "unsupported"
+        let outside = [false for _ in p.procs]
+        assert replay_program(p, outside, root, g.route) is .None
+        p.procs[root].f.needs.push(0)
+        assert replay_trap(p, root, g, w).status == "unsupported"
+        p.procs[root].f.needs = []
+        p.procs[root].f.blocks[0].insts[0].op = .MonotonicNs { dst: 0 }
+        assert replay_trap(p, root, g, w).status == "unsupported"
+    }
+}
+
+test "a second call with the same failed precondition cannot claim the first call's trap" {
+    let src = """
+        namespace app;
+        fn require_positive(x: u32) -> u32 requires x > 0u32 { x }
+        fn twice(x: u32) -> u32 { require_positive(x) + require_positive(x) }
+        fn entry() -> u32 { twice(1u32) }
+        """
+    let p = replay_fixture(blood.check.check_k2_link([], src, "app.entry")?)
+    let root = p.procs.find_index(|pr: blood.smt.Proc| pr.f.params.len() == 1 &&
+        pr.f.blocks.any(|b| b.insts.any(|i| i.op is .Call))) ?? { assert false; return }
+    let enc = blood.smt.encode(p, root, [blood.smt.Param { name: "x", rule: .Any }], blood.smt.Feasibility { normal_exit: true, safety: true })
+    let checks = [g.clone() for g in enc.goals if g.kind is .Requires]
+    assert checks.len() == 2
+    let w = blood.smt.decode_witness(enc, checks[0], [("x", "0")]) ?? { assert false; return }
+    assert replay_trap(p, root, checks[0], w).status == "reproduced"
+    assert replay_trap(p, root, checks[1], w).status == "different-failure"
+    let call = checks[0].route[0]
+    let .Some(i) = call.inst else { assert false; return }
+    let .Call { callee, .. } = p.procs[root].f.blocks[call.block].insts[i].op else { assert false; return }
+    p.procs[root].callees[callee.to_u64()] = .None
+    assert replay_trap(p, root, checks[0], w).status == "unsupported"
+}
+
+test "reproduction binds original and reduced values, target, artifact, body and site to the same run" {
+    let p = replay_midpoint(false)?
+    let root = p.procs.find_index(|pr: blood.smt.Proc| pr.f.params.len() == 2) ?? { assert false; return }
+    let enc = blood.smt.encode(p, root, [blood.smt.Param { name: "lo", rule: .Any }, blood.smt.Param { name: "hi", rule: .Any }],
+        blood.smt.Feasibility { normal_exit: true, safety: true, rewrites: .Raw })
+    let g = for q in enc.goals {
+        if q.kind is .Safety { point } && point.inst is .Some(i) &&
+            p.procs[root].f.blocks[point.block.to_u64()].insts[i.to_u64()].op is .Binary { op: .IntAddChecked } { break q.clone() }
+    } else { assert false; return }
+    let pairs: Vec<(str, str)> = [("lo", "2147483648"), ("hi", "2147483649")]
+    let w = blood.smt.decode_witness(enc, g, pairs) ?? { assert false; return }
+    let units: Vec<ContractUnit> = []
+    let rep = ContractReport { ok: true, targets: ["app.midpoint"], manifest: "scope", target: "x86_64-unknown-linux-gnu" }
+    for i in 0..p.procs.len() {
+        units.push(ContractUnit { member: i, ui: i, def: blood_core.DefName { pkg: "app", ns: "app", label: "item$i" } })
+        rep.scope.push(ContractMember { id: "u$i", name: "f$i", package: "app", file: "app.blood", kind: "function",
+            root: i == root, coverage: "contract", body: "body$i" })
+    }
+    let step = ContractStep { member: "u$root", function: "midpoint", block: g.route[0].block, inst: g.route[0].inst,
+        operation: "checked addition", site: .None, blocks: [] }
+    let one = blood.smt.Encoding { goals: [g.clone()], ..enc.clone() }
+    let job = ContractJob { member: root, enc: one.clone(), routes: [[step.clone()]] }
+    let sig: Option<Vec<WitnessType>> = .Some([WitnessType { bits: 32, signed: false }, WitnessType { bits: 32, signed: false }])
+    let bodies = ContractBodies { ptr_width: .B64, program: move p }
+    let run = witness_replay(rep, units, bodies, job, one, sig, w)
+    assert run.status == "reproduced"
+    let compiler_id = blood.zero_hash()
+    let row = MinimizedReport { manifest: rep.manifest.clone(), goal: "u$root/${g.key}", compiler_id: compiler_id.hex(),
+        tool_digests: [], status: "checked-scalars", executed: true, decoded: .Some(w.clone()), reduced: .Some(w.clone()),
+        original: [ContractInput { name: pair.0.clone(), value: pair.1.clone() } for pair in pairs], reproduction: .Some(run.clone()) }
+    stamp_regression(mut row)
+    let text = std.json.encode(row)
+    assert regression_input("$text\n", rep, compiler_id) is .Some
+    for edit in [text.replace("midpoint", "another"), text.replace("body$root", "different-body"),
+        text.replace("2147483648", "2147483649"), text.replace("integer_overflow", "division_by_zero"),
+        text.replace("checked-scalars", "model-only"), text.replace(row.checksum, ""), "", "$text{}"] {
+        assert regression_input(edit, rep, compiler_id) is .None
+    }
+    assert regression_input(text, rep, blood.Hash { a: 1, b: 2, c: 3, d: 4 }) is .None
+    rep.target = "other"
+    assert regression_input(text, rep, compiler_id) is .None
+    rep.target = run.target.clone()
+    rep.manifest = "stale"
+    assert regression_input(text, rep, compiler_id) is .None
+    rep.manifest = row.manifest.clone()
+    let altered = w.clone()
+    altered.fields[0].raw = 0
+    assert witness_replay(rep, units, bodies, job, one, sig, altered).status == "unsupported"
+    assert witness_replay(rep, units, bodies, job, one, .None, w).status == "unsupported"
+    job.routes[0][0].block += 1
+    assert witness_replay(rep, units, bodies, job, one, sig, w).status == "unsupported"
+}

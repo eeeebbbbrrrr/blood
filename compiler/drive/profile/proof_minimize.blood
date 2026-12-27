@@ -57,6 +57,8 @@ priv struct MinimizedReport {
     path_checks: u64 = 0
     queries: u64 = 0
     executed: bool = false
+    reproduction: Option<Reproduction> = .None
+    checksum: str = ""
 }
 
 priv struct WitnessSearch {
@@ -165,6 +167,7 @@ priv fn witness_search(mut search: WitnessSearch, enc: blood.smt.Encoding, sig: 
 }
 
 priv fn render_minimized(id: str, rep: ContractReport, move enc: blood.smt.Encoding, sig: Option<Vec<WitnessType>>,
+                         units: Vec<ContractUnit>, bodies: ContractBodies, job: ContractJob,
                          selected: Result<Vec<Solver>, str>, compiler_id: blood.Hash) -> blood.diag.Rendered
     needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Ok(solvers) = selected else { return contract_error("solver_unavailable", "select a solver for minimization", .Json) }
@@ -185,5 +188,11 @@ priv fn render_minimized(id: str, rep: ContractReport, move enc: blood.smt.Encod
         return contract_error("minimization_failed", "cancelled or changed solver", .Json)
     }
     if result is .Err(why) { return contract_error("minimization_failed", why, .Json) }
+    if row.reduced is .Some(w) {
+        let run = witness_replay(rep, units, bodies, job, enc, sig, w)
+        row.executed = run.status != "unsupported"
+        row.reproduction = .Some(move run)
+        stamp_regression(mut row)
+    }
     blood.diag.Rendered.json(row, 1)
 }

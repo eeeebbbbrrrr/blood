@@ -1,0 +1,34 @@
+/// Opt-in, late replay. The original still owns its checked body if
+/// either reconstruction or the ordinary post-edit verifier refuses.
+namespace blood.emit;
+
+/// Accept evidence for exactly one U32 division in this concrete unit.
+/// No argument, predicate, memory operation or control-flow edge is
+/// folded. A failed proof changes neither diagnostics nor the unit.
+priv fn replay_division(move original: blood.prove.VerifiedUnit, evidence: Vec<u8>, sites: u64 = 0) -> blood.prove.VerifiedUnit {
+    if evidence.is_empty() { return move original }
+    let candidate = original.clone().into_input()
+    let .Some((block, step)) = blood.prove.replay_guard(candidate, evidence, sites) else { return move original }
+    let b = block.to_u64()
+    let i = step.to_u64()
+    let f = candidate.function
+    if b >= f.blocks.len() || i >= f.blocks[b].insts.len() { return move original }
+    let .Binary { op: .IntDivChecked, operand_ty, dst, lhs, rhs } = f.blocks[b].insts[i].op
+        else { return move original }
+    if operand_ty.to_u64() >= candidate.types.len() ||
+        !(candidate.types[operand_ty.to_u64()] is .Scalar { scalar: .U32 }) { return move original }
+    candidate.function.blocks[b].insts[i].op = .Binary { op: .IntDivNonZero, operand_ty, dst, lhs, rhs }
+    if (try compiler.verify_unit_input(candidate)) is .Err { return move original }
+    try { blood.prove.verify_direct_unit(move candidate)? } catch {
+        blood.prove.BirFault { .. } => move original
+    }
+}
+
+/// Generate a fresh witness after the final shard context is known.
+/// The separate site count is a private-call eligibility fact, never
+/// an instruction to the backend to change linkage or inlining.
+priv fn reconstruct_division(move original: blood.prove.VerifiedUnit, block: u32, step: u32, sites: u64) -> blood.prove.VerifiedUnit {
+    if sites == 0 { return move original }
+    let .Some(bytes) = blood.prove.guard_evidence(original.clone().into_input(), block, step, sites) else { return move original }
+    replay_division(move original, bytes, sites)
+}

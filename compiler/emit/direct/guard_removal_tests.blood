@@ -1,0 +1,56 @@
+namespace blood.emit;
+
+priv fn division_rows(move unit: compiler.UnitInput, evidence: Vec<u8>) -> str fails { compiler.BodyGap, std.Malformed } {
+    let verified = emit_direct_verify_unit(move unit)?
+    let glue: Set<str> = []
+    let final_unit = replay_division(move verified, evidence)
+    compiler.rows_text(emit_verified_direct_unit(move final_unit, 0, mut glue)?.rows)
+}
+
+test "the direct emitter removes only a replayed private unsigned division check" {
+    let original = blood.prove.guard_replay_unit()?
+    let .Some(witness) = blood.prove.guard_evidence(original, 0, 2) else { assert false; return }
+    let baseline = division_rows(original.clone(), [])?
+    let changed = division_rows(original.clone(), witness)?
+    assert baseline.contains("dz_trap_") && !changed.contains("dz_trap_")
+    assert changed.contains("udiv i32") && baseline.contains("udiv i32")
+    let corrupt = witness.clone()
+    corrupt[0] = corrupt[0] ^ 1u8
+    let short = witness.clone()
+    let _ = short.pop()?
+    for invalid in [corrupt, short, [1u8], []] {
+        assert division_rows(original.clone(), invalid)? == baseline
+    }
+    let external = original.clone()
+    external.internal_call_sites = 0
+    assert blood.prove.guard_evidence(external, 0, 2) is .None
+    assert division_rows(external.clone(), witness)? == division_rows(external, [])?
+    let zero = blood.prove.guard_replay_unit(0)?
+    assert division_rows(zero.clone(), witness)? == division_rows(zero, [])?
+}
+
+test "a stale witness cannot repair an independently invalid body" {
+    let unit = blood.prove.guard_replay_unit()?
+    let .Some(witness) = blood.prove.guard_evidence(unit, 0, 2) else { assert false; return }
+    unit.function.blocks[0].insts[2].op = .Binary { op: .IntDivChecked, dst: 2, operand_ty: 1, lhs: 0, rhs: 77 }
+    let rejected = try {
+        let _ = division_rows(move unit, witness)?
+        false
+    } catch {
+        compiler.BodyGap { .. } => true
+        std.Malformed { .. } => false
+    }
+    assert rejected
+}
+
+test "a reachable back edge keeps progress attributes off after guard replay" {
+    let loop_unit = blood.prove.guard_loop_unit()?
+    let w = blood.prove.guard_evidence(loop_unit, 0, 2).get()?
+    let baseline = division_rows(loop_unit.clone(), [])?
+    let changed = division_rows(move loop_unit, w)?
+    assert baseline.contains("dz_trap_") && !changed.contains("dz_trap_")
+    for body in [baseline, changed] {
+        assert !body.contains("willreturn")
+        assert !body.contains("mustprogress")
+    }
+}

@@ -101,9 +101,8 @@ tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
   opens the store again.
 - `blood lint --dead` lists definitions nothing reaches. `--entry NAME` sets what counts as a start.
 
-[`compiler/README.md`](../compiler/README.md) maps each compiler stage to its directory, and
-[`compiler/prove/README.md`](../compiler/prove/README.md) covers the prover.
-[`blood-style.md`](blood-style.md) covers naming, folders and house style.
+See the [compiler map](../compiler/README.md), [prover](../compiler/prove/README.md),
+[proof maintenance procedure](proof-maintenance.md) and [style guide](blood-style.md).
 
 ## Measure
 

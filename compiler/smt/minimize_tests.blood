@@ -1,0 +1,49 @@
+namespace blood.smt;
+
+test "magnitude compares the signed minimum without overflowing at the host" {
+    let v = WitnessField { param: 0, key: "x", sym: "i0", path: [], kind: .Integer,
+        bits: 64, signed: true, raw: 1u64 << 63, value: "-9223372036854775808", old: false }
+    assert witness_magnitude(v) == (1u64 << 63)
+    v.raw = std.u64.MAX
+    assert witness_magnitude(v) == 1
+    v.signed = false
+    assert witness_magnitude(v) == std.u64.MAX
+}
+
+test "reduction fixes the original branch choices and rejects partial observations" {
+    let f = et_fn(1, 0, 4, [4, 4, 4, 1], [
+        et_block(0, [
+            et_load(0, 0)
+            .Const { dst: 1, value: .Scalar { scalar: .U32, bits: 9 } }
+            et_bin(2, 4, .IntAddChecked, 0, 1)
+            et_bin(3, 4, .Le, 0, 1)
+        ], et_branch(3, 1, 2))
+        et_block(1, [], .Return { value: 2, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(1) })
+    ])
+    let pr = et_proc("bound", f, [])
+    pr.types.push(.Scalar { scalar: .U32 })
+    let enc = encode(Program { procs: [pr] }, 0, [Param { name: "x", rule: .Any }],
+        Feasibility { observe_edges: true, rewrites: .Raw, safety: true })
+    let g = safety_row(enc, ensures_key(2))
+    g.prior = .None
+    enc.goals = [g.clone()]
+    let .Some(w) = decode_witness(enc, g, [("x", "27")]) else { assert false; return }
+    let .Some(probe) = observe_witness(enc, w) else { assert false; return }
+    assert probe.inputs.len() == 3 && probe.goals[0].bad == g.bad
+    assert probe.text.contains("(assert (= i0 (_ bv27 32)))")
+    assert script(probe, [0]).contains("(get-value ( i0 i1 i2))")
+    assert fix_witness_path(enc, w, [("x", "27")]) is .None
+    assert fix_witness_path(enc, w, [("x", "28"), ("@edge 0", "false"), ("@edge 1", "true")]) is .None
+    assert fix_witness_path(enc, w, [("x", "27"), ("@edge 1", "true"), ("@edge 0", "false")]) is .None
+    let .Some(path) = fix_witness_path(enc, w, [("x", "27"), ("@edge 0", "false"), ("@edge 1", "true")]) else {
+        assert false; return
+    }
+    let .Some(trial) = witness_trial(path, w, 0, .Some(12)) else { assert false; return }
+    assert trial.goals[0].bad == g.bad && trial.goals[0].reach == g.reach
+    assert trial.text.starts_with(path.text) && trial.text.contains("(bvule i0 (_ bv12 32))")
+    assert !trial.text.contains("(assert (= i0 (_ bv27 32)))")
+    assert witness_trial(path, w, 1, .Some(12)) is .None
+    w.fields[0].raw = 26
+    assert witness_trial(path, w, 1, .None) is .None
+}

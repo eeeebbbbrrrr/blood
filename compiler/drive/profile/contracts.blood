@@ -7,6 +7,7 @@ namespace blood.drive;
 pub struct ContractOptions {
     /// Explicitly emit and rerun one script pair. Never populated from project metadata.
     replay: str = ""
+    minimize: bool = false
     /// The solvers to run, separated by commas: SMT-LIB 2 programs that take a script path, the
     /// in preference order. Empty selects the installed programs in [[SOLVERS]].
     solver: str = ""
@@ -64,6 +65,8 @@ pub struct ContractGoal {
     note: str = ""
     /// An input that breaks the contract.
     inputs: Vec<ContractInput> = []
+    /// Typed countermodel observations. A replay is separate evidence.
+    pub witness: Option<blood.smt.Witness> = .None
 }
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
@@ -83,7 +86,7 @@ pub struct ContractDef {
 pub struct ContractReport {
     schema_version: u64 = 1
     pub metrics: ProofMetrics = ProofMetrics {}
-    pub diagnostics_version: u64 = 1
+    pub diagnostics_version: u64 = 2
     pub guarantee: str = "advisory"
     ok: bool
     strict: bool = false
@@ -231,7 +234,7 @@ priv fn contract_link_all(mut request: blood.query.QueryRequest, roots: Vec<V2Ro
 
 /// Encode concrete members only after the full scope has been recorded. Keep the index of
 /// each member through the parallel map, including multiple closures from the same definition.
-priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, rep: ContractReport, rewrites: blood.smt.Rewrites = .Audit, goal: str = "") -> Vec<ContractJob> {
+priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, rep: ContractReport, rewrites: blood.smt.Rewrites = .Audit, goal: str = "", observe_edges: bool = false) -> Vec<ContractJob> {
     let wanted = Map.new<str, bool>()
     for d in rep.defs {
         if goal != "" && !d.goals.any(|g| g.id == goal) { continue }
@@ -257,7 +260,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let ptr_width = bodies.ptr_width
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites }, p.no_wrap)
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites, observe_edges }, p.no_wrap)
         })
     }
     let out: Vec<ContractJob> = []
@@ -340,6 +343,9 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
         if g.kind is .Domain | .NormalExit && answers[i] is .Refuted { return .Err("unexpected feasibility counterexample for $id") }
         if answers[i] is .Refuted && routes.len() != 0 { d.goals[at].failure = routes[i].clone() }
         contract_answer(mut d.goals[at], answers[i])
+        if answers[i] is .Refuted { inputs } {
+            d.goals[at].witness = blood.smt.decode_witness(enc, enc.goals[i], inputs)
+        }
         if answers[i] is .Unreachable {
             if g.kind is .Domain {
                 d.goals[at].verdict = "empty-domain"
@@ -358,6 +364,9 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
         }
         if answers[i] is .Refuted && routes.len() != 0 { d.goals[at].failure = routes[i].clone() }
         contract_answer(mut d.goals[at], answers[i])
+        if answers[i] is .Refuted { inputs } {
+            d.goals[at].witness = blood.smt.decode_witness(enc, enc.goals[i], inputs)
+        }
     }
     .Ok(())
 }

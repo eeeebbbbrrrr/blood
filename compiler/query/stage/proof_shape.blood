@@ -1,0 +1,143 @@
+/// What callers may rely on, separate from ABI summaries and implementation proofs.
+namespace blood.query;
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ProofGap { NotFunction, Unsupported, Inaccessible, Unchecked, Incompatible }
+
+/// Absence of clauses does not erase the declared types, modes, failures or services.
+@derive(bind.Pack)
+pub enum ProofExport { Declared(ProofInterface), Missing(ProofInterface), Unavailable(ProofGap) }
+
+@derive(bind.Pack)
+pub struct ProofPublication { pub owner: blood_core.DefId, pub result: ProofExport }
+
+/// Only a successful exit binds the returned value. On every other exit the caller
+/// must forget any permitted writes and gets no value or successful postcondition.
+@derive(Copy, Eq, bind.Pack)
+pub enum ProofExit { Success, Failure { row: u32 }, Interrupt, Trap, Divergence }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ProofTermination { Unspecified, Required }
+
+@derive(bind.Pack)
+pub struct ProofPromises {
+    pub termination: ProofTermination
+    pub may_write: Vec<u32>
+    pub consumes: Vec<u32>
+    pub needs: Vec<blood.SlotPath>
+    pub failures: Vec<blood.SlotPath>
+    pub forwards_failures: bool
+    pub escapes: Vec<blood.SigFromRow>
+    /// Package privileges do not certify any property. Only explicit premises
+    /// could grant one. No premise is inferred from an empty or trusted body.
+    pub realm: u8
+    pub premises: Vec<blood.Hash>
+}
+
+@derive(bind.Pack)
+pub enum ProofReference {
+    Constant { value: blood.Hash }
+    Refinement { law: blood.SigLaw }
+    Helper { bounds: Vec<blood_core.DefId>, intrinsic: bool }
+    Type { origin: blood.NominalOrigin }
+    Trait { methods: Vec<str> }
+    Implementation { target: blood_core.DefId, methods: Vec<u32>, bounds: Vec<blood_core.DefId> }
+    Environment { origin: Option<blood.NominalOrigin> }
+}
+
+@derive(bind.Pack)
+pub struct ProofDependency {
+    pub id: blood_core.DefId
+    pub signature: blood.Hash
+    pub kind: ProofReference
+}
+
+@derive(bind.Pack, Copy)
+pub struct ProofSelection { pub argument: blood.check.ContractArg, pub operation: u32 }
+
+/// Slot order is that of the projected declaration. General signature edges are
+/// insufficient here, since even a public clause can name an extra constant.
+@derive(bind.Pack)
+pub struct ProofInterface {
+    pub types: blood.Types
+    pub generics: Vec<blood.SigGeneric>
+    pub params: Vec<blood.SigParam>
+    pub ret: blood.TyId
+    pub promises: ProofPromises
+    /// Blood's checked, level-bound expression wire. Its only body is unit.
+    pub declaration: Vec<u8>
+    pub requires_count: u64
+    pub ensures_count: u64
+    pub dependencies: Vec<ProofDependency> = []
+    pub dispatches: Vec<ProofDispatch> = []
+    pub selections: Vec<ProofSelection> = []
+    pub exported: bool
+}
+
+pub fn ProofInterface.result_binder(p: ProofInterface, exit: ProofExit) -> Option<u64> {
+    if exit is .Success && p.ensures_count > 0 { .Some(p.params.len()) } else { .None }
+}
+
+pub fn ProofInterface.postconditions(p: ProofInterface, exit: ProofExit) -> u64 {
+    if exit is .Success { p.ensures_count } else { 0 }
+}
+
+priv fn proof_modes(params: Vec<blood.SigParam>, mode: blood.Binder) -> Vec<u32> {
+    let selected: Vec<u32> = []
+    for i in 0..params.len() { if params[i].binder == mode { selected.push(i.to_u32()) } }
+    selected
+}
+
+/// Reuse the canonical expression codec. It enforces the parameter scope on
+/// requires, adds exactly one binder per ensures and writes external identities
+/// instead of the local slot number. No traversal starts at the old body.
+priv fn proof_declaration(move d: blood.Def) -> Option<Vec<u8>> {
+    if d.group is .Some { return .None }
+    let .Fn { func } = d.kind else { return .None }
+    let empty = std.meta.Expr { id: d.exprs.len() }
+    let spec = blood.DefFn { body: empty, always_inline: false, inline_hint: false,
+        inline_never: false, cold: false, budget: .None, todo: .None,
+        overflow: .Trap, target_features: 0, ..func.clone() }
+    d.exprs.push(.Lit { lit: .Unit })
+    d.kind = .Fn { func: spec }
+    try { .Some(blood.codec.encode(d)?) } catch { _ => .None }
+}
+
+priv fn proof_types_match(a: blood.Types, x: blood.TyId, b: blood.Types, y: blood.TyId) -> bool {
+    if blood.Ordinal.index(x) >= a.nodes.len() || blood.Ordinal.index(y) >= b.nodes.len() { return false }
+    let left = blood.detach_ty(a, x)
+    let right = blood.detach_ty(b, y)
+    left.root == right.root && left.types.nodes == right.types.nodes
+}
+
+/// Both inputs come from the same observation fence. The checked graph witnesses
+/// well-typed clauses, but contributes no inferred conditions to the publication.
+priv fn proof_shape(input: MemberInput, sig: blood.Sig, core: CheckCore, move d: blood.Def) -> Result<ProofInterface, ProofGap> {
+    let .Fn { params, ret, needs, fails: errors, from: escapes, has_requires, forwards_fails, .. } = sig.node else { return .Err(.NotFunction) }
+    let .Fn { func } = d.kind else { return .Err(.Incompatible) }
+    let .Checked { cfg, body_kind: .Fn, .. } = core.types else { return .Err(.Unchecked) }
+    let n = func.pre.len()
+    let m = func.post.len()
+    if has_requires != (n != 0) || params.len() != func.params.len() || sig.generics.len() != func.type_params.len() ||
+        cfg.header.param_count.to_u64() != params.len() || cfg.locals.rows.len() < params.len() ||
+        !proof_types_match(sig.types, ret, cfg.types, cfg.header.ret) { return .Err(.Incompatible) }
+    for i in 0..params.len() {
+        let local = cfg.locals.rows[i]
+        if params[i].binder != local.binder || !proof_types_match(sig.types, params[i].ty, cfg.types, local.ty) {
+            return .Err(.Incompatible)
+        }
+    }
+    if core.law is .Some(body) {
+        if input.form.canon != body.form.canon || input.targets.len() != body.targets.len() { return .Err(.Incompatible) }
+        for i in 0..body.targets.len() {
+            if blood.ingest.slot_target_handle(input.targets[i]) != blood.ingest.slot_target_handle(body.targets[i]) { return .Err(.Incompatible) }
+        }
+    }
+    let promises = ProofPromises { termination: .Unspecified, may_write: proof_modes(params, .Mut),
+        consumes: proof_modes(params, .Move), needs: needs.clone(), failures: errors.clone(),
+        forwards_failures: forwards_fails, escapes: escapes.clone(), realm: blood.realm_byte(input.trust), premises: [] }
+    let declaration = proof_declaration(move d) ?? return .Err(.Unsupported)
+    let selections: Vec<ProofSelection> = [ProofSelection { argument: b.arg, operation: b.op } for b in core.bounds]
+    .Ok(ProofInterface { types: sig.types.clone(), generics: sig.generics.clone(), params: params.clone(), ret,
+        promises, declaration, requires_count: n, ensures_count: m, selections, exported: input.visibility is .Public })
+}

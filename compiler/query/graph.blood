@@ -189,6 +189,7 @@ priv fn obs_facet_tag(f: blood_core.Facet) -> u8 {
         .Parameters => 17u8, .Failure => 18u8, .StepEdges => 19u8, .Body => 20u8,
         .DevRow => 21u8, .DevInput => 22u8, .TestCones => 23u8, .Fields => 24u8,
         .TestManifest => 25u8,
+        .ProofInterface => 26u8,
     }
 }
 

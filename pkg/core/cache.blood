@@ -253,6 +253,7 @@ priv fn facet_tag(facet: Facet) -> u8 {
         .TestCones => 23u8,
         .Fields => 24u8,
         .TestManifest => 25u8,
+        .ProofInterface => 26u8,
     }
 }
 

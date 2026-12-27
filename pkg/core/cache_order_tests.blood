@@ -22,7 +22,7 @@ priv fn all_phases() -> Vec<Phase> {
 priv fn all_facets() -> Vec<Facet> {
     [.Generated, .Members, .Signature, .Effects, .Abi, .TypedCore, .ControlFlowLoan, .CheckedUnit,
      .EmbeddedBody, .BakedValue, .Behavior, .Object, .LinkInputs, .Executable, .Verdict, .Diagnostics,
-     .Calls, .Parameters, .Failure, .StepEdges, .Body, .DevRow, .DevInput, .TestCones, .Fields, .TestManifest]
+     .Calls, .Parameters, .Failure, .StepEdges, .Body, .DevRow, .DevInput, .TestCones, .Fields, .TestManifest, .ProofInterface]
 }
 
 /// Each edge word in each digest position, so every word is compared under equal prefixes.

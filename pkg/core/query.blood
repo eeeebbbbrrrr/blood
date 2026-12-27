@@ -11,7 +11,9 @@ pub struct Product { pub subject: Subject, pub phase: Phase, pub specialization:
 pub enum Facet {
     Generated, Members, Signature, Effects, Abi, TypedCore, ControlFlowLoan, CheckedUnit,
     EmbeddedBody, BakedValue, Behavior, Object, LinkInputs, Executable, Verdict, Diagnostics,
-    Calls, Parameters, Failure, StepEdges, Body, DevRow, DevInput, TestCones, Fields, TestManifest
+    Calls, Parameters, Failure, StepEdges, Body, DevRow, DevInput, TestCones, Fields, TestManifest,
+    /// Public proof facts from an explicitly requested Verify product.
+    ProofInterface
 }
 
 @derive(Eq, Hash, bind.Pack, Copy)

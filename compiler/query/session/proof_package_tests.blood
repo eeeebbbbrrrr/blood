@@ -1,0 +1,82 @@
+namespace blood.query;
+
+test "a downstream package reads the checked declaration with no access to the provider body" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let lib = blood.PkgMeta { id: blood.PackageId.of_root("lib"), root: "lib", entry: "", trust: .User, allow_ffi: false }
+            let app = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false, deps: ["lib"] }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(lib.id, "lib")
+            names.insert(app.id, "app")
+            let delta = blood.ingest.IngestDelta { pkgs: [lib, app], ops: [
+                .Upsert { unit: blood.ingest.SourceUnit { path: "lib/choose.blood", batch: "lib",
+                    text: "namespace lib;\n$PROOF_OUTPUT_SOURCE\npub fn acceptable(x: u64) -> bool { x > 0 }\n" } }
+                .Upsert { unit: blood.ingest.SourceUnit { path: "app/client.blood", batch: "app",
+                    text: "namespace app;\npriv fn local(x: u64) -> u64 { x }\npub fn client(x: u64) -> u64 requires lib.acceptable(x) { lib.choose(x) }\n" } }
+            ] }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean,
+                [], 1, names, mut registry, mut sites)?
+            let _ = ingest_k2(mut owner, move edits)?
+            let index = QuerySession.check(move owner, cutoff_request())?
+            defer index.close()
+            assert index.is_clean()
+            let callee = lr_find_id(mut index, IMAGE_WRITER, "choose", 8)?
+            let caller = lr_find_id(mut index, IMAGE_WRITER, "client", 8)?
+            let helper = lr_find_id(mut index, IMAGE_WRITER, "acceptable", 8)?
+            let hidden_id = lr_find_id(mut index, IMAGE_WRITER, "local", 8)?
+            let .Some(source) = index.binding(callee) else { assert false; return }
+            let .Some(client) = index.binding(caller) else { assert false; return }
+            assert source.pkg != client.pkg
+
+            let request = image_request(callee, .Verify)
+            request.scope = .Roots([proof_product(callee), proof_product(caller), proof_product(hidden_id)])
+            let published = QuerySession.check(blood.store_v2.recover_tip("/store")?, request)?
+            defer published.close()
+            assert published.is_clean()
+            let .Declared(client_proof) = published.proof_interface(caller)?.result else { assert false; return }
+            assert client_proof.dependencies.len() == 1 && client_proof.dependencies[0].kind is .Helper
+            assert client_proof.dependencies[0].id == helper
+            assert client_proof.dispatches.len() == 1 && client_proof.dispatches[0].id == helper
+            let original = published.proof_interface(callee)?
+            let product = proof_product(callee)
+            let key = output_key(product, .ProofInterface)
+            let .Some(bytes) = published.output_nocache(product, key.facet)? else { assert false; return }
+            let consumer = WaveRecorder { at: published.result.evaluated.fence.head, product: proof_product(caller) }
+            consumer.outputs.insert(key, .Some(.Ready(bytes.clone())))
+            let read = read_proof_interface(mut consumer, callee)?
+            assert read.owner == callee && read.digest() == original.digest()
+            let .Declared(p) = read.result else { assert false; return }
+            assert p.exported && p.params.len() == 1 && p.ensures_count == 1 && p.header() is .Some
+            assert consumer.inputs.len() == 0 && consumer.demands.len() == 0
+            assert consumer.reads.len() == 1 && consumer.reads[0].selector == .Output(key)
+            assert (try blood_core.Reads.observe(mut consumer, .Input(blood.store_v2.member(callee, .Form)))) is .Err(.Inconsistent)
+
+            // A private declaration is inspectable locally even without
+            // explicit clauses. Its type is not a public proof export.
+            let local = published.proof_interface(hidden_id)?
+            assert local.result is .Missing(header) && !header.exported
+            let foreign = WaveRecorder { at: published.result.evaluated.fence.head, product }
+            let private_key = output_key(proof_product(hidden_id), .ProofInterface)
+            foreign.outputs.insert(private_key, .Some(.Ready(proof_encode(local))))
+            assert read_proof_interface(mut foreign, hidden_id)?.result is .Unavailable(.Inaccessible)
+            p.exported = false
+            let hidden = ProofPublication { owner: hidden_id, result: .Declared(p) }
+            let other = WaveRecorder { at: published.result.evaluated.fence.head, product }
+            other.outputs.insert(private_key, .Some(.Ready(proof_encode(hidden))))
+            assert read_proof_interface(mut other, hidden_id)?.result is .Unavailable(.Inaccessible)
+
+            original.owner = caller
+            let _ = bytes.pop()?
+            for bad in [proof_encode(original), bytes] {
+                published.reader.wave.computed.insert(product, [
+                    blood_core.Output { facet: .ProofInterface, answer: .Ready(bad.clone()) }
+                ])
+                assert (try published.proof_interface(callee)) is .Err(.Producer { fault: .Inconsistent, .. })
+            }
+        }
+    }
+}

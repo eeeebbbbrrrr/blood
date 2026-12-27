@@ -870,7 +870,7 @@ fn qv2_phase_text(phase: blood_core.Phase) -> str {
         .Instance => "instance"
         .Link => "link"
         .Bake => "bake"
-        .Verify => "verify"
+        .Verify => "proof interface"
         .Unit => "unit"
         .CountedUnit => "counted unit"
     }

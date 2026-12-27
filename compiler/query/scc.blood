@@ -12,8 +12,8 @@ pub struct QueryGroup { members: Vec<blood_core.Product> }
 /// Only these products may read each other in a ring; every other phase reads a settled answer.
 fn recursive_phase(phase: blood_core.Phase) -> bool {
     match phase {
-        .Contract | .Check | .Access | .Verify => true
-        .Expand | .Members | .Emit | .Behavior | .Link | .Test | .Bake | .Instance | .Unit | .CountedUnit => false
+        .Contract | .Check | .Access => true
+        .Expand | .Members | .Emit | .Behavior | .Link | .Test | .Bake | .Instance | .Unit | .CountedUnit | .Verify => false
     }
 }
 

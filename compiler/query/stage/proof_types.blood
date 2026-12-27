@@ -1,0 +1,101 @@
+/// Check declaration types against their signature in the same slot space.
+/// Decoding a syntactically valid header cannot change a mode, width or argument
+/// type. The work list is bounded by the unshared type syntax in the wire.
+namespace blood.query;
+
+@derive(Copy)
+priv struct ProofTypePair { priv source: std.meta.Ty, priv checked: blood.TyId }
+
+priv fn proof_parameter(source: std.meta.Binder, param: blood.SigParam, mut todo: Vec<ProofTypePair>) -> bool {
+    let pair: (blood.Binder, std.meta.Ty) = match source {
+        .View { ty } => (.View, ty)
+        .Mut { ty } => (.Mut, ty)
+        .Move { ty } => (.Move, ty)
+    }
+    if pair.0 != param.binder { return false }
+    todo.push(ProofTypePair { source: pair.1, checked: param.ty })
+    true
+}
+
+priv fn proof_parameters(source: Vec<std.meta.Binder>, params: Vec<blood.SigParam>, mut todo: Vec<ProofTypePair>) -> bool {
+    if source.len() != params.len() { return false }
+    for i in 0..params.len() { if !proof_parameter(source[i], params[i], mut todo) { return false } }
+    true
+}
+
+priv fn proof_source_slot(d: blood.Def, target: std.meta.Def, path: blood.SlotPath) -> bool {
+    if target.id >= d.refs.len() || path.forwarded || path.slots.len() != 1 { return false }
+    d.refs[target.id] is .External { slot } && slot == path.slots[0]
+}
+
+priv fn proof_source_types(d: blood.Def, p: ProofInterface) -> bool {
+    let .Fn { func } = d.kind else { return false }
+    let todo: Vec<ProofTypePair> = [ProofTypePair { source: func.ret, checked: p.ret }]
+    if func.params.len() != p.params.len() { return false }
+    for i in 0..p.params.len() {
+        if !proof_parameter(func.params[i].binder, p.params[i], mut todo) { return false }
+    }
+    let cursor = 0u64
+    while cursor < todo.len() {
+        let pair = todo[cursor]
+        cursor += 1
+        if pair.source.id >= d.types.len() || !proof_ty_ok(p, pair.checked) { return false }
+        let node = p.types.nodes[blood.Ordinal.index(pair.checked)]
+        match d.types[pair.source.id] {
+            .Unit => if !(node is .Unit) { return false }
+            .Bool => if !(node is .Bool) { return false }
+            .Str => if !(node is .Str) { return false }
+            .Scalar { kind } => if !node.eq(blood.check.sig_type_scalar(kind)) { return false }
+            .Param { index } => if !(node is .Param { index: at } && index == at) { return false }
+            .Named { def, args } => {
+                let .Named { slot, args: actual } = node else { return false }
+                if !proof_source_slot(d, def, slot) || args.len() > actual.len() { return false }
+                for i in 0..args.len() { todo.push(ProofTypePair { source: args[i], checked: actual[i] }) }
+            }
+            .Tuple { items } => {
+                let .Tuple { items: actual } = node else { return false }
+                if items.len() != actual.len() { return false }
+                for i in 0..items.len() { todo.push(ProofTypePair { source: items[i], checked: actual[i] }) }
+            }
+            .Array { len, elem } => {
+                let .Array { len: n, elem: checked } = node else { return false }
+                if n != len { return false }
+                todo.push(ProofTypePair { source: elem, checked })
+            }
+            .Slice { elem } => {
+                let .Slice { elem: checked } = node else { return false }
+                todo.push(ProofTypePair { source: elem, checked })
+            }
+            .Buf { elem } => {
+                let .Buf { elem: checked } = node else { return false }
+                todo.push(ProofTypePair { source: elem, checked })
+            }
+            .View { elem } => {
+                let .View { elem: checked } = node else { return false }
+                todo.push(ProofTypePair { source: elem, checked })
+            }
+            .Mut { elem } => {
+                let .Mut { elem: checked } = node else { return false }
+                todo.push(ProofTypePair { source: elem, checked })
+            }
+            .Simd { lane, width } => {
+                let .Simd { lane: ty, width: n } = node else { return false }
+                if n != width || !proof_ty_ok(p, ty) || !p.types.nodes[blood.Ordinal.index(ty)].eq(blood.check.sig_type_lane(lane)) {
+                    return false
+                }
+            }
+            .Fn { ty } => {
+                let .Fn { params, ret } = node else { return false }
+                if ty.from.rows.len() != 0 || !proof_parameters(ty.params, params, mut todo) { return false }
+                todo.push(ProofTypePair { source: ty.ret, checked: ret })
+            }
+            .Closure { ty } => {
+                let .Closure { params, ret, forwards_fails } = node else { return false }
+                if forwards_fails != ty.forwards_fails || !proof_parameters(ty.params, params, mut todo) { return false }
+                todo.push(ProofTypePair { source: ty.ret, checked: ret })
+            }
+            _ => return false
+        }
+    }
+    true
+}

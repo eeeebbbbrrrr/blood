@@ -189,9 +189,9 @@ priv enum ReachPhase { Eager, Deferred, Ignored, Unsupported }
 priv fn reach_phase(phase: blood_core.Phase) -> ReachPhase {
     match phase {
         .Check | .Contract | .Expand => .Eager
-        .Access | .Instance | .Bake | .Behavior | .Emit => .Deferred
+        .Access | .Instance | .Bake | .Behavior | .Emit | .Verify => .Deferred
         .Link | .Test | .Unit | .CountedUnit => .Ignored
-        .Members | .Verify => .Unsupported
+        .Members => .Unsupported
     }
 }
 

@@ -1,0 +1,58 @@
+/// Merge the reserved output regions, then truncate. All cells named
+/// 'source' refer to the immutable image before the overlapping move.
+namespace app;
+
+pub fn compact_size(total: u64, base: u64, left: u64, cursor: u64) -> u64
+    requires left <= base && base <= cursor && cursor <= total && total <= 4096u64
+    ensures { n => n <= total && left <= n && n - left == cursor - base &&
+        (n == 0u64) == (left == 0u64 && cursor == base) }
+{
+    let count = cursor - base
+    left + count
+}
+
+pub fn compact_word(total: u64, base: u64, left: u64, cursor: u64, pos: u64) -> u64
+    requires left <= base && base <= cursor && cursor <= total && total <= 4096u64
+    requires pos < left + (cursor - base)
+    ensures { source => source < total &&
+        (pos >= left || source == pos) &&
+        (pos < left || (base <= source && source < cursor && source == base + (pos - left))) }
+{
+    let count = cursor - base
+    if pos < left { return pos }
+    let offset = pos - left
+    if count > 0u64 && left < base { return base + offset }
+    pos
+}
+
+/// A forward move can overlap, but even the next unread word lies
+/// strictly beyond the current destination.
+pub fn compact_unread(base: u64, left: u64, cursor: u64, i: u64, j: u64) -> bool
+    requires left < base && base <= cursor && cursor <= 4096u64
+    requires i < j && j < cursor - base
+    ensures { ok => ok }
+{
+    let dest = left + i
+    let unread = base + j
+    dest < unread && unread < cursor && dest >= left
+}
+
+/// A scalar and a skewed merge increment the u32 count on exactly the
+/// same event as an append. This is the scalar step of that induction.
+pub fn count_step(n: u64, used: u64, count: u32, a: u16, b: u16) -> u32
+    requires used < n && n <= 4096u64 && count.to_u64() == used
+    ensures { value => value.to_u64() <= n &&
+        (a != b || value.to_u64() == used + 1u64) &&
+        (a == b || value.to_u64() == used) }
+{
+    count + (if a == b { 1u32 } else { 0u32 })
+}
+
+/// Each strict enumeration counts the same common keys. Partitioning at
+/// the pivot is disjoint, including on an empty left or right result.
+pub fn count_join(left: u64, right: u64, total: u64) -> u32
+    requires total <= 4096u64 && left <= total && right <= total - left
+    ensures { count => count.to_u64() == left + right && count.to_u64() <= total }
+{
+    left.to_u32() + right.to_u32()
+}

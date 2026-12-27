@@ -7,6 +7,44 @@ priv fn pc_runs(dir: str, c: ProofCache, s: Solver, e: blood.smt.Encoding) -> u6
     std.text.from_utf8_lossy((std.sys.Fs.read("$dir/pids") ?? []).view_of()).lines().len()
 }
 
+test "equal formulas with a different obligation identity require a fresh answer" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache-goal")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let c = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let s = sv_solver(dir, "good", SV_PROVED)
+        let enc = sv_enc()
+        enc.goals[0].key = "ensures/1"
+        assert pc_runs(dir, c, s, enc) == 1
+        enc.goals[0].key = "ensures/2"
+        assert pc_runs(dir, c, s, enc) == 2
+        enc.goals[0].kind = .NormalExit
+        assert pc_runs(dir, c, s, enc) == 3
+        assert pc_runs(dir, c, s, enc) == 3
+    }
+}
+
+test "both solver orders refuse disagreement and leave an unrelated answer alone" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache-conflict")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let c = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let good = sv_solver(dir, "good", SV_PROVED)
+        let other = sv_solver(dir, "opposite", "echo '@all'; echo unsat; echo \"$$end\"")
+        assert pc_runs(dir, c, good, sv_enc()) == 1
+        let before = blood_core.packed(proof_cache_rows(c))
+        for solvers in sv_orders(good, other) {
+            for width in [1u64, 2u64] {
+                let outcome = proof_answers(c, solvers, dir, [sv_enc()], width)
+                assert outcome is .Err(why) && why.contains("disagreement")
+                assert before == blood_core.packed(proof_cache_rows(c))
+            }
+        }
+    }
+}
+
 test "a settled question is asked once, and again when anything it depends on changes" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
@@ -40,7 +78,7 @@ test "a valid unknown is asked again without changing the solver identity" {
         defer { std.os.remove_all(dir) ?? () }
         let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
         let late = sv_solver(dir, "late", "if [ -e \"$dir/ready\" ]; then $SV_PROVED; else $SV_UNKNOWN; fi")
-        assert proof_answers(cache, [late.clone()], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Open
+        assert proof_answers(cache, [late.clone()], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Unknown { why } && why.contains("unknown")
         assert proof_cache_rows(cache).len() == 0
         b2b_put(dir, "ready", "")
         assert proof_answers(cache, [late], dir, [sv_enc()], 2) is .Ok(again) && again[0][0] is .Proved
@@ -56,7 +94,7 @@ test "a truncated solver answer fails until a complete retry can be cached" {
         let enc = sv_enc()
         enc.goals[0].bad = "(not true)"
         // Both answers arrive, but the end marker is cut short until the same solver sees ready.
-        let solver = sv_solver(dir, "partial", "echo '@bad 0'; echo unsat; echo '@all'; echo sat; if [ -e \"$dir/ready\" ]; then echo '@end'; else printf '@en'; fi")
+        let solver = sv_solver(dir, "partial", "echo '@bad 0'; echo unsat; echo '@all'; echo sat; if [ -e \"$dir/ready\" ]; then echo \"$$end\"; else printf '@en'; fi")
         assert proof_answers(cache, [solver.clone()], dir, [enc.clone()], 2) is .Err(why) && why.contains("incomplete")
         assert proof_cache_rows(cache).len() == 0
         let starts = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len()

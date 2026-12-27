@@ -1,13 +1,14 @@
-/// The solver race, with shell scripts standing in for solvers.
+/// Solver agreement, with shell scripts standing in for solvers.
 namespace blood.drive;
 
 // The folded violation needs only reachability, collectively on the first pass and
 // individually on retries. The cache tests also pass a solver flag before the script.
-priv const SV_PROVED: str = "if [ \"$$1\" = --x ]; then shift; fi; if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo sat; echo '@end'"
-priv const SV_UNKNOWN: str = "if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo unknown; echo '@end'"
+priv const SV_PROVED: str = "if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo sat; echo \"$$end\""
+priv const SV_UNKNOWN: str = "if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo unknown; echo \"$$end\""
 
 priv fn sv_solver(dir: str, name: str, body: str) -> Solver needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    b2b_put(dir, name, "#!/bin/sh\necho $$$$ >> \"$dir/pids\"\n$body\n")
+    let end = "if [ \"$$1\" = --x ]; then shift; fi; end=$$(grep '^[(]echo \"@end ' \"$$1\" | cut -d '\"' -f2)"
+    b2b_put(dir, name, "#!/bin/sh\necho $$$$ >> \"$dir/pids\"\n$end\n$body\n")
     lc_chmod_tree("u+x", "$dir/$name")
     Solver { path: "$dir/$name", args: [] }
 }
@@ -18,16 +19,17 @@ priv fn sv_enc() -> blood.smt.Encoding {
 
 test "a solver process must finish cleanly and answer the script it received" {
     let script = blood.smt.script(sv_enc(), [])
-    let good = std.sys.Output { status: .Code { code: 0 }, stdout: "@all\nsat\n@end\n", stderr: "" }
-    assert solver_reply(script, good) is .Text { text } && text == good.stdout
-    assert solver_reply(script, std.sys.Output { timed_out: true, ..good.clone() }) is .Timeout
-    assert solver_reply(script, std.sys.Output { stderr: "unsupported\n", ..good.clone() }) is .Fault
-    assert solver_reply(script, std.sys.Output { status: .Code { code: 1 }, ..good.clone() }) is .Fault
-    assert solver_reply(script, std.sys.Output { status: .Code { code: 2 }, ..good.clone() }) is .Fault
-    assert solver_reply(blood.smt.script(sv_enc(), [0]), good) is .Fault
+    let marker = blood.smt.end_marker(script) ?? fail NotFound {}
+    let good = std.sys.Output { status: .Code { code: 0 }, stdout: "@all\nsat\n$marker\n", stderr: "" }
+    assert solver_reply(good) is .Text { text, code: 0 } && text == good.stdout
+    assert solver_reply(std.sys.Output { timed_out: true, ..good.clone() }) is .Timeout
+    assert solver_reply(std.sys.Output { stderr: "unsupported\n", ..good.clone() }) is .Fault
+    assert solver_reply(std.sys.Output { status: .Code { code: 2 }, ..good.clone() }) is .Fault
+    assert blood.smt.checked_response(sv_enc(), [], good.stdout, 1) is .None
+    assert blood.smt.checked_response(sv_enc(), [0], good.stdout, 0) is .None
 }
 
-test "a failing solver cannot win the retry race with an apparently complete reply" {
+test "a failing solver cannot prove a contract with an apparently complete reply" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-incomplete")?)?
@@ -38,23 +40,17 @@ test "a failing solver cannot win the retry race with an apparently complete rep
     }
 }
 
-test "the first definite answer wins and every other solver is killed" {
+test "independent backends start in parallel and each is reaped" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
-        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-race")?)?
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-slots")?)?
         defer { std.os.remove_all(dir) ?? () }
-        let slow = sv_solver(dir, "slow", "exec sleep 60")
-        let broken = sv_solver(dir, "broken", "echo '(error \"no\")'; $SV_PROVED")
-        let good = sv_solver(dir, "good", SV_PROVED)
-        let start = std.rt.monotonic_ns()
-        let out = solver_answers([slow, broken, good], dir, [sv_enc(), sv_enc()], 2)
-        let took_ms = (std.rt.monotonic_ns() - start) / 1000000
-        assert out is .Ok(all) && all.len() == 2 && all[0][0] is .Proved && all[1][0] is .Proved
-        // Waiting the slow one out would take the first limit and then the race's as well.
-        assert took_ms < SOLVER_FIRST_MS + SOLVER_RACE_MS
+        let a = sv_solver(dir, "one", "touch first; while [ ! -f second ]; do sleep 0.01; done; touch together; $SV_PROVED")
+        let b = sv_solver(dir, "two", "touch second; while [ ! -f first ]; do sleep 0.01; done; $SV_PROVED")
+        assert solver_answers([a, b], dir, [sv_enc()], 2) is .Ok(all) && all == [[.Proved]]
+        assert std.sys.Fs.exists("$dir/together")?
         let pids = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of())
-        // Two tries alone, and a race of three for each question.
-        assert pids.lines().len() >= 4
+        assert pids.lines().len() == 2
         for line in pids.lines() {
             let pid = std.num.parse_u64(line.trim())?
             assert try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
@@ -62,20 +58,20 @@ test "the first definite answer wins and every other solver is killed" {
     }
 }
 
-test "what the second solver settles is never raced" {
+test "a final backend is asked even after the second settles the first failure" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-second")?)?
         defer { std.os.remove_all(dir) ?? () }
         let mute = sv_solver(dir, "mute", "exit 0")
         let good = sv_solver(dir, "good", SV_PROVED)
-        let idle = sv_solver(dir, "idle", "touch \"$dir/raced\"")
-        assert solver_answers([mute, good, idle], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Proved
-        assert !std.sys.Fs.exists("$dir/raced")?
+        let last = sv_solver(dir, "last", "touch consulted; $SV_PROVED")
+        assert solver_answers([mute, good, last], dir, [sv_enc()], 1) is .Ok(all) && all[0][0] is .Proved
+        assert std.sys.Fs.exists("$dir/consulted")?
     }
 }
 
-test "silence is a tool fault and a well-formed unknown stays open" {
+test "silence is a tool fault and a well-formed unknown records its reason" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-open")?)?
@@ -83,7 +79,7 @@ test "silence is a tool fault and a well-formed unknown stays open" {
         let mute = sv_solver(dir, "mute", "exit 0")
         assert solver_answers([mute], dir, [sv_enc()], 4) is .Err(why) && why.contains("incomplete")
         let unsure = sv_solver(dir, "unsure", SV_UNKNOWN)
-        assert solver_answers([unsure], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Open
+        assert solver_answers([unsure], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Unknown { why } && why == "solver returned unknown"
         assert solver_find("$dir/mute, $dir/none", dir) is .Err(why) && why.contains("$dir/none")
         assert solver_find("$dir/mute", dir) is .Ok(one) && one.len() == 1
     }
@@ -94,17 +90,17 @@ test "a faulty reachability follow-up needs a usable retry for just the pending 
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-reach")?)?
         defer { std.os.remove_all(dir) ?? () }
-        let first = sv_solver(dir, "broken", "if grep -q '@all' \"$$1\"; then echo '@all'; echo unknown; else echo '@reach 0'; echo bogus; fi; echo '@end'")
+        let first = sv_solver(dir, "broken", "if grep -q '@all' \"$$1\"; then echo '@all'; echo unknown; else echo '@reach 0'; echo bogus; fi; echo \"$$end\"")
         assert solver_answers([first.clone()], dir, [sv_enc()], 2) is .Err(why) && why.contains("malformed")
         let good = sv_solver(dir, "good", SV_PROVED)
         let unsure = sv_solver(dir, "unsure", SV_UNKNOWN)
         assert solver_answers([first.clone(), good.clone()], dir, [sv_enc()], 2) is .Ok(all) && all == [[.Proved]]
-        assert solver_answers([first, unsure], dir, [sv_enc()], 2) is .Ok(all) && all == [[.Open]]
+        assert solver_answers([first, unsure], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Unknown
         // The first pass refutes goal 1. A truncated response to the follow-up
-        // for goal 0 must not lose that refutation or ask the fallback to redo it.
+        // for goal 0 must preserve the refutation while the retry handles only 0.
         let pair = sv_enc()
         pair.goals.push(blood.smt.Goal { bad: "true", ..sv_enc().goals[0].clone() })
-        let partial = sv_solver(dir, "partial", "if grep -q '@all' \"$$1\"; then echo '@bad 1'; echo sat; echo '@all'; echo unknown; echo '@end'; else echo '@reach 0'; echo sat; fi")
+        let partial = sv_solver(dir, "partial", "if grep -q '@all' \"$$1\"; then echo '@bad 1'; echo sat; echo '@all'; echo unknown; echo \"$$end\"; else echo '@reach 0'; echo sat; fi")
         let .Ok(values) = solver_answers([partial, good], dir, [pair], 2) else { assert false; return }
         assert values[0] == [.Proved, .Refuted { inputs: [] }]
     }
@@ -123,26 +119,17 @@ test "a missing process needs a fallback and an unwritable solver script is an e
     }
 }
 
-test "timeouts are retryable while blocked and inexact answers are deterministic" {
+test "blocked and inexact answers retain their individual reasons" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-status")?)?
         defer { std.os.remove_all(dir) ?? () }
-        let slow = sv_solver(dir, "slow", "exec sleep 30")
-        let .Ok(replies) = solver_alone(slow, dir, "slow", [blood.smt.script(sv_enc(), [])], 20, 1) else { assert false; return }
-        assert replies.len() == 1 && replies[0] is .Timeout
-        let row: Vec<SolverEvidence> = [.Pending]
-        solver_record(mut row, sv_enc(), [0], replies[0])
-        assert row[0] is .Pending
-        solver_record(mut row, sv_enc(), [0], .Fault("bad process"))
-        solver_record(mut row, sv_enc(), [0], replies[0])
-        assert row[0] is .Failed(_)
         let blocked = sv_enc()
         blocked.goals[0].blocked = .Some("recursive call")
         let inexact = sv_enc()
         inexact.goals[0].bad = "true"
         inexact.goals[0].inexact = .Some("untracked input")
-        let answer = sv_solver(dir, "sat", "echo '@bad 0'; echo sat; echo '@all'; echo sat; echo '@end'")
+        let answer = sv_solver(dir, "sat", "echo '@bad 0'; echo sat; echo '@all'; echo sat; echo \"$$end\"")
         let .Ok(values) = solver_answers([answer], dir, [blocked, inexact], 2) else { assert false; return }
         assert values.len() == 2
         assert values[0][0] is .Unknown { why } && why == "recursive call"

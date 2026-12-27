@@ -1,0 +1,149 @@
+namespace blood.smt;
+
+test "a request stamp binds even a sliced away binding and the selected obligation" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let request = script(enc, [0])
+    let reply = st_answer(request, "@bad 0\nunsat\n@reach 0\nsat\n@end\n")
+    let marker = end_marker(request) ?? fail NotFound {}
+    assert marker.starts_with("@end ") && marker.len() == 69
+    assert checked_response(enc, [0], reply, 0) is .Some(r) && r.evidence(0).verdict is .Proved
+    assert checked_response(enc, [0], reply.replace(marker, "@end"), 0) is .None
+    assert checked_response(enc, [], reply, 0) is .None
+    assert checked_response(enc, [1], reply.replace(" 0\n", " 1\n"), 0) is .None
+    assert checked_response(enc, [0, 0], reply, 0) is .None
+    assert checked_response(enc, [2], reply, 0) is .None
+    assert end_marker(request.replace("(assert t0)", "(assert false)")) is .None
+    enc.goals[0].key = "other"
+    assert checked_response(enc, [0], reply, 0) is .None
+    enc.goals[0].key = ""
+    enc.goals[0].site = .Some(4)
+    assert checked_response(enc, [0], reply, 0) is .None
+    enc.goals[0].site = .None
+    enc.goals[0].clause = .Some((1, .Some(4)))
+    assert checked_response(enc, [0], reply, 0) is .None
+    enc.goals[0].clause = .None
+    enc.goals[0].kind = .Requires { callee: "other" }
+    assert checked_response(enc, [0], reply, 0) is .None
+    enc.goals[0].kind = .Ensures
+    enc.text = enc.text.replace("t2 () Bool true", "t2 () Bool false")
+    assert checked_response(enc, [0], reply, 0) is .None
+}
+
+test "a valid stamp cannot rescue a short, reordered, duplicated or surplus answer" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let request = script(enc, [1, 0])
+    let a = "@bad 1\nunsat\n@reach 1\nsat\n"
+    let b = "@bad 0\nunsat\n@reach 0\nsat\n"
+    let answer = st_answer(request, "$a$b@end\n")
+    assert checked_response(enc, [1, 0], answer, 0) is .Some(_)
+    for raw in [
+        "$a@end\n", "$b$a@end\n", "$a$a@end\n", "$a$b$b@end\n", "$a$b@end\nsat\n",
+        "$a$b@end\n@end\n", "$a$b@end wrong\n", "$a$b(error \"unhandled option\")\n@end\n"
+    ] {
+        assert checked_response(enc, [1, 0], st_answer(request, raw), 0) is .None
+    }
+}
+
+test "exit one requires a supported error at the missing model position" {
+    let enc = st_enc([st_goal(.None)])
+    let script_text = script(enc, [])
+    let missing = "(error \"line 11 column 19: model is not available\")"
+    let clean = st_answer(script_text, "@bad 0\nunsat\n@all\nsat\n@end\n")
+    assert checked_response(enc, [], clean, 1) is .None
+    let reply = st_answer(script_text, "@bad 0\nunsat\n$missing\n@all\nsat\n@end\n")
+    let .Some(response) = checked_response(enc, [], reply, 1) else { assert false; return }
+    let e = response.evidence(0)
+    assert e.bad == .Some(.Unsat) && e.reach == .Some(.Sat) && e.model == .Missing && e.verdict is .Proved
+    assert checked_response(enc, [], reply, 2) is .None
+    assert checked_response(enc, [], reply.replace(missing, "$missing\n$missing"), 1) is .None
+    assert checked_response(enc, [], reply.replace("unsat", "sat"), 1) is .None
+    for location in ["-11 column 19", "011 column 19", "10 column 19", "11 column 20", "999999 column 999999", "12"] {
+        let wrong = reply.replace("11 column 19", location)
+        assert checked_response(enc, [], wrong, 1) is .None
+        assert checked_response(enc, [], wrong, 0) is .None
+    }
+    for msg in ["model is not available", "the context is unsatisfiable", "line 11: model is not available"] {
+        let other = reply.replace(missing, "(error \"$msg\")")
+        assert checked_response(enc, [], other, 0) is .Some(_)
+        assert checked_response(enc, [], other, 1) is .None
+    }
+    let unknown = checked_response(enc, [], reply.replace("unsat", "unknown"), 1) ?? fail NotFound {}
+    assert unknown.evidence(0).bad == .Some(.Unknown) && unknown.evidence(0).verdict is .Open
+}
+
+test "diagnostics advance with each get-value even after an omitted model" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    enc.goals[0].known = 1
+    let request = script(enc, [1, 0])
+    let first = "(error \"line 11 column 19: model is not available\")"
+    let second = "(error \"line 22 column 16: model is not available\")"
+    for body in ["unsat", "unknown", "unsat\n$first", "sat\n((i0 #xff) (i1 #x00000001))"] {
+        let reply = st_answer(request, "@bad 1\n$body\n@reach 1\nsat\n@bad 0\nunsat\n$second\n@reach 0\nsat\n@end\n")
+        assert checked_response(enc, [1, 0], reply, 1) is .Some(r) && r.evidence(0).verdict is .Proved
+        assert checked_response(enc, [1, 0], reply.replace(second, first), 1) is .None
+    }
+    // A question with no visible inputs emits no get-value command.
+    enc.goals[0].known = 0
+    let with_skip = st_answer(script(enc, []), "@bad 0\nunsat\n@bad 1\nunsat\n(error \"line 16 column 19: model is not available\")\n@all\nsat\n@end\n")
+    assert checked_response(enc, [], with_skip, 1) is .Some(_)
+    assert checked_response(enc, [], with_skip.replace("line 16", "line 17"), 1) is .None
+}
+
+test "tri-state observations distinguish unsupported, unknown, model-less and conflicting" {
+    let enc = st_enc([st_goal(.None), st_goal(.None), st_goal(.None)])
+    enc.goals[0].known = 0
+    enc.goals[2].blocked = .Some("unavailable")
+    let raw = "@bad 0\nsat\n@reach 0\nunsat\n@bad 1\nunknown\n((i0 #xff)(i1 #x00000001))\n@reach 1\nunknown\n@end\n"
+    let reply = st_answer(script(enc, [0, 1]), raw)
+    let result = checked_response(enc, [0, 1], reply, 0) ?? fail NotFound {}
+    let clash = result.evidence(0)
+    assert clash.bad == .Some(.Sat) && clash.reach == .Some(.Unsat)
+    assert clash.model == .NotRequested && clash.verdict is .Open
+    let undecided = result.evidence(1)
+    assert undecided.bad == .Some(.Unknown) && undecided.reach == .Some(.Unknown)
+    assert undecided.model == .Present && undecided.verdict is .Open
+    assert result.evidence(2).bad is .None && result.evidence(2).verdict is .Unknown
+    assert result.pending().len() == 0 && result.aggregate() is .None
+}
+
+test "follow-up applies only to the same complete question with pending reaches" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let reply = st_answer(script(enc, []), "@bad 0\nunsat\n@bad 1\nunknown\n@all\nunknown\n@end\n")
+    let first = checked_response(enc, [], reply, 0) ?? fail NotFound {}
+    assert first.pending() == [0u64] && first.aggregate() == .Some(.Unknown)
+    let tail = st_answer(reaches(enc, [0]), "@reach 0\nsat\n@end\n")
+    let merged = checked_reaches(enc, first, tail, 0) ?? fail NotFound {}
+    assert merged.evidence(0).verdict is .Proved && merged.evidence(1).verdict is .Open
+    assert checked_reaches(enc, merged, tail, 0) is .None
+    assert checked_reaches(enc, first, tail, 1) is .None
+    assert checked_response(enc, [], "$reply$tail", 0) is .None
+    enc.goals[0].key = "different"
+    let changed = st_answer(reaches(enc, [0]), "@reach 0\nsat\n@end\n")
+    assert checked_reaches(enc, first, changed, 0) is .None
+}
+
+test "deep models, excessive output and oversized queries fail before settling" {
+    let enc = st_enc([st_goal(.None)])
+    let nested = std.text.repeat("(", 10000)
+    let reply = st_answer(script(enc, []), "@bad 0\nsat\n((i0 $nested)(i1 #x00000001))\n@all\nsat\n@end\n")
+    assert checked_response(enc, [], reply, 0) is .None
+    let valid = st_answer(script(enc, []), "@bad 0\nunsat\n@all\nsat\n@end\n")
+    let excessive = std.text.repeat("\n", RESPONSE_LIMIT)
+    assert checked_response(enc, [], "$valid$excessive", 0) is .None
+    enc.goals[0].known = std.u64.MAX
+    assert script(enc, []) == "" && checked_response(enc, [], valid, 0) is .None
+    enc.goals[0].known = 2
+    enc.text = std.text.repeat("x", REQUEST_LIMIT + 1)
+    assert !request_fits(enc) && script(enc, []) == ""
+}
+
+test "model filtering shares one work budget across the whole reply" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    enc.inputs[0].key = std.text.repeat("a", 8192)
+    enc.inputs[1].names = ["V$i" for i in 0..1025]
+    let hit = "sat\n((i0 #xff)(i1 #x00000001))\n"
+    let one = st_answer(script(enc, [0]), "@bad 0\n$hit@reach 0\nsat\n@end\n")
+    assert checked_response(enc, [0], one, 0) is .Some(_)
+    let both = st_answer(script(enc, []), "@bad 0\n$hit@bad 1\n$hit@all\nsat\n@end\n")
+    assert checked_response(enc, [], both, 0) is .None
+}

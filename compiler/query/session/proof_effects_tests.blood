@@ -1,0 +1,42 @@
+namespace blood.query;
+
+test "a repacked proof cannot erase effects, reorder failure tags or invent a callback" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub service Clock { fn now() -> u64 }
+                pub struct Late {}
+                pub struct Absent {}
+                pub fn fetch(x: u64) -> u64 needs { Clock } fails { Late, Absent } ensures { r => r == x } { x }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            let id = lr_find_id(mut index, IMAGE_WRITER, "fetch", 8)?
+            let cs = real_check(src, references_request([id]))?
+            defer cs.close()
+            assert cs.is_clean()
+            let publication = cs.proof_interface(id)?
+            let .Declared(p) = publication.result else { assert false; return }
+            let q = p.promises
+            assert q.needs.len() == 1 && q.failures.len() == 2
+            assert !q.forwards_failures && q.escapes.len() == 0
+            assert decode_proof_interface(proof_encode(publication).view_of()) is .Some
+            let failures = q.failures
+            let altered: Vec<ProofPromises> = [
+                ProofPromises { failures: [], ..q.clone() }
+                ProofPromises { failures: [failures[1].clone(), failures[0].clone()], ..q.clone() }
+                ProofPromises { failures: [failures[0].clone(), failures[0].clone()], ..q.clone() }
+                ProofPromises { forwards_failures: true, ..q.clone() }
+                ProofPromises { needs: [], ..q.clone() }
+                ProofPromises { needs: [failures[0].clone()], ..q.clone() }
+                ProofPromises { escapes: [blood.SigFromRow { root: .Callback { index: 0 }, origins: [] }], ..q.clone() }
+            ]
+            for promises in move altered {
+                let bad = ProofInterface { promises, ..p.clone() }
+                let bytes = proof_encode(ProofPublication { owner: id, result: .Declared(bad) })
+                assert decode_proof_interface(bytes.view_of()) is .None
+            }
+        }
+    }
+}

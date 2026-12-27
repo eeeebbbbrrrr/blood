@@ -227,8 +227,8 @@ pub fn WaveRecorder.finish(move r: WaveRecorder, fence: blood_core.PublishFence,
     }
     if r.gap is .Some(reason) { return blood_core.Proposal { fence, outputs, evidence: .RunOnly(reason) } }
     let key = blood_core.cache_key(probe, move r.reads)?
-    // One row per facet. A duplicate fails by the 27th row, so scanning the earlier rows is
-    // bounded and allocates nothing.
+    // One row per facet. The number of facet variants bounds the scan
+    // for duplicates without allocating a set.
     let projections: Vec<blood_core.Projection> = []
     for i in 0..outputs.len() {
         for j in 0..i { if outputs[j].facet == outputs[i].facet { fail blood_core.ReadFault.Inconsistent } }

@@ -42,6 +42,10 @@ pub fn CacheStamp.digest(pin: CacheStamp) -> blood_core.ContentDigest {
     blood_core.digest("b2.query.pin.v1", blood_core.packed(pin))
 }
 
+/// Bump for changes to the proof publication format or its interpretation.
+/// This version also separates the producer from older Verify cache rows.
+priv const PROOF_WIRE: u32 = 2
+
 /// Every probe uses the certificate for its own producer.
 @derive(Eq, bind.Pack, Copy)
 pub struct StageDomains {
@@ -61,7 +65,14 @@ pub fn StageDomains.at(d: StageDomains, phase: blood_core.Phase) -> blood_core.D
         .Expand | .Members => d.expand
         .Contract => d.contract
         .Check => d.check
-        .Access | .Verify => d.access
+        .Access => d.access
+        // The previously reserved Verify tag shared Access's domain. A
+        // publication must match both the proof schema and its producers.
+        .Verify => blood_core.DomainDigest {
+            space: d.check.space,
+            policy: blood_core.digest("b2.query.proof-interface.v1",
+                blood_core.packed((PROOF_WIRE, (d.contract.policy, d.check.policy, d.access.policy))))
+        }
         .Emit | .Behavior => d.emit
         .Bake => d.bake
         .Instance => d.instance
@@ -72,7 +83,7 @@ pub fn StageDomains.at(d: StageDomains, phase: blood_core.Phase) -> blood_core.D
 
 /// Scheduled only by an explicit root or another product's read.
 priv fn demand_only(phase: blood_core.Phase) -> bool {
-    phase is .Instance | .Unit | .CountedUnit | .Link | .Bake | .Behavior | .Emit | .Test
+    phase is .Instance | .Unit | .CountedUnit | .Link | .Bake | .Behavior | .Emit | .Test | .Verify
 }
 
 /// A verified digest can answer comparisons until a producer asks for the bytes.
@@ -543,7 +554,8 @@ pub fn output_key(product: blood_core.Product, facet: blood_core.Facet) -> blood
 /// A raw Form belongs to the active member alone. The only foreign Form
 /// an Expand producer may observe is the self type of its own @derive stub.
 /// Callers observe Signature and Effects from Contract, ControlFlowLoan
-/// from Access, and explicit implementation facets when they need code.
+/// from Access, ProofInterface from Verify, and explicit implementation
+/// facets when they need code.
 pub fn required<R: blood_core.Reads>(mut ctx: R, selector: blood_core.Selector) -> Vec<u8> from {} fails { blood_core.ReadFault } {
     let .Some(answer) = blood_core.Reads.observe(mut ctx, selector)? else { fail blood_core.ReadFault.Inconsistent }
     let .Ready(bytes) = answer else { fail blood_core.ReadFault.Inconsistent }

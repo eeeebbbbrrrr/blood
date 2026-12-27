@@ -1,0 +1,148 @@
+/// A versioned, body-independent proof contract. Only this producer reads Check.
+/// A consumer needs no source, executable unit, or callee CFG.
+namespace blood.query;
+
+@derive(bind.Pack)
+priv struct ProofWire {
+    priv version: u32
+    priv digest: blood.Hash
+    priv bytes: Vec<u8>
+}
+
+pub fn ProofPublication.digest(p: ProofPublication) -> blood.Hash {
+    blood.digest("blood.proof.interface.v1", blood_core.packed(p).view_of())
+}
+
+priv fn proof_encode(p: ProofPublication) -> Vec<u8> {
+    let bytes = blood_core.packed(p)
+    let digest = blood.digest("blood.proof.interface.v1", bytes.view_of())
+    blood_core.packed(ProofWire { version: PROOF_WIRE, digest, bytes })
+}
+
+priv fn proof_ty_ok(p: ProofInterface, id: blood.TyId) -> bool {
+    blood.Ordinal.index(id) < p.types.nodes.len()
+}
+
+priv fn proof_slot_ok(path: blood.SlotPath, slots: u64) -> bool {
+    !path.forwarded && path.slots.len() != 0 && path.slots[0].to_u64() < slots
+}
+
+priv fn proof_valid_types(p: ProofInterface, slots: u64) -> bool {
+    if !proof_ty_ok(p, p.ret) { return false }
+    for i in 0..p.types.nodes.len() {
+        let node = p.types.nodes[i]
+        match node {
+            .Infer => return false
+            .Param { index } => if index.to_u64() >= p.generics.len() { return false }
+            .Named { slot, .. } | .Variant { slot, .. } => if !proof_slot_ok(slot, slots) { return false }
+            .Int { bits, .. } => if bits != 8 && bits != 16 && bits != 32 && bits != 64 { return false }
+            .Float { bits } => if bits != 32 && bits != 64 { return false }
+            _ => {}
+        }
+        for child in blood.ty_children(node) { if blood.Ordinal.index(child) >= i { return false } }
+    }
+    for g in p.generics {
+        if g.default is .Some(ty) && !proof_ty_ok(p, ty) { return false }
+        for b in g.bounds {
+            if !proof_slot_ok(b.target, slots) { return false }
+            for arg in b.args { if !proof_ty_ok(p, arg) { return false } }
+        }
+    }
+    for param in p.params { if !proof_ty_ok(p, param.ty) { return false } }
+    true
+}
+
+priv fn proof_valid_refs(p: ProofInterface, d: blood.Def) -> bool {
+    if p.dependencies.len() < d.slots.len() { return false }
+    let refs = Map.new<blood_core.DefId, u64>()
+    for i in 0..p.dependencies.len() {
+        let dep = p.dependencies[i]
+        if refs.contains(dep.id) || dep.signature == blood.zero_hash() { return false }
+        refs.insert(dep.id, i)
+        if i < d.slots.len() && sig_identity(dep.id) != d.slots[i].target { return false }
+    }
+    proof_calls_match(p, d, refs)
+}
+
+/// Inspect a decoded declaration by parameter index. The codec rejects escaping
+/// references before a consumer can substitute actuals into a clause.
+pub fn ProofInterface.header(p: ProofInterface) -> Option<blood.Def> {
+    let d = try { blood.codec.decode_order_with_uses(p.declaration.view_of(), .RelaxPatched)?.def }
+        catch { _ => return .None }
+    let .Fn { func } = d.kind else { return .None }
+    if d.group is .Some || func.body.id >= d.exprs.len() || !(d.exprs[func.body.id] is .Lit { lit: .Unit }) ||
+        func.pre.len() != p.requires_count || func.post.len() != p.ensures_count ||
+        func.params.len() != p.params.len() || func.type_params.len() != p.generics.len() { return .None }
+    let q = p.promises
+    if q.realm > 2 || !(q.termination is .Unspecified) || q.premises.len() != 0 ||
+        q.may_write != proof_modes(p.params, .Mut) || q.consumes != proof_modes(p.params, .Move) { return .None }
+    if !proof_source_types(d, p) { return .None }
+    if q.forwards_failures != blood.fn_params_forward(p.types, p.params) { return .None }
+    if !proof_effect_row(p, d, func.errors, q.failures, false) ||
+        !proof_effect_row(p, d, func.services, q.needs, true) { return .None }
+    // ClosureFrom ceilings have no supported proof type yet. For the
+    // accepted types the written from clause is the entire escape row.
+    if q.escapes.len() != func.from_clause.rows.len() ||
+        (q.escapes.len() > 0 && blood_core.packed(q.escapes) != blood_core.packed(blood.check.sn_from(func.from_clause))) { return .None }
+    for row in q.escapes {
+        match row.root {
+            .Param { index } | .Callback { index } => if index.to_u64() >= p.params.len() { return .None }
+            .Result => {}
+        }
+        for src in row.origins { if src.param.to_u64() >= p.params.len() { return .None } }
+    }
+    if !proof_valid_types(p, d.slots.len()) || !proof_valid_refs(p, d) { return .None }
+    let canon = proof_declaration(d.clone())?
+    if canon != p.declaration { return .None }
+    // Present a resolved Owner.op call to consumers. Keep every expression
+    // number stable so it still addresses the checked dispatch table.
+    for call in p.dispatches {
+        if call.owner_member is .Some(name) {
+            let i = call.expr.to_u64()
+            let normalized = blood.check.normalize_dot_owner_call(d.exprs[i], d.exprs, name)?
+            d.exprs[i] = move normalized
+        }
+    }
+    .Some(d)
+}
+
+priv fn proof_valid(result: ProofExport) -> bool {
+    match result {
+        .Unavailable(_) => true
+        .Declared(p) => (p.requires_count > 0 || p.ensures_count > 0) && p.header() is .Some
+        .Missing(p) => p.requires_count == 0 && p.ensures_count == 0 && p.header() is .Some
+    }
+}
+
+pub fn decode_proof_interface(bytes: [u8]) -> Option<ProofPublication> {
+    let w = decode_answer<ProofWire>(bytes) ?? return .None
+    if w.version != PROOF_WIRE || w.digest != blood.digest("blood.proof.interface.v1", w.bytes.view_of()) { return .None }
+    let p = decode_answer<ProofPublication>(w.bytes.view_of()) ?? return .None
+    if !proof_valid(p.result) || blood_core.packed(p) != w.bytes { return .None }
+    .Some(p)
+}
+
+priv fn proof_export<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId)
+    -> ProofExport fails { blood_core.ReadFault }
+{
+    let shell = proof_shell(mut ctx, id)?
+    if !(shell.row.sig.node is .Fn) { return .Unavailable(.NotFunction) }
+    let key = output_key(member_product(id, .Check), .TypedCore)
+    let .Some(.Ready(raw)) = blood_core.Reads.observe(mut ctx, .Output(key))? else { return .Unavailable(.Unchecked) }
+    let core = decode_answer<CheckCore>(raw)?
+    let input = front_load_closure_with(mut ctx, member_product(id, .Check))?
+    if shell.is_private != (input.visibility is .Private) { return .Unavailable(.Incompatible) }
+    let d = expand_hydrate(input) ?? return .Unavailable(.Incompatible)
+    match proof_shape(input, shell.row.sig, core, move d) {
+        .Ok(p) => proof_resolve(mut ctx, core, input, move p)?
+        .Err(gap) => .Unavailable(gap)
+    }
+}
+
+pub fn proof_interface_bytes<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId)
+    -> Vec<u8> from {} fails { blood_core.ReadFault }
+{
+    let result = proof_export(mut ctx, id)?
+    if !proof_valid(result) { return proof_encode(ProofPublication { owner: id, result: .Unavailable(.Incompatible) }) }
+    proof_encode(ProofPublication { owner: id, result })
+}

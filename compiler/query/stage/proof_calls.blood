@@ -1,0 +1,94 @@
+/// Check the published dictionary against the declaration's actual calls.
+/// A named implementation in the dependency list is insufficient on its own.
+namespace blood.query;
+
+priv fn proof_bound_slot(p: ProofInterface, param: u32, bound: u32) -> Option<u64> {
+    if param.to_u64() >= p.generics.len() { return .None }
+    let bounds = p.generics[param.to_u64()].bounds
+    if bound.to_u64() >= bounds.len() { return .None }
+    let path = bounds[bound.to_u64()].target
+    if path.forwarded || path.slots.len() != 1 { return .None }
+    let at = path.slots[0].to_u64()
+    if at >= p.dependencies.len() || !(p.dependencies[at].kind is .Trait) { return .None }
+    .Some(at)
+}
+
+/// The first edge of a method call selects the receiving trait. Ordinary
+/// calls take one edge per written generic bound. Nested implementation
+/// dictionaries append their own requirements in breadth-first order.
+priv fn proof_choices_match(p: ProofInterface, refs: Map<blood_core.DefId, u64>,
+    call: ProofDispatch, move expected: Vec<blood_core.DefId>) -> bool
+{
+    if call.roots != expected.len() || call.roots > call.choices.len() { return false }
+    for i in 0..call.choices.len() {
+        if i >= expected.len() { return false }
+        match call.choices[i] {
+            .Formal { param, bound } => {
+                let at = proof_bound_slot(p, param, bound) ?? return false
+                if p.dependencies[at].id != expected[i] { return false }
+            }
+            .Concrete { id, arity } => {
+                let at = refs.get_cloned(id) ?? return false
+                let .Implementation { target, methods, bounds } = p.dependencies[at].kind else { return false }
+                if target != expected[i] || arity != bounds.len() || arity > call.choices.len() - expected.len() { return false }
+                if i == 0 && call.method is .Some(op) && !methods.contains(op) { return false }
+                for b in bounds { expected.push(b) }
+            }
+            .Alias { earlier } => if earlier >= i || call.choices[earlier] is .Alias || expected[earlier] != expected[i] {
+                return false
+            }
+        }
+    }
+    expected.len() == call.choices.len()
+}
+
+priv fn proof_calls_match(p: ProofInterface, d: blood.Def, refs: Map<blood_core.DefId, u64>) -> bool {
+    for sel in p.selections {
+        let .Bound { param, bound } = sel.argument else { return false }
+        let at = proof_bound_slot(p, param, bound) ?? return false
+        let .Trait { methods } = p.dependencies[at].kind else { return false }
+        if sel.operation.to_u64() >= methods.len() || methods[sel.operation.to_u64()] == "" { return false }
+    }
+    let sites = Map.new<u64, u64>()
+    for i in 0..p.dispatches.len() {
+        let expr = p.dispatches[i].expr.to_u64()
+        if expr >= d.exprs.len() || !(d.exprs[expr] is .Call) || sites.contains(expr) { return false }
+        sites.insert(expr, i)
+    }
+    for expr in 0..d.exprs.len() {
+        let .Call { callee, has_member, member, .. } = d.exprs[expr] else { continue }
+        if callee.id >= d.refs.len() { return false }
+        let site = sites.get_cloned(expr)
+        let owner = if site is .Some(i) && p.dispatches[i].owner_member is .Some {
+            if !(d.refs[callee.id] is .Open) { return false }
+            blood.check.dot_owner_call_ref(d.exprs[expr], d.exprs) ?? return false
+        } else { callee }
+        if owner.id >= d.refs.len() { return false }
+        let .External { slot } = d.refs[owner.id] else { return false }
+        if slot.to_u64() >= d.slots.len() { return false }
+        let dep = p.dependencies[slot.to_u64()]
+        // The checker can lower a scalar intrinsic directly to an operation.
+        let .Some(i) = site else {
+            if !has_member && dep.kind is .Helper { intrinsic: true } { continue }
+            return false
+        }
+        let call = p.dispatches[i]
+        if call.id != dep.id { return false }
+        match dep.kind {
+            .Helper { bounds, .. } => {
+                if has_member || call.owner_member is .Some || call.method is .Some ||
+                    !proof_choices_match(p, refs, call, bounds.clone()) { return false }
+            }
+            .Trait { methods } => {
+                let .Some(op) = call.method else { return false }
+                let name = call.owner_member ?? member
+                if name == "" || op.to_u64() >= methods.len() || methods[op.to_u64()] != name { return false }
+                // A spelling alone cannot distinguish overloaded operations.
+                for j in 0..methods.len() { if j != op.to_u64() && methods[j] == name { return false } }
+                if !proof_choices_match(p, refs, call, [call.id]) { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}

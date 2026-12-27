@@ -1,0 +1,109 @@
+namespace blood.query;
+
+priv const PROOF_OUTPUT_SOURCE: str = "pub fn choose(x: u64) -> u64 ensures { r => r >= x } { x }"
+
+test "proof publications have their own phase domain, store lane and product shape" {
+    let (fence, probe) = spine_probe()
+    let domains = cutoff_request().domains
+    let key = domains.at(.Verify)
+    assert key != domains.at(.Access) && key != domains.at(.Contract)
+    domains.check.policy = blood_core.input_digest(b"new-check")
+    assert key != domains.at(.Verify)
+    assert demand_only(.Verify) && !recursive_phase(.Verify)
+    assert answer_lane(.ProofInterface) is .Summary
+    let id = blood_core.DefId { hi: 7, lo: 2 }
+    let digest = blood_core.input_digest(b"invalid")
+    for product in [
+        probe.product
+        blood_core.Product { subject: .Root(digest), phase: .Verify }
+        blood_core.Product { specialization: .Some(digest), ..proof_product(id) }
+    ] {
+        let ctx = WaveRecorder { at: fence.head, product }
+        assert (try stage_proof_output(mut ctx, product)) is .Err(.Inconsistent)
+        assert ctx.reads.len() == 0 && ctx.demands.len() == 0
+    }
+}
+
+test "a proof read records only the publication and refuses an absent, damaged or foreign answer" {
+    let (fence, probe) = spine_probe()
+    let id = blood_core.DefId { hi: 8, lo: 2 }
+    let key = output_key(proof_product(id), .ProofInterface)
+    let reader = WaveRecorder { at: fence.head, product: probe.product }
+    assert (try read_proof_interface(mut reader, id)) is .Err(.Need(p)) && p == key.provider
+    assert reader.demands == [.Output(key)]
+    let publication = ProofPublication { owner: id, result: .Unavailable(.NotFunction) }
+    let bytes = proof_encode(publication)
+    let digest = blood_core.ready_digest(.ProofInterface, bytes.view_of())
+    let ctx = WaveRecorder { at: fence.head, product: probe.product }
+    ctx.outputs.insert(key, .Some(.Ready(bytes.clone())))
+    assert read_proof_interface(mut ctx, id)?.result is .Unavailable(.NotFunction)
+    let proposal = WaveRecorder.finish(move ctx, fence, probe, [blood_core.Output { facet: .TypedCore, answer: .Ready([]) }])?
+    let .Tracked(entry) = proposal.evidence else { assert false; return }
+    assert entry.key.reads == [blood_core.Read { selector: .Output(key), seen: .Present(digest) }]
+    publication.owner.lo += 1
+    bytes.push(0)
+    let cases: Vec<Option<blood_core.Answer>> = [
+        .None, .Some(.Blocked([])), .Some(.Ready(bytes)), .Some(.Ready(proof_encode(publication)))
+    ]
+    for answer in cases {
+        let bad = WaveRecorder { at: fence.head, product: probe.product }
+        bad.outputs.insert(key, answer.clone())
+        assert (try read_proof_interface(mut bad, id)) is .Err(.Inconsistent)
+        let fallback = blood_core.Output { facet: .TypedCore, answer: .Ready([]) }
+        assert (try WaveRecorder.finish(move bad, fence, probe, [fallback])) is .Err(.Inconsistent)
+    }
+}
+
+test "ordinary checks skip proof products while ensures edits change only the public proof among signatures" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let ordinary = real_check(PROOF_OUTPUT_SOURCE, cutoff_request())?
+            defer ordinary.close()
+            assert ordinary.is_clean()
+            let id = lr_find_id(mut ordinary, IMAGE_WRITER, "choose", 4)?
+            let product = proof_product(id)
+            let sig = member_product(id, .Contract)
+            assert !ordinary.reader.wave.computed.contains(product)
+            assert ordinary.output_digest(product, .ProofInterface)? is .None
+            assert (try ordinary.proof_interface(id)) is .Err(.MissingMemo)
+            let request = cutoff_request()
+            request.scope = .Workspace([product])
+            let first = QuerySession.check(blood.store_v2.recover_tip("/store")?, request)?
+            defer first.close()
+            assert first.is_clean()
+            let .Some(summary) = first.output_digest(product, .ProofInterface)? else { assert false; return }
+            let .Some(signature) = first.output_digest(sig, .Signature)? else { assert false; return }
+            let .Some(trace) = first.accepted_dependencies(product)? else { assert false; return }
+            assert trace.entry.outputs == [blood_core.Projection { facet: .ProofInterface, digest: summary }]
+            let core = output_key(member_product(id, .Check), .TypedCore)
+            assert trace.entry.key.reads.any(|r| r.selector == .Output(core))
+            let original = first.proof_interface(id)?
+            assert original.owner == id && original.result is .Declared(p) && p.ensures_count == 1
+
+            let replay = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer replay.close()
+            assert replay.is_clean() && replay.result.stats.producers == 0
+            let resident = replay.reader.cache.objects.len()
+            assert replay.proof_interface(id)?.digest() == original.digest()
+            assert replay.reader.cache.objects.len() == resident
+            assert replay.result.stats.producers == 0
+
+            let changed = PROOF_OUTPUT_SOURCE.replace("r >= x", "r == x")
+            let edited = real_check(changed, request)?
+            defer edited.close()
+            assert edited.is_clean()
+            let .Some(revised) = edited.output_digest(product, .ProofInterface)? else { assert false; return }
+            assert revised != summary && edited.proof_interface(id)?.digest() != original.digest()
+            assert edited.output_digest(sig, .Signature)? == .Some(signature)
+            let body = changed.replace("{ x }", "{ x + 0 }")
+            let local = real_check(body, request)?
+            defer local.close()
+            assert local.is_clean() && local.output_digest(product, .ProofInterface)? == .Some(revised)
+            let retired = real_check(PROOF_OUTPUT_SOURCE, cutoff_request())?
+            defer retired.close()
+            assert retired.is_clean() && !retired.reader.wave.computed.contains(product)
+            assert retired.output_digest(product, .ProofInterface)? is .None
+        }
+    }
+}

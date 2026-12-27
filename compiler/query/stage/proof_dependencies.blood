@@ -1,0 +1,162 @@
+/// Name and value dependencies of clauses, in declaration order. Body-only slots
+/// and source positions never enter a caller's semantic key.
+namespace blood.query;
+
+priv fn proof_shell<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId) -> SigShellRow fails { blood_core.ReadFault } {
+    let bytes = required(mut ctx, .Output(output_key(member_product(id, .Contract), .Signature)))?
+    signature_row_bytes(id, bytes.view_of())?
+}
+
+priv fn proof_target(row: FrontSigRow, path: blood.SlotPath) -> Option<blood_core.DefId> {
+    if path.forwarded || path.slots.len() != 1 { return .None }
+    let .Some(.Some(lin)) = row.edges.get_cloned(path.slots[0].to_u64()) else { return .None }
+    .Some(as_id(lin))
+}
+
+priv fn proof_dictionary_targets(row: FrontSigRow) -> Option<Vec<blood_core.DefId>> {
+    let targets: Vec<blood_core.DefId> = []
+    for param in row.sig.generics {
+        for bound in param.bounds { targets.push(proof_target(row, bound.target)?) }
+    }
+    .Some(targets)
+}
+
+priv fn proof_dependency<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId, exported: bool)
+    -> Result<ProofDependency, ProofGap> fails { blood_core.ReadFault }
+{
+    let shell = proof_shell(mut ctx, id)?
+    if exported && shell.is_private { return .Err(.Inaccessible) }
+    let row = shell.row
+    let kind: ProofReference = match row.sig.node {
+        .Const => {
+            let key = output_key(member_product(id, .Bake), .BakedValue)
+            let bytes = required(mut ctx, .Output(key))?
+            let baked = decode_answer<BakedWire>(bytes.view_of())?
+            if baked.def != sig_identity(id) || baked.root.to_u64() >= baked.nodes.len() { return .Err(.Incompatible) }
+            .Constant { value: blood.digest("blood.proof.constant.v1", bytes.view_of()) }
+        }
+        .Refined { law, .. } => .Refinement { law: law.clone() }
+        .Struct { origin, .. } | .Enum { origin, .. } => .Type { origin }
+        .Fn { intrinsic, .. } => .Helper {
+            bounds: proof_dictionary_targets(row) ?? return .Err(.Unsupported),
+            intrinsic: intrinsic is .Some
+        }
+        .Trait { ops, .. } => {
+            let methods: Vec<str> = []
+            for op in ops { methods.push(if exported && op.private { "" } else { op.name.clone() }) }
+            .Trait { methods }
+        }
+        .Impl { target, ops, .. } => .Implementation {
+            target: proof_target(row, target) ?? return .Err(.Unsupported),
+            methods: ops.clone(),
+            bounds: proof_dictionary_targets(row) ?? return .Err(.Unsupported)
+        }
+        .Service { origin, .. } => .Environment { origin: .Some(origin) }
+        .Layer => .Environment { origin: .None }
+        .Test | .Bundle => return .Err(.Unsupported)
+    }
+    let signature = blood.digest("blood.proof.reference.v1", blood_core.packed(row).view_of())
+    .Ok(ProofDependency { id, signature, kind })
+}
+
+/// Slot numbers in a ground dictionary are local to this graph. Record the
+/// selected declaration identity, including the inner dictionaries of a
+/// generic impl. A path we cannot resolve must never become a trusted call.
+priv fn proof_dispatch(core: CheckCore, open: Vec<blood.Open>, limit: u64, mut seen: Set<blood_core.DefId>,
+    mut refs: Vec<blood_core.DefId>) -> Option<Vec<ProofDispatch>>
+{
+    let .Checked { cfg, slot_lineages, .. } = core.types else { return .None }
+    let calls: Vec<ProofDispatch> = []
+    let members = Map.new<u32, str>()
+    for entry in open {
+        if entry is .DotCall { expr, member } && expr.to_u64() < limit {
+            if member == "" || members.contains(expr) { return .None }
+            members.insert(expr, member.clone())
+        }
+    }
+    let seen_evidence = Map.new<u64, u64>()
+    for i in 0..cfg.ops.rows.len() {
+        let .Call { callee, evidence, .. } = cfg.ops.rows[i] else { continue }
+        let .Some(expr) = cfg.op_span(blood.Ordinal.of(i)) else { return .None }
+        if expr.to_u64() >= limit { continue }
+        let target: (u16, Option<u32>) = match callee {
+            .Slot { slot } => (slot, .None)
+            .Op { slot, op } => (slot, .Some(op))
+            _ => return .None
+        }
+        let .Some(.Some(lin)) = slot_lineages.get_cloned(target.0.to_u64()) else { return .None }
+        let id = as_id(lin)
+        if seen.insert(id) { refs.push(id) }
+        let choices: Vec<ProofChoice> = []
+        let pending = evidence.clone()
+        seen_evidence.clear()
+        let cursor = 0u64
+        while cursor < pending.len() {
+            let at = blood.Ordinal.index(pending[cursor])
+            cursor += 1
+            if at >= cfg.evidence.len() { return .None }
+            if seen_evidence.lookup(at) is .Some(earlier) {
+                choices.push(.Alias { earlier })
+                continue
+            }
+            seen_evidence.insert(at, choices.len())
+            match cfg.evidence[at] {
+                .Bound { param, bound } => choices.push(.Formal { param, bound })
+                .Impl { slot, inner, .. } => {
+                    if slot.forwarded || slot.slots.len() != 1 { return .None }
+                    let .Some(.Some(selected)) = slot_lineages.get_cloned(slot.slots[0].to_u64()) else { return .None }
+                    let chosen = as_id(selected)
+                    if seen.insert(chosen) { refs.push(chosen) }
+                    choices.push(.Concrete { id: chosen, arity: inner.len() })
+                    for edge in inner { pending.push(edge) }
+                }
+            }
+        }
+        calls.push(ProofDispatch { id, expr, owner_member: members.get_cloned(expr),
+            method: target.1, roots: evidence.len(), choices })
+    }
+    .Some(calls)
+}
+
+@derive(Copy, bind.Pack)
+pub enum ProofChoice { Formal { param: u32, bound: u32 }, Concrete { id: blood_core.DefId, arity: u64 }, Alias { earlier: u64 } }
+
+@derive(bind.Pack)
+pub struct ProofDispatch {
+    pub id: blood_core.DefId
+    pub expr: u32
+    /// An unsealed static call keeps its operation in SlotForm.open.
+    pub owner_member: Option<str>
+    pub method: Option<u32>
+    pub roots: u64
+    pub choices: Vec<ProofChoice>
+}
+
+priv fn proof_resolve<R: blood_core.Reads>(mut ctx: R, core: CheckCore, input: MemberInput, move p: ProofInterface)
+    -> ProofExport fails { blood_core.ReadFault }
+{
+    let d = try { blood.codec.decode_order_with_uses(p.declaration.view_of(), .RelaxPatched)?.def }
+        catch { _ => return .Unavailable(.Incompatible) }
+    let .Fn { func } = d.kind else { return .Unavailable(.Incompatible) }
+    // read_fn_at allocates header and clause expressions before its final
+    // unit expression. Re-encoding the same canonical header preserves that
+    // prefix, even if the implementation contains more calls than the header.
+    if func.body.id + 1 != d.exprs.len() { return .Unavailable(.Incompatible) }
+    let ids: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
+    for slot in d.slots {
+        let lin = blood.ingest.slot_handle_lineage(slot.target) ?? return .Unavailable(.Unsupported)
+        let id = as_id(lin)
+        if !seen.insert(id) { return .Unavailable(.Incompatible) }
+        ids.push(id)
+    }
+    p.dispatches = proof_dispatch(core, input.form.open, func.body.id, mut seen, mut ids) ?? return .Unavailable(.Unsupported)
+    if !proof_rebase_effects(input, d, mut p.promises) { return .Unavailable(.Incompatible) }
+    for id in ids {
+        match proof_dependency(mut ctx, id, p.exported)? {
+            .Ok(dep) => p.dependencies.push(dep)
+            .Err(gap) => return .Unavailable(gap)
+        }
+    }
+    if p.requires_count == 0 && p.ensures_count == 0 { .Missing(p) } else { .Declared(p) }
+}

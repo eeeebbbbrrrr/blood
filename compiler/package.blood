@@ -94,6 +94,7 @@ Package {
             "compiler/query/stage/sig.blood",
             "compiler/query/stage/types.blood",
             "compiler/query/stage/types/*.blood",
+            "compiler/query/stage/proof*.blood",
             "compiler/query/stage/body.blood",
             "compiler/query/stage/body/layout.blood",
             "compiler/query/stage/body/provides.blood",

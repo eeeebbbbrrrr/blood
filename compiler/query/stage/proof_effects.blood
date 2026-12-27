@@ -1,0 +1,63 @@
+namespace blood.query;
+
+@derive(Copy)
+priv struct ProofEffect { priv slot: u16, priv origin: blood.NominalOrigin }
+
+/// The canonical codec sorts reference sets by their resolved hashes.
+/// A checked signature still points into the original form's slot table.
+/// Translate by identity before comparing the two. A failure keeps its
+/// exit ordinal, while a service row follows the new direct slot order.
+priv fn proof_rebase_effects(input: MemberInput, d: blood.Def, mut q: ProofPromises) -> bool {
+    if q.needs.len() == 0 && q.failures.len() == 0 { return true }
+    let slots = Map.new<blood.Hash, u16>()
+    for i in 0..d.slots.len() { slots.insert(d.slots[i].target, i.to_u16()) }
+    if !proof_rebase_row(input, slots, mut q.failures) || !proof_rebase_row(input, slots, mut q.needs) { return false }
+    q.needs.sort_by(|a: blood.SlotPath, b: blood.SlotPath| -> Ordering { a.slots[0].cmp(b.slots[0]) })
+    true
+}
+
+priv fn proof_rebase_row(input: MemberInput, slots: Map<blood.Hash, u16>, mut row: Vec<blood.SlotPath>) -> bool {
+    for i in 0..row.len() {
+        if row[i].forwarded || row[i].slots.len() != 1 { return false }
+        let old = row[i].slots[0].to_u64()
+        if old >= input.targets.len() { return false }
+        let target = blood.ingest.slot_target_handle(input.targets[old])
+        row[i].slots[0] = slots.get_cloned(target) ?? return false
+    }
+    true
+}
+
+/// Reconstruct direct effects without opening any other definition. The
+/// signature checker keeps the first slot per nominal origin. Services
+/// retain slot order and failures use nominal order for their exit tags.
+/// Bundles are refused at publication, so no direct row can have a suffix.
+priv fn proof_effect_row(p: ProofInterface, d: blood.Def, refs: Vec<std.meta.Def>,
+    row: Vec<blood.SlotPath>, services: bool) -> bool
+{
+    if refs.len() == 0 { return row.len() == 0 }
+    let slots = blood.check.sn_slots(d, refs) ?? return false
+    let seen = Set.new<blood.NominalOrigin>()
+    let expected: Vec<ProofEffect> = []
+    for path in slots {
+        let slot = path.slots[0]
+        if slot.to_u64() >= p.dependencies.len() { return false }
+        let origin = match p.dependencies[slot.to_u64()].kind {
+            .Type { origin } if !services => origin
+            .Environment { origin: .Some(origin) } if services => origin
+            _ => return false
+        }
+        if seen.insert(origin) { expected.push(ProofEffect { slot, origin }) }
+    }
+    if row.len() != expected.len() { return false }
+    if !services {
+        expected.sort_by(|a: ProofEffect, b: ProofEffect| -> Ordering {
+            if a.origin == b.origin { .Equal }
+            else if blood.check.failure_origin_before(a.origin, b.origin) { .Less }
+            else { .Greater }
+        })
+    }
+    for i in 0..row.len() {
+        if row[i].forwarded || row[i].slots.len() != 1 || row[i].slots[0] != expected[i].slot { return false }
+    }
+    true
+}

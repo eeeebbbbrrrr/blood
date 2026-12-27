@@ -462,8 +462,11 @@ trust the compiler and its query store.
   broken protocol or failed tool without recovery is a command error.
   Even when the violation folds to `false`, the proof driver requests an explicit answer and checks reachability independently. A pure feasibility probe needs only the reachability answer.
 - **A proof must be reached.** A check no input reaches is `unreachable`, because a contradictory
-  `requires` would otherwise prove anything. One question asks for an input that reaches all of a
-  function's checks, which settles each of them. When there is none, each is asked about alone.
+  `requires` would otherwise prove anything. For up to eight goals with distinct path conditions, the
+  driver asks about each eligible goal independently in a single request. Other batches ask for
+  one input reaching every eligible check. If the solver finds no such input, the driver follows
+  up on unresolved checks individually. Shared conditions need only one assertion, and even
+  an empty conjunction still requires a feasibility answer under the declaration's assumptions.
 - **Rewrites keep every value.** `fold.blood` may only replace a term with one that is equal for every
   input, and `fold_tests.blood` tries each rule on every value of a small width. Checked expressions
   can share a definition. Each guard keeps its original index when queried separately. Slicing

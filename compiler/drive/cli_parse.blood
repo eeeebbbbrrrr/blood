@@ -1203,7 +1203,7 @@ pub const EVERYDAY_VERBS: [EverydayVerb; 13] = [
     EverydayVerb { verb: "map", blurb: "workspace tree, module deps & outline (many PATH|GLOB)" },
     EverydayVerb { verb: "show", blurb: "inspect symbols in one call: source, --sig, --callers" },
     EverydayVerb { verb: "profile", blurb: "1-screen runtime + compiler performance diagnosis" },
-    EverydayVerb { verb: "proof", blurb: "prove requires/ensures for every input with external solvers (--list)" },
+    EverydayVerb { verb: "proof", blurb: "check supported contract clauses with external solvers (--list skips solving)" },
     EverydayVerb { verb: "bench", blurb: "statistical benchmark harness & regression gate" },
     EverydayVerb { verb: "pkg", blurb: "manage dependencies (add, remove, update, lock, fetch, why, info)" },
     EverydayVerb { verb: "toolchain", blurb: "manage compiler versions (install, list, default, use)" },

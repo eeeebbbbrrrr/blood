@@ -1,0 +1,19 @@
+namespace blood.query;
+
+/// Inspect a selected declaration without running a producer or opening
+/// its form, typed core, or implementation. Absence and bad data are query
+/// faults. An unavailable contract is an explicit, decoded publication.
+pub fn QuerySession.proof_interface(
+    mut cs: QuerySession, id: blood_core.DefId,
+) -> ProofPublication needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let product = proof_product(id)
+    if !cs.selected.contains(product) { fail QueryFault.MissingMemo }
+    let .Some(bytes) = cs.output_nocache(product, .ProofInterface)? else { fail QueryFault.MissingFacet }
+    let publication = try { checked_publication(id, bytes.view_of())? } catch {
+        fault => fail QueryFault.Producer { product, fault }
+    }
+    live_fence(cs)?
+    publication
+}

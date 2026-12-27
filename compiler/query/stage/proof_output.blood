@@ -1,0 +1,48 @@
+/// The Verify product publishes a declaration. It confers no evidence
+/// that the body satisfies that declaration.
+namespace blood.query;
+
+/// Unspecialized, per-definition publication. Request this product as a
+/// root only when a client needs proof facts.
+pub fn proof_product(id: blood_core.DefId) -> blood_core.Product {
+    member_product(id, .Verify)
+}
+
+/// A valid envelope from another declaration is not an answer to this key.
+priv fn checked_publication(id: blood_core.DefId, bytes: [u8]) -> ProofPublication from {} fails { blood_core.ReadFault } {
+    let .Some(publication) = decode_proof_interface(bytes) else { fail blood_core.ReadFault.Inconsistent }
+    if publication.owner != id { fail blood_core.ReadFault.Inconsistent }
+    publication
+}
+
+priv fn stage_proof_output<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, product: blood_core.Product,
+) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
+    let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
+    if product != proof_product(id) { fail blood_core.ReadFault.Inconsistent }
+    let bytes = proof_interface_bytes(mut ctx, id)?
+    let _ = checked_publication(id, bytes.view_of())?
+    [blood_core.Output { facet: .ProofInterface, answer: .Ready(move bytes) }]
+}
+
+/// A downstream producer records exactly one facet read. The publisher
+/// owns the dependency on the checked source and all its supporting reads.
+/// Only explicit local inspection may disclose private declarations.
+pub fn read_proof_interface<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, id: blood_core.DefId,
+) -> ProofPublication from {} fails { blood_core.ReadFault } {
+    try {
+        let bytes = required(mut ctx, .Output(output_key(proof_product(id), .ProofInterface)))?
+        let publication = checked_publication(id, bytes.view_of())?
+        if publication.result is .Declared(p) | .Missing(p) && !p.exported {
+            return ProofPublication { owner: id, result: .Unavailable(.Inaccessible) }
+        }
+        publication
+    } catch {
+        fault => {
+            // A caught decoding error cannot authorize caching a fallback.
+            if fault is .Inconsistent { FrontReads.poison(mut ctx) }
+            fail fault
+        }
+    }
+}

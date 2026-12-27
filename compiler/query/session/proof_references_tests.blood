@@ -1,0 +1,198 @@
+namespace blood.query;
+
+priv fn references_request(ids: Vec<blood_core.DefId>) -> QueryRequest {
+    let request = cutoff_request()
+    request.scope = .Workspace([proof_product(id) for id in ids])
+    request.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-apple-darwin" }))
+    request
+}
+
+test "the proof dependency on a constant tracks the baked value without changing the function signature" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub const LIMIT: u64 = 7
+                pub fn bounded(x: u64) -> u64 requires x < LIMIT ensures { r => r < LIMIT } { x }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            let limit = lr_find_id(mut index, IMAGE_WRITER, "LIMIT", 6)?
+            let bounded = lr_find_id(mut index, IMAGE_WRITER, "bounded", 6)?
+            let request = references_request([bounded])
+            let first = real_check(src, request)?
+            defer first.close()
+            assert first.is_clean()
+            let published = first.proof_interface(bounded)?
+            let .Declared(p) = published.result else { assert false; return }
+            assert p.requires_count == 1 && p.ensures_count == 1
+            assert p.dependencies.len() == 1 && p.dependencies[0].id == limit
+            let .Constant { value } = p.dependencies[0].kind else { assert false; return }
+            let key = output_key(member_product(limit, .Bake), .BakedValue)
+            let .Some(raw) = first.output_nocache(key.provider, key.facet)? else { assert false; return }
+            assert value == blood.digest("blood.proof.constant.v1", raw.view_of())
+            let .Some(trace) = first.accepted_dependencies(proof_product(bounded))? else { assert false; return }
+            assert trace.entry.key.reads.any(|r| r.selector == .Output(key))
+            let signature = member_product(bounded, .Contract)
+            let .Some(sig) = first.output_digest(signature, .Signature)? else { assert false; return }
+            let edited = real_check(src.replace("= 7", "= 8"), request)?
+            defer edited.close()
+            assert edited.is_clean()
+            let changed = edited.proof_interface(bounded)?
+            let .Declared(q) = changed.result else { assert false; return }
+            assert q.dependencies.len() == 1 && q.dependencies[0].id == limit
+            assert q.dependencies[0].kind is .Constant { value: other } && other != value
+            assert edited.output_digest(signature, .Signature)? == .Some(sig)
+            assert q.declaration == p.declaration && changed.digest() != published.digest()
+        }
+    }
+}
+
+test "refined and nominal types resolve through the published declaration and a law edit changes the proof" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub type Small = u8 where self <= 5
+                pub struct Pair { pub value: u64, pub flag: bool }
+                pub fn keep(x: Small) -> Small ensures { r => r == x } { x }
+                pub fn fetch(x: Pair) -> u64 ensures { r => r == x.value } { x.value }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            let small = lr_find_id(mut index, IMAGE_WRITER, "Small", 8)?
+            let pair = lr_find_id(mut index, IMAGE_WRITER, "Pair", 8)?
+            let keep = lr_find_id(mut index, IMAGE_WRITER, "keep", 8)?
+            let fetch = lr_find_id(mut index, IMAGE_WRITER, "fetch", 8)?
+            let request = references_request([keep, fetch])
+            let first = real_check(src, request)?
+            defer first.close()
+            assert first.is_clean()
+            let original = first.proof_interface(keep)?
+            let .Declared(p) = original.result else { assert false; return }
+            assert p.dependencies.len() == 1 && p.dependencies[0].id == small
+            let .Refinement { law } = p.dependencies[0].kind else { assert false; return }
+            assert law.clauses.len() == 1 && law.clauses[0] is .InSpan { lo: 0, hi: 5 }
+            let named = first.proof_interface(fetch)?
+            let .Declared(n) = named.result else { assert false; return }
+            assert n.dependencies.len() == 1 && n.dependencies[0].id == pair && n.dependencies[0].kind is .Type
+            let edited = real_check(src.replace("self <= 5", "self <= 3"), request)?
+            defer edited.close()
+            assert edited.is_clean()
+            let revised = edited.proof_interface(keep)?
+            let .Declared(q) = revised.result else { assert false; return }
+            assert q.dependencies.len() == 1 && q.dependencies[0].id == small
+            assert q.dependencies[0].kind is .Refinement { law: next } && next.clauses[0] is .InSpan { lo: 0, hi: 3 }
+            assert q.declaration == p.declaration && revised.digest() != original.digest()
+            assert edited.proof_interface(fetch)?.digest() == named.digest()
+        }
+    }
+}
+
+test "only clause helpers enter a proof and private helpers prevent public export" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                priv fn hidden(x: u64) -> bool { x > 0 }
+                pub fn visible(x: u64) -> bool { x < 9 }
+                pub fn exposed(x: u64) -> u64 requires hidden(x) { x }
+                priv fn local(x: u64) -> u64 requires hidden(x) { x }
+                pub fn allowed(x: u64) -> u64 requires visible(x) { if hidden(x) { x } else { 0 } }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            let hidden = lr_find_id(mut index, IMAGE_WRITER, "hidden", 9)?
+            let visible = lr_find_id(mut index, IMAGE_WRITER, "visible", 9)?
+            let exposed = lr_find_id(mut index, IMAGE_WRITER, "exposed", 9)?
+            let local = lr_find_id(mut index, IMAGE_WRITER, "local", 9)?
+            let allowed = lr_find_id(mut index, IMAGE_WRITER, "allowed", 9)?
+            let request = references_request([exposed, local, allowed])
+            let cs = real_check(src, request)?
+            defer cs.close()
+            assert cs.is_clean()
+            assert cs.proof_interface(exposed)?.result is .Unavailable(.Inaccessible)
+            for (id, target, exported) in [(local, hidden, false), (allowed, visible, true)] {
+                let .Declared(p) = cs.proof_interface(id)?.result else { assert false; return }
+                assert p.exported == exported && p.dependencies.len() == 1
+                assert p.dependencies[0].id == target && p.dependencies[0].kind is .Helper
+                assert p.dispatches.len() == 1 && p.dispatches[0].id == target
+                assert p.dispatches[0].roots == 0 && p.dispatches[0].choices.len() == 0
+            }
+        }
+    }
+}
+
+test "trait calls in a clause preserve a formal bound or the selected implementation" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub trait Flag { fn ok(x: Self) -> bool }
+                pub struct Key { pub n: u64 }
+                impl Flag for Key { fn ok(x: Key) -> bool { x.n > 0 } }
+                pub fn generic<T: Flag>(x: T) -> u64 requires Flag.ok(x) { 1 }
+                priv fn selected(x: Key) -> u64 requires Flag.ok(x) { x.n }
+                """
+            let index = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer index.close()
+            assert index.is_clean()
+            let flag = lr_find_id(mut index, IMAGE_WRITER, "Flag", 10)?
+            let generic = lr_find_id(mut index, IMAGE_WRITER, "generic", 10)?
+            let selected = lr_find_id(mut index, IMAGE_WRITER, "selected", 10)?
+            let cs = real_check(src, references_request([generic, selected]))?
+            defer cs.close()
+            assert cs.is_clean()
+            let .Declared(formal) = cs.proof_interface(generic)?.result else { assert false; return }
+            assert formal.dependencies.len() == 1 && formal.dependencies[0].id == flag && formal.dependencies[0].kind is .Trait
+            assert formal.dispatches.len() == 1
+            let call = formal.dispatches[0]
+            assert call.id == flag && call.method == .Some(0) && call.roots == 1
+            let .Some(header) = formal.header() else { assert false; return }
+            let .Call { has_member: true, member, args, .. } = header.exprs[call.expr.to_u64()] else { assert false; return }
+            assert member == "ok" && args.len() == 1
+            assert call.choices.len() == 1 && call.choices[0] is .Formal { param: 0, bound: 0 }
+            let .Declared(concrete) = cs.proof_interface(selected)?.result else { assert false; return }
+            assert concrete.dispatches.len() == 1
+            let ground = concrete.dispatches[0]
+            assert ground.id == flag && ground.method == call.method && ground.roots == 1
+            assert ground.choices.len() == 1
+            let .Concrete { id, arity: 0 } = ground.choices[0] else { assert false; return }
+            assert concrete.dependencies.any(|dep| dep.id == id && dep.kind is .Implementation)
+            assert concrete.dependencies.any(|dep| dep.id == flag && dep.kind is .Trait)
+
+            // Repack each malformed choice with a fresh checksum. Direct
+            // and indirect references must still match the declared call.
+            let bad = concrete.clone()
+            bad.dispatches[0].choices[0] = .Concrete { id: flag, arity: 0 }
+            assert !valid_repacked_calls(selected, bad)
+            bad = concrete.clone()
+            bad.dispatches[0].method = .Some(1)
+            assert !valid_repacked_calls(selected, bad)
+            bad = concrete.clone()
+            bad.dispatches[0].expr = std.u32.MAX
+            assert !valid_repacked_calls(selected, bad)
+            bad = concrete.clone()
+            bad.dispatches.clear()
+            assert !valid_repacked_calls(selected, bad)
+            bad = concrete.clone()
+            for i in 0..bad.dependencies.len() {
+                if bad.dependencies[i].id == id {
+                    bad.dependencies[i].kind = .Implementation { target: id, methods: [0], bounds: [] }
+                }
+            }
+            assert !valid_repacked_calls(selected, bad)
+            bad = formal.clone()
+            bad.dispatches[0].choices[0] = .Formal { param: 0, bound: 1 }
+            assert !valid_repacked_calls(generic, bad)
+            bad = formal.clone()
+            bad.dispatches[0].owner_member = .Some("different")
+            assert !valid_repacked_calls(generic, bad)
+        }
+    }
+}
+
+priv fn valid_repacked_calls(id: blood_core.DefId, p: ProofInterface) -> bool {
+    let bytes = proof_encode(ProofPublication { owner: id, result: .Declared(p.clone()) })
+    decode_proof_interface(bytes.view_of()) is .Some
+}

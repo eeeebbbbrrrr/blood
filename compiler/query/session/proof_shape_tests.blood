@@ -1,0 +1,126 @@
+namespace blood.query;
+
+priv fn proof_test_shape(mut cs: QuerySession, id: blood_core.DefId)
+    -> Option<ProofInterface> needs { std.sys.Fs } fails { QueryFault }
+{
+    let input = cs.member_at(id)? ?? return .None
+    let raw = cs.output_nocache(member_product(id, .Check), .TypedCore)? ?? return .None
+    let core = decode_answer<CheckCore>(raw.view_of()) ?? return .None
+    let signed = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return .None
+    let shell = signature_row_bytes(id, signed.view_of()) ?? return .None
+    let d = expand_hydrate(input) ?? return .None
+    let .Ok(p) = proof_shape(input, shell.row.sig, core, move d) else { return .None }
+    .Some(p)
+}
+
+test "a published range hides stronger body facts and keeps each result binder in scope" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let source = "pub fn bound(x: u64) -> u64 requires x > 1 ensures { r => r >= x } ensures { y => y > 0 } { x }"
+            let first = real_check(source, cutoff_request())?
+            defer first.close()
+            assert first.is_clean()
+            let id = lr_find_id(mut first, IMAGE_WRITER, "bound", 8)?
+            let .Some(p) = proof_test_shape(mut first, id)? else { assert false; return }
+            assert p.params.len() == 1 && p.requires_count == 1 && p.ensures_count == 2
+            assert p.result_binder(.Success) == .Some(1) && p.postconditions(.Success) == 2
+            assert p.promises.premises.len() == 0 && p.promises.termination is .Unspecified
+            assert p.promises.may_write.len() == 0 && p.promises.consumes.len() == 0
+            let other: Vec<ProofExit> = [.Failure { row: 0 }, .Trap, .Interrupt, .Divergence]
+            for e in other { assert p.result_binder(e) is .None && p.postconditions(e) == 0 }
+            let .Some(header) = p.header() else { assert false; return }
+            let .Fn { func } = header.kind else { assert false; return }
+            assert header.exprs[func.body.id] is .Lit { lit: .Unit }
+            let original = ProofPublication { owner: id, result: .Declared(p) }
+            let bytes = proof_encode(original)
+            let .Some(back) = decode_proof_interface(bytes.view_of()) else { assert false; return }
+            assert original.digest() == back.digest()
+            let changed = """
+                /// moved
+                pub fn bound(arg: u64) -> u64 requires arg > 1 ensures { a => a >= arg } ensures { b => b > 0 } {
+                    let local = arg
+                    local + 0
+                }
+                """
+            let second = real_check(changed, cutoff_request())?
+            defer second.close()
+            assert second.is_clean()
+            let .Some(again) = proof_test_shape(mut second, id)? else { assert false; return }
+            let renamed = ProofPublication { owner: id, result: .Declared(again) }
+            assert proof_encode(renamed) == bytes
+            let third = real_check(changed.replace("a >= arg", "a == arg"), cutoff_request())?
+            defer third.close()
+            assert third.is_clean()
+            let .Some(last) = proof_test_shape(mut third, id)? else { assert false; return }
+            assert proof_encode(ProofPublication { owner: id, result: .Declared(last) }) != bytes
+        }
+    }
+}
+
+test "a checked declaration cannot be rebound to an incompatible type or a leaked result" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = "pub fn identity(x: u64) -> u64 ensures { r => r == x } { x }"
+            let cs = real_check(src, cutoff_request())?
+            defer cs.close()
+            assert cs.is_clean()
+            let id = lr_find_id(mut cs, IMAGE_WRITER, "identity", 8)?
+            let .Some(input) = cs.member_at(id)? else { assert false; return }
+            let .Some(raw) = cs.output_nocache(member_product(id, .Check), .TypedCore)? else { assert false; return }
+            let core = decode_answer<CheckCore>(raw.view_of())?
+            let .Some(signed) = cs.output_nocache(member_product(id, .Contract), .Signature)? else { assert false; return }
+            let shell = signature_row_bytes(id, signed.view_of())?
+            let .Some(d) = expand_hydrate(input) else { assert false; return }
+            let .Fn { func } = d.kind else { assert false; return }
+            let broken = blood.DefFn { pre: func.post.clone(), post: [], ..func.clone() }
+            let leaked = blood.Def { kind: .Fn { func: broken }, ..d.clone() }
+            assert proof_declaration(move leaked) is .None
+            let .Fn { params, .. } = shell.row.sig.node else { assert false; return }
+            let at = blood.Ordinal.index(params[0].ty)
+            shell.row.sig.types.nodes[at] = .Bool
+            assert proof_shape(input, shell.row.sig, core, move d) is .Err(.Incompatible)
+        }
+    }
+}
+
+test "refuse incompatible proof wire tags, truncation, trailing data and invalid declaration claims" {
+    let id = blood_core.DefId { hi: 1, lo: 2 }
+    let none = ProofPublication { owner: id, result: .Unavailable(.NotFunction) }
+    let bytes = proof_encode(none)
+    let .Some(decoded) = decode_proof_interface(bytes.view_of()) else { assert false; return }
+    assert decoded.owner == id && decoded.result is .Unavailable(.NotFunction)
+    let wire = decode_answer<ProofWire>(bytes.view_of())?
+    wire.version += 1
+    assert decode_proof_interface(blood_core.packed(wire).view_of()) is .None
+    wire.version = PROOF_WIRE
+    wire.digest = blood.zero_hash()
+    assert decode_proof_interface(blood_core.packed(wire).view_of()) is .None
+    for n in 0..bytes.len() { assert decode_proof_interface(bytes.view_of()[0..n]) is .None }
+    bytes.push(0)
+    assert decode_proof_interface(bytes.view_of()) is .None
+}
+
+test "a body without clauses still exports mutation and ownership, without granting termination" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = "pub fn write(mut x: u64, move y: u64) -> u64 { x = y; x }"
+            let cs = real_check(src, cutoff_request())?
+            defer cs.close()
+            assert cs.is_clean()
+            let id = lr_find_id(mut cs, IMAGE_WRITER, "write", 8)?
+            let .Some(p) = proof_test_shape(mut cs, id)? else { assert false; return }
+            assert p.promises.may_write == [0u32] && p.promises.consumes == [1u32]
+            assert p.promises.termination is .Unspecified && p.result_binder(.Success) is .None
+            let wrong = ProofPublication { owner: id, result: .Declared(p.clone()) }
+            assert decode_proof_interface(proof_encode(wrong).view_of()) is .None
+            let ok = ProofPublication { owner: id, result: .Missing(p.clone()) }
+            assert decode_proof_interface(proof_encode(ok).view_of()) is .Some
+            p.promises.premises.push(blood.zero_hash())
+            let forged = ProofPublication { owner: id, result: .Missing(p) }
+            assert decode_proof_interface(proof_encode(forged).view_of()) is .None
+        }
+    }
+}

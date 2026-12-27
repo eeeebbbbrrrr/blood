@@ -122,7 +122,7 @@ impl<R: blood_core.Reads + FrontReads> blood_core.Stage<R> for QueryStage<R> {
             .Unit | .CountedUnit => stage_unit(mut ctx, product)?
             .Link => stage_link(mut ctx, product)?
             .Test => stage_test(mut ctx, product)?
-            .Verify => fail blood_core.ReadFault.Inconsistent
+            .Verify => stage_proof_output(mut ctx, product)?
         }
     }
 }

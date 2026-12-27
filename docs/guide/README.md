@@ -13,6 +13,7 @@ Short reference cards built into the `blood` binary. They work offline and outsi
 | [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and a list of Blood's own packages |
 | [`concurrency`](concurrency.md) | Tasks, PoolTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
 | [`testing`](testing.md) | test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify |
+| [`proof`](proof.md) | Proof scope, solver selection, strict exit codes, explanations and a pinned local job |
 | [`ui`](ui.md) | pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens) |
 | [`perf`](perf.md) | blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets |
 | [`ffi`](ffi.md) | Declaring C code, extern service, @export, abi.C, library builds, WebAssembly |

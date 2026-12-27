@@ -1,0 +1,38 @@
+namespace blood.smt;
+
+test "equivalence is checked even where an input assumption masks a bad rewrite" {
+    for broken in [false, true] {
+        let ex = Ex { probes: Feasibility { rewrites: .Audit } }
+        let x = oracle_symbol(mut ex, "x", 8)
+        assert emit_binding(mut ex, "(assert (= $x (_ bv0 8)))")
+        assert define_bv(mut ex, 8, "(bvadd $x (_ bv0 8))") == x
+        note_replacement(mut ex, "(bvsub $x $x)", "(_ bv0 8)")
+        note_replacement(mut ex, "(bvand $x $x)", if broken { "(_ bv0 8)" } else { x.clone() })
+        let root = any_difference(mut ex)
+        let enc = Encoding { difference: root, replacements: 3, ..export_terms(ex) }
+        let audit = replacement_query(enc)
+        assert validate(audit) is .Ok(_) && !audit.text.contains("(assert ")
+        assert script(audit, []).contains("@bad 0")
+        for n in 0u64..256 {
+            assert ev_holds(audit, [n], audit.goals[0].bad) == (broken && n != 0)
+        }
+    }
+}
+
+test "unfolded reconstruction bypasses the rewrite under audit" {
+    let raw = Ex { probes: Feasibility { rewrites: .Raw } }
+    let x = oracle_symbol(mut raw, "x", 8)
+    let term = define_bv(mut raw, 8, "(bvadd $x (_ bv0 8))")
+    assert term != x && raw.text.contains("(bvadd ") && raw.differences.len() == 0
+    assert validate(export_terms(raw)) is .Ok(_)
+}
+
+test "a folded violation cannot skip the solver and probes remain pure reachability" {
+    let g = Goal { key: "post/0", kind: .Ensures, site: .None, known: 0, reach: "true", bad: "false" }
+    let probe = Goal { kind: .Domain, key: "domain", ..g.clone() }
+    let enc = require_evidence(Encoding { goals: [g, probe], inputs: [], text: "" })
+    let request = script(enc, [])
+    assert request.contains("@bad 0") && !request.contains("@bad 1")
+    assert checked_response(enc, [], st_answer(request, "@all\nsat\n@end\n"), 0) is .None
+    assert checked_response(enc, [], st_answer(request, "@bad 0\nunsat\n@all\nsat\n@end\n"), 0) is .Some(_)
+}

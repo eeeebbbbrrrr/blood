@@ -5,6 +5,8 @@ namespace blood.drive;
 
 /// How `blood proof` runs, apart from its targets.
 pub struct ContractOptions {
+    /// Explicitly emit and rerun one script pair. Never populated from project metadata.
+    replay: str = ""
     /// The solvers to run, separated by commas: SMT-LIB 2 programs that take a script path, the
     /// in preference order. Empty selects the installed programs in [[SOLVERS]].
     solver: str = ""
@@ -219,9 +221,10 @@ priv fn contract_link_all(mut request: blood.query.QueryRequest, roots: Vec<V2Ro
 
 /// Encode concrete members only after the full scope has been recorded. Keep the index of
 /// each member through the parallel map, including multiple closures from the same definition.
-priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, rep: ContractReport) -> Vec<ContractJob> {
+priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, rep: ContractReport, rewrites: blood.smt.Rewrites = .Audit, goal: str = "") -> Vec<ContractJob> {
     let wanted = Map.new<str, bool>()
     for d in rep.defs {
+        if goal != "" && !d.goals.any(|g| g.id == goal) { continue }
         if d.goals.any(|g| g.clause == "exit") {
             wanted.insert(d.id.clone(), d.goals.any(|g| g.clause == "domain"))
         }
@@ -244,7 +247,7 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let ptr_width = bodies.ptr_width
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width }, p.no_wrap)
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites }, p.no_wrap)
         })
     }
     let out: Vec<ContractJob> = []
@@ -402,7 +405,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: Pr
             blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
         let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
-            proof_run(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics)
+            proof_run(cache, solvers, dir, [blood.smt.require_evidence(j.enc.clone()) for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics)
         } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve solver working directory") }
         if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove solver working directory") }
         match result {

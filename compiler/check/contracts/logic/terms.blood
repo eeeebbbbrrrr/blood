@@ -133,9 +133,12 @@ priv fn logic_term(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofB
             reference = binding.referent
             let ty = logic_get(env, binding.ty, word.span)?
             // Check every root under old(), including roots in an index.
-            // Only writable scalars already have a versioned value.
+            // A mutable sequence is available only for a checked fixed
+            // array slot. Its entry version is frozen separately from the
+            // live edits. This gives no rights at a labeled capture.
+            let entry_array = frame.entry && frame.capture is .None && ty.sort is .Sequence
             if (frame.entry || frame.capture is .Some) && !(ty.sort is .Bool | .Machine) &&
-                frame.names.any(|v| v.binding == binding && v.writable) {
+                frame.names.any(|v| v.binding == binding && v.writable && !(entry_array && v.versioned_input)) {
                 fail logic_fault(word.span, "a mutable region snapshot requires a versioned value")
             }
             ty

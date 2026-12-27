@@ -55,6 +55,19 @@ pub struct ProofVisible {
     pub entry: bool
     pub available: bool
     pub local: Option<LocalId> = .None
+    priv fixed_input: bool = false
+}
+
+/// Ordinary visibility grants no mutable storage snapshot. Only the
+/// executable inventory records which inputs have fixed storage.
+pub fn ProofVisible.parameter(name: str, binding: ProofUse, mode: Binder, available: bool) -> ProofVisible {
+    ProofVisible { name: name.clone(), binding, mode, entry: true, available }
+}
+
+pub fn ProofVisible.versioned_input(v: ProofVisible) -> bool {
+    v.fixed_input && v.available && v.entry && v.mode is .Mut &&
+        v.binding.referent is .Binding { role: .Parameter, scope: 0, index } &&
+        v.local is .Some(slot) && Ordinal.index(slot) == index.to_u64()
 }
 
 /// The ordered host environment for one section. A header's result type

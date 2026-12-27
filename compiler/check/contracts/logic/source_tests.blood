@@ -152,6 +152,32 @@ test "a closed mutable helper needs a loop frame to become a direct scalar peer"
     }
 }
 
+test "old observes a mutable fixed input version but never a live slice with the same element sort" {
+    let module = blood.digest("array snapshots", [1u8])
+    let text = """
+        fn f(mut xs: [u8; 4], mut ys: [u8]) -> u8
+            @proof { ensures { r => old(xs[math.nat(1)]) == r }; }
+        {
+            let first = xs[1]
+            xs[1] = 0u8
+            first
+        }
+        """
+    let unit = check_closed_logic(text, module)?
+    assert unit.proof.definition.attachments.len() == 1
+    let call = text.replace("old(xs[math.nat(1)])", "seq_u8.at(old(xs), 1)")
+    let _ = check_closed_logic(call, module)?
+    for bad in [
+        text.replace("old(xs[", "old(ys["),
+        call.replace("old(xs)", "old(ys)"),
+        text.replace("math.nat(1)", "math.nat(ys[math.nat(1)])"),
+        text.replace("let first", "@proof { snapshot here; assert old[here](xs[math.nat(1)]) == 0u8; }; let first")
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(bad, module)
+        assert refused is .None
+    }
+}
+
 test "only checked fixed storage makes a local sequence readable at the loop head" {
     let module = blood.digest("loop storage", [1u8])
     let text = """

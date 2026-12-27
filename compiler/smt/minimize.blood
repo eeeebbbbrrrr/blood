@@ -1,0 +1,86 @@
+/// Constrain a single unmodified violation. All extra assertions here
+/// are diagnostic filters and are never submitted as verification jobs.
+namespace blood.smt;
+
+priv const WITNESS_EDGES: u64 = 256
+
+/// Use the unsigned magnitude of a signed word, including its minimum.
+pub fn witness_magnitude(f: WitnessField) -> u64
+    requires f.bits > 0 && f.bits <= 64
+    requires f.bits == 64 || f.raw < (1u64 << f.bits) {
+    if !f.signed || f.raw < (1u64 << (f.bits - 1)) { return f.raw }
+    let mask = if f.bits == 64 { std.u64.MAX } else { (1u64 << f.bits) - 1 }
+    (mask - f.raw) + 1
+}
+
+priv fn input_literal(f: WitnessField) -> str {
+    if f.kind is .Bool { return if f.raw == 0 { "false" } else { "true" } }
+    "(_ bv${f.raw} ${f.bits})"
+}
+
+priv fn magnitude_bound(f: WitnessField, top: u64) -> str {
+    if f.kind is .Bool { return if top == 0 { "(not ${f.sym})" } else { "true" } }
+    let x = f.sym
+    let zero = "(_ bv0 ${f.bits})"
+    let abs = if f.signed { "(ite (bvslt $x $zero) (bvsub $zero $x) $x)" } else { x.clone() }
+    "(bvule $abs (_ bv$top ${f.bits}))"
+}
+
+/// Pin a prefix of the current model, then optionally bound the next
+/// argument. Preserve every original assertion, including refinements.
+/// A model of this query must still reach this same violation.
+pub fn witness_trial(enc: Encoding, w: Witness, prefix: u64, top: Option<u64>) -> Option<Encoding> {
+    if !w.complete_scalars || enc.goals.len() != 1 || enc.goals[0].known != enc.inputs.len() ||
+        w.fields.len() != enc.inputs.len() || prefix > w.fields.len() ||
+        (top is .Some && prefix == w.fields.len()) || enc.goals[0].inexact is .Some ||
+        enc.goals[0].blocked is .Some || enc.goals[0].bad == "false" { return .None }
+    let pairs = [(f.key.clone(), f.value.clone()) for f in w.fields]
+    if decode_witness(enc, enc.goals[0], pairs) != .Some(w.clone()) { return .None }
+    let q = enc.clone()
+    for i in 0..prefix {
+        let f = w.fields[i]
+        q.text.push("(assert (= ${f.sym} ${input_literal(f)}))\n")
+    }
+    if top is .Some(maximum) {
+        q.text.push("(assert ${magnitude_bound(w.fields[prefix], maximum)})\n")
+    }
+    if !request_fits(q, [0]) { return .None }
+    .Some(move q)
+}
+
+/// Ask the solver for the choices it made with the original arguments
+/// held fixed. Each observation includes the path to its branch, so
+/// decisions in unvisited code remain false regardless of the inputs.
+pub fn observe_witness(enc: Encoding, w: Witness) -> Option<Encoding> {
+    let .Some(edges) = enc.edges else { return .None }
+    if edges.len() > WITNESS_EDGES { return .None }
+    let q = witness_trial(enc, w, w.fields.len(), .None)?
+    for i in 0..edges.len() {
+        let sym = "i${q.inputs.len()}"
+        q.text.push("(declare-const $sym Bool)\n(assert (= $sym ${edges[i]}))\n")
+        q.inputs.push(Input { key: "@edge $i", sym, bits: 0, signed: false, vague: false })
+    }
+    q.goals[0].known = q.inputs.len()
+    if !request_fits(q, [0]) { return .None }
+    .Some(move q)
+}
+
+/// Restore the original input layout and enforce the observed edge
+/// vector on every new candidate. Missing or swapped values fail closed.
+pub fn fix_witness_path(enc: Encoding, w: Witness, pairs: Vec<(str, str)>) -> Option<Encoding> {
+    let .Some(edges) = enc.edges else { return .None }
+    let count = w.fields.len()
+    if !w.complete_scalars || count != enc.inputs.len() || edges.len() > WITNESS_EDGES ||
+        pairs.len() != count + edges.len() { return .None }
+    for i in 0..count {
+        if pairs[i].0 != w.fields[i].key || pairs[i].1 != w.fields[i].value { return .None }
+    }
+    let q = enc.clone()
+    for i in 0..edges.len() {
+        let (key, value) = pairs[count + i]
+        if key != "@edge $i" || (value != "true" && value != "false") { return .None }
+        q.text.push("(assert (= ${edges[i]} $value))\n")
+    }
+    if !request_fits(q, [0]) { return .None }
+    .Some(move q)
+}

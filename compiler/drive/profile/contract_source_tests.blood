@@ -9,6 +9,7 @@ priv fn source_clause_keys(rep: ContractReport) -> Set<str> {
     for m in rep.scope {
         let .Some(src) = m.source else { let _ = dbg(m.limitation.clone()); assert false; continue }
         if m.kind == "specialization" {
+            assert m.limitation != "typed clauses do not match the linked body"
             assert instances.insert(src.key.clone())
             let _ = owners.insert(src.owner.clone())
             assert src.params.len() == 2 && src.result is .Some
@@ -29,23 +30,36 @@ priv fn source_clause_keys(rep: ContractReport) -> Set<str> {
     keys
 }
 
-test "matching clause totals cannot hide a repeated, missing or foreign typed clause" {
+test "matching clause totals cannot hide wrong order, a foreign typed clause or an early bypass" {
     let rep = policy_case(true, "proved", "proved", "proved")
     let .Some(source) = rep.scope[0].source else { assert false; return }
     let f = contract_missing_body()
     assert !contract_corresponds(source, f)
-    let trap = compiler.BirBlock { id: 0, label: "check", insts: [], loop_origin: .None,
-        term: .Trap { kind: .EnsuresViolation, origin: .Some(1) } }
-    f.blocks = [trap.clone()]
+    let first = compiler.BirBlock { id: 0, label: "check", insts: [], loop_origin: .None,
+        term: .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None } }
+    f.blocks = [
+        first.clone()
+        compiler.BirBlock { id: 1, term: .Return { value: 0, origin: .None }, ..first.clone() }
+        compiler.BirBlock { id: 2, term: .Trap { kind: .EnsuresViolation, origin: .Some(1) }, ..first.clone() }
+    ]
     assert contract_corresponds(source, f)
     source.post.push(ContractClauseSite { expr: 2, branch: 3, trap: 4 })
-    f.blocks.push(compiler.BirBlock { id: 1, ..trap })
     assert !contract_corresponds(source, f)
-    f.blocks[1].term = .Trap { kind: .EnsuresViolation, origin: .Some(99) }
+    f.blocks[1].term = .Branch { cond: 1, then_bb: 3, else_bb: 4, weights: .None }
+    f.blocks.push(compiler.BirBlock { id: 3, term: .Return { value: 0, origin: .None }, ..first.clone() })
+    f.blocks.push(compiler.BirBlock { id: 4, term: .Trap { kind: .EnsuresViolation, origin: .Some(1) }, ..first })
     assert !contract_corresponds(source, f)
-    f.blocks[1].term = .Trap { kind: .EnsuresViolation, origin: .Some(2) }
+    f.blocks[4].term = .Trap { kind: .EnsuresViolation, origin: .Some(99) }
+    assert !contract_corresponds(source, f)
+    f.blocks[4].term = .Trap { kind: .EnsuresViolation, origin: .Some(2) }
     assert contract_corresponds(source, f)
-    f.blocks[1].term = .Trap { kind: .RequiresViolation, origin: .Some(2) }
+    source.post.swap(0, 1)
+    assert !contract_corresponds(source, f)
+    source.post.swap(0, 1)
+    f.blocks[0].term = .Branch { cond: 0, then_bb: 3, else_bb: 2, weights: .None }
+    assert !contract_corresponds(source, f)
+    f.blocks[0].term = .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }
+    f.blocks[4].term = .Trap { kind: .RequiresViolation, origin: .Some(2) }
     assert !contract_corresponds(source, f)
 }
 

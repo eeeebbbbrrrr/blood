@@ -1,0 +1,167 @@
+/// Distinguish traps while evaluating a precondition from a rejected
+/// predicate, an unsafe body, and a postcondition on a saved early result.
+namespace blood.smt;
+
+priv fn clause_caller() -> Proc {
+    et_proc("caller", et_fn(1, 0, 2, [2, 2], [
+        et_block(0, [et_load(0, 0), .Call { dst: 1, callee: 0,
+            args: [.ByValue { reg: 0, convention: .Read }] }], blood.eval.interp_ret(1))
+    ]), [.Some(1)])
+}
+
+priv fn ordered_predicates(reverse: bool) -> Program {
+    // requires x >= 1, requires x - 1 < 9. The body can fail at x == 1.
+    let first: Vec<compiler.BirOp> = [
+        et_load(0, 0), edge_const(1, 1), edge_const(2, 9), edge_const(6, 2)
+    ]
+    let second: Vec<compiler.BirOp> = []
+    let check = et_bin(3, 2, .Ge, 0, 1)
+    let sub = et_bin(4, 2, .IntSubChecked, 0, 1)
+    let bound = et_bin(5, 2, .Lt, 4, 2)
+    if reverse { first.push(sub); first.push(bound); second.push(check) }
+    else { first.push(check); second.push(sub); second.push(bound) }
+    let f = et_fn(1, 0, 2, [2, 2, 2, 1, 2, 1, 2, 2], [
+        et_block(0, first, et_branch(if reverse { 5 } else { 3 }, 1, 4))
+        et_block(1, second, et_branch(if reverse { 3 } else { 5 }, 2, 3))
+        et_block(2, [et_bin(7, 2, .IntSubChecked, 0, 6)], blood.eval.interp_ret(7))
+        et_block(3, [], .Trap { kind: .RequiresViolation, origin: .Some(31) })
+        et_block(4, [], .Trap { kind: .RequiresViolation, origin: .Some(41) })
+    ])
+    Program { procs: [clause_caller(), et_proc("callee", f, [])] }
+}
+
+test "an earlier precondition protects a partial operation but a later one cannot" {
+    for reverse in [false, true] {
+        let p = ordered_predicates(reverse)
+        let called = encode(p, 1, et_params(), Feasibility { domain: true, safety: true, normal_exit: true })
+        let caller = encode(p, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+        assert request_fits(called) && request_fits(caller)
+        assert called.goals.len() == 4 && caller.goals.len() == 5
+        let local = safety_row(called, if reverse { "op/0/4/binary" } else { "op/1/0/binary" })
+        let body = safety_row(called, "op/2/0/binary")
+        let admitted = safety_row(called, "domain")
+        let guards = [g.clone() for g in caller.goals if g.kind is .RequiresTrap]
+        assert guards.len() == 1
+        let evaluation = guards[0]
+        assert caller.goals.any(|g| g.kind is .CallEntry { expected: 1 } && g.key == evaluation_key(0, 1))
+        let first = safety_row(caller, requires_key(0, 1, 4))
+        let second = safety_row(caller, requires_key(0, 1, 3))
+        let done = safety_row(caller, "exit")
+        assert first.site == .Some(7) && first.clause == .Some((1, .Some(41)))
+        assert second.site == .Some(7) && second.clause == .Some((1, .Some(31)))
+        assert evaluation.kind is .RequiresTrap { callee } && callee == "callee" && evaluation.site == .Some(7)
+        assert caller.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        for x in 0u64..256 {
+            let fault = reverse && x == 0
+            assert ev_holds(called, [x], local.reach) == (reverse || x > 0)
+            assert ev_holds(called, [x], local.bad) == fault
+            assert ev_holds(called, [x], body.bad) == (x == 1)
+            assert ev_holds(called, [x], admitted.reach) == (x > 0 && x <= 9)
+            assert ev_holds(caller, [x], evaluation.reach) == (reverse || x > 0)
+            assert ev_holds(caller, [x], evaluation.bad) == fault
+            assert ev_holds(caller, [x], first.bad) == (if reverse { x > 9 } else { x == 0 })
+            assert ev_holds(caller, [x], second.bad) == (!reverse && x > 9)
+            assert ev_holds(caller, [x], done.reach) == (x >= 2 && x <= 9)
+        }
+    }
+}
+
+test "nested helper faults and a side trap keep their exact paths under one caller evaluation" {
+    // x == 3 goes to a trap that has no path back to the predicate's
+    // false edge. The helper rejects 0, underflows at 1 and fails its
+    // own postcondition at 2. None of those is a false outer predicate.
+    let f = et_fn(1, 0, 2, [2, 2, 1, 1], [
+        et_block(0, [et_load(0, 0), edge_const(1, 3), et_bin(2, 2, .Eq, 0, 1)], et_branch(2, 2, 1))
+        et_block(1, [.Call { dst: 3, callee: 0, args: [.ByValue { reg: 0, convention: .Read }] }], et_branch(3, 3, 4))
+        et_block(2, [], .Trap { kind: .AssertionFailed, origin: .Some(22) })
+        et_block(3, [], blood.eval.interp_ret(0))
+        et_block(4, [], .Trap { kind: .RequiresViolation, origin: .Some(41) })
+    ])
+    let helper = et_fn(1, 0, 2, [2, 2, 2, 1, 2, 1], [
+        et_block(0, [et_load(0, 0), edge_const(1, 0), edge_const(2, 2),
+            et_bin(3, 2, .Ne, 0, 1)], et_branch(3, 1, 2))
+        et_block(1, [et_bin(4, 2, .IntSubChecked, 0, 2), et_bin(5, 2, .Ne, 4, 1)], et_branch(5, 3, 4))
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(51) })
+        et_block(3, [], blood.eval.interp_ret(5))
+        et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .Some(52) })
+    ])
+    helper.return_type = 1
+    let p = Program { procs: [clause_caller(), et_proc("callee", f, [.Some(2)]), et_proc("helper", helper, [])] }
+    let probes = Feasibility { safety: true, normal_exit: true }
+    let enc = encode(p, 0, et_params(), probes)
+    assert request_fits(enc) && enc.goals.len() == 7 && enc.goals.all(|g| g.blocked is .None)
+    let guards = [g.clone() for g in enc.goals if g.kind is .RequiresTrap]
+    assert guards.len() == 4 && enc.goals.any(|g| g.kind is .CallEntry { expected: 4 })
+    for i in 0..guards.len() {
+        let g = guards[i]
+        assert g.kind is .RequiresTrap { callee, ordinal } && callee == "callee" && ordinal == i
+        assert g.key == evaluation_key(0, 1) && g.site == .Some(7)
+        assert g.route.len() == 2 || g.route.len() == 3
+        assert g.route[0].proc == 0 && g.route[0].inst == .Some(1)
+    }
+    let check = safety_row(enc, requires_key(0, 1, 4))
+    for x in 0u64..8 {
+        let faults = [g.clone() for g in guards if ev_holds(enc, [x], g.bad)]
+        assert faults.len() == (if x < 4 { 1 } else { 0 })
+        if x < 4 {
+            let route = faults[0].route
+            let cause = route[route.len() - 1]
+            assert cause.proc == (if x == 3 { 1 } else { 2 })
+            assert cause.block == (if x == 1 { 1 } else if x == 2 { 4 } else { 2 })
+            assert cause.inst == (if x == 1 { .Some(0) } else { .None })
+        }
+        assert ev_holds(enc, [x], check.reach) == (x >= 4)
+        assert !ev_holds(enc, [x], check.bad)
+    }
+    p.procs[1].callees[0] = .None
+    let missing = encode(p, 0, et_params(), probes)
+    assert missing.goals.any(|g| g.kind is .CallEntry && g.blocked is .Some(_))
+    assert safety_row(missing, requires_key(0, 1, 4)).blocked is .Some(_)
+}
+
+priv fn saved_result(wrong: bool) -> compiler.BirFunction {
+    // Save an early value or the fallthrough value, overwrite a local, then
+    // read both at the two clauses. A wrong early result fails only clause 1.
+    et_fn(1, 2, 2, [2, 2, 2, 1, 2, 2, 1, 1], [
+        et_block(0, [et_load(0, 0), edge_const(1, 5), edge_const(2, 0),
+            et_bin(3, 2, .Lt, 0, 1)], et_branch(3, 1, 2))
+        et_block(1, [et_store(1, if wrong { 2 } else { 0 }), et_store(2, 2)], .Jump { target: 3 })
+        et_block(2, [et_store(1, 0), et_store(2, 1)], .Jump { target: 3 })
+        et_block(3, [et_load(4, 1), et_bin(6, 2, .Eq, 4, 0)], et_branch(6, 4, 7))
+        et_block(4, [et_load(5, 2), et_bin(7, 2, .Ge, 4, 5)], et_branch(7, 5, 6))
+        et_block(5, [], blood.eval.interp_ret(4))
+        et_block(6, [], .Trap { kind: .EnsuresViolation, origin: .Some(62) })
+        et_block(7, [], .Trap { kind: .EnsuresViolation, origin: .Some(61) })
+    ])
+}
+
+test "all returns pass the ordered clauses on the saved result and branch-local state" {
+    for wrong in [false, true] {
+        let f = saved_result(wrong)
+        let enc = encode(Program { procs: [et_proc("save", f, [])] }, 0, et_params(), BOTH_PROBES)
+        let first = safety_row(enc, "post/7")
+        let second = safety_row(enc, "post/6")
+        let done = safety_row(enc, "exit")
+        assert first.site == .Some(61) && second.site == .Some(62)
+        assert enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        for x in 0u64..256 {
+            let bad = wrong && x > 0 && x < 5
+            assert ev_holds(enc, [x], first.bad) == bad
+            assert ev_holds(enc, [x], second.reach) == !bad && !ev_holds(enc, [x], second.bad)
+            assert ev_holds(enc, [x], done.reach) == !bad
+        }
+    }
+}
+
+test "a bypassed clause blocks success even when every clause trap is still reachable" {
+    let f = saved_result(false)
+    f.blocks[1].term = blood.eval.interp_ret(0)
+    assert clause_order(f) is .None
+    let enc = encode(Program { procs: [et_proc("save", f, [])] }, 0, et_params(), BOTH_PROBES)
+    assert enc.goals.all(|g| g.blocked is .Some(_))
+    let p = ordered_predicates(false)
+    p.procs[1].f.blocks[1].term = et_branch(5, 2, 4)
+    assert clause_order(p.procs[1].f) is .None
+    let call = encode(p, 0, et_params(), BOTH_PROBES)
+    assert call.goals.any(|g| g.kind is .CallEntry && g.blocked is .Some(_))
+}

@@ -241,7 +241,7 @@ priv fn contract_discover(
                 .Any => ()
                 .Span { lo, hi, exact } => {
                     if !exact { limitation = "inexact input refinement" }
-                    let ty = if k < f.params.len() { pr.integer_type(f.params[k].ty) } else { .None }
+                    let ty: Option<compiler.BirScalar> = if k < f.params.len() { pr.integer_type(f.params[k].ty) } else { .None }
                     assumptions.push("Parameter $k has ${contract_range(lo, hi, ty)}, exact=$exact")
                     domain = true
                 }

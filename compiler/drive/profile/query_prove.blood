@@ -817,7 +817,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                         let reused = rep.clone()
                         reused.metrics = report_reused(rep.metrics, observed_at, tools)
                         reused.metrics.query_receipt = required
-                        return proof_deliver(move reused, root, review, kept, opts, sources, fmt)
+                        return proof_deliver(move reused, root, review, kept, opts, sources, fmt, lib)
                     }
                     status = "invalid-receipt"
                 }
@@ -846,7 +846,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             if settled && kept.write && (!needs_receipt || receipt is .Some) && report_key is .Some(key) {
                 proof_report_keep(kept, key, contract_rep, receipt)
             }
-            return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
+            return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt, lib)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -904,7 +904,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             if out is .Some(result) { return result }
         }
         kept.policy = ProofPolicy { target: contract_rep.target.clone(), ptr_width: review.width, strict }
-        return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt)
+        return proof_deliver(move contract_rep, root, review, kept, opts, sources, fmt, lib)
     }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None

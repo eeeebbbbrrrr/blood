@@ -41,7 +41,13 @@ priv fn measure_descends(mut ex: Ex, before: MeasureValue, after: MeasureValue) 
         let i = n - 1 - offset
         let a = before.values[i]
         let b = after.values[i]
-        strict = define_bool(mut ex, "(ite (= $a $b) $strict (< $b $a))")
+        if ex.words.contains(a) && ex.words.contains(b) {
+            let same = slice_compare(mut ex, "=", a, b)
+            let less = slice_compare(mut ex, "<", b, a)
+            strict = define_bool(mut ex, "(ite $same $strict $less)")
+        } else {
+            strict = define_bool(mut ex, "(ite (= $a $b) $strict (< $b $a))")
+        }
     }
     if ex.exhausted || ex.term_error is .Some { return .None }
     .Some(move strict)

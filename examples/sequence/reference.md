@@ -175,3 +175,20 @@ compute expected positions from a scan and expected intersections from
 the generator's inclusion choices. They check the wrappers, fixed arrays
 and slice projections. Run them with `blood test` independently of Z3.
 Finite checks and generated cases leave universal proof status unchanged.
+
+## Word-sized observations
+
+The slice encoder can keep an unsigned input, a selected cell or a
+difference of two unsigned endpoints at machine precision. For a width
+of `w`, the exact difference lies between `1 - 2^w` and `2^w - 1`.
+Zero-extending the operands before subtracting in `w + 1` signed bits
+therefore represents the full integer, including a negative result.
+A negative result still fails the natural-number validity check.
+
+The rewrite audit checks the low word and borrow against this widened
+representation without assuming any input contract. It checks the
+index conversion by extracting the low 64 bits of a widened u64.
+Signed lifts, chained subtractions and other unbounded arithmetic retain
+the integer fallback. Raw replay retains the original mixed integer and
+bit-vector formulas. A successful bounded audit says nothing about
+whether that separate replay finishes within its solver deadline.

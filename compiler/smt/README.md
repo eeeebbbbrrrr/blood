@@ -25,6 +25,16 @@ or closure, copy its `id` into `blood proof --instance ID [ROOT...]` with the sa
 This selects that instance and its dependencies, including native callbacks required by the link.
 An absent ID fails the command.
 
+For a checked generic function, `scope[].specialization` identifies the exact linked
+request and template. Its identity covers the closed type arguments, array extents,
+selected implementations and their signatures, scalar constants referenced by the
+body, target and checked ranges. Argument labels are for display. A successful
+instance does not prove a statement for all substitutions. Selecting the generic
+declaration directly keeps that obligation open, even after every linked case has
+passed. Calls can use a checked scalar header only for the matching request.
+An unresolved dictionary, open parameter or unsupported representation blocks strict
+success. The compiler grants no algebraic law from a trait bound alone.
+
 Use [exit policies](exits.md) with `--exits FILE` to require successful returns, restrict typed
 failures and check postconditions or writes on specific errors.
 

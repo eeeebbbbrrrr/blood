@@ -188,7 +188,15 @@ priv fn contract_bodies(
         }
         rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
         // A lifted closure has no independent caller signature. Its parameters stay vague.
-        if rep.scope[u.member].kind != "closure" {
+        if rep.scope[u.member].kind == "specialization" {
+            if specialization(prog, u, rep.scope[u.member], body, bodies.program.scalars) is .Some((claim, laws)) {
+                body.laws = move laws
+                rep.scope[u.member].specialization = .Some(move claim)
+            } else {
+                body.laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Vague for _ in body.f.params] }
+                rep.scope[u.member].limitation = "unsupported specialization or unresolved substitution"
+            }
+        } else if rep.scope[u.member].kind != "closure" {
             let content = prog.units[u.ui].content
             body.laws = contract_rules(prog, content, body)
             if body.f.fails is .Some(decl) && blood.smt.failure_abi(body) {

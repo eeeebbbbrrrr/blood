@@ -9,16 +9,29 @@ priv fn sequence_choice(mut ex: Ex, t: blood.check.LogicType, choose: str, a: st
 }
 
 priv fn finite_at(mut ex: Ex, seq: FiniteSequence, pos: str) -> str {
+    // A constant field selection preserves an exact lift of a result
+    // word. The independent validity check still uses the live length.
+    let direct: Option<u64> = if ex.words.len() == 0 { .None } else { decimal(pos) }
+    if direct is .Some(i) && i < seq.items.len() && ex.probes.rewrites is .Fold { return seq.items[i].clone() }
     let result = if seq.elem.sort is .Bool { "false" } else { "0" }
     for i in 0..seq.items.len() {
         let here = define_bool(mut ex, "(= $pos $i)")
         result = sequence_choice(mut ex, seq.elem, here, seq.items[i], result)
+    }
+    if direct is .Some(i) && i < seq.items.len() && ex.probes.rewrites is .Audit {
+        return slice_rewrite(mut ex, result, seq.items[i])
     }
     result
 }
 
 priv fn finite_bound(mut ex: Ex, seq: FiniteSequence, index: NumericTerm) -> str {
     let defined = both(mut ex, seq.valid, index.valid)
+    if ex.words.contains(index.value) && ex.words.contains(seq.length) {
+        let nonnegative = slice_nonnegative(mut ex, index.value)
+        let below = slice_compare(mut ex, "<", index.value, seq.length)
+        let inside = both(mut ex, nonnegative, below)
+        return both(mut ex, defined, inside)
+    }
     let inside = define_bool(mut ex, "(and (<= 0 ${index.value}) (< ${index.value} ${seq.length}))")
     both(mut ex, defined, inside)
 }
@@ -126,7 +139,7 @@ priv fn sequence_observation(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blo
         if seq.source is .Some(id) {
             // The valid domain is below the machine capacity limit, so
             // conversion of a valid natural index to u64 is injective.
-            let index = define_bv(mut ex, 64, "((_ int_to_bv 64) ${pos.value})")
+            let index = slice_index(mut ex, pos.value)
             let cell = slice_read(mut ex, id, seq.elem, index)
             let value = integer_bound(mut ex, cell, ty)?
             return .Some(NumericTerm { ty, value: move value.value, valid })

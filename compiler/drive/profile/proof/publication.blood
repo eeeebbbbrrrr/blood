@@ -31,6 +31,24 @@ priv fn proof_publication_lock(file: CheckoutFile) -> Option<std.os.Fd> needs { 
     .Some(move fd)
 }
 
+/// The CLI can follow a different store pointer during a long solve. The
+/// bounded K2 reader verifies the current seal against the compiler image.
+/// Compare immutable manifest fields, excluding file caches and path aliases.
+priv fn proof_sdk_current(lib: QueryStd) -> bool needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let selected: Option<str> = if lib.proof_db is .Some(db) {
+        (try resolve_std_store(mut disk, db)).ok() ?? return false
+    } else if lib.dir == "" { .None } else { .Some(lib.dir.clone()) }
+    let .Some(dir) = move selected else {
+        return !lib.k2 && lib.paths.len() == 0 && lib.packages.len() == 0 && lib.key.is_zero()
+    }
+    if !lib.k2 || lib.paths.len() == 0 { return false }
+    let now = query_std(mut disk, dir, lib.image) ?? return false
+    now.key == lib.key && now.packages == lib.packages && now.paths == lib.paths &&
+        now.rows == lib.rows && now.rows_digest == lib.rows_digest && now.pack_digest == lib.pack_digest &&
+        now.catalog == lib.catalog && now.sources == lib.sources && now.dev_runtime == lib.dev_runtime
+}
+
 /// A query fence alone cannot detect a source edit made without a second
 /// compiler process. Discover files again and hash the current bytes without
 /// consulting the stat cache. Apply the same rule to a separate exit policy.
@@ -49,7 +67,7 @@ priv fn proof_files_current(root: str, sources: blood.Hash, tests: bool, lib: Qu
         let .Ok(now) = contract_read_exits(root, opts.exits) else { return false }
         if now.stamp != old.stamp { return false }
     } else if opts.exits != "" { return false }
-    proof_review_current(root, review)
+    proof_review_current(root, review) && proof_sdk_current(lib)
 }
 
 priv fn proof_inputs_current(cs: blood.query.QuerySession, root: str, sources: blood.Hash, tests: bool,

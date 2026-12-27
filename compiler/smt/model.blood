@@ -95,6 +95,7 @@ pub enum Val {
     Unit
     Bool { t: str }
     Int { t: str, bits: u64, signed: bool }
+    Floating { t: str, width: u64 }
     /// A slice, text or buffer known only by its length.
     Seq { len: str }
     /// A typed range of immutable elements. Its offset is in elements.

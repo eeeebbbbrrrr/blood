@@ -86,12 +86,93 @@ are empty.
 - Precondition failures return `Unknown` (`.EmptyProperties`, `.IncompleteSpace`, or `.InvalidSpec` for fairness law bits above 63) or `Violated` (`FailureKind.DuplicateLawBit` for shared bits or duplicate `fair` entries).
 - Folded spaces can never return `Proved` (so asserting `liveness`/`liveness_of` require `Exact<M, S>`; `try_liveness*` accept folded spaces and return `Violated` only when a quotient lasso replays concretely while staying fair and violating the property, otherwise `Unknown(.FoldedLiveness)` or the defensive `Unknown(.Internal)` fallback).
 
+### One-shot handoff and finite shutdown
+
+[Handoff](handoff.blood) models two tasks, a single flag write and a payload initialized
+before publication. Supply the model's loan, location and task identities, a unique write
+number for that flag, and the exact write from which the receiving task read. The publisher
+must hold the exclusive permission and issue one linear publication per event. Record every
+unsequenced third-party write through `interfere`. The model assumes complete, honest event
+inputs and neither extracts those events from source nor checks a runtime implementation.
+
+Release followed by a matching acquire carries the payload and permission. A SeqCst store
+or load supplies the corresponding edge only. Relaxed access at either end can leave an
+atomic payload stale. It cannot authorize access to a plain payload. Invalid store and
+load orders, interference, or another write with the same flag value cannot convey ownership.
+The symbolic checks `verify.publication_floor` and `verify.published_value` cover the edge
+condition and both choices of payload read. Scheduling, repeated publication, fences,
+read-modify-write chains and general weak-memory executions are outside this model.
+
+[Shutdown](shutdown.blood) checks a one-item protocol with a parent, worker and asynchronous
+callback. Cancellation before commitment returns the item to the parent. After commitment,
+the worker drains it and the callback must finish before exit. `review_shutdown` reports
+finite-graph safety, absence of blocked states and eventual join separately. Its arguments
+record the close order, explicit fairness laws and exploration limit. Weak fairness for
+the parent and worker means continuously ready work eventually runs. Weak fairness for
+the callback is an additional environment premise. No cancellation request is required.
+Removing any one law allows starvation. Joining before closing admits a circular wait.
+Truncation leaves the later claims open. The [tests](shutdown_tests.blood) replay the
+blocked prefix and the repeating schedules against the transition function.
+
 ### Conformance and refinement
 
 - Exact-only (`Exact<M, S>` on both `Spec` and `Space`; folded spaces and mismatched model types are rejected at compile time).
 - `conform` replays every reachable edge (and offered illegal action) from a fresh `Sut.reset`.
 - `refine` explores every reachable concrete `(Snapshot, observe)` realization via BFS with one `reset`, checking legal edges (up to `max_stutter` stuttering retries), illegal actions (`Model.step == None` -> `Refused`), and `Snapshot.restore` soundness (capped at 64 realizations per abstract state and `max(16 * states, 4096)` total -> `Unknown(.BudgetExceeded)`).
 - `Sut.apply` returns `()`; to verify per-step outputs, store the latest output on the SUT (excluded from `Sut.observe` and `Snapshot.save` identity, overwritten or cleared on every accepted `apply`) and inspect it via `refine_out` / `try_refine_out`.
+
+### Checking all inputs of a finite implementation
+
+Use [BitMachine](binary.blood) when each request is a Boolean, reset is deterministic
+and a single `u64` describes every mutable bit of state. A transition returns the new
+state and an observable answer, or refuses the request without changing state. Keep
+the machine configuration immutable. External effects, hidden data, nondeterminism
+and projections that depend on unrecorded history are outside this interface.
+
+`refine_bits` first checks the model's `BitInvariant` over the reachable graph. Then
+it checks reset, the projected successor, acceptance or refusal, and output equality
+on both requests at every reachable concrete state. Offering both bits catches actions
+that are absent from the entire abstract machine. General `try_refine_out` uses the
+alphabet discovered by `Model.actions`. The Boolean adapter keeps distinct concrete
+realizations even when the projection is identical. It assumes deterministic operations
+and faithful output equality. State limits or incomplete walks withhold safety transfer.
+A successful proof covers the invariant on the projected implementation state.
+
+`compare_bits` samples those same transitions through `check_compare` with its usual
+shrink and replay options. In the [counter example](binary_tests.blood), one-bit tests
+pass. Exhaustive refinement catches an extra action after two requests. A longer
+sample shrinks to `[false, false, true]` and replays from the recorded tape.
+
+### Induction over arbitrary execution length
+
+[Reservation](reservation.blood) checks a protocol for one client using a fixed
+`u64` capacity and balance. It checks an unbounded number of transitions over
+that bounded state width. From the compiler workspace, run the three targets
+together with an absolute solver path.
+
+```sh
+blood proof --strict --solver "$Z3" verify.reservation_initial verify.reservation_step verify.reservation_safe
+```
+
+Initialization establishes a full balance and an empty hand. The actual checkout
+or refund must preserve the invariant for either request. Its returned flag and
+updated balance are the state for the next call. The third target proves the
+balance never exceeds capacity for every state satisfying that invariant. All
+three targets must pass for the same predicate, source, arithmetic and target.
+The initial flag is always false, so the guarded subtraction for a held unit is
+unreachable in the initialization postcondition.
+
+The client has either the full balance or exactly one unit less while holding
+the reservation. Checkout requires an available unit. Refund requires a held unit,
+so adding it back fits even at maximum capacity. Other requests leave the state
+unchanged. Assume checked arithmetic, no outside mutation, and constant capacity
+throughout a run. A client can hold its reservation forever. No progress premise
+or liveness conclusion follows from this safety proof.
+
+The bound alone admits a full balance with a unit already checked out. Refunding
+from that state violates the bound, although no real checkout can enter that state.
+The [trace tests](reservation_tests.blood) distinguish an induction failure of
+that kind from a lost refund after a valid checkout.
 
 ## Examples
 

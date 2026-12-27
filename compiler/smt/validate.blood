@@ -81,7 +81,9 @@ priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut neede
         return .Some(name.sort)
     }
     let op = model_token(text, mut at)
-    let result: Option<Sort> = if op == "_" {
+    let result: Option<Sort> = if mathematical && op.starts_with("bfp") {
+        fp_sort(op, text, mut at, names, mut needed, depth)
+    } else if op == "_" {
         let digits = model_token(text, mut at).strip_prefix("bv") ?? return .None
         let value = decimal(digits) ?? return .None
         let width = bit_width_token(text, mut at) ?? return .None

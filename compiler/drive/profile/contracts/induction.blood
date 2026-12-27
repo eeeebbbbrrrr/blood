@@ -33,6 +33,9 @@ priv fn contract_loop_goals(mut d: ContractDef, point: ContractPoint, key: str, 
             .Invariant => "loop invariant initialization and definedness"
             .Frame => "loop modifies locations defined at entry"
         }
+        if row.kind is .Measure && plan.search_bound {
+            phases.push(("cost/entry", "search measure at most the original slice length at entry"))
+        }
         phases.push(("entry", entry))
         if row.kind is .Frame {
             phases.push(("writes", "loop modifies permission through test, body, update and cleanup"))
@@ -40,6 +43,9 @@ priv fn contract_loop_goals(mut d: ContractDef, point: ContractPoint, key: str, 
             if row.kind is .Measure { phases.push(("head", "loop measure defined and bounded at an arbitrary iteration")) }
             for j in 0..plan.cuts[row.cut].back.len() {
                 let task = if row.kind is .Measure { "strict loop measure decrease" } else { "loop invariant preservation and definedness" }
+                if row.kind is .Measure && plan.search_bound {
+                    phases.push(("cost/back/$j", "search measure at most half on continuation ${j + 1}"))
+                }
                 phases.push(("back/$j", "$task on continuation ${j + 1}"))
             }
         }

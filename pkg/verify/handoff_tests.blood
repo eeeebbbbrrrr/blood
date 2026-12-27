@@ -1,0 +1,83 @@
+namespace verify.tests
+
+priv fn handoff_edge() -> verify.Handoff<u32, u64, u8> {
+    verify.Handoff<u32, u64, u8> { loan: 4, payload: 9, flag: 12, write: 7, sender: 1, receiver: 2 }
+}
+
+priv fn pending_handoff(atomic: bool, order: std.sync.Ordering) -> Option<verify.Publication<u32, u64, u8>> {
+    verify.publish(handoff_edge(), 8, 17, atomic, order)
+}
+
+test "a matching acquire delivers the loan with the latest payload under either read choice" {
+    let orders: Vec<std.sync.Ordering> = [.Release, .SeqCst]
+    let reads: Vec<std.sync.Ordering> = [.Acquire, .SeqCst]
+    for send in orders {
+        for recv in reads {
+            for atomic in [false, true] {
+                for earlier in [false, true] {
+                    let .Some(p) = pending_handoff(atomic, send) else { assert false; return }
+                    let delivery = verify.Publication.receive(move p, handoff_edge(), recv, earlier)
+                    assert delivery is .Transferred { loan, owner, value } && loan == 4 && owner == 2 && value == 17
+                }
+            }
+        }
+    }
+}
+
+test "a weaker order admits stale atomic data and cannot transfer even on a lucky read" {
+    let pairs: Vec<(std.sync.Ordering, std.sync.Ordering)> = [(.Release, .Relaxed), (.Relaxed, .Acquire), (.Relaxed, .Relaxed)]
+    for (send, recv) in pairs {
+        for earlier in [false, true] {
+            let .Some(p) = pending_handoff(true, send) else { assert false; return }
+            let out = verify.Publication.receive(move p, handoff_edge(), recv, earlier)
+            let want = if earlier { 8u64 } else { 17u64 }
+            assert out is .Unordered { observed } && observed == want
+        }
+        let .Some(p) = pending_handoff(false, send) else { assert false; return }
+        assert verify.Publication.receive(move p, handoff_edge(), recv, false) is .Race
+    }
+}
+
+priv fn rejected_publication(move pending: Option<verify.Publication<u32, u64, u8>>) -> bool {
+    let .Some(p) = move pending else { return true }
+    let _ = verify.Publication.receive(move p, handoff_edge(), .Acquire, false)
+    false
+}
+
+test "the same flag value cannot stand in for an exact identity or an ordered write" {
+    let e = handoff_edge()
+    let wrong = [
+        verify.Handoff<u32, u64, u8> { write: 6, ..e }
+        verify.Handoff<u32, u64, u8> { loan: 3, ..e }
+        verify.Handoff<u32, u64, u8> { flag: 7, ..e }
+        verify.Handoff<u32, u64, u8> { payload: 7, ..e }
+        verify.Handoff<u32, u64, u8> { sender: 3, ..e }
+        verify.Handoff<u32, u64, u8> { receiver: 3, ..e }
+    ]
+    for read in wrong {
+        let .Some(p) = pending_handoff(false, .Release) else { assert false; return }
+        assert verify.Publication.receive(move p, read, .Acquire, false) is .Unrelated
+    }
+    assert rejected_publication(verify.publish(verify.Handoff<u32, u64, u8> { payload: e.flag, ..e }, 0, 1, true, .Release))
+    assert rejected_publication(verify.publish(verify.Handoff<u32, u64, u8> { receiver: e.sender, ..e }, 0, 1, true, .Release))
+    assert rejected_publication(pending_handoff(true, .Acquire)) && rejected_publication(pending_handoff(true, .AcqRel))
+    let .Some(p) = pending_handoff(false, .Release) else { assert false; return }
+    assert verify.Publication.receive(move p, e, .Release, false) is .Unsupported
+}
+
+test "interference invalidates publication and a conflict on plain storage records a race" {
+    let e = handoff_edge()
+    for atomic in [false, true] {
+        let .Some(p) = pending_handoff(atomic, .Release) else { assert false; return }
+        p.interfere(e.flag)
+        assert verify.Publication.receive(move p, e, .Acquire, false) is .Interference
+        let .Some(q) = pending_handoff(atomic, .Release) else { assert false; return }
+        q.interfere(e.payload)
+        q.interfere(e.flag)
+        let delivered = verify.Publication.receive(move q, e, .Acquire, false)
+        if atomic { assert delivered is .Interference } else { assert delivered is .Race }
+    }
+    let .Some(p) = pending_handoff(false, .Release) else { assert false; return }
+    p.interfere(55)
+    assert verify.Publication.receive(move p, e, .Acquire, true) is .Transferred
+}

@@ -1,12 +1,12 @@
 namespace blood.drive;
 
 test "policy export and solving are distinct CLI modes" {
-    let record = pa(["proof", "--review", "strict", "app"])?
+    let record = pa(["proof", "--review", "strict", "--search-bound", "app.lower"])?
     assert record.cmd is .Profile { req } && req.mode is .Contracts { options, .. }
-        && options.review == "strict" && !options.strict && !options.list
+        && options.review == "strict" && options.search_bound && !options.strict && !options.list
     let run = pa(["proof", "--strict", "--compare", "reviews/policy.json", "app"])?
     assert run.cmd is .Profile { req } && req.mode is .Contracts { options, .. }
-        && options.compare == "reviews/policy.json" && options.strict
+        && options.compare == "reviews/policy.json" && options.strict && !options.search_bound
     let invalid: Vec<Vec<str>> = [
         ["proof", "--review", "maybe"]
         ["proof", "--review", "strict", "--strict"]

@@ -1,0 +1,106 @@
+/// A one-shot publication. The sending task owns the exclusive loan, writes
+/// the payload, then publishes the flag. The receiving task observes a flag
+/// write before it touches the payload. The caller supplies the two events
+/// from its model, including their identities, rather than a ready bit.
+namespace verify
+
+/// L, C and T are the model's original loan, storage and task identities.
+/// The write number is unique per flag. Reusing a flag requires a new number.
+@derive(Eq, Copy)
+pub struct Handoff<L, C, T> {
+    pub loan: L
+    pub payload: C
+    pub flag: C
+    pub write: u64
+    pub sender: T
+    pub receiver: T
+}
+
+/// The initial and published values are the entire modification order.
+/// The release carries position one. Only an acquire of that exact write,
+/// without interference, advances the reader's lower bound.
+priv fn publication_floor(release: bool, acquire: bool, exact: bool, disturbed: bool) -> u8
+    ensures { floor => floor <= 1u8 }
+    ensures { floor => (floor == 1u8) == (release && acquire && exact && !disturbed) }
+{
+    let stamp = if release { 1u8 } else { 0u8 }
+    if acquire && exact && !disturbed { stamp } else { 0u8 }
+}
+
+/// Only an atomic payload permits reading below position one. The caller
+/// checks that premise before exposing an unordered observation.
+priv fn published_value(initial: u64, written: u64, floor: u8, earlier: bool) -> u64
+    requires floor <= 1u8
+    ensures { seen => floor == 0u8 || seen == written }
+    ensures { seen => seen == initial || seen == written }
+{
+    if earlier && floor == 0u8 { initial } else { written }
+}
+
+/// The publication is linear. A successful receive consumes the only pending
+/// permission on this path. Model cloning for separate schedules happens
+/// before publication. The payload may be plain or a relaxed atomic cell.
+pub linear struct Publication<L, C, T> {
+    priv edge: Handoff<L, C, T>
+    priv initial: u64
+    priv written: u64
+    priv atomic: bool
+    priv release: bool
+    priv disturbed: bool = false
+    priv race: bool = false
+}
+
+/// The caller must own the loan at this point. A single store cannot use
+/// Acquire or AcqRel. SeqCst contributes only its release edge in this model.
+pub fn publish<L, C: std.Eq, T: std.Eq>(move edge: Handoff<L, C, T>, initial: u64, written: u64,
+                                           atomic: bool, order: std.sync.Ordering) -> Option<Publication<L, C, T>> {
+    if edge.sender == edge.receiver || edge.flag == edge.payload { return .None }
+    let release = match order {
+        .Relaxed => false
+        .Release | .SeqCst => true
+        .Acquire | .AcqRel => return .None
+    }
+    .Some(Publication { edge: move edge, initial, written, atomic, release })
+}
+
+/// An unsequenced third-party write invalidates the two-write model.
+/// A conflict on plain storage additionally witnesses a race.
+pub fn Publication.interfere<L, C: std.Eq, T>(mut p: Publication<L, C, T>, cell: C) {
+    if p.edge.flag == cell || p.edge.payload == cell { p.disturbed = true }
+    if p.edge.payload == cell && !p.atomic { p.race = true }
+}
+
+@derive(Copy)
+pub enum Delivery<L, T> {
+    Transferred { loan: L, owner: T, value: u64 }
+    Unordered { observed: u64 }
+    Race
+    Unrelated
+    Interference
+    Unsupported
+}
+
+/// Fail closed for an unknown read-from edge, including a different write
+/// with the same flag value. Even seeing the desired payload by chance does
+/// not convey the permission. There is no scheduling or progress premise.
+pub fn Publication.receive<L: std.Eq + std.Copy, C: std.Eq, T: std.Eq + std.Copy>(
+    move p: Publication<L, C, T>, observed: Handoff<L, C, T>, order: std.sync.Ordering, earlier: bool
+) -> Delivery<L, T> {
+    let Publication { edge, initial, written, atomic, release, disturbed, race } = move p
+    let acquire = match order {
+        .Relaxed => false
+        .Acquire | .SeqCst => true
+        .Release | .AcqRel => return .Unsupported
+    }
+    if race { return .Race }
+    let exact = edge == observed
+    let floor = publication_floor(release, acquire, exact, disturbed)
+    if floor == 0u8 {
+        if disturbed { return .Interference }
+        if !exact { return .Unrelated }
+        if !atomic { return .Race }
+        return .Unordered { observed: published_value(initial, written, floor, earlier) }
+    }
+    let value = published_value(initial, written, floor, earlier)
+    .Transferred { loan: edge.loan, owner: edge.receiver, value }
+}

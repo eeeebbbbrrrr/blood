@@ -1,0 +1,42 @@
+/// Word intrinsics are byte operations. No natural alignment, native
+/// aggregate layout or permission for foreign reads follows from them.
+namespace blood.drive;
+
+priv fn boundary_profile(target: str) -> Option<compiler.TargetProfile> {
+    let arch = compiler.target_from_triple(target) ?? return .None
+    .Some(compiler.target_profile(arch))
+}
+
+priv fn word_layout(profile: compiler.TargetProfile, op: str, bytes: u64, alignment: u64) -> Option<str> {
+    if profile != compiler.target_profile(profile.target) || !(profile.endian is .Little) ||
+        profile.ptr_width != compiler.c_abi_ptr(profile.c_abi) || alignment != 1 { return .None }
+    if op != "LoadLe" && op != "StoreLe" { return .None }
+    if bytes != 4 && bytes != 8 && !(bytes == 2 && op == "StoreLe") { return .None }
+    .Some(blood.digest("blood.proof.word-layout.v1", blood_core.packed(((profile, op.clone()), (bytes, alignment)))).hex())
+}
+
+priv fn word_effect(bytes: u64) -> str { "unaligned little-endian byte access ($bytes bytes, alignment 1)" }
+
+priv fn boundary_word(op: compiler.BirOp, mut row: BoundaryModel) -> bool {
+    let bytes: u64 = match op {
+        .LoadLe { is_u64, .. } => if is_u64 { 8 } else { 4 }
+        .StoreLe { width, .. } => match width { .U16 => 2, .U32 => 4, .U64 => 8 }
+        _ => return true
+    }
+    let profile = boundary_profile(row.target) ?? return false
+    let key = word_layout(profile, row.symbol, bytes, 1) ?? return false
+    row.dependencies.push(move key)
+    row.effects = word_effect(bytes)
+    true
+}
+
+priv fn boundary_word_valid(row: BoundaryModel) -> bool {
+    if row.symbol != "LoadLe" && row.symbol != "StoreLe" { return true }
+    if row.dependencies.is_empty() { return false }
+    let profile = boundary_profile(row.target) ?? return false
+    for bytes in [2u64, 4u64, 8u64] {
+        if row.effects == word_effect(bytes) && word_layout(profile, row.symbol, bytes, 1) is .Some(key) &&
+            key == row.dependencies[0] { return true }
+    }
+    false
+}

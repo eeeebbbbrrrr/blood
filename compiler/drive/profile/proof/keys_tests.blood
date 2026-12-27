@@ -106,12 +106,13 @@ test "compiler theory model target and axiom versions reach obligations and answ
         let raw = proof_cache_tools(c, []) ?? { assert false; return }
         let answer = proof_answer_key(raw, sv_enc())
         let changes: Vec<ProofPolicy> = [
-            ProofPolicy { verifier: 2 }
-            ProofPolicy { theory: 8 }
-            ProofPolicy { model: 4 }
+            ProofPolicy { verifier: 1 }
+            ProofPolicy { theory: 7 }
+            ProofPolicy { model: 3 }
             ProofPolicy { target: "wasm32-unknown-unknown" }
             ProofPolicy { ptr_width: .B32 }
             ProofPolicy { modular: true }
+            ProofPolicy { search_bound: true }
             ProofPolicy { axioms: [blood_core.digest("axiom", [0u8])] }
         ]
         for policy in changes {

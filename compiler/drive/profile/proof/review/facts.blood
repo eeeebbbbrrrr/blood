@@ -162,7 +162,8 @@ priv fn review_inventory(mut rows: Vec<ReviewFact>, r: ProofReviewRequest, rep: 
     review_fact(mut rows, "", "instance", "", rep.instance)
     review_fact(mut rows, "", "selection", "", if r.explicit { "explicit" } else { "discovery" })
     review_fact(mut rows, "", "limits", "", review_digest(blood_core.packed(r.resources)))
-    let policy = ProofPolicy { target: rep.target.clone(), ptr_width: r.width, modular: rep.interface_set != "" }
+    if r.search_bound { review_fact(mut rows, "", "search-bound", "", "byte-slice-v1") }
+    let policy = ProofPolicy { target: rep.target.clone(), ptr_width: r.width, modular: rep.interface_set != "", search_bound: r.search_bound }
     review_fact(mut rows, "", "model", "BV+Int", review_digest(blood_core.packed(policy)))
     for i in 0..r.targets.len() { review_fact(mut rows, "", "selector", "$i", r.targets[i]) }
     for i in 0..r.tools.len() {

@@ -22,8 +22,26 @@ priv fn byte_vector_type(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
     ty.to_u64() < types.len() && byte_vector(types[ty.to_u64()])
 }
 
+priv fn float_pair(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    ty.to_u64() < types.len() && types[ty.to_u64()] is .Simd { lane, width: 2 } && (lane is .F32 | .F64)
+}
+
+priv fn float_element(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, ty: u32, reg: u32) -> bool {
+    float_pair(types, ty) && types[ty.to_u64()] is .Simd { lane, .. } &&
+        proof_reg(f, reg) is .Some(t) && t.to_u64() < types.len() &&
+        types[t.to_u64()] is .Scalar { scalar } && scalar == lane
+}
+
 priv fn lane_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> ProofRule {
     match op {
+        .LaneSplat { dst, ty, src } if float_element(f, types, ty, src) &&
+            proof_reg(f, dst) == .Some(ty) => proof_builtin(.SimdSplat)
+        .LaneGet { dst, ty, src, index, .. } if float_element(f, types, ty, dst) &&
+            proof_reg(f, src) == .Some(ty) && proof_index(f, types, index) => proof_builtin(.SimdLane)
+        .LaneOp { dst: .Some(dst), ty, kind: .Fma, args, place: .None, .. } if float_pair(types, ty) &&
+            proof_reg(f, dst) == .Some(ty) && args.len() == 3 &&
+            proof_reg(f, args[0]) == .Some(ty) && proof_reg(f, args[1]) == .Some(ty) &&
+            proof_reg(f, args[2]) == .Some(ty) => proof_builtin(.SimdFma)
         .LaneSplat { dst, ty, src } if byte_vector_type(types, ty) && proof_reg(f, dst) == .Some(ty) &&
             proof_reg(f, src) is .Some(t) && proof_integer(types, t) == .Some(.U8) => proof_builtin(.SimdSplat)
         .LaneGet { dst, ty, src, index, .. } if byte_vector_type(types, ty) && proof_reg(f, src) == .Some(ty) &&

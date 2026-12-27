@@ -104,7 +104,7 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_pair("exit", "() -> u8 fails { Bad } { 1 }", "() -> u8 fails { Bad } { fail Bad { code: 2 } }", .NoSuccess)
         scalar_pair("loop", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: u8) -> u8 { let n = x; while n > 0 { n -= 1 }; n }", .Absent("loop"))
         scalar_pair("recursion", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: u8) -> u8 { if x == 0 { return 0 }; bad_recursion(x - 1) }", .Absent("recursive call"))
-        scalar_pair("float", "(x: u32) -> u32 ensures { r => r == x } { x }", "(x: f32) -> f32 ensures { r => r == x } { x }", .Absent("input outside the scalar model"))
+        scalar_pair("float", "(x: u32) -> u32 ensures { r => r == x } { x }", "(x: f16) -> f16 ensures { r => r == x } { x }", .Absent("input outside the scalar model"))
         scalar_pair("measure", "() -> u64 ensures { r => r == 0 } { 0 }", "() -> u64 ensures { r => r > 0 } { std.perf.heap_bytes() }", .Absent("PerfCounter"))
         scalar_pair("array", "(x: [u8; 2], i: u64) -> u8 requires i < 2 { x[i] }", "(x: [u8; 65], i: u64) -> u8 requires i < 2 { x[i] }", .Absent("input outside the scalar model"))
         scalar_pair("record", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: Bad) -> u8 ensures { r => r == x.code } { x.code }", .Absent("input outside the scalar model"))

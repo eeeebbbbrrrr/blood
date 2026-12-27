@@ -190,3 +190,47 @@ test "a reissued receipt must identify the same trusted rule, compiler and revie
         assert !proof_run_receipt_matches(rep, .None)
     }
 }
+
+test "word receipts bind byte width, alignment, pointer layout and calling convention" {
+    let target = "aarch64-apple-darwin"
+    let .Some(p) = boundary_profile(target) else { assert false; return }
+    let .Some(native) = word_layout(p, "LoadLe", 4, 1) else { assert false; return }
+    assert word_layout(p, "StoreLe", 2, 1) is .Some
+    assert word_layout(p, "LoadLe", 2, 1) is .None
+    assert word_layout(p, "LoadLe", 4, 4) is .None
+    for bad in [
+        compiler.TargetProfile { endian: .Big, ..p }
+        compiler.TargetProfile { ptr_width: .B32, ..p }
+        compiler.TargetProfile { c_abi: .SysV64, ..p }
+    ] { assert word_layout(bad, "LoadLe", 4, 1) is .None }
+    let op = compiler.BirOp.LoadLe { dst: 3, src: 0, index: 2, is_u64: false, bounds: .Checked }
+    let row = BoundaryModel { authority: "modeled", kind: "intrinsic", symbol: "LoadLe", target: target.clone(),
+        implementation: blood.digest("test-word", []).hex() }
+    boundary_storage(op, mut row)
+    assert boundary_word(op, mut row)
+    boundary_stamp(mut row)
+    assert row.dependencies == [native] && boundary_valid(row, target)
+    for mut_bad in [
+        BoundaryModel { effects: word_effect(8), ..row.clone() }
+        BoundaryModel { dependencies: [], ..row.clone() }
+        BoundaryModel { target: "x86_64-unknown-linux-gnu", ..row.clone() }
+        BoundaryModel { symbol: "StoreLe", ..row.clone() }
+    ] {
+        let changed = mut_bad.clone()
+        boundary_stamp(mut changed)
+        assert !boundary_valid(changed, changed.target)
+    }
+    row.target = "missing"
+    assert !boundary_word(op, mut row)
+}
+
+test "the same foreign symbol never carries an ABI receipt to a different calling convention" {
+    let sig = compiler.CSignature { symbol: "pass_pair", kind: .Plain, ret: .Void, errno: false,
+        params: [], callbacks: [], variadic_from: .None }
+    let target = "aarch64-apple-darwin"
+    let a = boundary_foreign(sig, target)
+    let b = boundary_foreign(sig, "x86_64-unknown-linux-gnu")
+    let c = boundary_foreign(compiler.CSignature { kind: .Indirect, ..sig }, target)
+    assert a.authority == "unsupported" && b.authority == a.authority && c.authority == a.authority
+    assert a.dependencies.len() == 1 && b.dependencies != a.dependencies && c.dependencies != a.dependencies
+}

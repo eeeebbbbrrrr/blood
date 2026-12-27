@@ -1,0 +1,79 @@
+namespace verify
+
+priv fn shutdown_fair() -> Vec<Fairness<ShutdownLaw>> {
+    [.Weak { law: .Parent }, .Weak { law: .Worker }, .Weak { law: .Callback }]
+}
+
+priv fn shutdown_trace(order: CloseOrder, start: ShutdownState, steps: Vec<ShutdownStep>) -> Option<ShutdownState> {
+    let s = start
+    for step in steps {
+        s = Model.step(order, s, step) ?? return .None
+        if !shutdown_safe(s) { return .None }
+    }
+    .Some(s)
+}
+
+test "a completed finite walk separates safety and deadlock from fair shutdown" {
+    let report = review_shutdown(.CloseThenJoin, shutdown_fair(), 128)
+    assert report.safety is .Proved { stats: .Graph { states, .. } } && states > 10
+    assert report.deadlock is .Proved && report.progress is .Proved
+    assert report.fair.len() == 3 && report.fair[2] is .Weak { law: .Callback }
+    let partial = review_shutdown(.CloseThenJoin, shutdown_fair(), 2)
+    assert partial.safety is .Bounded { reason: .MaxStates, .. }
+    assert partial.deadlock is .Unknown && partial.progress is .Unknown
+}
+
+test "waiting for join before close blocks both parties even with a fair scheduler" {
+    let report = review_shutdown(.JoinThenClose, shutdown_fair(), 128)
+    assert report.safety is .Proved && report.progress is .Unknown
+    let .Violated { id, witness: .Trace { steps, .. }, .. } = report.deadlock else { assert false; return }
+    assert id.kind is .Deadlock
+    let .Some(blocked) = shutdown_trace(report.order, ShutdownState {}, steps) else { assert false; return }
+    assert blocked.parent is .Offered && !blocked.closed && !(blocked.worker is .Exited)
+    let available: Vec<ShutdownStep> = []
+    Model.actions(report.order, blocked, mut available)
+    assert available.len() == 0
+    assert Model.step(report.order, blocked, ShutdownStep.Delay) is .None
+}
+
+test "cancellation returns an uncommitted item and drains an accepted item exactly once" {
+    let order = CloseOrder.CloseThenJoin
+    let .Some(early) = shutdown_trace(order, ShutdownState {}, [.Spawn, .Cancel, .Offer, .Close, .Exit, .Join])
+        else { assert false; return }
+    assert early.reclaimed && !early.sent && !early.completed && shutdown_done(early)
+    let traces: Vec<Vec<ShutdownStep>> = [
+        [.Spawn, .Offer, .Cancel, .Close, .Receive, .Dispatch]
+        [.Spawn, .Offer, .Receive, .Cancel, .Dispatch, .Close]
+        [.Spawn, .Offer, .Receive, .Dispatch, .Cancel, .Close]
+    ]
+    for trace in traces {
+        let .Some(active) = shutdown_trace(order, ShutdownState {}, trace) else { assert false; return }
+        assert active.worker is .Running && active.cancelled && active.sent && !active.reclaimed
+        assert Model.step(order, active, ShutdownStep.Exit) is .None
+        let .Some(done) = shutdown_trace(order, active, [.Complete, .Exit, .Join]) else { assert false; return }
+        assert done.completed && shutdown_done(done)
+        assert Model.step(order, done, ShutdownStep.Complete) is .None
+        assert !shutdown_safe(ShutdownState { reclaimed: true, ..active })
+        assert !shutdown_safe(ShutdownState { completed: false, ..done })
+    }
+}
+
+test "a ready worker or callback can starve if its own fairness premise is dropped" {
+    for missing in [ShutdownLaw.Parent, ShutdownLaw.Worker, ShutdownLaw.Callback] {
+        let fair: Vec<Fairness<ShutdownLaw>> = []
+        for law in [ShutdownLaw.Parent, ShutdownLaw.Worker, ShutdownLaw.Callback] {
+            if law != missing { fair.push(.Weak { law }) }
+        }
+        let report = review_shutdown(.CloseThenJoin, fair, 128)
+        assert report.safety is .Proved && report.deadlock is .Proved
+        let .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = report.progress else { assert false; return }
+        assert id.kind is .Liveness && cycle.len() > 0
+        let .Some(waiting) = shutdown_trace(report.order, ShutdownState {}, stem) else { assert false; return }
+        assert !shutdown_done(waiting)
+        let .Some(back) = shutdown_trace(report.order, waiting, cycle) else { assert false; return }
+        assert back == waiting
+        let enabled: Vec<ShutdownStep> = []
+        Model.actions(report.order, waiting, mut enabled)
+        assert enabled.any(|a| Temporal.law(report.order, a) == .Some(missing))
+    }
+}

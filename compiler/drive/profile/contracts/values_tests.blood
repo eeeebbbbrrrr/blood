@@ -14,7 +14,9 @@ test "local values descend through matching product layouts and reject cyclic, m
     layouts.insert(id, .Struct { id, types: types.clone(), fields: fields.clone(), field_ranges: [.None], defs: [] })
     assert contract_value_type(layouts, types, refs, 2, mut fuel, 0)
     assert contract_value_type(layouts, types, refs, 6, mut fuel, 0)
-    for i in [3u32, 4u32, 5u32, 7u32, 8u32] {
+    assert contract_value_type(layouts, types, refs, 7, mut fuel, 0)
+    assert !contract_value_type(layouts, types, refs, 7, mut fuel, 1)
+    for i in [3u32, 4u32, 5u32, 8u32] {
         assert !contract_value_type(layouts, types, refs, i, mut fuel, 0)
     }
     layouts.insert(id, .Struct { id, types: types.clone(), fields: fields.clone(), field_ranges: [.None],

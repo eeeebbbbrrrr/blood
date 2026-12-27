@@ -1,0 +1,56 @@
+namespace blood.smt;
+
+test "floating terms require a declared operation with matching format and arity" {
+    for raw in [
+        "(bfp32_eq (_ bv1 32) (_ bv1 64))",
+        "(bfp32_eq (_ bv1 32))",
+        "(bfp32_eq (_ bv1 32) (_ bv1 32) (_ bv2 32))",
+        "(bfp16_eq (_ bv1 16) (_ bv1 16))",
+        "(bfp32_always_true (_ bv1 32) (_ bv1 32))"
+    ] {
+        let ex = Ex {}
+        ex.bindings.mathematical = true
+        let _ = define_bool(mut ex, raw)
+        assert ex.term_error is .Some && validate(export_terms(ex)) is .Err
+    }
+    let ex = Ex {}
+    let _ = define_bool(mut ex, "(bfp32_eq (_ bv1 32) (_ bv1 32))")
+    assert ex.term_error is .Some
+}
+
+test "a rounded expression and its ordered comparison carry the IEEE prelude" {
+    let ex = Ex {}
+    let near = Val.Floating { t: bv(0x407fffff, 32), width: 32 }
+    let four = Val.Floating { t: bv(0x40800000, 32), width: 32 }
+    let sum = fp_binary(mut ex, 32, .FloatAdd, near, four)
+    let eight = Val.Floating { t: bv(0x41000000, 32), width: 32 }
+    let .Bool { t } = fp_binary(mut ex, 32, .Lt, sum, eight) else { assert false; return }
+    let enc = export_terms(ex)
+    assert enc.mathematical && validate(enc) is .Ok
+    let request = asking(enc, "(assert $t)\n(check-sat)\n")
+    assert request.contains("(set-logic ALL)") && request.contains("(fp.add RNE ")
+    assert request.contains("(fp.lt ") && !request.contains("bfp64_add")
+    assert fp_binary(mut ex, 32, .FloatRem, sum, eight) is .Lost
+    assert fp_cast(mut ex, .Bitcast, .F32, .U32, sum) is .Lost
+    assert fp_binary(mut ex, 64, .Eq, sum, eight) is .Lost
+}
+
+test "IEEE pack, strict conversions and two-lane fused operations are distinct" {
+    let ex = Ex {}
+    let word = Val.Int { t: bv(0x80000000, 32), bits: 32, signed: false }
+    let negzero = fp_cast(mut ex, .Bitcast, .U32, .F32, word)
+    let wide = fp_cast(mut ex, .FloatExtend, .F32, .F64, negzero)
+    assert fp_cast(mut ex, .FloatToIntSatSigned, .F64, .I64, wide) is .Int { bits: 64, signed: true }
+    assert fp_cast(mut ex, .IntToFloatUnsigned, .U32, .F32, word) is .Floating { width: 32 }
+    assert validate(export_terms(ex)) is .Ok
+    let q = probe([.Scalar { scalar: .F32 }, .Simd { lane: .F32, width: 2 }], [4, 5, 5], [])
+    q.ex.probes.safety = true
+    q.fr.regs[0] = negzero.clone()
+    feed(mut q, [
+        .LaneSplat { dst: 1, ty: 5, src: 0 }
+        .LaneOp { dst: .Some(2), ty: 5, kind: .Fma, args: [1, 1, 1], place: .None, bounds: .Checked }
+    ])
+    assert q.fr.regs[2] is .Rec { fields } && fields.len() == 2 && fields[0] is .Floating { width: 32 }
+    let script = fp_definitions(q.ex.text)
+    assert script.contains("(fp.fma RNE ") && !script.contains("(fp.mul RNE ")
+}

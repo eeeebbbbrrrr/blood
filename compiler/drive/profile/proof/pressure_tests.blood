@@ -1,0 +1,107 @@
+namespace blood.drive;
+
+/// Exercise the actual atomic writer after a partial temporary-file write.
+priv layer ProofDiskFull: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len / 2])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "a full disk preserves both prior generations without changing the fresh solver verdict" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-enospc")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(answers) = cache.file else { assert false; return }
+        let .Some(reports) = cache.reports else { assert false; return }
+        let other = blood_core.digest("retained", [6u8])
+        let rep = ContractReport { ok: true, targets: ["app"] }
+        proof_cache_save(cache, [other], [[.Unreachable]])
+        proof_report_keep(cache, other, rep)
+        let old = std.sys.Fs.read(answers.path)?
+        let before = std.sys.Fs.read(reports.path)?
+        let fresh = ProofMetrics {}
+        let pending = ProofWrites {}
+        let good = sv_solver(dir, "fresh", SV_PROVED)
+        let proof = proof_run(cache, [good.clone()], dir, [sv_enc()], 1, mut fresh, mut pending)
+        assert pending.keys.len() == 1 && fresh.answer_hits == 0
+        provide { ProofDiskFull } {
+            proof_cache_save(cache, pending.keys, pending.answers)
+            proof_report_keep(cache, pending.keys[0], rep)
+        }
+        assert proof is .Ok(all) && all[0][0] is .Proved
+        assert std.sys.Fs.read(answers.path)? == old && std.sys.Fs.read(reports.path)? == before
+        assert pc_runs(dir, cache, good, sv_enc()) == 2
+        assert pc_runs(dir, cache, good, sv_enc()) == 2
+        proof_report_keep(cache, pending.keys[0], rep)
+        assert proof_report_rows(cache)[0].key == pending.keys[0]
+    }
+}
+
+test "packed proof rows include count growth and envelope bytes at the exact limit" {
+    let standard = blood_core.packed(Vec.filled(128, 1u64))
+    let cap = standard.len() + blood.store_v2.ENVELOPE_OVERHEAD
+    let rows = ProofRows {}
+    for _ in 0..127 { assert proof_append(mut rows, 1u64, cap - 1) }
+    assert !proof_append(mut rows, 1u64, cap - 1)
+    assert rows.count == 127 && rows.data.len() == 127
+    assert proof_append(mut rows, 1u64, cap)
+    let body = blood_core.packed(rows.count)
+    body.push_bytes(rows.data.view_of())
+    assert body == standard
+}
+
+test "latest settled answers and reports displace older rows before the file limit" {
+    provide { NoProofSignals, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-pressure")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(answers) = cache.file.clone() else { assert false; return }
+        let .Some(reports) = cache.reports.clone() else { assert false; return }
+        let a = blood_core.digest("first", [1u8])
+        let b = blood_core.digest("second", [2u8])
+        let rep = ContractReport { ok: true, targets: ["app"] }
+        proof_cache_save(cache, [a], [[.Proved]])
+        proof_report_keep(cache, a, rep)
+        let n = std.sys.Fs.read(answers.path)?.len() + 12
+        let m = std.sys.Fs.read(reports.path)?.len() + 12
+        cache.file = .Some(CheckoutFile { path: answers.path.clone(), limit: n })
+        cache.reports = .Some(CheckoutFile { path: reports.path.clone(), limit: m })
+        proof_cache_save(cache, [b], [[.Unreachable]])
+        proof_report_keep(cache, b, rep)
+        let fresh = proof_cache_rows(cache)
+        let current = proof_report_rows(cache)
+        assert fresh.len() == 1 && fresh[0].key == b
+        assert proof_cached_answers(fresh[0], 1) is .Some(one) && one[0] is .Unreachable
+        assert current.len() == 1 && current[0].key == b && current[0].report == rep
+        let before = std.sys.Fs.read(answers.path)?
+        let old = std.sys.Fs.read(reports.path)?
+        assert before.len() <= n && old.len() <= m
+        proof_cache_save(cache, [a], [Vec.filled(64, blood.smt.Verdict.Proved)])
+        proof_report_keep(cache, a, ContractReport { targets: Vec.filled(64, "large"), ..rep.clone() })
+        assert std.sys.Fs.read(answers.path)? == before && std.sys.Fs.read(reports.path)? == old
+        proof_cache_save(cache, [a], [[.Proved]])
+        proof_report_keep(cache, a, rep)
+        assert proof_cache_rows(cache)[0].key == a && proof_report_rows(cache)[0].key == a
+    }
+}
+
+test "losing the publication lock leaves a fresh answer valid and forces a healthy retry" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-no-write")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = cache_generation(dir)
+        let .Some(answers) = cache.file else { assert false; return }
+        let solver = sv_solver(dir, "healthy", SV_PROVED)
+        let .Some(lock) = proof_publication_lock(answers) else { assert false; return }
+        assert pc_runs(dir, cache, solver, sv_enc()) == 1
+        std.sys.close_quiet(move lock)
+        assert proof_cache_rows(cache).len() == 0
+        assert pc_runs(dir, cache, solver, sv_enc()) == 2
+        assert pc_runs(dir, cache, solver, sv_enc()) == 2
+    }
+}

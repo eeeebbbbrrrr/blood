@@ -36,7 +36,7 @@ priv fn proof_receipt_eligible(units: Vec<ContractUnit>, evidence: blood.query.P
             calls.at[i] != i || calls.members[i] >= n || calls.comp[calls.members[i]] != i { return false }
         let m = rep.scope[u.member]
         if m.id != contract_node_id(blood.query.close_node(b.key)) || m.kind != "function" || m.source is .None ||
-            m.expected == 0 || m.reason != "" || m.limitation != "" ||
+            m.expected == 0 || m.reason != "" || m.limitation != "" || m.relay is .Some || m.callback_sites.len() != 0 ||
             (m.coverage != "contract" && m.coverage != "safety") || by_id.contains(m.id) { return false }
         by_id.insert(m.id.clone(), i)
     }

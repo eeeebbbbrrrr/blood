@@ -1,0 +1,196 @@
+/// A local function slot can be lowered to a direct edge only if every
+/// definition and use has been accounted for. A stack environment stores
+/// addresses. Each invocation re-reads those places, including prior writes.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct CallbackSite {
+    pub block: u64
+    pub inst: u64
+    pub creation_block: u64
+    pub creation_inst: u64
+    pub arguments: u64
+    pub captures: Vec<u32> = []
+    pub mutable: Vec<u32> = []
+}
+
+@derive(Copy)
+priv enum CallbackValue {
+    Missing
+    Source { block: u64, inst: u64 }
+    Copy { value: u64 }
+}
+
+priv struct CallbackEdge {
+    priv site: CallbackSite
+    priv call: compiler.BirOp
+}
+
+priv struct CallbackPlan {
+    priv edges: Vec<CallbackEdge> = []
+    priv handles: Vec<bool>
+}
+
+priv fn callback_handle(pr: blood.smt.Proc, ty: u32) -> bool {
+    ty.to_u64() < pr.types.len() && pr.types[ty.to_u64()] is .Fn | .Closure
+}
+
+priv fn callback_record(mut defs: Vec<CallbackValue>, handles: Vec<bool>, id: u64, value: CallbackValue) -> bool {
+    if id >= defs.len() || !handles[id] || !(defs[id] is .Missing) { return false }
+    if value is .Copy { value: src } && (src >= handles.len() || !handles[src]) { return false }
+    defs[id] = value
+    true
+}
+
+priv fn callback_formals(handles: Vec<bool>, base: u64, args: Vec<compiler.BirCallArg>) -> bool {
+    for arg in args {
+        let index = match arg {
+            .ByValue { reg, .. } => reg.to_u64()
+            .ByPlace { place, .. } => base + place.root.to_u64()
+        }
+        if index >= handles.len() || handles[index] { return false }
+    }
+    true
+}
+
+/// A repeated assignment, including an arm-specific assignment, is an
+/// unresolved target. No scan of neighboring functions can resolve it.
+priv fn callback_flow(f: compiler.BirFunction, handles: Vec<bool>) -> Option<Vec<CallbackValue>> {
+    let base = f.reg_types.len()
+    let defs = Vec.filled(handles.len(), CallbackValue.Missing)
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        if block.loop_origin is .Some { return .None }
+        for i in 0..block.insts.len() {
+            let op = block.insts[i].op
+            let operands = compiler.local_operands(op)
+            if !operands.defs.any(|r| handles[r.to_u64()]) && !operands.reads.any(|r| handles[r.to_u64()]) &&
+                !operands.slots.any(|s| handles[base + s.to_u64()]) &&
+                !operands.places.any(|p| handles[base + p.root.to_u64()]) { continue }
+            let valid = match op {
+                .MakeFn { dst, captures, .. } => captures.len() == 0 &&
+                    callback_record(mut defs, handles, dst.to_u64(), .Source { block: b, inst: i })
+                .MakeStackFn { dst, captures, .. } => callback_formals(handles, base, captures) &&
+                    captures.all(|a| a is .ByPlace { place, convention } && place.projections.len() == 0 && !(convention is .Move)) &&
+                    callback_record(mut defs, handles, dst.to_u64(), .Source { block: b, inst: i })
+                .Copy { dst, src } => callback_record(mut defs, handles, dst.to_u64(), .Copy { value: src.to_u64() })
+                .LoadPlace { dst, place } => place.projections.len() == 0 &&
+                    callback_record(mut defs, handles, dst.to_u64(), .Copy { value: base + place.root.to_u64() })
+                .TakeSlot { dst, slot } => callback_record(mut defs, handles, dst.to_u64(), .Copy { value: base + slot.to_u64() })
+                .StorePlace { place, src } => place.projections.len() == 0 &&
+                    callback_record(mut defs, handles, base + place.root.to_u64(), .Copy { value: src.to_u64() })
+                .CallFn { callee, dst, args } => handles[callee.to_u64()] && !handles[dst.to_u64()] &&
+                    callback_formals(handles, base, args)
+                .DropSlot => true
+                _ => false
+            }
+            if !valid { return .None }
+        }
+    }
+    .Some(move defs)
+}
+
+priv fn callback_creation(defs: Vec<CallbackValue>, reg: u32) -> Option<(u64, u64)> {
+    let at = reg.to_u64()
+    for _ in 0..64 {
+        if at >= defs.len() { return .None }
+        match defs[at] {
+            .Missing => return .None
+            .Source { block, inst } => return .Some((block, inst))
+            .Copy { value } => at = value
+        }
+    }
+    .None
+}
+
+priv fn callback_same(caller: blood.smt.Proc, src: u32, target: blood.smt.Proc, dst: u32) -> bool {
+    if !contract_scalar(caller, src) || !contract_scalar(target, dst) { return false }
+    match (caller.types[src.to_u64()], target.types[dst.to_u64()]) {
+        (.Bool, .Bool) | (.Unit, .Unit) => true
+        (.Scalar { scalar: a }, .Scalar { scalar: b }) => a == b
+        _ => false
+    }
+}
+
+priv fn callback_edge(p: blood.smt.Program, caller: blood.smt.Proc, b: u64, i: u64,
+    defs: Vec<CallbackValue>) -> Option<CallbackEdge> {
+    let .CallFn { dst, callee, args } = caller.f.blocks[b].insts[i].op else { return .None }
+    let (creation_block, creation_inst) = callback_creation(defs, callee)?
+    let maker = caller.f.blocks[creation_block].insts[creation_inst].op
+    let (code, captures): (u32, Vec<compiler.BirCallArg>) = match maker {
+        .MakeFn { code, captures, .. } if captures.len() == 0 => (code, [])
+        .MakeStackFn { code, captures, .. } => (code, captures.clone())
+        _ => return .None
+    }
+    if code.to_u64() >= caller.callees.len() { return .None }
+    let at = caller.callees[code.to_u64()]?
+    if at >= p.procs.len() { return .None }
+    let target = p.procs[at]
+    let f = target.f
+    if f.params.len() != args.len() + captures.len() || f.fails is .Some ||
+        (captures.len() != 0 && !target.callback) ||
+        !callback_same(caller, caller.f.reg_types[dst.to_u64()], target, f.return_type) { return .None }
+    let site = CallbackSite { block: b, inst: i, creation_block, creation_inst, arguments: args.len() }
+    let actual = args.clone()
+    for arg in captures {
+        let .ByPlace { place, convention } = arg else { return .None }
+        if place.projections.len() != 0 || convention is .Move { return .None }
+        site.captures.push(place.root)
+        if convention is .Inout { site.mutable.push(place.root) }
+        actual.push(arg.clone())
+    }
+    for j in 0..actual.len() {
+        let (ty, convention) = match actual[j] {
+            .ByValue { reg, convention } => (caller.f.reg_types[reg.to_u64()], convention)
+            .ByPlace { place, convention } if place.projections.len() == 0 =>
+                (caller.f.slots[place.root.to_u64()].ty, convention)
+            _ => return .None
+        }
+        if f.params[j].convention != convention || !callback_same(caller, ty, target, f.params[j].ty) { return .None }
+    }
+    if !blood.smt.scalar_inout(caller, actual) { return .None }
+    .Some(CallbackEdge { site, call: .Call { dst, callee: code, args: move actual } })
+}
+
+priv fn callback_plan(p: blood.smt.Program, at: u64) -> Option<CallbackPlan> {
+    let caller = p.procs[at]
+    let f = caller.f
+    if f.params.any(|q| callback_handle(caller, q.ty)) || callback_handle(caller, f.return_type) { return .None }
+    let handles = [callback_handle(caller, ty) for ty in f.reg_types]
+    for slot in f.slots { handles.push(callback_handle(caller, slot.ty)) }
+    let defs = callback_flow(f, handles)?
+    let plan = CallbackPlan { handles }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i].op is .CallFn { plan.edges.push(callback_edge(p, caller, b, i, defs)?) }
+        }
+    }
+    if plan.edges.len() == 0 { return .None }
+    .Some(move plan)
+}
+
+/// Commit only a complete solution in the proof copy. Preserve every BIR
+/// coordinate, guard and ownership row. The remaining local handle carries
+/// no data once its unique target and capture places have been substituted.
+priv fn lower_callbacks(mut pr: blood.smt.Proc, move plan: CallbackPlan) {
+    for edge in move plan.edges {
+        pr.f.blocks[edge.site.block].insts[edge.site.inst].op = move edge.call
+    }
+    let unit = pr.types.len().to_u32()
+    pr.types.push(.Unit)
+    for i in 0..pr.f.reg_types.len() {
+        if plan.handles[i] { pr.f.reg_types[i] = unit }
+    }
+    for i in 0..pr.f.slots.len() {
+        if plan.handles[pr.f.reg_types.len() + i] { pr.f.slots[i].ty = unit }
+    }
+    for block in mut pr.f.blocks {
+        for inst in mut block.insts {
+            let handle = match inst.op {
+                .MakeFn { dst, .. } | .MakeStackFn { dst, .. } => dst
+                _ => continue
+            }
+            inst.op = .Const { dst: handle, value: .Unit }
+        }
+    }
+}

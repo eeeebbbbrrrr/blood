@@ -16,6 +16,11 @@ pub struct ContractSpecialization {
 }
 
 priv fn contract_function(m: ContractMember) -> bool {
+    if m.kind == "closure" {
+        return m.callback is .Some(c) && m.source is .Some(s) && c.request == m.id &&
+            s.owner == c.owner && c.parent != "" && c.parent != m.id && m.specialization is .None
+    }
+    if m.callback is .Some { return false }
     if m.kind == "function" { return m.specialization is .None }
     let .Some(s) = m.specialization else { return false }
     m.kind == "specialization" && m.source is .Some(src) && src.owner == s.template &&

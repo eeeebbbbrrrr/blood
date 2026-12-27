@@ -227,6 +227,7 @@ priv fn contract_sources(
             }
         }
     }
+    contract_callbacks(mut cs, prog, units, mut bodies, mut rep)?
     names
 }
 

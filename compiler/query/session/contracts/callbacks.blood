@@ -1,0 +1,47 @@
+/// Read the exact lifted request that constructed the selected child. Its
+/// checked graph is parameterized by the enclosing specialization and
+/// captures. A parent source name alone cannot identify a closure.
+namespace blood.query;
+
+pub struct CheckedCallback {
+    pub key: DevKey
+    pub ordinal: u32
+    pub signature: blood.Sig
+    pub declaration: ContractDeclaration
+}
+
+/// One decoding pass per parent. Discovered requests may have left the
+/// transient input table, so read the parent's own Parameters facet.
+pub fn QuerySession.contract_callbacks(mut cs: QuerySession, key: DevKey, parent: blood.Hash)
+    -> Map<blood.Hash, CheckedCallback> needs { std.sys.Fs } fails { QueryFault }
+{
+    if cs.released is .Some { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let out = Map.new<blood.Hash, CheckedCallback>()
+    let shell = method_shell(mut cs, key.id)? ?? return out
+    let input = cs.member_at(key.id)? ?? return out
+    if !(input.sidecar.owner is .Ordinary) { return out }
+    let d = expand_hydrate(input) ?? return out
+    if !(d.kind is .Fn) { return out }
+    let raw = cs.output_nocache(key.instance(), .Parameters)? ?? return out
+    let entries = decode_answer<Vec<(blood_core.InputKey, Vec<u8>)>>(raw.view_of()) ?? return out
+    let ordinals = Set.new<u32>()
+    for (subject, bytes) in entries {
+        let .Some(memo) = subject.argument else { continue }
+        if subject != inst_key(.Member(key.id), memo) || inst_memo_of(bytes.view_of()) != memo { continue }
+        let request = decode_answer<InstRequest>(bytes.view_of()) ?? continue
+        let .Some((cb, _)) = move request.lifted else { continue }
+        let k = request.key
+        let .Lifted { parent: owner, ordinal } = k.def else { continue }
+        if owner != parent || cb.parent_id != parent || cb.ordinal != ordinal || cb.owner_def != shell.def_hash ||
+            cb.target != blood.DefSubject.id(k.def) || !inst_is_plain(k) || !qt_law_pure(cb.cfg) ||
+            cb.cfg.header.from.len() != 0 || cb.cfg.header.budget is .Some { continue }
+        if !ordinals.insert(ordinal) || out.contains(cb.target) { return Map.new() }
+        let .Ok(origins) = blood.cfg.callback_origins(cb.cfg, d) else { continue }
+        let declaration = ContractDeclaration { id: key.id, expansion: .None, origins }
+        let child = DevKey { id: key.id, specialization: .Some(memo) }
+        out.insert(cb.target, CheckedCallback { key: child, ordinal, signature: move cb.sig, declaration })
+    }
+    live_fence(cs)?
+    move out
+}

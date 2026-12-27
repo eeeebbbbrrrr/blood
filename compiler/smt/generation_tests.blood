@@ -1,0 +1,146 @@
+/// Eight signed-byte programs. The three seed bits choose a different
+/// branch boundary, arm order and error handler. Vary the written values too.
+/// Keep the source generator and the finite execution oracle pure so the
+/// same corpus can run through standalone Blood as well as the compiler tests.
+namespace blood.smt;
+
+@derive(Copy)
+priv struct GeneratedProgram {
+    priv seed: u64
+    priv pivot: i64
+    priv left: i64
+    priv right: i64
+    priv trigger: i64
+    priv success: i64
+    priv error: i64
+    priv reverse: bool
+    priv fallback: bool
+}
+
+priv fn generated_program(seed: u64) -> GeneratedProgram requires seed < 8 {
+    let k = seed.to_i64()
+    GeneratedProgram {
+        seed, pivot: k % 2, left: 2 + k, right: 12 + k, trigger: 1 + ((k / 2) % 2),
+        success: 4 + k, error: 23 + k, reverse: (seed & 2) != 0, fallback: (seed & 4) != 0,
+    }
+}
+
+/// A separate mathematical table over five inputs. No execution of generated
+/// source, bit-vector operations, symbolic simplifiers or contract evaluation.
+@derive(Copy, Eq)
+priv struct GeneratedAnswer {
+    priv state: i64
+    priv failed: bool
+    priv value: i64
+    priv observed: i64
+}
+
+priv fn generated_answer(p: GeneratedProgram, index: u64) -> GeneratedAnswer requires index < 5 {
+    let side = if index < 2 || (index == 2 && p.pivot == 1) { p.left } else { p.right }
+    let failed = index.to_i64() == p.trigger + 2
+    let value = if failed { p.error } else { p.success }
+    let contribution = if failed && p.fallback { 1i64 } else { value }
+    GeneratedAnswer { state: side, failed, value, observed: side + contribution }
+}
+
+priv const GENERATED_HEADER: str = "namespace app;\npub struct Rejected { code: i8 }\n"
+
+/// Only the body changes under the mutation. The oracle, caller contract,
+/// exit policy and the tests remain those of the original program.
+priv fn generated_source(p: GeneratedProgram, mutate: bool) -> str {
+    let id = p.seed
+    let left = "${p.left}i8"
+    let right = "${p.right}i8"
+    let trigger = "${p.trigger}i8"
+    let pivot = "${p.pivot}i8"
+    let good = "${p.success}i8"
+    let error = if mutate { p.error + 1 } else { p.error }
+    let branch = if p.reverse { "if x >= $pivot { state = $right } else { state = $left }" }
+        else { "if x < $pivot { state = $left } else { state = $right }" }
+    let handler = if p.fallback { "step$id(x, mut state) ?? 1i8" }
+        else { "try { step$id(x, mut state)? } catch { Rejected { code } => code }" }
+    let clauses = ""
+    for j in 0u64..5 {
+        let x = j.to_i64() - 2
+        let y = generated_answer(p, j).observed
+        clauses = "$clauses    ensures { r => x != ${x}i8 || r == ${y}i8 }\n"
+    }
+    "pub fn step$id(x: i8, mut state: i8) -> i8 fails { Rejected }
+    ensures { r => x != $trigger && r == $good }
+    ensures { r => (x < $pivot && state == $left) || (x >= $pivot && state == $right) }
+{
+    $branch
+    if x == $trigger { fail Rejected { code: ${error}i8 } }
+    $good
+}
+pub fn observe$id(x: i8) -> i8
+    requires -2i8 <= x && x <= 2i8
+$clauses{
+    let state = 0i8
+    let value = $handler
+    state + value
+}\n"
+}
+
+priv fn generated_policy(p: GeneratedProgram) -> str {
+    let id = p.seed
+    let x = p.trigger
+    let code = p.error
+    let state = p.right
+    "Exits { member: \"app.step$id\", success: x != $x, errors: [Failure { variant: 1, when: x == $x, post: error.code == $code && state == $state }] }"
+}
+
+/// Each run checks the actual exit kind, payload and inout write before
+/// checking the composed observation. No observation is inferred from a log.
+priv fn generated_assertion(p: GeneratedProgram, index: u64) -> str requires index < 5 {
+    let id = p.seed
+    let x = index.to_i64() - 2
+    let a = generated_answer(p, index)
+    let failed = if a.failed { "true" } else { "false" }
+    "test \"program $id row $index\" {
+    let state = 0i8
+    let failed = false
+    let value = try { step$id(${x}i8, mut state)? } catch { Rejected { code } => { failed = true; code } }
+    assert failed == $failed
+    assert state == ${a.state}i8
+    assert value == ${a.value}i8
+    assert observe$id(${x}i8) == ${a.observed}i8
+}\n"
+}
+
+test "generated proof programs are typed across all branch, handler and mutation choices" {
+    let distinct = Set.new<str>()
+    for seed in 0u64..8 {
+        let p = generated_program(seed)
+        let src = generated_source(p, false)
+        assert src == generated_source(generated_program(seed), false)
+        assert distinct.insert(src.clone())
+        assert generated_policy(p).contains("app.step$seed")
+        for changed in [false, true] {
+            let code = generated_source(p, changed)
+            assert (src != code) == changed
+            let whole = "$GENERATED_HEADER$code"
+            // The closed probe resolves, typechecks and runs ownership checks.
+            assert blood.own.compile_probe_closed(whole, ".step$seed")?.verdict == "accepted"
+            assert blood.own.compile_probe_closed(whole, ".observe$seed")?.verdict == "accepted"
+        }
+        let rows = "$GENERATED_HEADER$src"
+        let errors = 0u64
+        for j in 0u64..5 {
+            let a = generated_answer(p, j)
+            assert a.observed >= 0 && a.observed < 128
+            if a.failed { errors += 1 }
+            rows = "$rows${generated_assertion(p, j)}"
+        }
+        let _ = blood.parse(rows)?
+        assert errors == 1
+    }
+}
+
+test "the independent table distinguishes a signed arm, committed failure writes and a defaulted payload" {
+    let p = generated_program(0)
+    assert generated_answer(p, 1) == GeneratedAnswer { state: 2, failed: false, value: 4, observed: 6 }
+    assert generated_answer(p, 2) == GeneratedAnswer { state: 12, failed: false, value: 4, observed: 16 }
+    assert generated_answer(p, 3) == GeneratedAnswer { state: 12, failed: true, value: 23, observed: 35 }
+    assert generated_answer(generated_program(4), 3) == GeneratedAnswer { state: 16, failed: true, value: 27, observed: 17 }
+}

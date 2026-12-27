@@ -155,7 +155,9 @@ test "a checked operation cannot turn into bare wrapping or disappear without a 
     d.goals = []
     receipt.before = []
     let removed = guard_reconcile(mut d, member, p, receipt, [])
-    assert removed.len() == 1 && d.goals.len() == 1 && d.goals[0].clause == "unsupported"
+    assert removed.len() == 2 && d.goals.len() == 2 && d.goals.all(|g| g.clause == "unsupported")
+    assert removed[0].status == "invalid guard position offset"
+    assert removed[1].status == "missing or ambiguous guard position"
     d.goals = []
     contract_expect(mut d, p, "op/0/0/binary", .Safety, "int_add", "BIR proved")
     let gap = guard_reconcile(mut d, member, p, receipt, [n])

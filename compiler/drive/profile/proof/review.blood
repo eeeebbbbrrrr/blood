@@ -17,10 +17,12 @@ priv struct ReviewManifest {
 
 priv struct ProofReviewRequest {
     active: bool = false
+    search_bound: bool = false
     resources: ProofResources = ProofResources {}
     requirement: str = ""
     compare: str = ""
     sealed: Option<blood.Hash> = .None
+    manifests: Option<blood.Hash> = .None
     baseline: Option<ReviewManifest> = .None
     explicit: bool = false
     tools: Vec<Solver> = []
@@ -81,7 +83,8 @@ priv fn open_proof_review(root: str, targets: Vec<str>, opts: ContractOptions, s
     if active && (opts.list || opts.explain != "" || opts.minimize || opts.replay != "" || opts.reproduce != "") {
         return .Err("review and comparison require an independent proof request")
     }
-    let r = ProofReviewRequest { active, requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
+    let r = ProofReviewRequest { active, search_bound: opts.search_bound,
+        requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
     if opts.timeout_ms != 0 && opts.replay == "" {
         if (!opts.strict && opts.review != "strict") || opts.timeout_ms > SOLVER_MAX_MS {
             return .Err("custom solver deadline requires strict policy")
@@ -122,6 +125,10 @@ priv fn proof_review_current(root: str, r: ProofReviewRequest) -> bool needs { s
 }
 
 priv fn proof_policy_current(root: str, r: ProofReviewRequest) -> bool needs { std.os.Libc } {
+    if r.manifests is .Some(expected) {
+        let disk = blood.drive_core.system_disk()
+        if !qv2_manifest_matches(expected, qv2_manifest_hash(mut disk, root)) { return false }
+    }
     if r.sealed is .Some(expected) {
         let bytes = review_read(root, r.compare) ?? return false
         if blood.digest("blood.proof.review-file.v1", bytes) != expected { return false }

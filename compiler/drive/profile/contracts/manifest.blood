@@ -196,7 +196,7 @@ priv fn contract_signature(sigs: blood.Sigs, row: Option<u32>, f: compiler.BirFu
 /// enter this walk. A call records each precondition and one evaluation-safety obligation.
 priv fn contract_discover(
     at: u64, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, calls: compiler.CsrScc,
-    sites: ImportSites, selected: Set<str>, mut rep: ContractReport,
+    sites: ImportSites, selected: Set<str>, mut rep: ContractReport, search_gap: Option<str> = .None,
 ) {
     let u = units[at]
     let pr = bodies.program.procs[at]
@@ -211,6 +211,11 @@ priv fn contract_discover(
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
     let needs_exit = pr.callback || failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []
+    if search_gap is .Some(why) {
+        contract_expect(mut d, body, "search-bound", .Unsupported, why)
+    } else if pr.induction is .Some(plan) && plan.search_bound {
+        assumptions.push("Search bound v1 requests at most bit_length(input length) byte comparisons, zero BIR heap allocations and zero additional live heap bytes on return. Excludes timing and backend costs.")
+    }
     if member.specialization is .Some(s) && s.service is .Some(op) {
         needs_exit = true
         assumptions.push("Service ${op.service} operation ${op.name} uses ${op.provider}. The full scalar domain is admitted.")
@@ -273,9 +278,10 @@ priv fn contract_discover(
     }) {
         if blood.link.portable_lanes(f, prog.target, bodies.ptr_width) &&
             (prog.target == "aarch64-apple-darwin" || prog.target == "x86_64-unknown-linux-gnu") {
-            assumptions.push("IEEE binary32/64 on ${prog.target}. Nearest ties to even, gradual underflow, no implicit contraction. NaN payloads are opaque.")
+            assumptions.push("IEEE binary32/64 on ${prog.target}. Nontrapping, nearest ties to even, gradual underflow, no implicit contraction. NaN payloads are opaque.")
         } else {
             limitation = "target outside the strict floating-point profile"
+            contract_expect(mut d, body, "float-target", .Unsupported, limitation)
         }
     }
     let vectors = false
@@ -531,7 +537,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v13", raw).hex()
+    blood.digest("blood.proof.manifest.v14", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be
@@ -539,13 +545,19 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
 priv fn contract_manifest(
     mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
     mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport, move prepared: Option<Map<str, blood_core.DefName>> = .None,
+    search_bound: bool = false,
 ) -> (Map<str, blood_core.DefName>, compiler.CsrScc) needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let names = prepared ?? contract_sources(mut cs, prog, units, mut bodies, sites, mut rep)?
     let calls = contract_call_components(bodies)
     recursive_selection(rep, units, mut bodies, calls)
     let selected: Set<str> = []
     for origin in rep.no_wrap { let _ = selected.insert(origin.clone()) }
-    for at in 0..units.len() { contract_discover(at, prog, units, bodies, calls, sites, selected, mut rep) }
+    for at in 0..units.len() {
+        let gap: Option<str> = if search_bound && rep.scope[units[at].member].root {
+            blood.smt.bind_search_bound(mut bodies.program.procs[at])
+        } else { .None }
+        contract_discover(at, prog, units, bodies, calls, sites, selected, mut rep, gap)
+    }
     for m in rep.scope {
         for g in m.guards {
             if g.path.len() == 0 || g.goal == "" { continue }
@@ -601,7 +613,7 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
         if (m.coverage == "excluded" || m.coverage == "trivial") != (m.expected == 0) { return false }
         if m.expected == 0 && m.source is .Some(s) && s.logical.any(|row| row.lemma is .Some) { return false }
     }
-    if rep.defs.len() != pending || rep.skipped != skipped { return false }
+    if rep.defs.len() != pending || rep.skipped != skipped || !providers_current(rep, members) { return false }
     for m in rep.scope { for dep in m.dependencies { if !members.contains(dep) { return false } } }
     let totals = ContractReport { ok: true, targets: [] }
     let guard_owners = Map.new<str, str>()

@@ -67,8 +67,11 @@ test "proof starts from the checks an earlier check saved, whole workspace or na
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-reuse")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
-        let saved_env = bp_save_env(["XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_QUERY_V2_COLD"])
+        let saved_env = bp_save_env(["XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_QUERY_V2_COLD", "BLOOD_CACHE_DIR", "BLOOD_NO_VERDICT_CACHE"])
         defer { bp_restore_env(saved_env) }
+        // The outer runner can bypass its own cache. This fixture must exercise a private, enabled one.
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
         blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
         blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
         blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")

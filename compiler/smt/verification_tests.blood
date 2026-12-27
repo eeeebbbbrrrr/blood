@@ -1,0 +1,53 @@
+namespace blood.smt;
+
+// Pin the safety families in verification.md independently of the live catalog.
+// A runtime-only trap has a code and a name even though it has no BIR kind.
+test "every trap belongs to exactly one reviewed verification family" {
+    let policy: Vec<(str, Vec<(u64, str, Option<compiler.BirTrapKind>)>)> = [
+        ("arithmetic", [
+            (0, "integer_overflow", .Some(.IntegerOverflow)),
+            (1, "division_by_zero", .Some(.DivisionByZero)),
+            (2, "shift_out_of_bounds", .Some(.ShiftOutOfBounds)),
+        ]),
+        ("access and representation", [
+            (3, "bounds_check", .Some(.BoundsCheck)),
+            (9, "utf8_boundary", .Some(.Utf8Boundary)),
+            (16, "empty_read", .None),
+            (17, "use_after_free", .None),
+            (18, "double_free", .None),
+            (19, "change_under_view", .None),
+        ]),
+        ("contracts and assertions", [
+            (4, "requires_violation", .Some(.RequiresViolation)),
+            (5, "ensures_violation", .Some(.EnsuresViolation)),
+            (8, "assertion_failed", .Some(.AssertionFailed)),
+        ]),
+        ("resources", [
+            (6, "arena_out_of_memory", .Some(.ArenaOutOfMemory)),
+            (7, "step_budget_exceeded", .Some(.StepBudgetExceeded)),
+            (10, "heap_budget_exceeded", .Some(.HeapBudgetExceeded)),
+            (14, "buffer_copy_budget_exceeded", .None),
+        ]),
+        ("host and scheduling", [
+            (11, "callback_off_thread", .Some(.CallbackOffThread)),
+            (12, "host_memory_limit", .Some(.HostMemoryLimit)),
+            (13, "host_depth_limit", .Some(.HostDepthLimit)),
+            (15, "host_step_limit", .None),
+            (20, "deadlock", .Some(.Deadlock)),
+        ]),
+    ]
+    let seen: Set<u64> = []
+    let drift: Vec<str> = []
+    for (family, rows) in policy {
+        for (code, name, kind) in rows {
+            if !seen.insert(code) { drift.push("duplicate $code in $family") }
+            if code >= compiler.TRAPS.len() || compiler.TRAPS[code].name != name || compiler.TRAPS[code].kind != kind {
+                drift.push("review $family trap $code ($name)")
+            }
+        }
+    }
+    for code in 0..compiler.TRAPS.len() {
+        if !seen.contains(code) { drift.push("classify trap $code (${compiler.TRAPS[code].name})") }
+    }
+    assert drift == []
+}

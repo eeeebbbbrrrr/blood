@@ -130,7 +130,7 @@ test "origin lookup never schedules a missing check or pairs another function's 
 
 /// This derivative of the companion fixture computes x from an addition.
 /// The source graph and instance should retain the site even after a fold.
-priv fn guard_companion_deriver() -> str {
+pub fn guard_companion_deriver() -> str {
     ps_target_fn_deriver()
         .replace("pub enum ENode {", "pub enum BOp { Add }\npub enum ENode {")
         .replace("E2, E3, E4, E5", "E2, E3, Binary { op: BOp, lhs: EId, rhs: EId }, E5")

@@ -179,6 +179,37 @@ still refute the function. Shared terms refer only to immutable values.
 Each check has its own key and can be queried independently. Exhausting
 the formula or model projection budget leaves explicit unresolved entries.
 
+### Reading a failure
+
+JSON reports distinguish the source-level `diagnostic.key` from the
+snapshot-specific `id`. The property names the expression under review.
+Read the original definition, enclosing declaration and call location
+when available. A fallback key identifies a diagnostic that lacks an
+independent source correspondence. It cannot establish strict coverage.
+
+A failed check can include a sequence of call frames, the exact operation
+and its guard condition. The dependency chain indicates why a function
+was included in the scope. It does not claim that a particular input
+reached the function from the root. A block sequence is present only
+when the path can be established without guessing at a join or cycle.
+A missing answer, inconclusive evidence and an unreachable operation
+have separate outcomes.
+
+### Refined integers
+
+A supported input refinement restricts the admitted values. The caller
+must establish each parameter's refinement. The body must preserve the
+refinements of returned values and the modeled mutable parameters.
+A constructor check can fail independently of a refined return.
+The predicate itself must match the imported range wherever evaluated.
+
+The scalar fragment accepts exact conjunctions of integer intervals,
+including nested aliases. The report presents signed bounds in signed
+order. General predicates such as parity, unsupported generic
+refinements and opaque mutable state stay open. The proof driver trusts
+type-checker-only local conversions that do not survive as BIR operations.
+This support does not lift the general restriction on mutable inputs.
+
 ## Reading the work report
 
 JSON `metrics` applies to the current command. The driver records elapsed and solver

@@ -1,0 +1,106 @@
+/// The checked signature owns each range. Lowered BIR retains the scalar
+/// representation only. A procedure with no declared laws has no crossings.
+namespace blood.smt;
+
+pub struct Refinements {
+    pub params: Vec<ParamRule> = []
+    pub result: ParamRule = .Any
+    /// A refined declaration is a predicate over its base, not a constructor
+    /// promising that every input satisfies the law.
+    pub predicate: ParamRule = .Any
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Crossing { Argument { index: u32 }, Result, Preserve { index: u32 }, Predicate }
+
+@derive(Copy)
+pub struct RefinementCheck { pub point: SafetyPoint, pub rule: ParamRule, priv scalar: Option<compiler.BirScalar> }
+
+pub fn Proc.integer_type(pr: Proc, ty: u32) -> Option<compiler.BirScalar> {
+    let t = ty
+    for _ in 0..pr.types.len() {
+        match node(pr.types, t) {
+            .Scalar { scalar } if !compiler.is_float(scalar) => return .Some(scalar)
+            .View { elem } => t = elem
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// The manifest and the symbolic walk ask for the same typed boundaries.
+/// A call checks every incoming argument. The callee owns each return and
+/// the final value of each mutable parameter.
+pub fn Proc.refinement_checks(pr: Proc, block: u32, inst: Option<u32>) -> Vec<RefinementCheck> {
+    let checks: Vec<RefinementCheck> = []
+    for i in 0..pr.laws.params.len() {
+        let rule = pr.laws.params[i]
+        if rule is .Any { continue }
+        let crossing: Crossing = if inst is .Some { .Argument { index: i.to_u32() } }
+            else if i < pr.f.params.len() && pr.f.params[i].convention is .Inout { .Preserve { index: i.to_u32() } }
+            else { continue }
+        let scalar: Option<compiler.BirScalar> = if i < pr.f.params.len() { pr.integer_type(pr.f.params[i].ty) } else { .None }
+        checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing } }, rule, scalar })
+    }
+    if inst is .None {
+        if !(pr.laws.result is .Any) {
+            checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing: .Result } }, rule: pr.laws.result, scalar: pr.integer_type(pr.f.return_type) })
+        }
+        if !(pr.laws.predicate is .Any) {
+            let scalar: Option<compiler.BirScalar> = if pr.f.params.len() == 1 { pr.integer_type(pr.f.params[0].ty) } else { .None }
+            checks.push(RefinementCheck { point: SafetyPoint { block, inst, role: .Refinement { crossing: .Predicate } }, rule: pr.laws.predicate, scalar })
+        }
+    }
+    checks
+}
+
+priv fn span_test(t: str, bits: u64, signed: bool, lo: u64, hi: u64) -> str {
+    let le = if signed { "bvsle" } else { "bvule" }
+    "(and ($le ${bv(lo, bits)} $t) ($le $t ${bv(hi, bits)}))"
+}
+
+/// These are proof obligations, not synthetic traps. Checking one argument
+/// must never make another argument or a later result unreachable.
+priv fn check_refinement(mut ex: Ex, st: State, check: RefinementCheck, site: Option<u32>, v: Val, predicate: Option<Val>) {
+    let why = st.uncertain.clone()
+    let bad = "false"
+    if check.rule is .Span { lo, hi, exact: true } && check.scalar is .Some(scalar)
+        && v is .Int { t, bits, signed } && machine_sort(scalar) == (.Machine { bits, signed }) {
+        let ok = define_bool(mut ex, span_test(t, bits, signed, lo, hi))
+        if predicate is .Some(result) {
+            let actual = as_bool(mut ex, result)
+            ok = define_bool(mut ex, "(= $ok $actual)")
+        }
+        bad = both(mut ex, st.pc, negate(ok))
+    } else {
+        why = .Some(if v is .Lost { why: cause } { cause.clone() } else { "unresolved refined type or value" })
+    }
+    push_goal(mut ex, .Safety { point: check.point }, site, .None, st.pc, bad, 0, why, st.prior, .Some((check.point.role, .Refinement)))
+}
+
+priv fn refined_arguments(mut ex: Ex, st: State, target: Proc, site: Option<u32>, args: Vec<Val>) {
+    for c in target.refinement_checks(ex.root_block.to_u32(), .Some(ex.root_inst.to_u32())) {
+        let .Refinement { crossing: .Argument { index } } = c.point.role else { continue }
+        let i = index.to_u64()
+        let v = if i < args.len() { args[i].clone() } else { lost("missing refined argument") }
+        check_refinement(mut ex, st, c, site, v, .None)
+    }
+}
+
+priv fn refined_return(mut ex: Ex, st: State, pr: Proc, block: u64, site: Option<u32>, args: Vec<Val>, result: Val) {
+    for c in pr.refinement_checks(block.to_u32(), .None) {
+        let .Refinement { crossing } = c.point.role else { continue }
+        match crossing {
+            .Result => check_refinement(mut ex, st, c, site, result, .None)
+            .Predicate => {
+                if args.len() == 1 { check_refinement(mut ex, st, c, site, args[0], .Some(result.clone())) }
+                else { check_refinement(mut ex, st, c, site, lost("missing predicate input"), .None) }
+            }
+            .Preserve { index } => {
+                let slot = pr.f.params[index.to_u64()].slot.to_u64()
+                check_refinement(mut ex, st, c, site, st.slots[slot].value, .None)
+            }
+            .Argument => ()
+        }
+    }
+}

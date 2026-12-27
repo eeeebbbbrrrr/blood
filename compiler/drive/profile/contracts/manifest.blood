@@ -592,7 +592,7 @@ priv fn contract_freeze(mut rep: ContractReport) {
 }
 
 priv fn contract_reconciled(rep: ContractReport) -> bool {
-    if !contract_wrap_complete(rep) || !providers_current(rep) || rep.discharge != discharge_calls(rep) { return false }
+    if !contract_wrap_complete(rep) || rep.discharge != discharge_calls(rep) { return false }
     if rep.schema_version != 1 || rep.diagnostics_version != 2 || rep.guarantee != contract_guarantee(rep) { return false }
     if rep.manifest == "" || rep.manifest != contract_fingerprint(rep) { return false }
     if rep.ok != contract_success(rep) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }
@@ -613,7 +613,7 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
         if (m.coverage == "excluded" || m.coverage == "trivial") != (m.expected == 0) { return false }
         if m.expected == 0 && m.source is .Some(s) && s.logical.any(|row| row.lemma is .Some) { return false }
     }
-    if rep.defs.len() != pending || rep.skipped != skipped { return false }
+    if rep.defs.len() != pending || rep.skipped != skipped || !providers_current(rep, members) { return false }
     for m in rep.scope { for dep in m.dependencies { if !members.contains(dep) { return false } } }
     let totals = ContractReport { ok: true, targets: [] }
     let guard_owners = Map.new<str, str>()

@@ -69,11 +69,28 @@ test "a sealed standard library supplies a checked contract but cannot supply pr
         assert !provider_valid(m, "different-target", row)
         let broken = rep.clone()
         broken.scope[1].provider = .None
-        assert !providers_current(broken)
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
         broken.scope[1].provider = .Some(ProofProvider { version: row.version + 1, ..row.clone() })
-        assert !providers_current(broken)
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
         broken.scope[1].provider = .Some(ProofProvider { checked: blood.zero_hash().hex(), ..row.clone() })
-        assert !providers_current(broken)
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        broken.scope[1].provider = .None
+        broken.scope[0].models = []
+        assert broken.scope[0].calls.len() == 1
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        // Unsupported imports remain inspectable, but must carry a boundary.
+        broken.scope[1].interface_status = "unavailable"
+        contract_freeze(mut broken)
+        assert !contract_reconciled(broken)
+        let opaque = boundary_opaque("package", m.name, rep.target)
+        boundary_stamp(mut opaque)
+        broken.scope[0].models.push(move opaque)
+        contract_freeze(mut broken)
+        assert contract_reconciled(broken) && !broken.discharge[0].closed
         let warm = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
         assert warm.scope[1].provider == m.provider && warm.manifest == rep.manifest
 

@@ -1,0 +1,209 @@
+namespace blood.drive;
+
+priv fn pair_helpers() -> str {
+    """
+        namespace app;
+        pub const FLAG: u8 = 3u8;
+        pub type Small = u8 where self >= 1 && self <= 5
+        pub type Even = i8 where self >= -3 && self % 2 == 0 && self <= 2
+        pub struct Bad { code: u8 }
+        pub struct Nested { inner: Bad }
+        pub service Clock { fn now() -> u8 }
+        pub fn take(x: u8) -> u8 requires x > 0 { x - 1 }
+        pub fn ordered(x: u8) -> u8 requires x >= 1 requires x - 1 < 9 { x }
+        pub fn reversed(x: u8) -> u8 requires x - 1 < 9 requires x >= 1 { x }
+        pub fn echo<T>(move x: T) -> T { x }
+        pub fn plain(x: u8) -> u8 { x }
+        pub fn put(x: u8, mut n: u8) { n = x }
+        pub fn apply(x: u8, f: |u8| -> u8) -> u8 { f(x) }
+        pub fn read(x: u8, mut log: u8) -> u8 fails { Bad } {
+            log = 0
+            defer { log = log * 10 + 1 }
+            errdefer { log = log * 10 + 2 }
+            if x == 0 { fail Bad { code: 11 } }
+            7
+        }
+        pub fn forward(x: u8, mut log: u8) -> u8 fails { Bad } {
+            try { read(x, mut log)? } catch { Bad { code } => fail Bad { code } }
+        }
+        """
+}
+
+priv fn pair_library() -> str {
+    """
+        namespace std;
+        pub service std.r#test.Asserts { fn check(site: u64, ok: bool); }
+        pub fn std.u8.black_box(x: u8) -> u8 = @intrinsic("black_box");
+        pub fn std.i8.to_i16(x: i8) -> i16 = @intrinsic("cast");
+        pub fn std.u16.swap_bytes(x: u16) -> u16 = @intrinsic("swap_bytes");
+        pub fn std.u16.to_u8(x: u16) -> u8 = @intrinsic("cast");
+        pub fn std.u64.clmul(lhs: u64, rhs: u64) -> u64 = @intrinsic("clmul_u64");
+        pub fn std.u8.borrowing_sub(lhs: u8, rhs: u8, borrow: bool) -> (u8, bool) = @intrinsic("borrowing_sub");
+        pub fn std.u8.carrying_add(lhs: u8, rhs: u8, carry: bool) -> (u8, bool) = @intrinsic("carrying_add");
+        pub fn std.u8.leading_zeros(x: u8) -> u8 = @intrinsic("leading_zeros");
+        pub fn std.u8.mul_hi(lhs: u8, rhs: u8) -> u8 = @intrinsic("mul_hi");
+        pub fn std.u8.popcount(x: u8) -> u8 = @intrinsic("popcount");
+        pub fn std.u8.rotate_left(x: u8, n: u8) -> u8 = @intrinsic("rotate_left");
+        pub fn std.u8.rotate_right(x: u8, n: u8) -> u8 = @intrinsic("rotate_right");
+        pub fn std.u8.to_i8(x: u8) -> i8 = @intrinsic("cast");
+        pub fn std.u8.to_u16(x: u8) -> u16 = @intrinsic("cast");
+        pub fn std.u8.trailing_zeros(x: u8) -> u8 = @intrinsic("trailing_zeros");
+        pub fn std.u8.wrapping_add(lhs: u8, rhs: u8) -> u8 = @intrinsic("wrapping_add");
+        namespace std.perf;
+        pub fn std.perf.heap_bytes() -> u64 = @intrinsic("heap_bytes");
+        namespace std.rt;
+        pub fn buf_flush() {}
+        """
+}
+
+@derive(Copy, Eq)
+priv enum PairBatch { Positive, Refuted, Open }
+
+priv fn pair_selected(batch: PairBatch, claim: PairClaim) -> bool {
+    let unresolved = claim is .Absent(_) || claim is .Empty || claim is .NoSuccess
+    batch == .Positive || (batch == .Open) == unresolved
+}
+
+priv fn pair_name(batch: PairBatch, name: str) -> str {
+    if batch == .Positive { "app.good_$name" } else { "app.bad_$name" }
+}
+
+priv fn pair_exit(claim: PairClaim, good: bool) -> str {
+    match claim {
+        .Policy { positive, negative, .. } => if good { positive.clone() } else { negative.clone() }
+        .NoSuccess => if good { "success: true" } else { "only_errors: true, errors: [Failure { variant: 1 }]" }
+        _ => ""
+    }
+}
+
+/// Assert midpoint facts separately. Even if some other guard fails, a missing
+/// range result or a counterexample to the wrong postcondition must fail the test.
+priv fn pair_midpoint(name: str, good: bool, goals: Vec<ContractGoal>) -> bool {
+    if name == "checked" && good {
+        for op in ["int_sub", "int_div", "int_add"] {
+            if !goals.any(|g| g.operation == op && g.verdict == "proved") { return false }
+        }
+    }
+    if !good && (name == "checked" || name == "wrapped") {
+        let inputs: Vec<ContractInput> = [ContractInput { name: "lo", value: "2147483648" }, ContractInput { name: "hi", value: "2147483649" }]
+        if name == "checked" {
+            return goals.any(|g| g.clause == "safety" && g.operation == "int_add" && g.verdict == "refuted" && g.inputs == inputs) &&
+                goals.any(|g| g.clause == "ensures" && g.verdict == "unreachable")
+        }
+        return goals.any(|g| g.clause == "ensures" && g.verdict == "refuted" && g.inputs == inputs)
+    }
+    if name == "balance" {
+        let balance = if good { "proved" } else { "refuted" }
+        if !goals.any(|g| g.clause == "ensures" && g.ordinal == .Some(1) && g.verdict == balance) { return false }
+    }
+    goals.any(|g| g.clause == "ensures" && g.ordinal == .Some(0) && g.verdict == "proved")
+}
+
+priv fn pair_matches(row: ProofPair, batch: PairBatch, rep: ContractReport) -> bool {
+    let name = pair_name(batch, row.name)
+    let owner = for i in 0..rep.scope.len() { if rep.scope[i].root && rep.scope[i].name == name { break i } } else { return false }
+    let root = rep.scope[owner]
+    let good = batch == .Positive
+    if row.claim is .Absent(reason) && !good && root.coverage == "excluded" { return root.reason.contains(reason) }
+    let found = for i in 0..rep.defs.len() { if rep.defs[i].id == root.id { break i } } else { return false }
+    let d = rep.defs[found]
+    if d.goals.len() == 0 { return false }
+    if !rep.listed && (row.name == "checked" || row.name == "wrapped" || row.name == "balance") {
+        return pair_midpoint(row.name, good, d.goals)
+    }
+    let wanted = if rep.listed { "unchecked" } else if good { "proved" } else { "refuted" }
+    match row.claim {
+        .Post => d.goals.any(|g| g.clause == "ensures" && g.verdict == wanted)
+        .Guard(op) => d.goals.any(|g| g.clause == "safety" && g.operation == op && g.verdict == wanted)
+        .Dead(op) => {
+            let status = if good && !rep.listed { "unreachable" } else { wanted }
+            d.goals.any(|g| g.clause == "safety" && g.operation == op && g.verdict == status)
+        }
+        .Requires => d.goals.any(|g| g.clause == "requires" && g.verdict == wanted)
+        .Evaluation => d.goals.any(|g| g.clause == "requires-safety" && g.verdict == wanted)
+        .Policy { operation, .. } => d.goals.any(|g| g.mode == EXIT_POLICY && g.operation.contains(operation) && g.verdict == wanted)
+        .Empty => d.goals.any(|g| g.clause == "domain" && g.verdict == (if good || rep.listed { wanted } else { "empty-domain" }))
+        .NoSuccess => {
+            let exit = if good || rep.listed { wanted } else { "no-exit" }
+            let policy = if good { "success required for every" } else { "only typed errors permitted" }
+            d.goals.any(|g| g.clause == "exit" && g.verdict == exit) &&
+                d.goals.any(|g| g.mode == EXIT_POLICY && g.operation.contains(policy) && (rep.listed || g.verdict == "proved"))
+        }
+        .Absent(reason) => {
+            if good { return d.goals.any(|g| g.verdict == wanted) }
+            if root.limitation.contains(reason) { return true }
+            d.goals.any(|g| g.operation.contains(reason) && (rep.listed || g.verdict == "unknown"))
+        }
+    }
+}
+
+priv fn pair_run(dir: str, id: blood.emit.BinaryIdentity, rows: Vec<ProofPair>, batch: PairBatch, solver: str, strict: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { CliError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let args: Vec<str> = ["proof", "--exits", "pairs.exits"]
+    if solver == "" { args.push("--list") } else { args.push("--solver"); args.push(solver.clone()) }
+    if strict { args.push("--strict") }
+    let policies: Vec<str> = []
+    for row in rows {
+        if !pair_selected(batch, row.claim) { continue }
+        let name = pair_name(batch, row.name)
+        let policy = pair_exit(row.claim, batch == .Positive)
+        if policy != "" { policies.push("Exits { member: \"$name\", $policy }") }
+        args.push(move name)
+    }
+    let exits = std.text.join(policies, ",\n")
+    b2b_put("$dir/ws", "pairs.exits", "[$exits]")
+    let result = contract_inventory_run(dir, id, args)?
+    let .Ok(rep) = decode_contract_report(result.text) else {
+        let _ = dbg(result.text.clone())
+        assert false
+        return
+    }
+    let ok = solver == "" || batch == .Positive || (!strict && batch == .Open)
+    assert rep.ok == ok && result.code == (if ok { 0 } else { 1 })
+    assert rep.listed == (solver == "") && rep.strict == strict && rep.exit_digest != ""
+    if batch != .Open { assert rep.unknown == 0 && rep.skipped == 0 }
+    if batch != .Refuted { assert rep.refuted == 0 }
+    for row in rows {
+        if pair_selected(batch, row.claim) && !pair_matches(row, batch, rep) {
+            let _ = dbg(pair_name(batch, row.name))
+            assert false
+            return
+        }
+    }
+}
+
+/// The inventory always runs. An explicit BLOOD_TEST_SOLVER or discoverable Z3
+/// also exercises strict and advisory verdicts with the actual proof engine.
+test "scalar examples retain their paired obligations, refusals and exact midpoint witnesses" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-pairs")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        assert staged_std_source("scalar pairs", dir, pair_library()) == 0u8
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 141 }, "")?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let rows = scalar_pairs()
+        let names: Set<str> = []
+        let source = pair_helpers()
+        for row in rows {
+            assert names.insert(row.name.clone())
+            source.push("\n${row.good}\n${row.bad}\n")
+        }
+        b2b_put("$dir/ws", "src/lib.blood", source)
+        let solver = blood.drive_core.env_text("BLOOD_TEST_SOLVER")
+        if solver == "" && solver_find("z3", "$dir/ws") is .Ok(found) { solver = found[0].path.clone() }
+        let batches: Vec<PairBatch> = [.Positive, .Refuted, .Open]
+        for batch in batches {
+            pair_run(dir, id, rows, batch, "", false)?
+            if solver != "" {
+                pair_run(dir, id, rows, batch, solver, false)?
+                pair_run(dir, id, rows, batch, solver, true)?
+            }
+        }
+    }
+}

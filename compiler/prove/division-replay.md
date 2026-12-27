@@ -80,3 +80,24 @@ hardware remain trusted. A mechanized proof of the checker and verified
 lowering to machine instructions are separate work. Enabling this rule
 for another backend requires separate execution and code-generation
 evidence.
+
+## Measurements and decision
+
+Keep this API opt-in. An Apple M4 Pro run with Apple Clang 17.0.0
+compared default emission and explicit reconstruction on a two-function
+shard. The numerator was a scalar parameter. The input set included
+divisors 1, 3, the largest u32 and zero, an earlier checked addition,
+a public entry and a stale request. The checked and selected variants
+agreed across 338 executions at `-O0` and `-O3`, including 76 expected
+trap exits. Four additional runs of an infinite continuation all entered
+the loop and exceeded the 350 ms observation period. Neither version
+of the loop acquired `willreturn` or `mustprogress`.
+
+For division by 3, twelve alternating pairs gave median uncached
+emission times of 296 and 431 microseconds per shard. The median
+paired increase was 131 microseconds, ranging from 108 to 171.
+Timings of the generated code varied in both directions. All seven
+non-loop pairs produced byte-identical optimized object files. The
+experiment shows no release-mode benefit on this target. It does
+not support turning on the rewrite by default or projecting these
+measurements onto a different program or machine.

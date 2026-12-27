@@ -153,6 +153,16 @@ test "proof refreshes an imported contract without reassigning the caller and re
         assert before.scope[1].interface_digest != after.scope[1].interface_digest
         caller.calls[0].promise = after.scope[1].interface_digest.clone()
         caller.calls[0].witness_body = after.scope[1].body.clone()
+        assert caller.models.len() == 1 && after.scope[0].models.len() == 1
+        let row = caller.models[0].clone()
+        assert row.kind == "package" && row.authority == "linked" && row.symbol == "support.input"
+        assert row.implementation == before.scope[1].body && boundary_valid(row, before.target)
+        assert row.dependencies == [before.scope[1].id.clone(), before.scope[1].interface_digest.clone()]
+        row.implementation = after.scope[1].body.clone()
+        row.dependencies[1] = after.scope[1].interface_digest.clone()
+        boundary_stamp(mut row)
+        assert row.key != caller.models[0].key
+        caller.models[0] = move row
         assert caller == after.scope[0]
         assert before.scope[1].package == "support" && before.scope[1].file == "lib/lib.blood"
         assert before.scope[1].id == after.scope[1].id && before.scope[1].body != after.scope[1].body

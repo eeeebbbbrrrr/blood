@@ -86,8 +86,7 @@ priv fn solver_record(mut batch: SolverBatch, enc: blood.smt.Encoding, req: Solv
         .Text { text, code } => if req.previous is .Some(first) {
             blood.smt.checked_reaches(enc, first, text, code)
         } else {
-            let only: Vec<u64> = if req.goal is .Some(g) { [g] } else { [] }
-            blood.smt.checked_response(enc, only, text, code)
+            blood.smt.checked_response(enc, solver_questions(enc, req), text, code)
         }
     }
     let .Some(answer) = move response else {

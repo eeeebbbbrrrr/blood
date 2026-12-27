@@ -226,20 +226,21 @@ priv fn read_answers(enc: Encoding, answer: str) -> Option<Vec<GoalAnswer>> {
         }
         if followup || mark != "@bad $i" || rows[i].bad != "" || rows[i].reach != "" || enc.goals[i].bad == "false" { return .None }
         rows[i].bad = status.clone()
-        // Only get-value after unsat can legitimately report a missing model. With no
-        // visible inputs the script never asks for one, so even the first error is fatal.
+        // get-value follows the status unconditionally when there are visible inputs.
+        // After unknown, validate any candidate model but never treat it as a witness.
         let inputs = shown(enc, enc.goals[i])
         if inputs.len() == 0 { continue }
-        if status == "unsat" && pos < lines.len() && missing_model(lines[pos]) {
+        if status != "sat" && pos < lines.len() && missing_model(lines[pos]) {
             pos += 1
-        } else if status == "sat" {
+        } else if status == "sat" || (status == "unknown" && pos < lines.len() && lines[pos].starts_with("(")) {
             let text = ""
             while pos < lines.len() && !bare(lines[pos]).starts_with("@") {
                 text.push(lines[pos])
                 text.push("\n")
                 pos += 1
             }
-            rows[i].inputs = model(inputs, text) ?? return .None
+            let values = model(inputs, text) ?? return .None
+            if status == "sat" { rows[i].inputs = move values }
         }
     }
     if !ended { return .None }
@@ -280,10 +281,21 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
     }
 }
 
-/// The verdict on every goal, [[Verdict.Open]] where the answer says nothing definite. An
-/// unexpected solver error voids the whole answer, so a malformed script never proves anything.
-pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
-    let rows = read_answers(enc, answer) ?? []
+/// A malformed reply is a protocol error. A well-formed unknown leaves the goal open.
+/// The caller checks the requested marker sequence with [[reply_matches]] first.
+pub fn checked_verdicts(enc: Encoding, answer: str) -> Option<Vec<Verdict>> {
+    let rows = read_answers(enc, answer) ?? return .None
+    .Some(row_verdicts(enc, rows))
+}
+
+/// Initial verdicts when no process has answered, or the verdicts after a reply.
+/// Without a usable reply only blocked goals have known reasons.
+pub fn verdicts(enc: Encoding, answer: str = "") -> Vec<Verdict> {
+    if answer == "" { return row_verdicts(enc, []) }
+    row_verdicts(enc, read_answers(enc, answer) ?? [])
+}
+
+priv fn row_verdicts(enc: Encoding, rows: Vec<GoalAnswer>) -> Vec<Verdict> {
     let out: Vec<Verdict> = []
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]

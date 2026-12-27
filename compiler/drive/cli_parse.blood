@@ -86,7 +86,7 @@ pub const VERB_SPECS: [VerbSpec; 20] = [
     VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target=", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
-    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list] [--solver NAME,...] [--target TRIPLE] [--instance ID] [FILE|DIR|PKG|SYM|PKG:SYM...]", flags: "--list --solver= --target= --instance=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list|--strict] [--solver NAME,...] [--target TRIPLE] [--instance ID] [FILE|DIR|PKG|SYM|PKG:SYM...]", flags: "--list --strict --solver= --target= --instance=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Guide, verb: "guide", args_help: "[topic|list]", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -911,15 +911,22 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
         }
         CommandVerb.Proof => {
             let targets: Vec<str> = if split.positionals.len() == 0 { ["."] } else { split.positionals.clone() }
+            let list = split.switches.contains("--list")
+            let strict = split.switches.contains("--strict")
+            if list && strict {
+                fail CliError.BadOperand { verb: verb.clone(), arg: "--strict", want: "--strict cannot combine with --list", refusal: true }
+            }
             let solver = split.values.lookup("--solver") ?? ""
-            if split.values.contains("--solver") && solver.trim() == "" { fail CliError.BadOperand { verb: verb.clone(), arg: "--solver", want: "a solver program" } }
+            if split.values.contains("--solver") && solver.split(",").any(|name| name.trim() == "") {
+                fail CliError.BadOperand { verb: verb.clone(), arg: "--solver", want: "--solver cannot contain empty entries", refusal: true }
+            }
             let target = parse_target_triple(verb, split)?
             if target != "" && (try blood.drive_core.Target.parse(target)).ok() is .None {
                 fail CliError.BadOperand { verb: verb.clone(), arg: target.clone(), want: "a supported target name or LLVM triple for --target" }
             }
             let instance = split.values.lookup("--instance") ?? ""
             if split.values.contains("--instance") && instance.trim() == "" { fail CliError.BadOperand { verb: verb.clone(), arg: "--instance", want: "a non-empty instance ID" } }
-            let options = ContractOptions { solver, instance, list: split.switches.contains("--list") }
+            let options = ContractOptions { solver, instance, list, strict }
             Command.Profile { req: ProfileRequest { entry: targets[0].clone(), target, mode: .Contracts { targets, options } } }
         }
         CommandVerb.Pkg => parse_pkg_command(mut pos, split)?
@@ -1114,7 +1121,7 @@ pub const EVERYDAY_VERBS: [EverydayVerb; 13] = [
     EverydayVerb { verb: "map", blurb: "workspace tree, module deps & outline (many PATH|GLOB)" },
     EverydayVerb { verb: "show", blurb: "inspect symbols in one call: source, --sig, --callers" },
     EverydayVerb { verb: "profile", blurb: "1-screen runtime + compiler performance diagnosis" },
-    EverydayVerb { verb: "proof", blurb: "check supported contract clauses with external solvers (--list skips solving)" },
+    EverydayVerb { verb: "proof", blurb: "check contracts with external solvers (--list skips solving, --strict requires full coverage)" },
     EverydayVerb { verb: "bench", blurb: "statistical benchmark harness & regression gate" },
     EverydayVerb { verb: "pkg", blurb: "manage dependencies (add, remove, update, lock, fetch, why, info)" },
     EverydayVerb { verb: "toolchain", blurb: "manage compiler versions (install, list, default, use)" },
@@ -1283,6 +1290,12 @@ priv fn format_verb_flags(flags: str) -> str {
 /// Extra prose/env note lines (without trailing newlines) shared by `verb_help` and `VerbHelp`.
 priv fn verb_help_notes(word: str) -> Vec<str> {
     match word {
+        "proof" => [
+            "A refuted contract exits with status 1. Unresolved checks stay visible.",
+            "--strict requires complete evidence for the selected roots and their dependencies. Incomplete verification exits with status 1.",
+            "--list shows the obligations without running a solver. Choose either --list or --strict.",
+            "--solver accepts a comma-separated list of solver names or paths. Omit it to use installed solvers. Invalid options exit with status 2.",
+        ]
         "test" => [
             "Fuzz (--fuzz) uses candidates (50) or seconds (30s) per target. --dev is the default; --release (-O3) combines freely with --guard[=underflow] or one of --asan/--tsan/--ubsan (not both).",
             "--trace is a switch (not --trace=VAL) that traces one test, one seed or one replay on the VM; it requires one positional TEST, bt1_ TOKEN, or --replay TOKEN (e.g. --trace TEST, --trace --seed S TEST, or --trace --replay TOKEN).",

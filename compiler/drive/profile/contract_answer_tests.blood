@@ -3,9 +3,9 @@ namespace blood.drive;
 priv fn answer_fixture() -> ContractReport {
     let d = ContractDef { id: "caller", name: "app.wrap", file: "example.blood", goals: [] }
     let p = ContractPoint { file: "example.blood", line: 2, col: 7, located: true }
-    contract_expect(mut d, p, blood.smt.ensures_key(4), "ensures", "postcondition")
-    contract_expect(mut d, p, blood.smt.ensures_key(5), "ensures", "postcondition")
-    contract_expect(mut d, p, "op/0/1/binary", "safety", "int_add", "checked")
+    contract_expect(mut d, p, blood.smt.ensures_key(4), .Ensures, "postcondition")
+    contract_expect(mut d, p, blood.smt.ensures_key(5), .Ensures, "postcondition")
+    contract_expect(mut d, p, "op/0/1/binary", .Safety, "int_add", "checked")
     let m = ContractMember {
         id: d.id.clone(), name: d.name.clone(), file: d.file.clone(), package: "app",
         root: true, kind: "function", coverage: "contract", expected: 3,

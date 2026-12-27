@@ -1,4 +1,4 @@
-/// Check the encoder's QF_BV fragment before slicing or looking up a solver answer.
+/// Check the selected bit-vector or mixed-integer fragment before slicing or looking up a solver answer.
 /// Terms share names for subexpressions, so each command is short and shallow
 /// even when the complete dependency graph is large.
 namespace blood.smt;
@@ -7,13 +7,14 @@ priv const SMT_LINE_LIMIT: u64 = 4096
 priv const SMT_TERM_DEPTH: u64 = 16
 
 @derive(Copy, Eq)
-priv enum Sort { Bool, Bits { width: u64 } }
+priv enum Sort { Bool, Integer, Bits { width: u64 } }
 
 /// Minimum input prefix needed by this symbol, including transitive uses.
 @derive(Copy)
 priv struct SmtBinding { sort: Sort, needed: u64 }
 
 priv struct Bindings {
+    mathematical: bool = false
     names: Map<str, SmtBinding> = Map.new()
     inputs: u64 = 0
     /// Fresh symbols and definitions share the encoder's counter.
@@ -32,8 +33,9 @@ priv fn bit_width_token(text: str, mut at: u64) -> Option<u64> {
     if width == 0 || width > 128 { .None } else { .Some(width) }
 }
 
-priv fn read_sort(text: str, mut at: u64) -> Option<Sort> {
+priv fn read_sort(text: str, mut at: u64, mathematical: bool = false) -> Option<Sort> {
     let first = model_token(text, mut at)
+    if mathematical && first == "Int" { return .Some(.Integer) }
     if first == "Bool" { return .Some(.Bool) }
     if first != "(" || model_token(text, mut at) != "_" || model_token(text, mut at) != "BitVec" { return .None }
     let width = bit_width_token(text, mut at) ?? return .None
@@ -46,6 +48,13 @@ priv fn read_sort(text: str, mut at: u64) -> Option<Sort> {
 priv fn binary_sort(op: str, a: Sort, b: Sort) -> Option<Sort> {
     if a != b { return .None }
     if op == "=" { return .Some(.Bool) }
+    if a is .Integer {
+        return match op {
+            "<" | "<=" | ">" | ">=" => .Some(.Bool)
+            "+" | "-" | "*" | "div" | "mod" => .Some(.Integer)
+            _ => .None
+        }
+    }
     if a is .Bool {
         return if op == "and" || op == "or" || op == "xor" { .Some(.Bool) } else { .None }
     }
@@ -57,10 +66,15 @@ priv fn binary_sort(op: str, a: Sort, b: Sort) -> Option<Sort> {
     }
 }
 
-priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut needed: u64, depth: u64 = 0) -> Option<Sort> {
+priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut needed: u64, depth: u64 = 0, mathematical: bool = false) -> Option<Sort> {
     if depth >= SMT_TERM_DEPTH { return .None }
     let atom = model_token(text, mut at)
     if atom == "true" || atom == "false" { return .Some(.Bool) }
+    if mathematical && atom.len() > 0 && std.text.is_ascii_digit(atom.byte(0)) {
+        if atom.len() > 1 && atom.byte(0) == '0' { return .None }
+        for i in 1..atom.len() { if !std.text.is_ascii_digit(atom.byte(i)) { return .None } }
+        return .Some(.Integer)
+    }
     if atom != "(" {
         let name = names.lookup(atom) ?? return .None
         if name.needed > needed { needed = name.needed }
@@ -79,22 +93,29 @@ priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut neede
         let n = decimal(model_token(text, mut at)) ?? return .None
         let low = if kind == "extract" { decimal(model_token(text, mut at)) ?? return .None } else { 0u64 }
         if model_token(text, mut at) != ")" { return .None }
-        let .Some(.Bits { width }) = term_sort(text, mut at, names, mut needed, depth + 1) else { return .None }
-        if kind == "extract" {
+        let source = term_sort(text, mut at, names, mut needed, depth + 1, mathematical) ?? return .None
+        if kind == "int_to_bv" {
+            if !mathematical || !(source is .Integer) || !(n == 8 || n == 16 || n == 32 || n == 64) { return .None }
+            .Some(.Bits { width: n })
+        } else if !(source is .Bits) { return .None }
+        else if kind == "extract" {
+            let .Bits { width } = source else { return .None }
             if low > n || n >= width { return .None }
             .Some(.Bits { width: n - low + 1 })
         } else {
+            let .Bits { width } = source else { return .None }
             if (kind != "sign_extend" && kind != "zero_extend") || n > 128 - width { return .None }
             .Some(.Bits { width: width + n })
         }
     } else {
-        let a = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
-        if op == "not" && a is .Bool { .Some(a) }
+        let a = term_sort(text, mut at, names, mut needed, depth + 1, mathematical) ?? return .None
+        if mathematical && (op == "ubv_to_int" || op == "sbv_to_int") && a is .Bits { .Some(.Integer) }
+        else if op == "not" && a is .Bool { .Some(a) }
         else if op == "bvnot" && a is .Bits { .Some(a) }
         else {
-            let b = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
+            let b = term_sort(text, mut at, names, mut needed, depth + 1, mathematical) ?? return .None
             if op == "ite" {
-                let c = term_sort(text, mut at, names, mut needed, depth + 1) ?? return .None
+                let c = term_sort(text, mut at, names, mut needed, depth + 1, mathematical) ?? return .None
                 if !(a is .Bool) || b != c { return .None }
                 .Some(b)
             } else { binary_sort(op, a, b) }
@@ -106,6 +127,7 @@ priv fn term_sort(text: str, mut at: u64, names: Map<str, SmtBinding>, mut neede
 
 priv fn input_sort(input: Input, sort: Sort) -> bool {
     match sort {
+        .Integer => false
         .Bool => input.bits == 0 && !input.signed && input.names.len() == 0
         .Bits { width } => {
             if width != input.bits || !(width == 8 || width == 16 || width == 32 || width == 64) { return false }
@@ -123,7 +145,7 @@ priv fn check_command(line: str, inputs: Vec<Input>, mut scope: Bindings) -> Opt
     if !declare && !define {
         if !line.starts_with("(assert ") { return .Some("unsupported command") }
         let at = 8u64
-        if !(term_sort(line, mut at, scope.names, mut needed) is .Some(.Bool)) { return .Some("invalid assertion") }
+        if !(term_sort(line, mut at, scope.names, mut needed, 0, scope.mathematical) is .Some(.Bool)) { return .Some("invalid assertion") }
         if model_token(line, mut at) != ")" || at != line.len() { return .Some("trailing assertion tokens") }
         return .None
     }
@@ -138,13 +160,14 @@ priv fn check_command(line: str, inputs: Vec<Input>, mut scope: Bindings) -> Opt
     if define && (model_token(line, mut at) != "(" || model_token(line, mut at) != ")") {
         return .Some("expected empty parameter list")
     }
-    let sort = read_sort(line, mut at) ?? return .Some("invalid sort")
+    let sort = read_sort(line, mut at, scope.mathematical) ?? return .Some("invalid sort")
+    if declare && sort is .Integer { return .Some("mathematical values must be defined from checked inputs") }
     if input {
         if scope.inputs >= inputs.len() || inputs[scope.inputs].sym != name || !input_sort(inputs[scope.inputs], sort) {
             return .Some("input does not match its declaration")
         }
     }
-    if define && term_sort(line, mut at, scope.names, mut needed) != .Some(sort) { return .Some("invalid definition or result sort") }
+    if define && term_sort(line, mut at, scope.names, mut needed, 0, scope.mathematical) != .Some(sort) { return .Some("invalid definition or result sort") }
     if model_token(line, mut at) != ")" || at != line.len() { return .Some("trailing declaration tokens") }
     if input { needed = scope.inputs + 1 }
     scope.names.insert(name, SmtBinding { sort, needed })
@@ -152,12 +175,12 @@ priv fn check_command(line: str, inputs: Vec<Input>, mut scope: Bindings) -> Opt
     .None
 }
 
-priv fn bool_goal(text: str, names: Map<str, SmtBinding>, limit: u64) -> bool {
+priv fn bool_goal(text: str, names: Map<str, SmtBinding>, limit: u64, mathematical: bool) -> bool {
     if text.len() > SMT_LINE_LIMIT { return false }
     for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
     let at = 0u64
     let needed = 0u64
-    term_sort(text, mut at, names, mut needed) is .Some(.Bool) && at == text.len() && needed <= limit
+    term_sort(text, mut at, names, mut needed, 0, mathematical) is .Some(.Bool) && at == text.len() && needed <= limit
 }
 
 /// Validate every command and goal, including unused declarations and blocked
@@ -165,7 +188,7 @@ priv fn bool_goal(text: str, names: Map<str, SmtBinding>, limit: u64) -> bool {
 /// grows the symbol table, regardless of the numeric suffix in the input.
 pub fn validate(enc: Encoding) -> Result<(), str> {
     if enc.term_error is .Some(why) { return .Err(why.clone()) }
-    let scope = Bindings {}
+    let scope = Bindings { mathematical: enc.mathematical }
     let start = 0u64
     let line = 1u64
     for i in 0..enc.text.len() {
@@ -197,8 +220,8 @@ pub fn validate(enc: Encoding) -> Result<(), str> {
         let probe = g.kind is .Domain | .NormalExit | .CallEntry
         if probe && (g.known != 0 || g.bad != "false") { return .Err("invalid SMT feasibility probe $i") }
         let limit = if probe { scope.inputs } else { g.known }
-        if !bool_goal(g.reach, scope.names, limit) { return .Err("invalid SMT reachability for goal $i") }
-        if !bool_goal(g.bad, scope.names, limit) { return .Err("invalid SMT violation for goal $i") }
+        if !bool_goal(g.reach, scope.names, limit, enc.mathematical) { return .Err("invalid SMT reachability for goal $i") }
+        if !bool_goal(g.bad, scope.names, limit, enc.mathematical) { return .Err("invalid SMT violation for goal $i") }
     }
     .Ok(())
 }

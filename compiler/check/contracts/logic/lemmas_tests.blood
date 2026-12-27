@@ -1,0 +1,99 @@
+namespace blood.check;
+
+priv fn lemma_fixture(text: str) -> LogicalUnit fails { blood.Rejected, LogicFault } {
+    let tree = blood.parse_proof_source(text)?
+    check_logical_module(tree, blood.digest("lemma tests", [7u8]), [], LogicCatalog {})?
+}
+
+test "a quantified lemma and a checked assertion chain establish only their own claims" {
+    let src = "lemma fn all_bytes() @proof { ensures forall (i: u8) { i == 0 || 255u8 / i > 0 }; } {}\nlemma fn both(x: bool) @proof { ensures if x { x } else { !x }; } { ghost y = x; snapshot prior; set y = !y; assert old[prior](y) == x; assert !y == x; apply all_bytes(); }"
+    let unit = lemma_fixture(src)?
+    let reports = check_lemmas(unit)?
+    assert reports.len() == 2
+    assert reports[0].status is .Established && reports[0].admitted == 1
+    assert reports[1].status is .Established && reports[1].admitted == 2
+    assert reports[1].dependencies == [reports[0].evidence.get()?]
+    let again = check_lemmas(lemma_fixture("\n$src")?)?
+    assert reports[1].evidence == again[1].evidence
+    let missing = check_lemmas(lemma_fixture(src.replace("else { !x }", "else { x }"))?)?
+    assert missing[1].status is .Refuted && missing[1].evidence is .None
+    let wrong = check_lemmas(lemma_fixture(src.replace("!y == x", "y == x"))?)?
+    assert wrong[1].status is .Refuted
+    let leak = "lemma fn bad() @proof { ensures true; } { assert forall (x: bool) { x || !x }; assert x; }"
+    let missing: Option<LogicalUnit> = try lemma_fixture(leak)
+    assert missing is .None
+}
+
+test "lemma clients owe each instantiated premise and cannot use an empty or sampled domain" {
+    let src = "lemma fn use() @proof { ensures true; } { apply restricted(1u8); }\nlemma fn restricted(x: u8) @proof { requires x > 0; ensures 255u8 / x > 0; } {}"
+    let rows = check_lemmas(lemma_fixture(src)?)?
+    assert rows[0].status is .Established && rows[1].admitted == 255
+    let bad = check_lemmas(lemma_fixture(src.replace("1u8", "0u8"))?)?
+    assert bad[0].status is .Refuted && bad[0].reason.contains("precondition")
+    let contradiction = check_lemmas(lemma_fixture(src.replace("requires x > 0;", "requires x > 0; requires x == 0;"))?)?
+    assert contradiction[0].status is .Open && contradiction[1].status is .Open
+    assert contradiction[0].evidence is .None && contradiction[1].evidence is .None
+    let wide = check_lemmas(lemma_fixture("lemma fn large(x: u64) @proof { ensures x == x; } {}")?)?
+    assert wide[0].status is .Open
+    let partial = check_lemmas(lemma_fixture("lemma fn bad() @proof { ensures 1u8 / 0u8 > 0; } {}")?)?
+    assert partial[0].status is .Open
+    let missing: Option<LogicalUnit> = try lemma_fixture("lemma fn bad() @proof { ensures false; } { assume false; }")
+    assert missing is .None
+}
+
+test "a proposed existential witness is checked even if a different value works" {
+    let unit = lemma_fixture("lemma fn choice() @proof { ensures exists (b: bool) { b }; } {}")?
+    let nodes = unit.proof.definition.attachments[0].nodes
+    let node = for i in 0..nodes.len() { if nodes[i].code is .Exists { break i } } else { assert false; return }
+    let hint = LemmaWitness { unit: unit.numeric_key, attachment: 0, node, values: [LogicModel.truth(true)] }
+    let good = check_lemmas(unit, [], [hint.clone()])?
+    assert good[0].status is .Established
+    hint.values[0] = LogicModel.truth(false)
+    let bad = check_lemmas(unit, [], [hint.clone()])?
+    assert bad[0].status is .Refuted && bad[0].reason.contains("witness")
+    hint.values[0] = model_byte(1)?
+    let wrong = check_lemmas(unit, [], [hint.clone()])?
+    assert wrong[0].status is .Open
+    hint.unit = blood.zero_hash()
+    assert (try check_lemmas(unit, [], [hint])) is .Err
+}
+
+test "self reference or mutually assumed lemmas never supply evidence" {
+    for src in [
+        "lemma fn a() @proof { ensures true; } { apply a(); }",
+        "lemma fn a() @proof { ensures true; } { apply b(); }\nlemma fn b() @proof { ensures true; } { apply a(); }"
+    ] {
+        let rows = check_lemmas(lemma_fixture(src)?)?
+        assert rows.len() > 0 && rows.all(|r| r.status is .Open && r.evidence is .None)
+    }
+}
+
+test "an imported lemma is rechecked and revocation invalidates the client" {
+    let src = "namespace lib; pub lemma fn p(x: bool) @proof { ensures x || !x; } { assert true; }"
+    let tree = blood.parse_proof_source(src)?
+    let producer = lemma_fixture(src)?
+    let call = lemma_reference(tree, producer, 0)?
+    let client_tree = blood.parse_proof_source("namespace app; lemma fn client() @proof { ensures true; } { apply lib.p(false); }")?
+    let env = LogicCatalog { calls: [call.clone()] }
+    let module = blood.digest("client", [8u8])
+    let client = check_logical_module(client_tree, module, [], env.clone())?
+    let now = check_lemmas(client, [producer.clone()])?
+    assert now[0].status is .Established && now[0].dependencies.len() == 1
+    let revoked = check_lemmas(client)?
+    assert revoked[0].status is .Open && revoked[0].evidence is .None
+    let changed = check_lemmas(client, [lemma_fixture(src.replace("assert true", "assert false"))?])?
+    assert changed[0].status is .Open && changed[0].evidence is .None
+    let other = check_lemmas(client, [lemma_fixture(src.replace("x || !x", "true"))?])?
+    assert other[0].status is .Open && other[0].reason.contains("interface")
+    let renewed = check_lemmas(client, [lemma_fixture(src.replace("assert true", "assert x == x"))?])?
+    assert renewed[0].status is .Established && renewed[0].evidence != now[0].evidence
+    env.calls[0].evidence = blood.proof_no_evidence()
+    let by_name = check_logical_module(client_tree, module, [], env)?
+    let forged = check_lemmas(by_name, [producer.clone()])?
+    assert forged[0].status is .Open
+    let private = lemma_fixture(src.replace("pub lemma", "priv lemma"))?
+    assert (try lemma_reference(tree, private, 0)) is .Err
+    let corrupt = producer.clone()
+    corrupt.numeric_key = blood.zero_hash()
+    assert (try check_lemmas(client, [corrupt])) is .Err
+}

@@ -84,10 +84,14 @@ priv fn contract_generated(names: Map<str, blood_core.DefName>, sites: ImportSit
 priv fn contract_property(g: ContractGoal) -> str {
     match g.clause {
         "requires" => if g.diagnostic.declaration is .Some(s) { s.text.clone() } else { "precondition (source unavailable)" }
-        "ensures" => if g.diagnostic.site is .Some(s) { s.text.clone() } else { "postcondition (source unavailable)" }
+        "ensures" => {
+            let claim = if g.diagnostic.site is .Some(s) { s.text.clone() } else { "postcondition (source unavailable)" }
+            if g.id.contains("/logical/") { "${g.operation} for $claim" } else { move claim }
+        }
         "requires-safety" => "evaluating the preconditions of ${g.callee} does not trap"
         "domain" => "some input satisfies every entry condition"
         "exit" => "some admitted input returns successfully"
+        "lemma" => "${g.operation} holds for every admitted assignment"
         "safety" => {
             if g.mode == EXIT_POLICY { return g.operation.clone() }
             if g.operation == "assertion_failed" {
@@ -95,7 +99,7 @@ priv fn contract_property(g: ContractGoal) -> str {
                 if g.diagnostic.site is .Some(s) { return "assertion holds at ${s.text}" }
                 return "assertion holds"
             }
-            if g.mode == WRAP_CLAIM { return "${g.operation} fits its integer type without wrapping" }
+            if g.mode == WRAP_CLAIM || g.mode == DESCENT_WRAP { return "${g.operation} fits its integer type without wrapping" }
             if g.mode == "unread refinement" { return "${g.operation} satisfies the unresolved refinement" }
             if g.mode.starts_with("inclusive range [") {
                 if g.operation == "refinement predicate" { return "predicate agrees with the ${g.mode}" }
@@ -227,6 +231,15 @@ priv fn contract_explain(mut text: str, g: ContractGoal, listed: bool = false) {
     else { text.push("    goal ${x.key}  ${x.property}\n") }
     if x.original is .Some(s) { text.push("    original expression at ${contract_location(s)}\n") }
     if g.gap != "" { text.push("    evidence ${g.gap}\n") }
+    if g.lemma is .Some(row) {
+        if row.key != "" {
+            text.push("    admitted ${row.admitted} of ${row.total} assignments  evidence ${row.key}\n")
+        } else if row.failed_rank is .Some(rank) {
+            text.push("    failing assignment rank $rank  proof node ${row.node}\n")
+        }
+        for dep in row.dependencies { text.push("    lemma dependency $dep\n") }
+        return
+    }
     if g.verdict != "refuted" { return }
     if g.failure.len() == 0 { text.push("    failure path unavailable\n"); return }
     for i in 0..g.failure.len() {

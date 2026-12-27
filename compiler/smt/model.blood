@@ -3,8 +3,13 @@
 /// is removed because of it, and every contract still runs.
 namespace blood.smt;
 
-/// One nominal type as the encoder needs it: field names of a struct, variant names of an enum.
-pub struct Nominal { fields: Vec<str> = [], variants: Vec<str> = [] }
+/// Indexed by the layout reference of the declaring BIR unit. A variant
+/// label alone cannot establish that a projected payload field exists.
+pub struct Nominal {
+    fields: Vec<str> = []
+    variants: Vec<str> = []
+    pub payloads: Vec<u64> = []
+}
 
 /// What a parameter's declared type promises beyond its BIR type, which keeps no refinement.
 @derive(Copy, bind.Pack)
@@ -42,6 +47,12 @@ pub struct Feasibility {
 
 /// A closed function body and the tables its ids index.
 pub struct Proc {
+    pub ghosts: Vec<blood.codec.ProofAttachment> = []
+    pub recurrence: Option<Recurrence> = .None
+    pub specs: ScalarSpecs = ScalarSpecs {}
+    pub induction: Option<Induction> = .None
+    pub logical: Vec<blood.codec.ProofNode> = []
+    pub logical_gap: Option<str> = .None
     name: str
     pub contract: Option<CallSpec> = .None
     pub laws: Refinements = Refinements {}
@@ -67,11 +78,15 @@ pub struct ValueId { priv raw: u64 }
 /// sharing a value never copies an expression.
 @derive(Eq)
 pub enum Val {
+    /// Storage without a value. Never create a solver input for this case.
+    Uninit
     Unit
     Bool { t: str }
     Int { t: str, bits: u64, signed: bool }
     /// A slice, text or buffer known only by its length.
     Seq { len: str }
+    /// A typed range of immutable elements. Its offset is in elements.
+    Window { data: SequenceWindow }
     /// A struct or tuple, by field.
     Rec { fields: Vec<Val> }
     /// An enum: the live variant's index, and the payload of each variant some path built.
@@ -180,6 +195,9 @@ pub struct Goal {
 
 /// Everything one function needs from a solver run.
 pub struct Encoding {
+    /// Explicit opt-in to a second validated grammar. Runtime inputs retain
+    /// their fixed widths. Logical integer variables are derived terms.
+    pub mathematical: bool = false
     /// The exact modular witness appends definitions after this byte.
     /// The proof driver checks the boundary before splitting questions.
     pub witness_start: Option<u64> = .None

@@ -1,0 +1,52 @@
+namespace blood.smt;
+
+priv fn ranked_body(target: u64, stalled: bool) -> Proc fails { blood.Rejected } {
+    let arg = if stalled { 0u32 } else { 1u32 }
+    let f = et_fn(2, 0, 2, [2, 2, 1, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_bin(2, 2, .Gt, 0, 1)], et_branch(2, 1, 2))
+        et_block(1, [.Call { dst: 3, callee: 0, args: [
+            .ByValue { reg: arg, convention: .Read }, .ByValue { reg: 1, convention: .Read }] }],
+            .Return { value: 3, origin: .None })
+        et_block(2, [], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("smaller", move f, [.Some(target)])
+    let u = LogicalSort.Machine { bits: 8, signed: false }
+    pr.contract = .Some(CallSpec { params: [u, u], result: u })
+    let source = "fn smaller(x: u8, y: u8) -> u8 @proof { decreases(math.nat(x)); } { if x > y { smaller(y, y) } else { x } }"
+    let tree = blood.resolve.parse_for_path("smaller.blood", source)?
+    assert load_recurrence(mut pr, tree.items[0].logical.view_of())
+    assert recurrence_group(pr) is .None && recurrence_ready(pr, 1) && !recurrence_ready(pr, 2)
+    select_recurrence(mut pr, blood.digest("recursion", [1u8]))
+    move pr
+}
+
+test "a recursive obligation uses the actual argument before applying the result contract" {
+    let mode = Feasibility { domain: true, normal_exit: true, modular: true, safety: true }
+    let direct = Program { procs: [ranked_body(0, false)?] }
+    let e = encode(direct, 0, et_params(), mode)
+    assert e.mathematical && validate(e) is .Ok
+    let root = safety_row(e, "logical/0/recursive")
+    let edge = safety_row(e, "op/1/0/recursive")
+    assert root.blocked is .None && edge.blocked is .None && edge.inexact is .None
+    assert safety_row(e, "exit").blocked is .None
+    assert e.text.contains("(ubv_to_int i0)") && e.text.contains("(ubv_to_int i1)")
+    let stalled = Program { procs: [ranked_body(0, true)?] }
+    let bad = encode(stalled, 0, et_params(), mode)
+    assert validate(bad) is .Ok && !bad.text.contains("(ubv_to_int i1)")
+    assert safety_row(bad, "op/1/0/recursive").bad != "false"
+    let mutual = Program { procs: [ranked_body(1, false)?, ranked_body(0, true)?] }
+    for i in 0..2 {
+        let check = encode(mutual, i, et_params(), mode)
+        assert validate(check) is .Ok && safety_row(check, "op/1/0/recursive").blocked is .None
+    }
+    let missing = encode(direct, 0, et_params(), Feasibility { domain: true, normal_exit: true, safety: true })
+    assert missing.term_error is .Some
+}
+
+test "a recursive body cannot witness its own successful return" {
+    let p = Program { procs: [ranked_body(0, true)?] }
+    p.procs[0].f.blocks[0].term = .Jump { target: 1 }
+    let e = encode(p, 0, et_params(), Feasibility { domain: true, normal_exit: true, modular: true, safety: true })
+    let exit = safety_row(e, "exit")
+    assert exit.reach == "false" && (exit.inexact is .Some || exit.blocked is .Some)
+}

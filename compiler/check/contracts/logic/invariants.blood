@@ -1,0 +1,135 @@
+/// Bind a typed executable loop to the exact logical subtrees that were
+/// checked at its header. Neither successful binding nor an absent predicate
+/// is a verdict about the entering or continuing edges.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub struct LoopBinding {
+    pub binding: blood.ProofUse
+    pub local: blood.LocalId
+}
+
+@derive(Eq)
+pub struct LoopInvariant {
+    pub head: blood.cfg.BlockId
+    pub origin: u32
+    /// Position in function_proofs. The ordinal counts all clauses of the
+    /// section. [start, end) is just the predicate, in canonical preorder.
+    pub attachment: u64
+    pub ordinal: u64
+    pub start: u64
+    pub end: u64
+    pub bindings: Vec<LoopBinding> = []
+}
+
+/// The checked host was bound before the logical bytes entered its stem.
+/// Restore them, recompute the same closed body identity and compare the
+/// entire typed graph. In particular, no renumbering can move a local.
+priv fn invariant_graph(move checked: blood.Checked, cfg: blood.cfg.Cfg, raw: Vec<u8>) -> bool {
+    let .Fn { func } = checked.def.kind else { return false }
+    if func.logical.len() != 0 || checked.def.slots.len() != 0 || checked.def.group is .Some { return false }
+    checked.def.kind = .Fn { func: blood.DefFn { logical: raw.clone(), ..func.clone() } }
+    let encoded: Option<Vec<u8>> = try blood.codec.encode(checked.def)
+    let .Some(bytes) = encoded else { return false }
+    let decoded: Option<blood.Def> = try blood.codec.decode(bytes.view_of())
+    let .Some(d) = decoded else { return false }
+    let sigs = blood.Sigs.empty()
+    let signature: Option<blood.Sig> = try sig_of(d, sigs)
+    let .Some(sig) = signature else { return false }
+    let .Ok(hash) = (try stage_hash_slots(d, sigs, [], sig, OpenSet {}, .None)) else { return false }
+    if hash != cfg.header.hash { return false }
+    checked.cfg.header.hash = hash
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    bind.Pack.pack(checked.cfg, mut a.items)
+    bind.Pack.pack(cfg, mut b.items)
+    a == b
+}
+
+priv fn invariant_bindings(nodes: Vec<blood.codec.ProofNode>, start: u64, end: u64, host: blood.ProofHost)
+    -> Option<Vec<LoopBinding>> {
+    let bindings: Vec<LoopBinding> = []
+    for i in start..end {
+        let n = nodes[i]
+        if !(n.code is .Name) { continue }
+        let .Binding { role, .. } = n.resolved.referent else { return .None }
+        if !(role is .Parameter | .Local) { return .None }
+        if bindings.any(|b| b.binding == n.resolved) { continue }
+        let entry: Option<blood.LocalId> = for v in host.visible {
+            if v.available && v.binding == n.resolved { break v.local }
+        } else { .None }
+        bindings.push(LoopBinding { binding: n.resolved, local: entry? })
+    }
+    .Some(move bindings)
+}
+
+priv fn loop_header_rows(d: blood.codec.ProofDefinition, inventory: blood.ProofInventory, links: Vec<LoopAttachment>)
+    -> Option<LoopHeaders> {
+    let sections = Map.new<u32, u64>()
+    for i in 0..links.len() {
+        if sections.contains(links[i].seat.site) { return .None }
+        sections.insert(links[i].seat.site, i)
+    }
+    let total: u64 = 0
+    let out = LoopHeaders {}
+    for j in 0..d.attachments.len() {
+        let a = d.attachments[j]
+        if !(a.nodes[0].code is .Loop) { continue }
+        let link = links[sections.lookup(a.seat.site)?]
+        let seat = link.seat
+        seat.surface = .None
+        if seat != a.seat { return .None }
+        total += 1
+        // The checked codec validated each node arity and subtree boundary.
+        let ends = logic_subtree_ends(a.nodes)
+        let next: u64 = 1
+        let measured = false
+        for ordinal in 0..a.nodes[0].arity {
+            let clause = next
+            next = ends[clause]
+            if a.nodes[clause].code is .Decreases {
+                if measured { return .None }
+                measured = true
+                let components = measure_parts(a.nodes, ends, clause, inventory.hosts[link.section.to_u64()])?
+                out.measures.push(LoopMeasure { head: link.head, origin: link.origin, attachment: j, ordinal, components })
+                continue
+            }
+            if !(a.nodes[clause].code is .Invariant) { continue }
+            let start = clause + 1
+            if a.nodes[clause].arity != 1 || a.nodes[start].resolved.ty != blood.proof_builtin_type("bool") { return .None }
+            let bindings = invariant_bindings(a.nodes, start, next, inventory.hosts[link.section.to_u64()])?
+            out.invariants.push(LoopInvariant { head: link.head, origin: link.origin, attachment: j, ordinal, start, end: next, bindings })
+        }
+    }
+    if total != links.len() { return .None }
+    .Some(move out)
+}
+
+/// A single self-contained annotated function, using the same namespace as
+/// ingestion. Unsupported binders or a mismatch with the selected graph,
+/// loop trace or checked logical bytes leave the whole inventory unavailable.
+pub fn loop_headers(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,
+                    inherited: str = "") -> Option<LoopHeaders> {
+    let tree = (try blood.parse_proof_source(item_text, inherited)).ok()?
+    if tree.items.len() != 1 || tree.proofs.items.len() != 0 || tree.proofs.sections.len() == 0 { return .None }
+    let d = (try blood.codec.function_proofs(logical.view_of())).ok()?
+    let module = d.attachments[0].seat.module
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let (host, checked, p) = (try logic_host_evidence(tree, 0, module, names, true)).ok()?
+    let .Some(seen) = checked.loop_trace else { return .None }
+    if seen != trace { return .None }
+    if !invariant_graph(move checked, cfg, logical) { return .None }
+    let seat = host.seat
+    let owners: Vec<blood.ProofHostOwner> = [move host]
+    let inventory = blood.proof_inventory(tree, owners, []).ok()?
+    let links = loop_attachments(tree, p, seat, inventory.bindings, trace)?
+    let unit = (try check_logical_module(tree, module, owners, LogicCatalog {}, .None)).ok()?
+    let expected = (try seal_erasure(unit.proof.definition.clone())).ok()?
+    if expected != logical { return .None }
+    loop_header_rows(unit.proof.definition, inventory, links)
+}
+
+pub fn loop_invariants(item_text: str, cfg: blood.cfg.Cfg, trace: blood.cfg.LoopTrace, logical: Vec<u8>,
+                       inherited: str = "") -> Option<Vec<LoopInvariant>> {
+    .Some(loop_headers(item_text, cfg, trace, logical, inherited)?.invariants)
+}

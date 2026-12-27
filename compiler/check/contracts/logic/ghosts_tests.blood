@@ -1,0 +1,114 @@
+namespace blood.check;
+
+priv fn ghost_input(move value: LogicModel, index: u32 = 0, role: blood.ProofRole = .Parameter) -> GhostValue {
+    let binding = blood.ProofUse { ty: value.ty().key, referent: .Binding { role, scope: 0, index } }
+    GhostValue { binding, value: move value }
+}
+
+test "ghost arguments distinguish function entry, call entry and a prior logical assignment" {
+    let src = "fn f(mut x: u8) -> u8 @proof { ghost(a: u8); requires x == a; } { @proof { ghost v = x; snapshot saved; set v = v + 1u8; }; x = 9u8; @proof { assert old[saved](v) == a && old(x) != x; }; g(x) @proof(old(x), x, old[saved](v), v) }"
+    let tree = blood.parse_proof_source(src)?
+    let host = logical_fixture(tree)
+    let owner = host.seat.owner
+    let .Arguments { call, .. } = tree.proofs.sections[3] else { assert false; return }
+    let env = LogicCatalog {}
+    let byte = logic_builtin("u8").get()?
+    env.ghost_args.insert(blood.Ordinal.index(call).to_u32(), [byte, byte, byte, byte])
+    let unit = check_logical_module(tree, host.seat.module, [host.clone()], env.clone())?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let warm = check_logical_module(tree, host.seat.module, [host.clone()], env.clone(), .Some(bytes))?
+    let entry: Vec<GhostValue> = [ghost_input(model_byte(4)?), ghost_input(model_byte(4)?, 0, .GhostParam)]
+    let visits: Vec<GhostVisit> = [
+        GhostVisit { attachment: 1, live: [ghost_input(model_byte(4)?)] },
+        GhostVisit { attachment: 2, live: [ghost_input(model_byte(9)?)] },
+        GhostVisit { attachment: 3, live: [ghost_input(model_byte(9)?)] }
+    ]
+    let expected: Vec<LogicModel> = [LogicModel.truth(true), model_byte(4)?, model_byte(9)?, model_byte(4)?, model_byte(5)?]
+    let before = observe_ghosts(unit, owner, entry, visits)?
+    let after = observe_ghosts(warm, owner, entry, visits)?
+    assert before.len() == 5 && after.len() == 5
+    for i in 0..5 {
+        assert before[i].value == expected[i] && after[i].value == expected[i]
+    }
+    assert unit.ghost_moment(3, 2) is .Some(.Entry)
+    assert unit.ghost_moment(3, 3) is .Some(.Call { site }) && site == unit.proof.definition.attachments[3].seat.site
+    assert unit.ghost_moment(3, 6) is .Some(.Label { attachment: 1, .. })
+    assert (try observe_ghosts(unit, owner, entry, [visits[2].clone()])) is .Err
+    assert (try observe_ghosts(unit, owner, [], visits)) is .Err
+    assert (try observe_ghosts(unit, blood.zero_hash(), entry, visits)) is .Err
+    visits[2].live.push(ghost_input(model_byte(0)?, 0, .Ghost))
+    assert (try observe_ghosts(unit, owner, entry, visits)) is .Err
+    let missing = blood.parse_proof_source("fn f(mut x: u8) -> u8 @proof { ghost(a: u8); } { g(x) }")?
+    assert (try check_logical_module(missing, host.seat.module, [logical_fixture(missing)], env)) is .Err
+}
+
+test "ghost index and sequence read the same frozen version even after later updates" {
+    let src = "fn f(xs: [u8], mut i: u8) -> u8 { @proof { snapshot before; }; i = 1u8; @proof { assert old[before](xs[i]) == 42 && xs[i] == 8; }; 0u8 }"
+    let tree = blood.parse_proof_source(src)?
+    let host = logical_fixture(tree)
+    let env = LogicCatalog {}
+    let initial = model_octets([42])?
+    let seq = initial.ty()
+    env.types.insert(seq.key, seq.sort)
+    host.params = [seq.key, blood.proof_builtin_type("u8")]
+    let unit = check_logical_module(tree, host.seat.module, [host.clone()], env.clone())?
+    let visits: Vec<GhostVisit> = [
+        GhostVisit { attachment: 0, live: [ghost_input(initial.clone()), ghost_input(model_byte(0)?, 1)] },
+        GhostVisit { attachment: 1, live: [ghost_input(model_octets([7, 8])?), ghost_input(model_byte(1)?, 1)] }
+    ]
+    let yes = observe_ghosts(unit, host.seat.owner, [], visits)?
+    assert yes.len() == 1 && yes[0].value == LogicModel.truth(true)
+    visits[0].live[0].value = model_octets([7])?
+    let no = observe_ghosts(unit, host.seat.owner, [], visits)?
+    assert no[0].value == LogicModel.truth(false)
+    visits[0].live[1].value = model_byte(1)?
+    assert (try observe_ghosts(unit, host.seat.owner, [], visits)) is .Err
+    let mutable = blood.parse_proof_source("fn f(mut xs: [u8], i: u8) -> u8 @proof { ensures { r => old(xs[i]) == r }; } { 0u8 }")?
+    let other = logical_fixture(mutable)
+    other.params = host.params.clone()
+    assert (try check_logical_module(mutable, other.seat.module, [other.clone()], env)) is .Err
+}
+
+test "ghost effects cannot select executable behavior or mutate, move or borrow a runtime binding" {
+    let module = blood.digest("noninterference", [7u8])
+    for text in [
+        "fn f(x: u8) -> u8 { @proof { ghost y = true; }; if y { 0u8 } else { x } }",
+        "fn f(mut x: u8) { @proof { set x = 1u8; } }",
+        "fn f(move x: u8) -> u8 { @proof { ghost y = move x; }; x }",
+        "fn f(mut x: u8) { @proof { ghost y = mut x; } }",
+        "fn f(x: u8) { @proof { ghost y = read_device(); } }",
+        "fn f(x: u8) @proof { ghost(y: u8); } { @proof { set y = x; } }",
+        "fn f(x: u8) { while true { @proof { snapshot now; }; break }; @proof { assert old[now](x) == x; } }",
+        "fn f(x: u8) { @proof { snapshot now; }; let x = 1u8; @proof { assert old[now](x) == x; } }"
+    ] {
+        let refused: Option<LogicalUnit> = try check_closed_logic(text, module)
+        assert refused is .None
+    }
+    let source = "fn f(mut x: u8) { while x > 0u8 { @proof { snapshot now; }; x = 0u8; @proof { assert old[now](x) == old(x) && x == 0; }; break } }"
+    let unit = check_closed_logic(source, module)?
+    let owner = unit.proof.definition.attachments[0].seat.owner
+    let values: Vec<GhostValue> = [ghost_input(model_byte(2)?)]
+    let visits: Vec<GhostVisit> = [GhostVisit { attachment: 0, live: values.clone() },
+        GhostVisit { attachment: 1, live: [ghost_input(model_byte(0)?)] }]
+    let report = observe_ghosts(unit, owner, values, visits)?
+    assert report.len() == 1 && report[0].value == LogicModel.truth(true)
+    visits.push(GhostVisit { attachment: 1, live: [ghost_input(model_byte(0)?)] })
+    assert (try observe_ghosts(unit, owner, values, visits)) is .Err
+}
+
+test "a ghost actual after a move must use an earlier saved observation" {
+    for actual in ["x", "old[prior](x)"] {
+        let src = "fn f(move x: u8) -> u8 { @proof { snapshot prior; }; g(move x) @proof($actual) }"
+        let tree = blood.parse_proof_source(src)?
+        let host = logical_fixture(tree)
+        let .Arguments { call, .. } = tree.proofs.sections[1] else { assert false; return }
+        let env = LogicCatalog {}
+        env.ghost_args.insert(blood.Ordinal.index(call).to_u32(), [logic_builtin("u8").get()?])
+        let result: Result<LogicalUnit, LogicFault> = try check_logical_module(tree, host.seat.module, [host.clone()], env)
+        if actual == "x" { assert result is .Err; continue }
+        let .Ok(unit) = result else { assert false; return }
+        let visits: Vec<GhostVisit> = [GhostVisit { attachment: 0, live: [ghost_input(model_byte(3)?)] }, GhostVisit { attachment: 1 }]
+        let rows = observe_ghosts(unit, host.seat.owner, [], visits)?
+        assert rows.len() == 1 && rows[0].value == model_byte(3)?
+    }
+}

@@ -1,0 +1,68 @@
+/// A cyclic member cannot be queued on the strength of a peer's
+/// conditional result. Close the whole component at once, only after
+/// matching each member's entry and each internal call to the same key.
+namespace blood.drive;
+
+priv fn recursion_answer(d: ContractDef, source: ContractSource, key: blood.Hash, path: str, entry: bool,
+                         by_id: Map<str, u64>) -> bool {
+    let i = by_id.lookup("${d.id}/$path") ?? return false
+    let g = d.goals[i]
+    g.origin == recursive_origin(source, key, path) && g.clause == "ensures" &&
+        (g.verdict == "proved" || (!entry && g.verdict == "unreachable"))
+}
+
+priv fn recursive_evidence(m: ContractMember, d: ContractDef, key: blood.Hash, inside: Set<str>) -> bool {
+    let .Some(source) = m.source else { return false }
+    let by_id = Map.new<str, u64>()
+    let count = 0u64
+    let domain = false
+    for i in 0..d.goals.len() {
+        let g = d.goals[i]
+        if g.clause == "domain" && g.verdict == "proved" { domain = true }
+        if !g.id.ends_with("/recursive") { continue }
+        if by_id.contains(g.id) { return false }
+        by_id.insert(g.id.clone(), i)
+    }
+    if !domain || !recursion_answer(d, source, key, "logical/0/recursive", true, by_id) { return false }
+    for edge in m.calls {
+        if !inside.contains(edge.target) { continue }
+        let path = "op/${edge.block}/${edge.instruction}/recursive"
+        if !recursion_answer(d, source, key, path, false, by_id) { return false }
+        count += 1
+    }
+    count != 0 && count + 1 == by_id.len()
+}
+
+priv fn joint_derivation(rep: ContractReport, group: blood.check.RecursionGroup, result: Vec<ContractDischarge>,
+                         by_id: Map<str, u64>, defs: Map<str, u64>) -> bool {
+    if !(group.rule is .Acyclic | .Descent) { return false }
+    let inside = Set.new<str>()
+    for i in group.members { let _ = inside.insert(rep.scope[i].id.clone()) }
+    for i in group.members {
+        let m = rep.scope[i]
+        if !result[i].conditional || !result[i].feasible { return false }
+        if group.rule is .Descent {
+            let at = defs.lookup(m.id) ?? return false
+            if !recursive_evidence(m, rep.defs[at], group.key, inside) { return false }
+        }
+        for e in m.calls {
+            let target = by_id.lookup(e.target) ?? return false
+            let callee = rep.scope[target]
+            if !usable_promise(callee) || e.promise != callee.interface_digest || e.witness_body != callee.body { return false }
+            if !inside.contains(e.target) && !result[target].closed { return false }
+        }
+    }
+    true
+}
+
+/// Ordinary independent derivations have already closed. The reverse
+/// topological order also permits a nonrecursive caller of a proved SCC.
+priv fn discharge_recursive(rep: ContractReport, mut result: Vec<ContractDischarge>, by_id: Map<str, u64>, defs: Map<str, u64>) {
+    let .Some(groups) = recursion_inventory(rep) else { return }
+    for group in groups {
+        if group.rule is .Acyclic && result[group.members[0]].closed { continue }
+        if joint_derivation(rep, group, result, by_id, defs) {
+            for i in group.members { result[i].closed = true }
+        }
+    }
+}

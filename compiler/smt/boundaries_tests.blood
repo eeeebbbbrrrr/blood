@@ -66,9 +66,9 @@ test "a field store preserves its sibling, a move, drop or mutable loan loses th
     assert q.fr.regs[0] is .Int && q.fr.regs[0] == q.fr.regs[2]
     assert q.fr.regs[1] == .Int { t: "(_ bv12 8)", bits: 8, signed: false }
     assert q.fr.regs[3] == q.fr.regs[1] && q.fr.regs[4] == q.fr.regs[1]
-    assert q.st.slots[1].value is .Lost
+    assert q.st.slots[1].value is .Uninit
     feed(mut q, [et_store(1, 1), .DropSlot { slot: 1 }])
-    assert q.st.slots[1].value is .Lost
+    assert q.st.slots[1].value is .Uninit
     feed(mut q, [et_store(1, 1), .LendPlace { dst: 5, place: et_place(1) }, et_load(6, 1)])
     assert q.fr.regs[6] is .Lost
 }
@@ -149,13 +149,16 @@ test "unsupported arithmetic taints dependent goals and an explicit trap stops t
 test "lazy input fields reuse their symbols and enum and length assumptions reject out-of-domain values" {
     let q = probe([.Enum { def: 0 }, .Struct { def: 1 }, .Slice { elem: 2 }, .Scalar { scalar: .U32 },
         .Scalar { scalar: .U64 }], [4, 5, 7, 2, 2, 8, 2, 7], [6])
-    q.program.procs[0].nominals.insert(0, Nominal { variants: ["A", "B"] })
+    q.program.procs[0].nominals.insert(0, Nominal { variants: ["A", "B"], payloads: [0, 1] })
     q.program.procs[0].nominals.insert(1, Nominal { fields: ["item"] })
     q.fr.regs[0] = object(mut q.ex, "choice", false)
     q.fr.regs[1] = object(mut q.ex, "box", false)
     q.st.slots[0].value = object(mut q.ex, "s", false)
+    feed(mut q, [.ExtractEnumTag { dst: 2, enum_hash: 0, src: 0 }])
+    let switch = compiler.BirTerminator.Switch { discr: 2, discr_ty: .U32,
+        cases: [compiler.BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }
+    edge_tag(mut q.st, q.fr, switch, 1)
     feed(mut q, [
-        .ExtractEnumTag { dst: 2, enum_hash: 0, src: 0 }
         .ExtractEnumField { dst: 3, enum_hash: 0, variant_idx: 1, field_idx: 0, src: 0 }
         .ExtractField { dst: 4, base_ty: 5, base: 1, field_idx: 0 }
         .SliceLen { dst: 5, place: et_place(0) }

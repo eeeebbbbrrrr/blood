@@ -138,7 +138,8 @@ priv fn qt_verify_derived_header(env: blood.Sigs, own_row: u32, expanded: blood.
 /// doc or local spelling edit stops at one definition and wakes no caller.
 pub fn front_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let std_rows = QtStdRows {}
-    qt_run_types(mut ctx, product, .Heads, mut std_rows)?
+    let loops: Option<blood.cfg.LoopTrace> = .None
+    qt_run_types(mut ctx, product, .Heads, mut std_rows, mut loops)?
 }
 
 priv fn qt_header(hash: blood.Hash) -> Vec<blood_core.Output> {
@@ -630,6 +631,7 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
     move draft: blood.Draft,
     move env: blood.Sigs,
     coh_env: Option<blood.Sigs>,
+    trace_loops: bool,
 ) -> QtCheck fails { blood_core.ReadFault } {
     let own_sig = env.sig_view(member.row.to_u64()).to_owned()
     let subject = env.defs[member.row]
@@ -677,7 +679,7 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
         let (checked, cand) = blood.check.check_subject_with_sig(
             move draft, move env, .Some(subject), own_sig, names.home, names.own_path, .Some(member.trust),
             move check_meta, .Some(own_pkg_id), names.row_pkgs.clone(), names.row_trusts.clone(),
-            own_ns, names.row_ns.clone(), visibility,
+            own_ns, names.row_ns.clone(), visibility, trace_loops,
         )?
         .Checked { checked, cand, impl_written_ops }
     } catch {
@@ -812,7 +814,8 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(
     qt_outputs(move core, [])
 }
 
-priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, lookup: DotSearch, mut std_rows: QtStdRows) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, lookup: DotSearch,
+    mut std_rows: QtStdRows, mut loops: Option<blood.cfg.LoopTrace>) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
     let v = SigsView { dispatch_names: false }
     let start = qt_types_start(mut ctx, mut v, id)?
@@ -830,11 +833,17 @@ priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
 
     let names = qt_types_bind_env(mut ctx, home, mut env)?
     let was_open = draft.open.len() != 0
-    let result = qt_types_check(mut ctx, home, names, w, move draft, move env, coh_env)?
+    let result = qt_types_check(mut ctx, home, names, w, move draft, move env, coh_env, loops is .Some)?
     match move result {
-        .RetryDeclarations => qt_run_types(mut ctx, product, .Declarations, mut std_rows)?
+        .RetryDeclarations => qt_run_types(mut ctx, product, .Declarations, mut std_rows, mut loops)?
         .Refused(answer) => qt_outputs(move answer, [])
-        .Checked { checked, cand, impl_written_ops } => qt_types_finish(mut ctx, home, names, w, was_open, move law, move checked, move cand, move impl_written_ops)?
+        .Checked { checked, cand, impl_written_ops } => {
+            if loops is .Some {
+                loops = move checked.loop_trace
+                checked.loop_trace = .None
+            }
+            qt_types_finish(mut ctx, home, names, w, was_open, move law, move checked, move cand, move impl_written_ops)?
+        }
     }
 }
 

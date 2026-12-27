@@ -65,7 +65,7 @@ test "a specialized call and its trapping precondition round trip with exact loc
         let validated = read.cs.validate_proof_units(link, prog, [u.ui for u in units])?
         let .Ok((_, checked)) = validated else { assert false; return }
         let .Ok(bodies) = contract_bodies(prog, units, move checked, read.sites, mut rep) else { assert false; return }
-        let (origins, _) = contract_manifest(mut read.cs, prog, units, bodies, read.sites, mut rep)?
+        let (origins, _) = contract_manifest(mut read.cs, prog, units, mut bodies, read.sites, mut rep)?
         contract_generated(origins, read.sites, mut rep)
         contract_freeze(mut rep)
         let jobs = contract_jobs(units, bodies, read.sites, rep)

@@ -1,0 +1,143 @@
+/// A lemma may be used only after checking its entire admitted domain.
+/// Reports describe results. No caller can submit one as a proof input.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub enum LemmaStatus { Established, Refuted, Open }
+
+pub struct LemmaWitness {
+    pub unit: blood.Hash
+    pub attachment: u64
+    pub node: u64
+    pub values: Vec<LogicModel>
+}
+
+pub struct LemmaReport {
+    pub attachment: u64
+    pub owner: blood.Hash
+    pub statement: blood.Hash
+    pub implementation: blood.Hash
+    pub status: LemmaStatus = .Open
+    pub reason: str = ""
+    pub node: u64 = 0
+    pub evidence: Option<blood.Hash> = .None
+    pub dependencies: Vec<blood.Hash> = []
+    pub admitted: u64 = 0
+    pub total: u64 = 0
+    pub failed_rank: Option<u64> = .None
+}
+
+priv struct LemmaEntry {
+    priv source: u64
+    priv parts: blood.codec.ProofDeclarationParts
+    priv exported: bool
+    priv report: LemmaReport
+    priv active: bool = false
+    priv done: bool = false
+    priv formals: Vec<LogicType> = []
+    priv admitted: Vec<bool> = []
+}
+
+priv struct LemmaGraph {
+    priv by_owner: Map<blood.Hash, u64> = Map.new()
+    priv rows: Vec<LemmaEntry> = []
+    priv witnesses: Map<(u64, u64), u64> = Map.new()
+    priv remaining: u64 = 65536
+}
+
+priv fn lemma_parts(unit: LogicalUnit) -> Vec<blood.codec.ProofDeclarationParts> fails { LogicFault } {
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    if unit.observations.checked != unit.numeric_key || unit.numeric_key != check_logic_numbers(unit)? {
+        fail logic_fault(root, "stale proof declaration")
+    }
+    blood.codec.proof_declaration_parts(unit.proof.definition) ?? fail logic_fault(root, "invalid proof declaration")
+}
+
+/// Export only the checked statement. The consumer still requires the
+/// current producer unit, including all of that producer's dependencies.
+pub fn lemma_reference(tree: blood.Surface, unit: LogicalUnit, item: u64, env: LogicCatalog = LogicCatalog {})
+    -> LogicCall fails { LogicFault }
+{
+    let parts = lemma_parts(unit)?
+    if item >= parts.len() || item >= tree.proofs.items.len() {
+        fail logic_fault(blood.TextSpan { lo: 0, hi: 0 }, "missing lemma declaration")
+    }
+    let a = unit.proof.definition.attachments[parts[item].attachment]
+    let decl = tree.proofs.items[item]
+    let (seat, call) = local_logic_call(tree, a.seat.module, env, decl)?
+    if !call.lemma || !call.exported || a.visibility != 1 || !(a.nodes[0].code is .Lemma) || seat != a.seat {
+        fail logic_fault(decl.span, "inaccessible or mismatched lemma declaration")
+    }
+    call.evidence = parts[item].header_key
+    call
+}
+
+priv fn lemma_unit(unit: LogicalUnit, imports: Vec<LogicalUnit>, source: u64) -> view LogicalUnit from { unit, imports } {
+    if source == 0 { unit } else { imports[source - 1] }
+}
+
+priv fn lemma_index(mut graph: LemmaGraph, unit: LogicalUnit, source: u64) fails { LogicFault } {
+    let parts = lemma_parts(unit)?
+    for part in parts {
+        let a = unit.proof.definition.attachments[part.attachment]
+        if !(a.nodes[0].code is .Lemma) { continue }
+        let owner = a.seat.owner
+        if graph.by_owner.contains(owner) { fail logic_fault(unit.proof.origins[part.attachment][0].span, "ambiguous lemma owner") }
+        let report = LemmaReport { attachment: part.attachment, owner, statement: part.header_key, implementation: part.full_key }
+        graph.by_owner.insert(owner, graph.rows.len())
+        graph.rows.push(LemmaEntry { source, parts: part, exported: a.visibility == 1, report: move report })
+    }
+}
+
+/// Link each proposed witness to an actual top-level existential claim.
+/// The checker also verifies its value for every admitted assignment.
+priv fn lemma_witnesses(mut graph: LemmaGraph, unit: LogicalUnit, witnesses: Vec<LemmaWitness>) fails { LogicFault } {
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    for k in 0..witnesses.len() {
+        let w = witnesses[k]
+        let key = (w.attachment, w.node)
+        if w.unit != unit.numeric_key || graph.witnesses.contains(key) || w.attachment >= unit.proof.definition.attachments.len() {
+            fail logic_fault(root, "stale or duplicate witness")
+        }
+        let nodes = unit.proof.definition.attachments[w.attachment].nodes
+        if !(nodes[0].code is .Lemma) || w.node == 0 || w.node >= nodes.len() || !(nodes[w.node].code is .Exists) ||
+            !(nodes[w.node - 1].code is .Assert | .Ensures) || nodes[w.node].arity != w.values.len() + 1 {
+            fail logic_fault(root, "witness must name one complete existential claim")
+        }
+        graph.witnesses.insert(key, k)
+    }
+}
+
+/// Verify only against these currently pinned modules. Cycles, missing
+/// producers and unsupported theories leave the affected claims open.
+pub fn check_lemmas(unit: LogicalUnit, imports: Vec<LogicalUnit> = [], witnesses: Vec<LemmaWitness> = [])
+    -> Vec<LemmaReport> fails { LogicFault }
+{
+    let graph = LemmaGraph {}
+    lemma_index(mut graph, unit, 0)?
+    let count = graph.rows.len()
+    for i in 0..imports.len() { lemma_index(mut graph, imports[i], i + 1)? }
+    lemma_witnesses(mut graph, unit, witnesses)?
+    for i in 0..count { let _ = lemma_visit(mut graph, unit, imports, witnesses, i, 0) }
+    [graph.rows[i].report.clone() for i in 0..count]
+}
+
+/// Check the local lemma inventory after pairing the stored function with
+/// its original executable graph. Rebuild guarded demands and ghost reads
+/// from canonical terms. No source offset or serialized verdict is trusted.
+/// Keep the temporary unit private. Results identify attachment and node.
+pub fn check_function_lemmas(raw: [u8]) -> Vec<LemmaReport> fails { LogicFault } {
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    let definition = blood.codec.function_proofs(raw) ?? fail logic_fault(root, "invalid function proof inventory")
+    let unit = LogicalUnit { proof: blood.codec.LocatedProof { definition: move definition } }
+    let scan = NumericScan { recover: true }
+    for i in 0..unit.proof.definition.attachments.len() {
+        let n = unit.proof.definition.attachments[i].nodes.len()
+        unit.proof.origins.push(Vec.filled(n, blood.codec.ProofOrigin { span: root }))
+        if logic_number_walk(unit, mut scan, i, 0)? != n { fail logic_fault(root, "incomplete logical terms") }
+    }
+    unit.obligations = move scan.recovered
+    unit.numeric_key = check_logic_numbers(unit)?
+    unit.observations = ghost_plan(unit)?
+    check_lemmas(unit)?
+}

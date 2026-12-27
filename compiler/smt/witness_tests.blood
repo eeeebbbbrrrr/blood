@@ -120,17 +120,31 @@ test "sparse enum fields retain the selected source path when the tag was observ
         et_block(0, [
             et_load(0, 0)
             .ExtractField { dst: 1, base_ty: 4, base: 0, field_idx: 3 }
-            .ExtractEnumField { dst: 2, enum_hash: 1, variant_idx: 0, field_idx: 2, src: 1 }
-            .ExtractEnumField { dst: 3, enum_hash: 1, variant_idx: 2, field_idx: 1, src: 1 }
             .ExtractEnumTag { dst: 4, enum_hash: 1, src: 1 }
-        ], .Trap { kind: .AssertionFailed, origin: .None })
+        ], .Switch { discr: 4, discr_ty: .U8, cases: [
+            compiler.BirSwitchCase { case: 0, block: 1 }, compiler.BirSwitchCase { case: 2, block: 2 }
+        ], default_bb: 3 })
+        et_block(1, [.ExtractEnumField { dst: 2, enum_hash: 1, variant_idx: 0, field_idx: 2, src: 1 }], .Jump { target: 3 })
+        et_block(2, [.ExtractEnumField { dst: 3, enum_hash: 1, variant_idx: 2, field_idx: 1, src: 1 }], .Jump { target: 3 })
+        et_block(3, [], .Trap { kind: .AssertionFailed, origin: .None })
     ])
     let pr = et_proc("project", f, [])
     pr.types.push(.Struct { def: 0 })
     pr.types.push(.Enum { def: 1 })
     pr.nominals.insert(0, Nominal { fields: ["id", "flag", "other", "status"] })
-    pr.nominals.insert(1, Nominal { variants: ["Ready", "Empty", "Failed"] })
-    let enc = encode(Program { procs: [pr] }, 0, et_params(), SAFETY)
+    pr.nominals.insert(1, Nominal { variants: ["Ready", "Empty", "Failed"], payloads: [3, 0, 2] })
+    // Reserve the two solver symbols before the tag for this decoding
+    // control. Executable reads still occur on their matching edges only.
+    let ex = Ex { probes: SAFETY }
+    let arg = leaf(mut ex, pr.types, 4, "x", false, .Parameter { index: 0 })
+    let status = field(mut ex, pr, 4, arg, 3, 5)
+    let .Obj { id, .. } = status else { assert false; return }
+    let _ = leaf(mut ex, pr.types, 2, "x.status.Ready.2", false, .Payload { base: id, variant: 0, index: 2 })
+    let _ = leaf(mut ex, pr.types, 3, "x.status.Failed.1", false, .Payload { base: id, variant: 2, index: 1 })
+    let _ = run(mut ex, Program { procs: [pr.clone()] }, 0, [arg], "true", .None, false, [0])
+    assert ex.incomplete is .None && ex.term_error is .None
+    let enc = export_terms(ex)
+    enc.origins = .Some(witness_origins(ex, pr, et_params()))
     let g = enc.goals[0]
     let pairs = witness_reply(enc, g, "(i2 #x00000002) (i1 #xff) (i0 #x07)")
     assert pairs == [("x.status.Failed.1", "-1"), ("x.status (variant)", "Failed")]

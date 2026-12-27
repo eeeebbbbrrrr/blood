@@ -1,0 +1,129 @@
+/// The inventory names an exact checked declaration independently of its
+/// outcome. An executable clause never consumes a lemma verdict.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractLemmaSite {
+    pub attachment: u64
+    pub owner: str
+    pub statement: str
+    pub implementation: str
+    pub calls: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractLemmaEvidence {
+    pub site: ContractLemmaSite
+    pub admitted: u64
+    pub total: u64
+    pub node: u64
+    pub failed_rank: Option<u64>
+    pub dependencies: Vec<str>
+    pub key: str
+}
+
+priv fn contract_lemma_sites(d: blood.codec.ProofDefinition) -> Map<u64, ContractLemmaSite> {
+    let sites = Map.new<u64, ContractLemmaSite>()
+    if !d.attachments.any(|a| a.nodes[0].code is .Lemma) { return sites }
+    let parts = (try blood.codec.proof_declaration_parts(d)).ok() ?? return sites
+    for part in parts {
+        let a = d.attachments[part.attachment]
+        if !(a.nodes[0].code is .Lemma) { continue }
+        let calls: Vec<str> = []
+        for n in a.nodes {
+            if n.code is .Call && n.resolved.referent is .Lemma { id } { calls.push(id.hex()) }
+        }
+        sites.insert(part.attachment, ContractLemmaSite {
+            attachment: part.attachment, owner: a.seat.owner.hex(), statement: part.header_key.hex(),
+            implementation: part.full_key.hex(), calls: move calls,
+        })
+    }
+    sites
+}
+
+/// Only a fresh, local case check may supply these answers. Match both
+/// coordinates and both digests before changing a single verdict.
+priv fn contract_lemmas(mut d: ContractDef, m: ContractMember, results: Vec<blood.check.LemmaReport>) -> bool {
+    if results.len() == 0 { return true }
+    let .Some(source) = m.source else { return false }
+    let goals = Map.new<str, u64>()
+    for j in 0..d.goals.len() {
+        if d.goals[j].clause == "lemma" { goals.insert(d.goals[j].id.clone(), j) }
+    }
+    if goals.len() != results.len() { return false }
+    let at = 0u64
+    for i in 0..source.logical.len() {
+        let .Some(site) = source.logical[i].lemma else { continue }
+        if at >= results.len() { return false }
+        let row = results[at]
+        let j = goals.lookup("${d.id}/logical/$i") ?? return false
+        if row.attachment != site.attachment || row.owner.hex() != site.owner || row.statement.hex() != site.statement ||
+            row.implementation.hex() != site.implementation || (row.status is .Established) != (row.evidence is .Some) {
+            return false
+        }
+        let g = d.goals[j].clone()
+        g.verdict = match row.status { .Established => "proved", .Refuted => "refuted", .Open => "unknown" }
+        g.gap = if row.status is .Open { "inconclusive" } else { "" }
+        g.note = row.reason.clone()
+        g.lemma = .Some(ContractLemmaEvidence {
+            site: site.clone(), admitted: row.admitted, total: row.total, node: row.node, failed_rank: row.failed_rank,
+            dependencies: [dep.hex() for dep in row.dependencies],
+            key: if row.evidence is .Some(k) { k.hex() } else { "" },
+        })
+        d.goals[j] = move g
+        at += 1
+    }
+    at == results.len()
+}
+
+/// Reconcile attempted answers against the immutable inventory. A stale
+/// dependency, a missing case or an SMT answer cannot close a lemma.
+priv fn contract_lemma_inventory(d: ContractDef, m: ContractMember, listed: bool) -> bool {
+    let goals = Map.new<str, u64>()
+    let proved = Map.new<str, str>()
+    for j in 0..d.goals.len() {
+        let g = d.goals[j]
+        if g.clause != "lemma" {
+            if g.lemma is .Some { return false }
+            continue
+        }
+        if g.failure.len() != 0 || g.inputs.len() != 0 || g.witness is .Some || g.after_guard is .Some { return false }
+        if listed && g.verdict != "unchecked" { return false }
+        goals.insert(g.id.clone(), j)
+        if g.verdict == "proved" && g.lemma is .Some(r) {
+            if proved.contains(r.site.owner) { return false }
+            proved.insert(r.site.owner.clone(), r.key.clone())
+        }
+    }
+    let .Some(source) = m.source else { return goals.len() == 0 }
+    let matched = 0u64
+    for i in 0..source.logical.len() {
+        let .Some(site) = source.logical[i].lemma else { continue }
+        let j = goals.lookup("${d.id}/logical/$i") ?? return false
+        let g = d.goals[j]
+        if source.logical[i].role != "lemma" || g.origin != contract_origin(source.key, "logical", "", .Some(i)) { return false }
+        matched += 1
+        let .Some(row) = g.lemma else {
+            if g.verdict == "unchecked" || (g.verdict == "unknown" && g.gap == "missing") { continue }
+            return false
+        }
+        if site != row.site || row.total > 65536 || row.admitted > row.total ||
+            (g.verdict == "refuted") != (row.failed_rank is .Some) || (g.verdict == "proved") != (row.key != "") { return false }
+        if g.verdict == "unknown" && g.gap == "inconclusive" && g.note != "" { continue }
+        if site.calls.len() != row.dependencies.len() { return false }
+        let deps: Vec<blood.Hash> = []
+        for k in 0..site.calls.len() {
+            let key = proved.get_view(site.calls[k]) ?? return false
+            if key != row.dependencies[k] { return false }
+            deps.push(blood.Hash.from_hex(key) ?? return false)
+        }
+        if row.failed_rank is .Some(rank) {
+            if rank >= row.total || row.admitted == 0 || row.admitted > rank + 1 || g.note == "" { return false }
+        } else {
+            let body = blood.Hash.from_hex(site.implementation) ?? return false
+            if g.verdict != "proved" || row.admitted == 0 || row.node != 0 || g.note != "" ||
+                row.key != blood.check.lemma_evidence(body, deps, row.total, row.admitted).hex() { return false }
+        }
+    }
+    matched == goals.len()
+}

@@ -181,6 +181,7 @@ priv fn trait_ops_subject_seen(ctx: Env, mut seen: Vec<bool>, mut bare: Vec<bloo
 @derive(Copy)
 pub enum CheckMode { Full, FillAndCheck }
 priv struct CheckOpts {
+    priv trace_loops: bool = false
     subject: Option<blood.Hash>
     own: blood.Sig
     check_const_closed: bool = true
@@ -223,27 +224,38 @@ pub fn check_subject_with_sig(
     own_ns: Option<str>,
     move row_ns: Vec<Option<str>>,
     visibility: blood.Vis,
+    trace_loops: bool = false,
 ) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
     let out = CheckOut {}
     let is_open = d.open.len() != 0
+    let inventory = erasure_inventory(d.def)
     let mode = if is_open { CheckMode.FillAndCheck } else { CheckMode.Full }
     let (checked, sigs) = check_pending_with_sig(
         move d,
         move env,
         move CheckOpts {
-            subject, own: own.clone(), check_const_closed: false, mode,
+            subject, own: own.clone(), check_const_closed: false, mode, trace_loops,
             home: home.clone(), path: path.clone(), trust, pkg, own_pkg,
             row_pkgs, row_trusts, own_ns: own_ns.clone(), row_ns, visibility,
         },
         mut out,
     )?
-    if !is_open { return (checked, sigs) }
-    let filled = match out.filled { Option.Some(value) => value, Option.None => checked.def.clone() }
-    if filled.group is Option.Some { (blood.Checked { def: filled, ..checked }, sigs) } else {
-        let before = checked.def
-        checked.def = blood.codec.empty_def()
-        seal_checked_owned(before, move filled, move checked, move out.lookups, move sigs)?
+    let result = if !is_open { (checked, sigs) } else {
+        let filled = match out.filled { Option.Some(value) => value, Option.None => checked.def.clone() }
+        if filled.group is Option.Some { (blood.Checked { def: filled, ..checked }, sigs) } else {
+            let before = checked.def
+            checked.def = blood.codec.empty_def()
+            let loops = move checked.loop_trace
+            checked.loop_trace = .None
+            let (sealed, closed) = seal_checked_owned(before, move filled, move checked, move out.lookups, move sigs)?
+            sealed.loop_trace = move loops
+            (move sealed, move closed)
+        }
     }
+    if inventory != erasure_inventory(result.0.def) || !erasure_matches(result.0.cfg, result.0.def) {
+        fail reject(.Whole, .Syntax, [.Word { text: "proof inventory and executable body do not match" }])
+    }
+    move result
 }
 
 /// Populate `sigs.slot_index` once before checking a wide slot table when absent or mismatched in
@@ -287,6 +299,7 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
         stage_open(ctx, ctx.open.entries[oi], dot_dups)?
     }
     let s: State = state_for(ctx)
+    s.b.loop_log.enabled = opts.trace_loops
     s.b.g.header.group = ctx.d.group
     check_header_bounds(ctx, mut s)?
     structural_grants(ctx, mut s)?
@@ -466,10 +479,13 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
         if pc.layers.len() != 0 { provides.push(pc.clone()) }
     }
     let lookups = std.mem.take(mut s.impl_lookups)
-    let (g, clauses): (blood.cfg.Cfg, Vec<blood.cfg.OpId>) = if bodied { state_finish(ctx, move s)? } else { (state_bodyless(ctx, move s)?, []) }
+    let loop_trace: Option<blood.cfg.LoopTrace> = .None
+    let (g, clauses): (blood.cfg.Cfg, Vec<blood.cfg.OpId>) = if bodied {
+        state_observed(ctx, move s, mut loop_trace)?
+    } else { (state_bodyless(ctx, move s)?, []) }
     let closing: Vec<u16> = compact_closing_cfg(ctx, mut g, mut lookups, mut ops.cfgs, mut ops.lookups, mut provides, mut ops.step_cfg, mut ops.step_lookups)?
     out.lookups = CheckLookups { main: lookups, ops: ops.lookups, step: ops.step_lookups }
-    (blood.Checked { def: ctx.d, cfg: g, ops: ops.cfgs, closing, bare, clauses, provides, step_cfg: ops.step_cfg }, ctx.sigs)
+    (blood.Checked { def: ctx.d, cfg: g, ops: ops.cfgs, closing, bare, clauses, provides, step_cfg: ops.step_cfg, loop_trace }, ctx.sigs)
 }
 
 pub fn stage_bundle(d: blood.Def, items: Vec<std.meta.ProvideItem>, mut seen: Vec<bool>) fails { blood.Unsupported } {

@@ -1,0 +1,114 @@
+namespace blood.query;
+
+test "loop observations match the selected core on cold and inspected pins without publishing a new facet" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let source = "pub fn count(mut n: u64) -> u64 { while n > 0u64 { n = n - 1u64 }; n }"
+            let request = cutoff_request()
+            let cold = real_check(source, request)?
+            defer cold.close()
+            assert cold.is_clean()
+            let id = lr_find_id(mut cold, IMAGE_WRITER, "count", 8)?
+            let product = member_product(id, .Check)
+            let .Some(raw) = cold.output_nocache(product, .TypedCore)? else { assert false; return }
+            let checked = cold.proof_loops(id)?
+            assert checked.owner == id && checked.trace.sites.len() == 1
+            let loop_site = checked.trace.sites[0]
+            assert loop_site.form is .Conditional && loop_site.incoming.len() == 1 && loop_site.back.len() == 1
+            assert checked.cfg.block(loop_site.head).loop_head == .Some(loop_site.origin)
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer warm.close()
+            assert warm.is_clean() && warm.result.stats.producers == 0
+            let replay = warm.proof_loops(id)?
+            assert replay.trace == checked.trace && blood_core.packed(replay.cfg) == blood_core.packed(checked.cfg)
+            assert warm.output_nocache(product, .TypedCore)? == .Some(raw.clone())
+            let wrong = raw.clone()
+            wrong.push(0)
+            assert (try loop_observation(mut warm.reader, product, wrong.view_of())) is .Err(.Read(.Inconsistent))
+            assert warm.proof_loops(id)?.trace == checked.trace
+            let newer = real_check(source.replace("n = n - 1u64", "break"), request)?
+            defer newer.close()
+            assert newer.is_clean()
+            let changed = newer.proof_loops(id)?
+            assert changed.trace.sites[0].back.len() == 0 && changed.trace.sites[0].exits.len() == 2
+            assert (try loop_observation(mut newer.reader, product, raw.view_of())) is .Err(.Read(.Inconsistent))
+        }
+    }
+}
+
+test "reopened logical loop binds predicates against the selected member and core" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = "pub fn count(mut n: u64) { while n > 0u64 @proof { invariant n <= 23u64; } { n = n - 1u64 } }"
+            let cold = real_check(src, cutoff_request())?
+            defer cold.close()
+            assert cold.is_clean()
+            let id = lr_find_id(mut cold, IMAGE_WRITER, "count", 8)?
+            let warm = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, cutoff_request())?
+            defer warm.close()
+            let loops = warm.proof_loops(id)?
+            let .Some(input) = warm.member_at(id)? else { assert false; return }
+            let .Some(d) = expand_hydrate(input) else { assert false; return }
+            let .Fn { func } = d.kind else { assert false; return }
+            let .Some(rows) = blood.check.loop_invariants(src, loops.cfg, loops.trace, func.logical, input.name.ns)
+                else { assert false; return }
+            assert rows.len() == 1 && rows[0].head == loops.trace.sites[0].head
+            assert rows[0].bindings.len() == 1 && rows[0].bindings[0].local == blood.Ordinal.of<blood.LocalId>(0)
+        }
+    }
+}
+
+test "solved scalar BIR accounts for both latches, nested exit-only blocks and changed evidence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn main() -> u64 {
+                    let n: u64 = 9u64
+                    while n > 0u64 @proof { invariant n <= 9u64; } {
+                        loop { n = n - 1u64; break }
+                        if n == 7u64 { continue }
+                        if n == 3u64 { break }
+                    }
+                    n
+                }
+                """
+            let first = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer first.close()
+            let id = lr_find_id(mut first, IMAGE_WRITER, "main", 8)?
+            let root = member_product(id, .Link)
+            let cs = real_check(src, image_request(id, .Link))?
+            defer cs.close()
+            assert cs.is_clean()
+            let inputs = cs.selected_link(root)?
+            let prog = cs.closed(root)?
+            let .Ok((_, bodies)) = cs.validate_proof_units(inputs, prog, [0])? else { assert false; return }
+            let loops = cs.proof_loops(id)?
+            let solved = prog.units[0].unit.unit.hash
+            let f = bodies[0]
+            let .Some(cuts) = proof_loop_cuts(loops, f, solved) else { assert false; return }
+            assert cuts.len() == 2 && cuts[0].incoming.len() == 1 && cuts[0].back.len() == 2
+            assert cuts[0].exits.len() == 2 && cuts[0].exits.any(|e| e.kind is .GuardFalse)
+            assert cuts[1].parent == .Some(cuts[0].head) && cuts[1].back.len() == 0 && cuts[1].exits.len() == 1
+            assert cuts[0].writes == cuts[1].writes && cuts[1].writes.len() == 1
+            for latch in cuts[0].back {
+                assert compiler.successors(f.blocks[latch.from_block.to_u64()].term)[latch.edge.to_u64()] == cuts[0].head
+            }
+            assert proof_loop_cuts(loops, f, blood.zero_hash()) is .None
+            let other = f.clone()
+            other.blocks[cuts[0].head.to_u64()].loop_origin = .None
+            assert proof_loop_cuts(loops, other, solved) is .None
+            let missing = cuts.clone()
+            missing[0].back.truncate(1)
+            assert !blood.cfg.loop_coverage(f, missing)
+            let detached = cuts.clone()
+            detached[1].parent = .None
+            assert !blood.cfg.loop_coverage(f, detached)
+            let repeated = cuts.clone()
+            repeated[0].exits[0] = repeated[0].exits[1]
+            assert !blood.cfg.loop_coverage(f, repeated)
+        }
+    }
+}

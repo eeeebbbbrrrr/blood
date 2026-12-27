@@ -4,4 +4,15 @@ namespace blood
 
 /// `closing` lists the chosen impls' slots in first-use order; `clauses` are the ops of `cfg`
 /// a `requires` or `ensures` clause wrote (contract totality reads only those).
-pub struct Checked { def: Def, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, closing: Vec<u16>, bare: Vec<BareUse> = [], clauses: Vec<blood.cfg.OpId> = [], provides: Vec<ProvideCheck> = [], step_cfg: Option<blood.cfg.Cfg> = Option.None }
+pub struct Checked {
+    def: Def
+    cfg: blood.cfg.Cfg
+    ops: Vec<blood.cfg.Cfg>
+    closing: Vec<u16>
+    bare: Vec<BareUse> = []
+    clauses: Vec<blood.cfg.OpId> = []
+    provides: Vec<ProvideCheck> = []
+    step_cfg: Option<blood.cfg.Cfg> = Option.None
+    /// On-demand observation over this exact checked graph, outside its wire format.
+    pub loop_trace: Option<blood.cfg.LoopTrace> = .None
+}

@@ -18,7 +18,7 @@ priv fn contract_point(file: str, origin: Option<u32>, ctx: Option<blood.diag.St
 }
 
 @derive(Copy)
-priv enum ContractClause { Requires, RequiresSafety, Ensures, Safety, Domain, Exit, Unsupported }
+priv enum ContractClause { Requires, RequiresSafety, Ensures, Safety, Domain, Exit, Lemma, Unsupported }
 
 priv fn contract_expect(mut d: ContractDef, point: ContractPoint, key: str, kind: ContractClause, op: str, mode: str = "") {
     let clause = match kind {
@@ -28,6 +28,7 @@ priv fn contract_expect(mut d: ContractDef, point: ContractPoint, key: str, kind
         .Safety => "safety"
         .Domain => "domain"
         .Exit => "exit"
+        .Lemma => "lemma"
         .Unsupported => "unsupported"
     }
     d.goals.push(ContractGoal {
@@ -151,6 +152,7 @@ priv fn contract_call_checks(
         let last = d.goals.len() - 1
         d.goals[last].diagnostic.declaration = contract_span(ctx, .Decl { part: .Header })
     }
+    contract_logical_calls(mut d, point, b, i, target, member, ctx)
     for j in first..d.goals.len() {
         d.goals[j].callee_id = member.id.clone()
         d.goals[j].callee = target.name.clone()
@@ -197,7 +199,7 @@ priv fn contract_discover(
     let d = ContractDef { id: member.id.clone(), name: member.name.clone(), file: member.file.clone(), goals: [] }
     let ctx = contract_context(sites, u.def, member)
     let body = contract_point(d.file, .None, ctx)
-    contract_logical_goals(mut d, member, ctx, body)
+    contract_logical_goals(mut d, member, ctx, body, pr)
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
     let needs_exit = failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []
@@ -242,7 +244,8 @@ priv fn contract_discover(
         }
     }
     let ownership = false
-    let domain = pr.promises is .Some
+    let domain = pr.induction is .Some || pr.ghosts.len() > 0 || blood.smt.recurrence_group(pr) is .Some ||
+        pr.promises is .Some || pr.logical.len() > 0 || pr.logical_gap is .Some
     contract_exit_checks(mut d, body, member, pr, .None)
     if member.kind == "closure" {
         assumptions.push("Closure arguments and captures have no known relationship")
@@ -285,7 +288,7 @@ priv fn contract_discover(
                     if args.any(|a| a is .ByPlace { convention: .Inout, .. }) { needs_exit = true }
                     let n = callee.to_u64()
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
-                        if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", .Unsupported, "recursive call") }
+                        if calls.comp[at] == calls.comp[t] { recursive_edge(mut d, p, "$key/recursive", member, pr) }
                         let called = rep.scope[units[t].member]
                         if rep.interface_set != "" {
                             needs_exit = true
@@ -363,8 +366,11 @@ priv fn contract_discover(
     }
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
     let guards = contract_guard_map(mut d, member, body, prog.units[u.ui].unit.unit, f)
-    if rep.no_wrap.len() != 0 { contract_wrap_goals(mut d, f, ctx, mut guards, selected) }
-    if needs_exit || domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety") {
+    if rep.no_wrap.len() != 0 || pr.induction is .Some {
+        let required = if pr.induction is .Some(plan) { plan.no_wrap.clone() } else { [] }
+        contract_wrap_goals(mut d, f, ctx, mut guards, selected, required)
+    }
+    if needs_exit || domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires" || g.clause == "safety" || g.clause == "lemma") {
         contract_expect(mut d, body, "exit", .Exit, "possible successful return")
     }
     if member.source is .Some(source) {
@@ -378,7 +384,7 @@ priv fn contract_discover(
             if g.origin == "" || !origins.insert(g.origin.clone()) { limitation = "unresolved source obligation" }
         }
     }
-    contract_control_flow(mut d, f, body)
+    contract_control_flow(mut d, f, body, pr.induction is .Some)
     if ownership { assumptions.push("Final ownership and cleanup annotations come from the checked unit. Their runtime effects are trusted") }
     if member.kind != "closure" && !contract_signature(prog.sigs, prog.def_rows.lookup(prog.units[u.ui].content), f) {
         limitation = "missing or mismatched function signature or entry clause"
@@ -448,10 +454,11 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
 /// in the linked graph after expansion, so their text may need another read.
 priv fn contract_manifest(
     mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
-    bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport, move prepared: Option<Map<str, blood_core.DefName>> = .None,
+    mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport, move prepared: Option<Map<str, blood_core.DefName>> = .None,
 ) -> (Map<str, blood_core.DefName>, compiler.CsrScc) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let names = prepared ?? contract_sources(mut cs, units, bodies, sites, mut rep)?
+    let names = prepared ?? contract_sources(mut cs, prog, units, mut bodies, sites, mut rep)?
     let calls = contract_call_components(bodies)
+    recursive_selection(rep, units, mut bodies, calls)
     let selected: Set<str> = []
     for origin in rep.no_wrap { let _ = selected.insert(origin.clone()) }
     for at in 0..units.len() { contract_discover(at, prog, units, bodies, calls, sites, selected, mut rep) }
@@ -508,6 +515,7 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
         if m.coverage != "excluded" && m.coverage != "trivial" && m.coverage != "contract" &&
             m.coverage != "unsupported" && m.coverage != "safety" { return false }
         if (m.coverage == "excluded" || m.coverage == "trivial") != (m.expected == 0) { return false }
+        if m.expected == 0 && m.source is .Some(s) && s.logical.any(|row| row.lemma is .Some) { return false }
     }
     if rep.defs.len() != pending || rep.skipped != skipped { return false }
     for m in rep.scope { for dep in m.dependencies { if !members.contains(dep) { return false } } }
@@ -524,6 +532,7 @@ priv fn contract_reconciled(rep: ContractReport) -> bool {
         let n = rep.scope[index].expected
         if d.name != rep.scope[index].name || d.file != rep.scope[index].file { return false }
         if n == 0 || n != d.goals.len() || !seen.insert(d.id.clone()) { return false }
+        if !contract_lemma_inventory(d, rep.scope[index], rep.listed) { return false }
         let guards: Set<str> = []
         for goal in d.goals {
             if goal.clause == "safety" { let _ = guards.insert(goal.id.clone()) }

@@ -1,0 +1,60 @@
+namespace blood.check;
+
+priv fn recursive_method(module: u8, specialization: u8, target: u64) -> RecursionMember {
+    let id = RecursionId { module: blood.digest("module", [module]), owner: blood.digest("method", [2u8]),
+        instance: blood.digest("specialization", [specialization]) }
+    RecursionMember { id, kind: .Executable, statement: blood.digest("signature", [3u8]),
+        definition: blood.digest("implementation", [5u8]), width: 1, calls: [RecursionEdge { block: 2, at: 3, target }] }
+}
+
+test "a specialization cycle binds its modules, membership, all calls and every implementation" {
+    let rows: Vec<RecursionMember> = [recursive_method(1, 1, 1), recursive_method(1, 2, 2), recursive_method(2, 1, 0)]
+    let groups = recursion_groups(rows).get()?
+    assert groups.len() == 1 && groups[0].members == [0u64, 1u64, 2u64]
+    assert groups[0].rule is .Descent { width: 1 }
+    rows[1].definition = blood.digest("edit", [1u8])
+    assert recursion_groups(rows).get()?[0].key != groups[0].key
+    rows[1].width = 2
+    assert recursion_groups(rows).get()?[0].rule is .Blocked
+    for i in 0..rows.len() { rows[i].width = 0 }
+    assert recursion_groups(rows).get()?[0].rule is .Partial
+    rows[2].calls[0].target = 2
+    let split = recursion_groups(rows).get()?
+    assert split.len() == 3 && split[0].rule is .Partial && split[2].rule is .Acyclic
+    rows[2].calls[0].target = 3
+    assert recursion_groups(rows) is .None
+    rows[2].calls[0].target = 0
+    rows[1].id = rows[0].id
+    assert recursion_groups(rows) is .None
+}
+
+priv fn recursive_lemma(module: blood.Hash, src: str, calls: Vec<LogicCall> = []) -> LogicalUnit
+    fails { blood.Rejected, LogicFault } {
+    let tree = blood.parse_proof_source(src)?
+    check_logical_module(tree, module, [], LogicCatalog { calls: calls.clone() })?
+}
+
+test "a forward reference between two modules cannot seal an unmeasured cycle of lemmas" {
+    let a = blood.digest("module", [1u8])
+    let b = blood.digest("module", [2u8])
+    let left = "namespace left; pub lemma fn low() @proof { ensures true; } {}"
+    let right = "namespace right; pub lemma fn high() @proof { ensures true; } {}"
+    let u = recursive_lemma(a, left)?
+    let v = recursive_lemma(b, right)?
+    let lhs = lemma_reference(blood.parse_proof_source(left)?, u, 0)?
+    let rhs = lemma_reference(blood.parse_proof_source(right)?, v, 0)?
+    let actual = recursive_lemma(a, left.replace("{}", "{ apply right.high(); }"), [rhs])?
+    let back = recursive_lemma(b, right.replace("{}", "{ apply left.low(); }"), [lhs])?
+    assert declaration_groups(actual) is .None
+    let g = declaration_groups(actual, [back.clone()]).get()?
+    assert g.len() == 1 && g[0].rule is .Blocked
+    assert check_lemmas(actual, [back])?[0].status is .Open
+    let next = declaration_groups(actual, [v.clone()]).get()?
+    let changed = recursive_lemma(b, right.replace("{}", "{ ghost x = true; assert x; }"))?
+    let new = declaration_groups(actual, [changed]).get()?
+    assert next.len() == 2 && next[1].key != new[1].key
+    let stale = recursive_lemma(b, right.replace("ensures true", "ensures false"))?
+    assert declaration_groups(actual, [stale]) is .None
+    let same = recursive_lemma(a, "lemma fn self_call(n: u8) @proof { ensures true; decreases(math.nat(n)); } { apply self_call(n); }")?
+    assert check_lemmas(same)?[0].status is .Open
+}

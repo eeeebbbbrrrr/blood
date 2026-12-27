@@ -1,0 +1,117 @@
+/// Structural observations at the typed CFG boundary. Every ordinal is
+/// local to this graph. No edge, write or predicate here establishes a proof.
+namespace blood.cfg;
+
+/// While lowers to an empty-state TailLoop whose tail is an If. An explicit
+/// loop with the identical shape also has this conditional exit. The checked
+/// source attachment distinguishes the two spellings.
+@derive(Eq, Copy)
+pub enum LoopForm { General, Conditional, Range, Sequence }
+
+@derive(Eq, Copy)
+pub enum LoopTransfer {
+    Enter
+    Back
+    Step
+    Exhausted
+    GuardFalse
+    Break
+    Return
+    Raise
+    Interrupt
+    Trap
+    Unreachable
+    /// Leaves through an enclosing handler, cleanup or nonlocal transfer.
+    Outside
+}
+
+@derive(Eq)
+pub struct LoopEdge {
+    pub from_block: BlockId
+    /// Index into term_targets. No target denotes a terminal edge.
+    pub edge: u32
+    pub target: Option<BlockId>
+    pub kind: LoopTransfer
+    pub expr: Option<u32> = .None
+    /// Exit value on a break, return or failure.
+    pub value: Option<TempId> = .None
+    /// Sources of the parallel fills of the state slots, in slot order.
+    pub args: Vec<TempId> = []
+}
+
+@derive(Eq)
+pub struct LoopSite {
+    pub origin: u32
+    pub form: LoopForm
+    pub head: BlockId
+    pub parent: Option<BlockId>
+    pub join: Option<BlockId>
+    pub step: Option<BlockId> = .None
+    pub exhausted: Option<BlockId> = .None
+    pub state: Vec<blood.LocalId>
+    /// Includes nested iterations and exit-only paths, even with no latch.
+    pub members: Vec<BlockId> = []
+    pub incoming: Vec<LoopEdge> = []
+    pub back: Vec<LoopEdge> = []
+    /// Counted loops transfer to a separate step before reaching a backedge.
+    pub steps: Vec<LoopEdge> = []
+    pub exits: Vec<LoopEdge> = []
+    /// Direct writes, including nested writes. Unknown effects preclude
+    /// retaining any other local on this evidence alone.
+    pub writes: Vec<blood.LocalId> = []
+    pub opaque_writes: bool = false
+}
+
+@derive(Eq)
+pub struct LoopTrace {
+    pub sites: Vec<LoopSite> = []
+    /// An unreachable header has no induction witness in this CFG.
+    pub dropped: Vec<u32> = []
+}
+
+priv struct LoopWrites {
+    priv roots: Set<blood.LocalId> = Set.new<blood.LocalId>()
+    priv locals: Vec<blood.LocalId> = []
+    priv opaque: bool = false
+}
+
+impl RoleSink for LoopWrites {
+    fn role(mut s: Self, g: Cfg, r: Role) {
+        let touch = r.touch(g)
+        if !(touch.access is .Fill | .Define | .Consume) && !(touch.access is .Hold { kind: .Mut }) { return }
+        let root = match touch.operand {
+            .Site { site } => write_place_root(g, g.use_site(site).place)
+            .Place { place } => {
+                // Lowered value joins use private temp-rooted slots.
+                let p = g.places.rows[blood.Ordinal.index(place)]
+                if p.root is .Temp && p.steps.len() == 0 { return }
+                write_place_root(g, place)
+            }
+            .Local { local } => WriteRoot.Local { local, projected: false }
+            .Temp => {
+                if touch.access is .Hold { s.opaque = true }
+                return
+            }
+        }
+        if root is .Local { local, projected } {
+            if s.roots.insert(local) { s.locals.push(local) }
+            if projected { s.opaque = true }
+        } else { s.opaque = true }
+    }
+}
+
+/// Reuse each_role for the checked access to every place. Even an effect
+/// through a temp, callback, intrinsic or opaque call must stay visible
+/// until a later alias and frame check can bound it.
+pub fn LoopSite.collect_writes(mut site: LoopSite, g: Cfg) {
+    let writes = LoopWrites {}
+    for bb in site.members {
+        for id in g.blocks.rows[blood.Ordinal.index(bb)].ops {
+            let op = g.ops.rows[blood.Ordinal.index(id)]
+            if op is .Call | .Intrinsic | .Closure | .SpliceMut { writes.opaque = true }
+            Cfg.each_role<LoopWrites>(g, op, mut writes)
+        }
+    }
+    site.writes = move writes.locals
+    site.opaque_writes = writes.opaque
+}

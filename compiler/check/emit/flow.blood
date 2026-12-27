@@ -227,6 +227,7 @@ pub fn CfgBuilder.loop_start(mut b: CfgBuilder, origin: u32, move state: Vec<blo
     let head = b.new_block()
     b.blocks[blood.Ordinal.index(head)].loop_head = Option.Some(origin)
     let exits = b.new_join(ty)
+    if b.loop_log.enabled { loop_note_head(mut b, origin, head, exits, state) }
     let frame = EmitLoopFrame { head, state, exits, unwind_depth: b.unwinds.len(), template: b.template }
     b.unwinds.push(UnwindItem.Loop { frame: frame.clone() })
     b.end(blood.cfg.Term.Goto { to: head })?

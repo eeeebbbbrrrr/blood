@@ -1,0 +1,131 @@
+/// Proof blocks at the start of the outer body observe the function's
+/// parameters immediately after admission. Restrict this path to that exact
+/// site. Interior blocks require a corresponding machine-state observation.
+namespace blood.smt;
+
+priv struct GhostTerms {
+    priv versions: Vec<(blood.ProofUse, NumericTerm)> = []
+    priv labels: Vec<(blood.ProofUse, u64)> = []
+    priv until: Option<u64> = .None
+    priv fuel: u64 = QUANT_WORK
+}
+
+/// A label saves a version boundary, never a mutable reference to the map.
+/// Work is shared across every block and every quantified instantiation.
+priv fn ghost_term(mut state: GhostTerms, key: blood.ProofUse) -> Option<NumericTerm> {
+    let limit = state.until ?? state.versions.len()
+    if limit > state.versions.len() { return .None }
+    for i in 0..limit {
+        if state.fuel == 0 { return .None }
+        state.fuel -= 1
+        let (b, value) = state.versions[limit - i - 1]
+        if b == key { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn ghost_at(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome,
+                 ty: blood.check.LogicSort, depth: u64) -> Option<NumericTerm> {
+    if frame.at >= nodes.len() || frame.ghosts.until is .Some { return .None }
+    let label = nodes[frame.at]
+    if !(label.code is .Label) || label.arity != 0 { return .None }
+    frame.at += 1
+    for (key, limit) in frame.ghosts.labels {
+        if frame.ghosts.fuel == 0 { return .None }
+        frame.ghosts.fuel -= 1
+        if key != label.resolved { continue }
+        frame.ghosts.until = .Some(limit)
+        let term = numeric_expr(mut ex, mut frame, nodes, args, out, false, depth + 1)
+        frame.ghosts.until = .None
+        if term is .Some(v) && v.ty == ty { return move term }
+        return .None
+    }
+    .None
+}
+
+priv fn entry_proofs(mut pr: Proc, bytes: [u8]) -> Option<bool> {
+    let d = (try blood.codec.function_proofs(bytes)).ok()?
+    let blocks: Vec<blood.codec.ProofAttachment> = []
+    let header: Vec<blood.codec.ProofNode> = []
+    // File declarations have their own obligation rows. The host must
+    // remain contiguous so every ghost step keeps its source ordinal.
+    let first = 0u64
+    let end = d.attachments.len()
+    while first < end && d.attachments[first].nodes[0].code is .Lemma | .Spec { first += 1 }
+    while first < end && d.attachments[end - 1].nodes[0].code is .Lemma | .Spec { end -= 1 }
+    for i in first..end {
+        let a = d.attachments[i]
+        let nodes = a.nodes
+        if nodes.len() < 2 || nodes[0].arity == 0 { return .None }
+        if i == first && nodes[0].code is .Header {
+            header = header_nodes(nodes)
+            if header.len() == 0 || scalar_quant_gap(header) is .Some { return .None }
+            continue
+        }
+        if !(nodes[0].code is .Local) || a.seat.site != 1 || a.seat.scope != 1 || a.before != 0 ||
+            a.seat.owner != d.attachments[first].seat.owner || scalar_quant_gap(nodes) is .Some { return .None }
+        for j in 1..nodes.len() {
+            let node = nodes[j]
+            match node.code {
+                .Name => if !(node.resolved.referent is .Binding { role: .Parameter | .Ghost | .Quantified, .. }) { return .None }
+                .Ghost | .Set | .Snapshot | .Assert | .Label | .Old | .Literal | .Unary | .Binary | .If
+                | .Int | .Nat | .Narrow | .Binder | .Forall | .Exists => ()
+                _ => return .None
+            }
+        }
+        blocks.push(a.clone())
+    }
+    if blocks.len() == 0 { return .None }
+    pr.specs.before = first
+    pr.ghosts = move blocks
+    pr.logical = move header
+    .Some(true)
+}
+
+/// Each update has its own definedness check. A failed assertion cannot
+/// become an assumption, and no update changes a machine slot or path.
+priv fn ghost_goals(mut ex: Ex, pr: Proc, args: Vec<Val>) -> Option<bool> {
+    let domain = for i in 0..ex.goals.len() {
+        if ex.goals[i].kind is .Domain { break i }
+    } else { return .None }
+    let reach = ex.goals[domain].reach.clone()
+    let blocked = ex.goals[domain].blocked.clone()
+    let frame = NumericFrame {}
+    let out = Outcome { pc: reach.clone(), value: .Unit, finals: args.clone() }
+    let index = if pr.logical.len() == 0 { 0u64 } else { pr.logical[0].arity }
+    index += scalar_header_offset(pr.specs)
+    ex.bindings.mathematical = true
+    for a in pr.ghosts {
+        let nodes = a.nodes
+        frame.at = 1
+        for _ in 0..nodes[0].arity {
+            if frame.at >= nodes.len() { return .None }
+            let step = nodes[frame.at]
+            frame.at += 1
+            let ok = "true"
+            if step.code is .Snapshot {
+                if step.arity != 0 || !(step.resolved.referent is .Binding { role: .Snapshot, .. }) { return .None }
+                frame.ghosts.labels.push((step.resolved, frame.ghosts.versions.len()))
+            } else {
+                if step.arity != 1 { return .None }
+                let value = numeric_expr(mut ex, mut frame, nodes, args, out, false)?
+                if step.code is .Assert && value.ty is .Bool {
+                    ok = both(mut ex, value.valid, value.value)
+                } else if step.code is .Ghost | .Set {
+                    if !(step.resolved.referent is .Binding { role: .Ghost, .. }) ||
+                        frame.types.lookup(step.resolved.ty)?.sort != value.ty { return .None }
+                    let known = ghost_term(mut frame.ghosts, step.resolved) is .Some
+                    if frame.ghosts.fuel == 0 || known != (step.code is .Set) { return .None }
+                    ok = value.valid.clone()
+                    frame.ghosts.versions.push((step.resolved, move value))
+                } else { return .None }
+            }
+            let bad = both(mut ex, reach, negate(ok))
+            push_goal(mut ex, .Ensures, .None, .None, reach, bad, 0, blocked)
+            ex.goals[ex.goals.len() - 1].key = "logical/$index"
+            index += 1
+        }
+        if frame.at != nodes.len() { return .None }
+    }
+    .Some(true)
+}

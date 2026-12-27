@@ -1,0 +1,210 @@
+/// Finite observations for the logical collection theory. Equality is
+/// structural for sequences and products, extensional for keyed collections.
+/// Values carry no proof authority. All updates preserve the original value.
+namespace blood.check;
+
+/// A sequence, set and bag over the same element sort have distinct type
+/// identities. A map identity also binds the range sort.
+pub fn logic_collection(sort: LogicSort) -> Option<LogicType> {
+    let (domain, element): (str, blood.Hash) = match sort {
+        .Sequence { element } => ("blood.model.sequence.v1", element)
+        .FiniteSet { element } => ("blood.model.set.v1", element)
+        .Multiset { element } => ("blood.model.multiset.v1", element)
+        .FiniteMap { index, .. } => ("blood.model.map.v1", index)
+        .Optional { element } => ("blood.model.option.v1", element)
+        _ => return .None
+    }
+    if element == blood.zero_hash() { return .None }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(element, mut bytes.items)
+    if sort is .FiniteMap { value, .. } {
+        if value == blood.zero_hash() { return .None }
+        bind.Pack.pack(value, mut bytes.items)
+    }
+    .Some(LogicType { key: blood.digest(domain, bytes.view_of()), sort })
+}
+
+priv struct ModelPair {
+    priv key: LogicModel
+    priv value: LogicModel
+}
+
+priv enum ModelData {
+    Number { value: std.bigint.BigInt }
+    Truth { value: bool }
+    Ordered { tag: Option<u64>, fields: Vec<LogicModel> }
+    Keyed { rows: Vec<ModelPair> }
+}
+
+/// Keyed rows contain exactly one entry per present key. Set entries carry
+/// true, multiset entries a positive mathematical count, and maps a typed
+/// value. Missing keys and absent variants never fabricate a payload.
+pub struct LogicModel {
+    priv ty: LogicType
+    priv data: ModelData
+}
+
+pub fn LogicModel.ty(x: LogicModel) -> LogicType { x.ty }
+
+priv fn model_position(rows: Vec<ModelPair>, key: LogicModel) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+impl std.Eq for LogicModel {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.ty != b.ty { return false }
+        match a.data {
+            .Number { value } => b.data is .Number { value: other } && value == other
+            .Truth { value } => b.data is .Truth { value: other } && value == other
+            .Ordered { tag, fields } => b.data is .Ordered { tag: alt, fields: other } && tag == alt && fields == other
+            .Keyed { rows } => {
+                let .Keyed { rows: other } = b.data else { return false }
+                if rows.len() != other.len() { return false }
+                for row in rows {
+                    let i = model_position(other, row.key) ?? return false
+                    if row.value != other[i].value { return false }
+                }
+                true
+            }
+        }
+    }
+}
+
+pub fn LogicModel.number(ty: LogicType, value: std.bigint.BigInt) -> Option<LogicModel> {
+    if logic_numeric_types().lookup(ty.key) != .Some(ty) || !logic_number(ty) { return .None }
+    if numeric_result(ty.sort, value.clone()) is .Undefined { return .None }
+    .Some(LogicModel { ty, data: .Number { value: value.clone() } })
+}
+
+pub fn LogicModel.truth(value: bool) -> LogicModel {
+    LogicModel { ty: logic_boolean(), data: .Truth { value } }
+}
+
+pub fn LogicModel.integer(x: LogicModel) -> Option<std.bigint.BigInt> {
+    if x.data is .Number { value } { .Some(value.clone()) } else { .None }
+}
+
+pub fn LogicModel.sequence(element: blood.Hash, items: Vec<LogicModel>) -> Option<LogicModel> {
+    let ty = logic_collection(.Sequence { element })?
+    if items.any(|x| x.ty.key != element) { return .None }
+    .Some(LogicModel { ty, data: .Ordered { tag: .None, fields: items.clone() } })
+}
+
+pub fn LogicModel.at(x: LogicModel, i: u64) -> Option<LogicModel> {
+    if !(x.ty.sort is .Sequence) { return .None }
+    let .Ordered { fields, .. } = x.data else { return .None }
+    if i >= fields.len() { return .None }
+    .Some(fields[i].clone())
+}
+
+/// Half-open interval. A start at the end is valid only for an empty result.
+pub fn LogicModel.slice(x: LogicModel, lo: u64, hi: u64) -> Option<LogicModel> {
+    if !(x.ty.sort is .Sequence) { return .None }
+    let .Ordered { fields, .. } = x.data else { return .None }
+    if lo > hi || hi > fields.len() { return .None }
+    let parts = [fields[i].clone() for i in lo..hi]
+    .Some(LogicModel { ty: x.ty, data: .Ordered { tag: .None, fields: move parts } })
+}
+
+pub fn LogicModel.concat(x: LogicModel, y: LogicModel) -> Option<LogicModel> {
+    if x.ty != y.ty || !(x.ty.sort is .Sequence) { return .None }
+    let .Ordered { fields: a, .. } = x.data else { return .None }
+    let .Ordered { fields: b, .. } = y.data else { return .None }
+    if b.len() > std.u64.MAX - a.len() { return .None }
+    let parts = a.clone()
+    parts.append_cloned(b)
+    .Some(LogicModel { ty: x.ty, data: .Ordered { tag: .None, fields: move parts } })
+}
+
+pub fn LogicModel.store(x: LogicModel, i: u64, value: LogicModel) -> Option<LogicModel> {
+    if !(x.ty.sort is .Sequence) { return .None }
+    model_replace(x, .None, i, value)
+}
+
+pub fn LogicModel.empty(sort: LogicSort) -> Option<LogicModel> {
+    if !(sort is .FiniteSet | .Multiset | .FiniteMap) { return .None }
+    .Some(LogicModel { ty: logic_collection(sort)?, data: .Keyed { rows: [] } })
+}
+
+/// Sequence length, constructor count, number of map keys, set cardinality
+/// or bag cardinality with multiplicity. The latter can exceed a word.
+pub fn LogicModel.size(x: LogicModel) -> Option<std.bigint.BigInt> {
+    if x.ty.sort is .Inductive {
+        let budget = 65536u64
+        return constructor_size(x, 0, mut budget)
+    }
+    if x.ty.sort is .Sequence && x.data is .Ordered { fields, .. } {
+        return .Some(std.bigint.BigInt.from_u64(fields.len()))
+    }
+    let .Keyed { rows } = x.data else { return .None }
+    if !(x.ty.sort is .Multiset) { return .Some(std.bigint.BigInt.from_u64(rows.len())) }
+    let total = std.bigint.BigInt.zero()
+    for row in rows { total = total.add(row.value.integer()?) }
+    .Some(move total)
+}
+
+priv fn model_index(x: LogicModel) -> Option<blood.Hash> {
+    match x.ty.sort {
+        .FiniteSet { element } | .Multiset { element } => .Some(element)
+        .FiniteMap { index, .. } => .Some(index)
+        _ => .None
+    }
+}
+
+pub fn LogicModel.contains(x: LogicModel, key: LogicModel) -> Option<bool> {
+    if x.ty.sort is .Sequence { element } && x.data is .Ordered { fields, .. } {
+        if key.ty.key != element { return .None }
+        return .Some(fields.contains(key))
+    }
+    if key.ty.key != model_index(x)? { return .None }
+    let .Keyed { rows } = x.data else { return .None }
+    .Some(model_position(rows, key) is .Some)
+}
+
+priv fn model_put(x: LogicModel, key: LogicModel, move value: Option<LogicModel>) -> Option<LogicModel> {
+    if key.ty.key != model_index(x)? { return .None }
+    let .Keyed { rows } = x.data else { return .None }
+    let updated = rows.clone()
+    let entry = model_position(rows, key)
+    if value is .Some(v) {
+        if entry is .Some(i) { updated[i].value = v.clone() }
+        else { updated.push(ModelPair { key: key.clone(), value: v.clone() }) }
+    } else if entry is .Some(i) { let _ = updated.try_remove(i) }
+    .Some(LogicModel { ty: x.ty, data: .Keyed { rows: move updated } })
+}
+
+pub fn LogicModel.include(x: LogicModel, key: LogicModel, present: bool) -> Option<LogicModel> {
+    if !(x.ty.sort is .FiniteSet) { return .None }
+    model_put(x, key, if present { .Some(LogicModel.truth(true)) } else { .None })
+}
+
+pub fn LogicModel.count(x: LogicModel, key: LogicModel) -> Option<std.bigint.BigInt> {
+    if !(x.ty.sort is .Multiset) || key.ty.key != model_index(x)? { return .None }
+    let .Keyed { rows } = x.data else { return .None }
+    if model_position(rows, key) is .Some(i) { rows[i].value.integer() } else { .Some(std.bigint.BigInt.zero()) }
+}
+
+pub fn LogicModel.with_count(x: LogicModel, key: LogicModel, count: std.bigint.BigInt) -> Option<LogicModel> {
+    if !(x.ty.sort is .Multiset) || count.is_neg() { return .None }
+    if count.is_zero() { return model_put(x, key, .None) }
+    model_put(x, key, .Some(LogicModel { ty: logic_math(true), data: .Number { value: count.clone() } }))
+}
+
+pub fn LogicModel.lookup(x: LogicModel, key: LogicModel) -> Option<LogicModel> {
+    if !(x.ty.sort is .FiniteMap) || key.ty.key != model_index(x)? { return .None }
+    let .Keyed { rows } = x.data else { return .None }
+    let i = model_position(rows, key)?
+    .Some(rows[i].value.clone())
+}
+
+pub fn LogicModel.put(x: LogicModel, key: LogicModel, payload: LogicModel) -> Option<LogicModel> {
+    let .FiniteMap { value, .. } = x.ty.sort else { return .None }
+    if value != payload.ty.key { return .None }
+    model_put(x, key, .Some(payload.clone()))
+}
+
+pub fn LogicModel.erase(x: LogicModel, key: LogicModel) -> Option<LogicModel> {
+    if !(x.ty.sort is .FiniteMap) { return .None }
+    model_put(x, key, .None)
+}

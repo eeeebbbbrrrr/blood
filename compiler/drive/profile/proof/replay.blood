@@ -97,6 +97,7 @@ priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs
     let agrees = queries[0].verdict != "unknown" && queries[0].verdict == queries[1].verdict &&
                  (queries.len() == 2 || queries[2].verdict == "proved")
     .Ok(ReplayReport {
+        theory: if encs[0].mathematical { "BV+Int" } else { "QF_BV" },
         manifest: rep.manifest.clone(), goal: id.clone(), target: rep.target.clone(),
         compiler_id: compiler_id.hex(), tool_digests: move tools, tools: metrics.solvers.clone(),
         queries: move queries, agrees,

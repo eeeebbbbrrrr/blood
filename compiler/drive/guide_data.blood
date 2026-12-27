@@ -670,11 +670,8 @@ need no SMT solver. Runtime checks stay in place in every mode.
 
 ## Prepare an offline toolchain
 
-Install a verified Blood archive for your host. Keep `blood` beside its
-matching `std-store`. Check `blood --version` and `blood proof --help` before
-relying on a release. If your compiler lacks this command, build a revision
-that includes it. From the Blood checkout with its compatible seed installed,
-use a fresh directory for the new compiler and its standard library.
+Use a trusted compiler with its matching `std-store`. Check `blood --version`
+and `blood proof --help`. To build from source with a compatible seed, run
 
 ```sh
 prefix=$(mktemp -d)
@@ -685,12 +682,9 @@ export PATH="$prefix:$PATH"
 export BLOOD_STD_STORE="$prefix/std-store"
 ```
 
-Native tests require the normal host toolchain, including Xcode Command
-Line Tools on macOS. Use `blood pkg fetch` for any remote dependencies and
-install the selected toolchain before going offline. Set `BLOOD_OFFLINE=1`
-to prevent toolchain downloads.
-For this example use a standalone copy of `examples/interval` including
-`package.blood` and `src/`, outside the compiler workspace.
+Fetch dependencies before setting `BLOOD_OFFLINE=1`. Native tests need
+the host toolchain. Copy `examples/interval` including `package.blood`
+and `src/` outside the compiler workspace.
 
 Install a solver separately for live proofs. The tested combination is Z3
 4.16.0 on Apple Silicon macOS. Set `Z3` to the absolute path of its trusted
@@ -737,6 +731,13 @@ A successful list reports unchecked work. `--list` and `--strict` exclude
 each other. A timeout that stays unresolved counts as open work. A model
 allowed by a weak promise can explain a gap without demonstrating an
 execution of the helper.
+
+## Editor requests
+
+Save all buffers. Send `blood/proof` with `textDocument` (URI and version)
+and `operation` set to `start`. Send `poll` or `cancel` with the returned
+`ticket` and same document. Edits invalidate the run. Only `verified` means
+strict success. Inspect the JSON in `report`.
 
 ## Inspect the claim
 

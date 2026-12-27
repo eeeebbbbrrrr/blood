@@ -15,6 +15,10 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 The `v0.0.23` snapshot matches the syntax below.
 
+## Verifying contracts
+
+Use `blood guide proof` for solver setup, `blood --json proof --list ROOT` for scope and `blood --json proof --strict ROOT` to require discharge. Check the selected target, assumptions and instance. Editor clients send `blood/proof` for a saved document, poll or cancel the returned ticket and discard superseded results. See [proof reference](../../docs/proof-reference.md).
+
 ## Write this
 
 | Write | Not |

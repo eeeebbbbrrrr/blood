@@ -1,0 +1,101 @@
+/// The operation index of a concrete instance refers to the layer's dense
+/// body table. The advertised operation ordinal belongs to one service.
+/// Source order, the flattened route and the two ordinals may all differ.
+namespace blood.query;
+
+pub struct ContractService {
+    pub declaration: ContractDeclaration
+    pub service: blood_core.DefId
+    pub operation: u32
+    pub name: str
+    pub shape: blood.check.ServiceShape
+    pub failures: Vec<blood.Hash>
+    pub stamp: blood.Hash
+}
+
+priv struct ServiceRoute {
+    service: blood_core.DefId
+    member: u32
+    operation: u32
+    name: str
+    shape: blood.check.ServiceShape
+    failures: Vec<blood.Hash>
+    signature: blood.Hash
+}
+
+priv fn service_route(mut cs: QuerySession, layer: FrontSigRow, slot: u32)
+    -> Option<ServiceRoute> needs { std.sys.Fs } fails { QueryFault }
+{
+    let .Layer { services, routes, .. } = layer.sig.node else { return .None }
+    let flat = 0u64
+    let found: Option<ServiceRoute> = .None
+    for path in services {
+        let id = proof_target(layer, path) ?? return .None
+        let service = method_shell(mut cs, id)? ?? return .None
+        let .Service { foreign: false, ops, .. } = service.sig.node else { return .None }
+        for index in 0..ops.len() {
+            if flat >= routes.len() { return .None }
+            let route = routes[flat]
+            flat += 1
+            let .Written { member, body, has_requires, .. } = route else { continue }
+            if blood.Ordinal.index(body) != slot.to_u64() { continue }
+            if found is .Some || has_requires { return .None }
+            let shape = blood.check.service_shape(service.sig, index.to_u32(), layer.sig) ?? return .None
+            let failures: Vec<blood.Hash> = []
+            for error in ops[index].fails {
+                let e = proof_target(service, error) ?? return .None
+                let hash = blood.DefSubject.id(.Definition { hi: e.hi, lo: e.lo })
+                if failures.contains(hash) { return .None }
+                failures.push(hash)
+            }
+            found = .Some(ServiceRoute { service: id, member, operation: index.to_u32(), shape,
+                failures, name: ops[index].name.clone(), signature: service.sig.hash })
+        }
+    }
+    if flat != routes.len() { return .None }
+    found
+}
+
+pub fn QuerySession.contract_service(mut cs: QuerySession, key: blood.link.CanonInstKey)
+    -> Option<ContractService> needs { std.sys.Fs } fails { QueryFault }
+{
+    if cs.released is .Some { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    let dev = proof_specialization(key) ?? return .None
+    let slot = key.op ?? return .None
+    if key.args.len() != 0 || key.impls.len() != 0 || key.bounds.len() != 0 { return .None }
+    let id = dev.id
+    let layer = method_shell(mut cs, id)? ?? return .None
+    let route = service_route(mut cs, layer, slot)? ?? return .None
+    let typed = cs.output_nocache(member_product(id, .Check), .TypedCore)? ?? return .None
+    let core = decode_answer<CheckCore>(typed.view_of()) ?? return .None
+    let .Checked { body_kind: .Layer, ops, .. } = core.types else { return .None }
+    if slot.to_u64() >= ops.len() { return .None }
+    let g = ops[slot.to_u64()]
+    let input = cs.member_at(id)? ?? return .None
+    if !(input.sidecar.owner is .Ordinary) { return .None }
+    let d = expand_hydrate(input) ?? return .None
+    let .Layer { ops: written, .. } = d.kind else { return .None }
+    let i = route.member.to_u64()
+    if i >= written.len() || written[i].name != route.name { return .None }
+    let func = written[i].func.clone()
+    if func.pre.len() != 0 || func.post.len() != 0 || func.logical.len() != 0 ||
+        func.services.len() != 0 || func.type_params.len() != 0 || func.intrinsic is .Some ||
+        func.budget is .Some || func.todo is .Some || g.header.needs.len() != 0 ||
+        g.header.param_count.to_u64() != route.shape.params.len() { return .None }
+    d.kind = .Fn { func }
+    let .Ok(origins) = blood.cfg.layer_origins(g, d, route.shape.state.len()) else { return .None }
+    let raw = blood_core.packed(key)
+    bind.Pack.pack(layer.sig.hash, mut raw.items)
+    bind.Pack.pack(route.service, mut raw.items)
+    bind.Pack.pack(route.signature, mut raw.items)
+    bind.Pack.pack(route.operation, mut raw.items)
+    bind.Pack.pack(route.member, mut raw.items)
+    bind.Pack.pack(route.shape, mut raw.items)
+    bind.Pack.pack(route.failures, mut raw.items)
+    let stamp = blood.digest("blood.proof.service.v1", raw)
+    let declaration = ContractDeclaration { id, expansion: .None, origins }
+    live_fence(cs)?
+    .Some(ContractService { declaration, service: route.service, operation: route.operation, stamp,
+        name: move route.name, shape: move route.shape, failures: move route.failures })
+}

@@ -284,7 +284,7 @@ priv fn origin_binding(g: Cfg, local: blood.LocalId) -> ContractBindingOrigin {
     ContractBindingOrigin { local, ty: row.ty, binder: row.binder }
 }
 
-priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { ContractOriginGap } {
+priv fn origin_extract(g: Cfg, d: blood.Def, captures: u64 = 0) -> ContractOrigins fails { ContractOriginGap } {
     if d.kind is .Refined { rule, .. } {
         // stage_rule_total checks the predicate over one implicit view of
         // the base. Its Boolean result has no contract join.
@@ -297,7 +297,9 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
         return out
     }
     let .Fn { func } = d.kind else { fail .Function }
-    if func.body.id >= d.exprs.len() || g.header.param_count.to_u64() != func.params.len() { fail .Binding }
+    let n = g.header.param_count.to_u64()
+    if func.body.id >= d.exprs.len() || captures > n || n - captures != func.params.len() ||
+        n > g.locals.rows.len() { fail .Binding }
     let same_mode = match func.overflow {
         .Default => g.header.overflow is .Default
         .Wrap => g.header.overflow is .Wrap
@@ -315,6 +317,12 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
         if g.locals.rows[i].binder != binder { fail .Binding }
         out.params.push(origin_binding(g, blood.Ordinal.of(i)))
     }
+    // The layer checker appends one view per captured parameter and
+    // state field. Keep the original declaration's argument ordinals.
+    for i in func.params.len()..n {
+        if !(g.locals.rows[i].binder is .View) { fail .Binding }
+        out.params.push(origin_binding(g, blood.Ordinal.of(i)))
+    }
     let join: Option<OriginJoin> = if func.post.len() == 0 { .None } else { .Some(origin_join(g, func.body.id)?) }
     if join is .Some(j) { out.result = .Some(origin_binding(g, j.local)) }
     origin_walk(g, d, func.pre, func.post, join, mut out)?
@@ -325,4 +333,9 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
 /// still paired. Report a gap instead of inferring an absent declaration.
 pub fn contract_origins(g: Cfg, d: blood.Def) -> Result<ContractOrigins, ContractOriginGap> {
     try origin_extract(g, d)
+}
+
+pub fn layer_origins(g: Cfg, d: blood.Def, captures: u64) -> Result<ContractOrigins, ContractOriginGap> {
+    if !(d.kind is .Fn) { return .Err(.Function) }
+    try origin_extract(g, d, captures)
 }

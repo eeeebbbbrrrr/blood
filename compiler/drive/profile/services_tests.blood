@@ -1,0 +1,55 @@
+namespace blood.drive;
+
+test "a closed ground service requirement binds the exact provider and signature" {
+    let k = blood.link.key_blank(.Definition { hi: 1, lo: 4 }, .None)
+    k.defs = [.Definition { hi: 1, lo: 5 }]
+    k.sigs = [blood.digest("provider-one", [])]
+    k.impls = [blood.link.ClosedImpl { def: 0, args: [], inner: [] }]
+    k.bounds = [[0]]
+    let first = blood.query.proof_specialization(k)
+    assert blood.query.single_provider_key(k) && first is .Some
+    k.sigs = [blood.digest("new-interface", [])]
+    assert blood.query.proof_specialization(k) is .Some && blood.query.proof_specialization(k) != first
+    k.defs = [.Definition { hi: 1, lo: 6 }]
+    k.sigs = [blood.digest("provider-one", [])]
+    assert blood.query.proof_specialization(k) is .Some && blood.query.proof_specialization(k) != first
+    k.bounds = [[0], [0]]
+    assert blood.query.proof_specialization(k) is .None
+    k.bounds = [[0]]
+    k.impls[0].inner = [0]
+    assert blood.query.proof_specialization(k) is .None
+    k.impls[0].inner.clear()
+    k.op = .Some(0)
+    assert blood.query.proof_specialization(k) is .None
+}
+
+test "read-only observations and typed write policies are explicit exit records" {
+    let ok = blood.drive_core.parse_exit_file(
+        "[Exits { member: \"app.Time.read\", observation: \"clock\", post: returned.value > 0 }," +
+        " Exits { member: \"app.Device.store\", writes: [arg0], errors: [Failure { variant: 1, writes: [] }] }]")?
+    assert ok.specs.len() == 2 && ok.specs[0].post is .Some && ok.specs[0].observation == "clock"
+    assert ok.specs[1].writes == .Some(["arg0"])
+    assert ok.specs[1].errors is .Some(rows) && rows.len() == 1 && rows[0].writes == .Some([])
+    for fields in [
+        "writes: [arg0, arg0]", "observation: \"\"", "observation: \"deterministic\"",
+        "only_errors: true, errors: [Failure { variant: 1 }], post: true"
+    ] {
+        let text = "[Exits { member: \"app.Source.read\", $fields }]"
+        assert (try blood.drive_core.parse_exit_file(text)).ok() is .None
+    }
+}
+
+test "an environmental operation without a progress guarantee cannot discharge total success" {
+    let (tree, id) = blood.parse_data_expr("true")?
+    let success = blood.smt.exit_predicate(tree, id, [], .None)?
+    let policy = blood.smt.ExitPromises { stamp: blood.zero_hash(), success: .Some(move success), observation: .Some(.Random) }
+    let pr = blood.smt.Proc { name: "read", f: contract_missing_body(), types: [], refs: [], callees: [], promises: .Some(move policy) }
+    let plan = progress_plan(pr)
+    assert plan.required && plan.premises == [ProgressSite { reason: "environment may block", site: "observation/random" }]
+    let rep = policy_case(true, "proved", "proved", "proved")
+    rep.interface_set = blood.digest("progress-test", []).hex()
+    rep.scope[0].progress = .Some(move plan)
+    rep.discharge = discharge_calls(rep)
+    assert rep.discharge[0].closed && rep.discharge[0].feasible && rep.discharge[0].progress != "proved"
+    assert !contract_success(rep)
+}

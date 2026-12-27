@@ -1,0 +1,72 @@
+/// A selected service operation is a relation over its full declared
+/// scalar domain, including any read-only layer captures. Each call
+/// chooses a fresh result, write set and typed return tag.
+namespace blood.smt;
+
+pub struct ServiceContract {
+    pub stamp: blood.Hash
+    pub shape: blood.check.ServiceShape
+    pub failures: Vec<blood.Hash>
+}
+
+priv fn service_sort(ty: blood.check.ServiceValue) -> LogicalSort {
+    match ty {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Integer { bits, signed } => .Machine { bits: bits.to_u64(), signed }
+    }
+}
+
+/// Error payload fields have been checked against the nominal signature
+/// and the current ABI by the same exit_payload check as ordinary calls.
+pub fn service_contract(pr: Proc, op: ServiceContract, fields: Vec<Vec<ExitField>>) -> Option<CallSpec> {
+    let f = pr.f
+    let shape = op.shape
+    if op.stamp == blood.zero_hash() || f.needs.len() != 0 || f.wired.len() != 0 ||
+        f.uses_arena || f.budget is .Some || f.call_caps.len() != 0 || f.blocks.len() == 0 ||
+        f.params.len() != shape.params.len() || shape.state.len() > shape.params.len() ||
+        op.failures.len() != fields.len() || (f.fails is .Some) != (fields.len() > 0) { return .None }
+    let (pre, post) = clause_order(f)?
+    if pre.len() != 0 || post.len() != 0 { return .None }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is .WallNs | .MonotonicNs | .PerfCounter | .HostIo | .CCall | .CallFn { return .None }
+            let operands = compiler.local_operands(inst.op)
+            for p in f.params {
+                if operands.writes.contains(p.slot) && !(p.convention is .Inout) { return .None }
+            }
+        }
+    }
+    let params: Vec<LogicalSort> = []
+    let explicit = shape.params.len() - shape.state.len()
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let input = shape.params[i]
+        if input.writable {
+            if i >= explicit || !(p.convention is .Inout) { return .None }
+        } else if !(p.convention is .Read) { return .None }
+        let sort = spec_sort(pr, p.ty)?
+        if sort != service_sort(input.ty) { return .None }
+        params.push(sort)
+    }
+    let result = if f.fails is .Some(decl) {
+        if !failure_abi(pr) || decl.variants.len() != fields.len() + 1 { return .None }
+        decl.variants[0].fields[0].ty
+    } else { f.return_type }
+    let output = spec_sort(pr, result)?
+    if output != service_sort(shape.result) { return .None }
+    let errors: Vec<Vec<LogicalSort>> = []
+    for row in fields {
+        let sorts: Vec<LogicalSort> = []
+        for field in row {
+            match field.ty {
+                .Bool => sorts.push(.Bool)
+                .Unit => sorts.push(.Unit)
+                .Scalar { scalar } if compiler.is_int(scalar) => sorts.push(machine_sort(scalar))
+                _ => return .None
+            }
+        }
+        errors.push(move sorts)
+    }
+    .Some(CallSpec { params, result: output, errors })
+}

@@ -143,6 +143,7 @@ priv fn call_row(mut ex: Ex, pr: Proc, spec: CallSpec, args: Vec<Val>, pc: str,
     let allowed: Option<Vec<u32>> = .None
     if pr.promises is .Some(policy) {
         if row == 0 && policy.only_errors { state.pc = "false" }
+        if row == 0 { allowed = policy.writes.clone() }
         if row != 0 {
             if policy.success is .Some(pred) {
                 let required = exit_test(mut ex, pred, f, args, state, [])?
@@ -178,12 +179,18 @@ priv fn call_row(mut ex: Ex, pr: Proc, spec: CallSpec, args: Vec<Val>, pc: str,
     let value: Val = if row == 0 {
         let result = if pr.method is .Some(method) {
             method_result(mut ex, method.law, args)?
+        } else if pr.promises is .Some(policy) && policy.observation is .Some(source) {
+            observation(mut ex, pr, source, spec.result)?
         } else if pr.laws.predicate is .Span { lo, hi, exact: true } {
             if !(spec.result is .Bool) || args.len() != 1 { return .None }
             let .Int { t, bits, signed } = args[0] else { return .None }
             Val.Bool { t: define_bool(mut ex, span_test(t, bits, signed, lo, hi)) }
         } else { call_fresh(mut ex, spec.result) }
         state.pc = call_range(mut ex, state.pc, result, pr.laws.result)?
+        if pr.promises is .Some(policy) && policy.post is .Some(pred) {
+            let holds = exit_test(mut ex, pred, f, args, state, [result.clone()])?
+            state.pc = both(mut ex, state.pc, holds)
+        }
         let env = Invocation { actual: move finals, result: result.clone() }
         state.pc = call_success(mut ex, spec, env, state.pc)?
         result

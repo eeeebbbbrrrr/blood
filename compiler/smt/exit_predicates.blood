@@ -2,7 +2,7 @@
 /// supplies one field table per concrete error, never a union of variants.
 namespace blood.smt;
 
-pub struct ExitField { name: str, ty: compiler.BirTypeNode }
+pub struct ExitField { name: str, ty: compiler.BirTypeNode, returned: bool = false }
 
 @derive(bind.Pack)
 priv enum ExitOperand {
@@ -78,12 +78,15 @@ priv fn exit_operand(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<E
             tree.exprs[callee.index()].kind is .Path { name: "old" } && tree.exprs[args[0].value.index()].kind is .Path { name } {
             return exit_var(params, name, true, false)?
         }
-        .Field { base, name } => if fields is .Some(payload) && tree.exprs[base.index()].kind is .Path { name: "error" } {
-            return exit_var(payload, name, false, true)?
+        .Field { base, name } => if fields is .Some(payload) && tree.exprs[base.index()].kind is .Path { name: owner } {
+            let normal = payload.len() == 1 && payload[0].returned
+            if (owner == "error" && !normal) || (owner == "returned" && normal && name == "value") {
+                return exit_var(payload, name, false, true)?
+            }
         }
         _ => ()
     }
-    fail invalid_exit("expected a parameter, old(parameter), literal or field of this error")
+    fail invalid_exit("expected a parameter, old(parameter), literal or field of this exit")
 }
 
 priv fn exit_compile(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<ExitField>, fields: Option<Vec<ExitField>>,

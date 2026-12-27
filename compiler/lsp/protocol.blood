@@ -239,6 +239,7 @@ pub struct ServerCapabilities {
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,
+    pub experimental: ProofCapabilities = ProofCapabilities {},
     pub completion_provider: ProofCompletionOptions = ProofCompletionOptions {},
     pub document_formatting_provider: bool = true,
 }

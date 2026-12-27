@@ -91,6 +91,14 @@ priv fn review_exits(mut rows: Vec<ReviewFact>, id: str, policy: blood.smt.ExitP
     review_fact(mut rows, id, "exit-policy", "", policy.semantic_stamp().hex())
     if policy.only_errors { review_fact(mut rows, id, "exit", "", "errors-only") }
     if policy.success is .Some { review_fact(mut rows, id, "exit", "success", "required under predicate") }
+    if policy.observation is .Some(obs) {
+        review_fact(mut rows, id, "service", "observation", "fresh ${obs.name()} observation on each call")
+    }
+    if policy.post is .Some { review_fact(mut rows, id, "exit", "success-post", "required") }
+    if policy.writes is .Some(writes) {
+        review_fact(mut rows, id, "write-default", "success", "closed")
+        for i in writes { review_fact(mut rows, id, "write", "success/arg$i", "allowed") }
+    }
     let .Some(errors) = policy.errors else { return }
     review_fact(mut rows, id, "failure-default", "", "closed")
     for row in errors {
@@ -108,6 +116,9 @@ priv fn review_member(mut rows: Vec<ReviewFact>, m: ContractMember) {
     let id = m.id
     review_fact(mut rows, id, "member", "", "${m.package} ${m.kind} ${m.name}")
     if m.root { review_fact(mut rows, id, "root", "", "selected") }
+    if m.specialization is .Some(s) && s.service is .Some(op) {
+        review_fact(mut rows, id, "service", "provider", std.json.encode(op))
+    }
     if m.entry_boundary is .Some(entry) { review_fact(mut rows, id, "model", "entry", std.json.encode(entry)) }
     for i in 0..m.models.len() { review_fact(mut rows, id, "model", "boundary/$i", std.json.encode(m.models[i])) }
     review_fact(mut rows, id, "coverage", "", m.coverage)

@@ -1,0 +1,62 @@
+/// A provider summary is scoped to the checked service signature, route,
+/// concrete implementation and appended capture types.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractServiceClaim {
+    pub id: str
+    pub service: str
+    pub operation: u32
+    pub name: str
+    pub provider: str
+    pub captures: Vec<str>
+    pub writes: Vec<u32>
+}
+
+priv fn service_claim(prog: blood.query.ClosedBundle, u: ContractUnit, m: ContractMember, pr: blood.smt.Proc,
+    scalars: Map<blood.Hash, u64>, op: blood.query.ContractService,
+) -> Option<(ContractSpecialization, ContractSource, blood.smt.ServiceContract)> {
+    let cu = prog.units[u.ui]
+    let .Instance { key } = cu.unit.origin else { return .None }
+    let dev = blood.query.proof_specialization(key)?
+    let request = contract_node_id(blood.query.close_node(dev))
+    if m.id != request || key.op is .None || dev.id != op.declaration.id ||
+        cu.content != blood.link.inst_hash_canonical(key) || op.stamp == blood.zero_hash() { return .None }
+    let service = contract_node_id(.Member { def: blood.query.as_lineage(op.service) })
+    let source = contract_source(m, prog.target, u.def, op.declaration, pr.f)
+    if !contract_corresponds(source, pr.f) || source.pre.len() != 0 || source.post.len() != 0 { return .None }
+    let writes: Vec<u32> = []
+    for i in 0..op.shape.params.len() {
+        if op.shape.params[i].writable { writes.push(i.to_u32()) }
+    }
+    let selection = ContractServiceClaim { id: op.stamp.hex(), service: service.clone(),
+        provider: source.owner.clone(), operation: op.operation, name: op.name.clone(),
+        captures: op.shape.state.clone(), writes }
+    let constants = specialization_constants(pr.refs, scalars)
+    let laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Any for _ in pr.f.params] }
+    let identity = specialization_identity(prog, u, m, constants, laws, .Some(op.stamp))?
+    let claim = ContractSpecialization { request, template: source.owner.clone(), arguments: [op.name.clone()],
+        evidence: [service], constants, identity, service: .Some(move selection) }
+    let contract = blood.smt.ServiceContract { stamp: op.stamp, shape: op.shape.clone(), failures: op.failures.clone() }
+    .Some((move claim, move source, move contract))
+}
+
+priv fn service_binding(prog: blood.query.ClosedBundle, u: ContractUnit, pr: blood.smt.Proc)
+    -> Option<(blood.smt.CallSpec, Vec<ContractFailureRow>)>
+{
+    let .Some(contract) = pr.service else { return .None }
+    for b in pr.f.blocks {
+        for inst in b.insts {
+            if blood.link.proof_op(pr.f, pr.types, inst.op) is .Unsupported { return .None }
+        }
+    }
+    let payloads: Vec<Vec<blood.smt.ExitField>> = []
+    let metadata: Vec<ContractFailureRow> = []
+    for i in 0..contract.failures.len() {
+        let (row, fields) = exit_payload(prog, prog.units[u.ui].content, pr, (i + 1).to_u32())?
+        metadata.push(move row)
+        payloads.push(move fields)
+    }
+    let spec = blood.smt.service_contract(pr, contract, payloads)?
+    .Some((move spec, move metadata))
+}

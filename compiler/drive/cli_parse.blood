@@ -1445,7 +1445,11 @@ priv fn format_verb_flags(flags: str) -> str {
 /// Extra prose/env note lines (without trailing newlines) shared by `verb_help` and `VerbHelp`.
 priv fn verb_help_notes(word: str) -> Vec<str> {
     match word {
+        "lsp" => [
+            "Send blood/proof for on-demand strict checks of a saved document. Start, poll or cancel a ticket. Changes invalidate pending results.",
+        ]
         "proof" => [
+            "The editor can request the same strict checks on saved files through blood/proof. See blood guide proof.",
             "A refuted contract exits with status 1. Unresolved checks stay visible.",
             "--strict requires complete evidence for the selected roots and their dependencies. Incomplete verification exits with status 1.",
             "--list shows the obligations without running a solver. Choose either --list or --strict.",

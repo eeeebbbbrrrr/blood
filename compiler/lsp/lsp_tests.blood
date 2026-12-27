@@ -141,6 +141,7 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
                 token,
             }
         },
+        LspAction.Proof { id, request, token, epoch, .. } => LspReply.Proof { id, result: request, token, epoch },
         LspAction.WorkspaceSymbols { id, token, .. } => LspReply.WorkspaceSymbols { id, result: [], token },
     }
 }

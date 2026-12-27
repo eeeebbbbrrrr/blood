@@ -144,6 +144,20 @@ priv fn contract_sources(
                 bodies.program.procs[at].method = .Some(blood.smt.MethodContract { law: method.law, stamp: method.stamp })
                 rep.scope[u.member].specialization = .Some(move claim)
                 rep.scope[u.member].source = .Some(move source)
+            } else if m.limitation == "" && cs.contract_service(key)? is .Some(op) &&
+                service_claim(prog, u, m, bodies.program.procs[at], bodies.program.scalars, op) is .Some((claim, source, contract)) {
+                bodies.program.procs[at].service = .Some(move contract)
+                if service_binding(prog, u, bodies.program.procs[at]) is .Some((_, rows)) {
+                    let pr = bodies.program.procs[at]
+                    let rules = [blood.smt.ParamRule.Any for _ in pr.f.params]
+                    bodies.program.procs[at].laws = blood.smt.Refinements { params: move rules }
+                    rep.scope[u.member].failure_rows = rows.clone()
+                    rep.scope[u.member].specialization = .Some(move claim)
+                    rep.scope[u.member].source = .Some(move source)
+                } else {
+                    bodies.program.procs[at].service = .None
+                    rep.scope[u.member].limitation = "provider ABI does not match the service declaration"
+                }
             } else {
                 rep.scope[u.member].limitation = "unresolved method, unsupported law or impure implementation"
             }

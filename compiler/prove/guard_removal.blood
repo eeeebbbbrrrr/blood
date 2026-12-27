@@ -18,6 +18,7 @@ pub fn replay_division(move original: VerifiedUnit, evidence: Vec<u8>, sites: u6
         !(original.input.types[operand_ty.to_u64()] is .Scalar { scalar: .U32 }) { return move original }
     let candidate = original.input.clone()
     candidate.function.blocks[b].insts[i].op = .Binary { op: .IntDivNonZero, operand_ty, dst, lhs, rhs }
+    if (try compiler.verify_unit_input(candidate)) is .Err { return move original }
     try { verify_direct_unit(move candidate)? } catch {
         BirFault { .. } => move original
     }

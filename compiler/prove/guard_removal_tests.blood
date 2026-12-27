@@ -31,3 +31,29 @@ test "post-specialization evidence must be regenerated from the actual final uni
         assert original.function.blocks[0].insts[2].op is .Binary { op: .IntDivChecked, .. }
     }
 }
+
+priv fn division_preserves(unit: compiler.UnitInput, step: u32) fails { BirFault, std.NotFound } {
+    let w = guard_evidence(unit, 0, step).get()?
+    let checked = division_rewrite(unit.clone(), [])?
+    let changed = division_rewrite(unit.clone(), w)?
+    let i = step.to_u64()
+    let .Binary { op: .IntDivNonZero, dst, operand_ty, lhs, rhs } = changed.function.blocks[0].insts[i].op
+        else { assert false; return }
+    changed.function.blocks[0].insts[i].op = .Binary { op: .IntDivChecked, dst, operand_ty, lhs, rhs }
+    // No edit to operands, origins, prior writes, trap sites, ownership
+    // annotations, return blocks, continuation edges or target settings.
+    assert blood_core.packed(changed) == blood_core.packed(unit)
+    assert blood_core.packed(checked) == blood_core.packed(unit)
+}
+
+test "a proved divide cannot consume an earlier trap, a scalar write or a divergent continuation" {
+    let trap = guard_after(guard_replay_unit(std.u32.MAX)?, .IntAddChecked)?
+    division_preserves(trap, 3)?
+    let write = guard_storing(guard_replay_unit()?, 0)
+    division_preserves(write, 3)?
+    let loop_unit = guard_replay_unit()?
+    loop_unit.function.blocks[0].term = .Jump { target: 1 }
+    loop_unit.function.blocks.push(vt_blk(1, [], .Jump { target: 1 }))
+    loop_unit.function = vt_const_counted(loop_unit.function.clone())
+    division_preserves(loop_unit, 2)?
+}

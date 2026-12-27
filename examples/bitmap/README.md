@@ -88,6 +88,9 @@ tests compare the private helpers with independent executable oracles.
 A release claim about the linked kernel also needs evidence about the
 actual loop bindings, dispatcher, buffer operations and result conversion.
 
+See [merge and split](ranges.md) and [dispatch and compaction](coverage.md)
+for the other steps, coverage limits and control cases.
+
 Run `blood test pkg/bitmap/intersection_contract_tests.blood` at the
 repository root. Run `blood proof --strict --solver /path/to/z3 app`
 from this example with the verification compiler and its matching sysroot.

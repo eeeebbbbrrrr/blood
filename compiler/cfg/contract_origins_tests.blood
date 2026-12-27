@@ -1,0 +1,200 @@
+namespace blood.cfg;
+
+priv fn origin_example() -> blood.Checked fails { blood.Rejected, blood.Unsupported } {
+    let src = """
+namespace app;
+fn record(mut log: u32, digit: u32) requires digit < 10 {
+    log = log * 10 + digit
+}
+@overflow(wrap)
+fn choose<T>(x: u8, tag: T, mut log: u32) -> u8
+    requires x > 0
+    requires 12 / x > 0
+    ensures { first => first >= x }
+    ensures { second => second < 14 }
+{
+    defer { record(mut log, 1) }
+    defer { record(mut log, 2) }
+    if x == 1 { return x }
+    x + 1
+}
+"""
+    blood.check.ct_check_program_at(src, "app.choose", "example.blood")?
+}
+
+test "checked contract origins distinguish normal exits and share the saved result" {
+    let c = origin_example()?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    let .Fn { func } = c.def.kind else { assert false; return }
+    assert x.pre.len() == 2 && x.post.len() == 2
+    for i in 0..2 {
+        assert x.pre[i].ordinal == i && x.pre[i].expr.to_u64() == func.pre[i].id
+        assert x.post[i].ordinal == i && x.post[i].expr.to_u64() == func.post[i].id
+        assert c.cfg.block_view(x.pre[i].trap).term is .Trap { kind: .RequiresViolation }
+        assert c.cfg.block_view(x.post[i].trap).term is .Trap { kind: .EnsuresViolation }
+    }
+    assert x.params.len() == 3 && x.params[2].binder is .Mut && blood.Ordinal.index(x.params[2].local) == 2
+    let .Some(result) = x.result else { assert false; return }
+    assert blood.Ordinal.index(result.local) == 3 && result.ty == c.cfg.header.ret && result.binder is .View
+    assert x.returns.len() == 2 && x.failures.len() == 0
+    assert x.returns[0].explicit != x.returns[1].explicit
+    assert x.returns[0].value != x.returns[1].value
+    for r in x.returns {
+        assert c.cfg.block_view(r.block).term is .Goto { to } && to == x.post[0].branch
+        assert r.explicit == (c.def.exprs[r.expr.to_u64()] is .Return)
+    }
+    assert x.overflow is .Wrap && x.trapping.len() == 1
+    assert c.clauses.contains(x.trapping[0].op)
+    assert c.cfg.op_span(x.trapping[0].op) == .Some(x.trapping[0].expr)
+    assert c.cfg.op_view(x.trapping[0].op) is .Pure { scalar: .Binary { op: .Div }, traps: true }
+}
+
+test "checked contract origins retain each cleanup copy and typed call" {
+    let c = origin_example()?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    assert x.cleanups.len() == 4 && x.calls.len() == 4
+    for r in x.returns {
+        let order: Vec<u64> = []
+        for cleanup in x.cleanups {
+            if cleanup.expr != r.expr { continue }
+            let .Goto { to } = c.cfg.block_view(cleanup.block).term else { assert false; return }
+            for call in x.calls {
+                if call.cleanup != .Some(cleanup.begin) { continue }
+                assert call.block == to
+                assert c.cfg.op_span(call.op) == .Some(call.expr)
+                assert c.cfg.op_view(call.op) is .Call { callee, conventions } && callee == call.callee && conventions[0] is .Mut
+                order.push(call.ordinal)
+            }
+        }
+        assert order == [1u64, 0u64]
+    }
+    for i in 0..2 {
+        let copies = [call for call in x.calls if call.ordinal == i]
+        assert copies.len() == 2 && copies[0].expr == copies[1].expr
+        assert copies[0].occurrence == 0 && copies[1].occurrence == 1
+        assert copies[0].op != copies[1].op
+    }
+}
+
+test "contract origins distinguish raised failures from normal result binding" {
+    let src = """
+namespace app;
+struct Stop { value: u8 }
+fn record(mut log: u32, digit: u32) { log = log * 10 + digit }
+fn choose(x: u8, mut log: u32) -> u8 fails { Stop }
+    requires x > 0
+    ensures { r => r >= x }
+{
+    defer { record(mut log, 1) }
+    errdefer { record(mut log, 2) }
+    if x == 1 { fail Stop { value: x } }
+    x
+}
+"""
+    let c = blood.check.ct_check_program_at(src, "app.choose", "failure.blood")?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    assert x.failures.len() == 1 && x.failures[0].term is .Raise { trace: .New }
+    assert x.cleanups.len() == 3 && x.calls.len() == 3
+    assert x.returns.len() == 1 && !x.returns[0].explicit
+    assert x.post.len() == 1 && x.result is .Some
+}
+
+test "contract origins keep direct returns and repeated source call sites distinct" {
+    let src = """
+namespace app;
+fn copy(x: u8) -> u8 { x }
+fn select(x: u8) -> u8 {
+    if x == 0 { return copy(x) }
+    copy(x)
+}
+"""
+    let c = blood.check.ct_check_program_at(src, "app.select", "direct.blood")?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    assert x.result is .None && x.returns.len() == 2
+    assert x.returns[0].explicit != x.returns[1].explicit
+    assert x.calls.len() == 2 && x.calls[0].expr != x.calls[1].expr
+    assert x.calls[0].ordinal != x.calls[1].ordinal
+    assert x.calls[0].callee == x.calls[1].callee
+    assert x.calls[0].cleanup is .None && x.calls[1].cleanup is .None
+    assert x.calls[0].occurrence == 0 && x.calls[1].occurrence == 0
+    let g = c.cfg.clone()
+    blood.put(mut g.spans, x.calls[1].op, Option.Some(x.calls[0].expr))?
+    assert contract_origins(g, c.def) is .Err(.Call)
+}
+
+priv fn origin_relocate(mut g: Cfg, id: BlockId, span: Option<u32>) fails { NotFound } {
+    let b = g.block(id)
+    b.term_span = span
+    blood.put(mut g.blocks, id, move b)?
+}
+
+test "contract origins reject missing or unexpected declarations and wrong branch order" {
+    let c = origin_example()?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    let trap = x.post[0].trap
+    let g = c.cfg.clone()
+    origin_relocate(mut g, trap, .None)?
+    assert contract_origins(g, c.def) is .Err(.Clause)
+    let changed = c.cfg.block(trap)
+    changed.term = .Trap { kind: .RequiresViolation }
+    blood.put(mut g.blocks, trap, move changed)?
+    assert contract_origins(g, c.def) is .Err(.Clause)
+    let wrong = c.cfg.clone()
+    let a = x.pre[0]
+    let b = x.pre[1]
+    origin_relocate(mut wrong, a.trap, .Some(b.expr))?
+    origin_relocate(mut wrong, a.branch, .Some(b.expr))?
+    assert contract_origins(wrong, c.def) is .Err(.Clause)
+    let missing = c.cfg.block(trap)
+    missing.term = .Unreachable
+    blood.put(mut g.blocks, trap, move missing)?
+    assert contract_origins(g, c.def) is .Err(.Clause)
+}
+
+test "contract origins reject missing call, cleanup, result and return markers" {
+    let c = origin_example()?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    let no_mode = c.cfg.clone()
+    no_mode.header.overflow = .Trap
+    assert contract_origins(no_mode, c.def) is .Err(.Function)
+    let no_site = c.cfg.clone()
+    blood.put(mut no_site.spans, x.trapping[0].op, Option<u32>.None)?
+    assert contract_origins(no_site, c.def) is .Err(.Function)
+    let no_call = c.cfg.clone()
+    blood.put(mut no_call.spans, x.calls[0].op, Option<u32>.None)?
+    assert contract_origins(no_call, c.def) is .Err(.Call)
+    let no_end = c.cfg.clone()
+    blood.put(mut no_end.spans, x.cleanups[0].end, Option<u32>.None)?
+    assert contract_origins(no_end, c.def) is .Err(.Cleanup)
+    let unbalanced = c.cfg.clone()
+    let wrong_end = x.cleanups[1].end
+    let copied = unbalanced.op(x.cleanups[0].end)
+    blood.put(mut unbalanced.ops, wrong_end, move copied)?
+    assert contract_origins(unbalanced, c.def) is .Err(.Cleanup)
+    let no_exit = c.cfg.clone()
+    origin_relocate(mut no_exit, x.returns[0].block, .None)?
+    assert contract_origins(no_exit, c.def) is .Err(.Return)
+    let no_saved = c.cfg.clone()
+    let saved = no_saved.block_view(x.post[0].branch).ops[1]
+    blood.put(mut no_saved.spans, saved, Option<u32>.None)?
+    assert contract_origins(no_saved, c.def) is .Err(.Binding)
+}
+
+test "contract origins keep the fallible call and its error continuation" {
+    let src = """
+namespace app;
+struct Stop { value: u8 }
+fn read(x: u8) -> u8 fails { Stop } {
+    if x == 0 { fail Stop { value: x } }
+    x
+}
+fn use_read(x: u8) -> u8 fails { Stop } { read(x)? }
+"""
+    let c = blood.check.ct_check_program_at(src, "app.use_read", "fallible.blood")?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    assert x.calls.len() == 1 && x.returns.len() == 1
+    let call = x.calls[0]
+    assert c.cfg.block_view(call.block).term is .Fallible { failures } && failures.len() == 1
+    assert x.failures.any(|f| f.block == call.block && f.term == c.cfg.block_view(call.block).term)
+    assert x.failures.any(|f| f.term is .Raise { trace: .PassOn })
+}

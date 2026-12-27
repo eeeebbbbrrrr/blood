@@ -25,8 +25,15 @@ priv fn policy_case(strict: bool, entry: str, local: str, exit: str) -> Contract
     d.goals[0].verdict = entry.clone()
     d.goals[1].verdict = local.clone()
     d.goals[2].verdict = exit.clone()
+    let source = ContractSource {
+        key: "source", owner: "f", overflow: "default", ownership: "checked",
+        params: [], result: .None, pre: [], post: [ContractClauseSite { expr: 1, branch: 1, trap: 2 }],
+        calls: [], returns: [], failures: [], cleanups: [], trapping: [],
+    }
+    d.goals[1].ordinal = .Some(0)
+    for g in mut d.goals { g.origin = contract_origin(source.key, g.clause, "", g.ordinal) }
     let m = ContractMember { id: "f", name: d.name.clone(), package: "app", file: d.file.clone(), kind: "function",
-        root: true, expected: 3, signature: "s", body: "b", coverage: "contract" }
+        root: true, expected: 3, signature: "s", body: "b", coverage: "contract", source: .Some(source) }
     let rep = ContractReport { strict, ok: true, targets: ["app.f"], scope: [m], defs: [d.clone()], expected: 3 }
     contract_freeze(mut rep)
     rep.unchecked = 0
@@ -68,6 +75,12 @@ test "strict policy needs inhabited input and return witnesses while a verified 
 
 test "strict policy rejects an extra trust premise, absent dependency or a forged empty manifest" {
     let rep = policy_case(true, "proved", "proved", "proved")
+    let unidentified = rep.clone()
+    unidentified.scope[0].source = .None
+    assert !contract_success(unidentified)
+    unidentified = rep.clone()
+    unidentified.defs[0].goals[2].origin = rep.defs[0].goals[0].origin.clone()
+    assert !contract_success(unidentified)
     let limited = rep.clone()
     limited.scope[0].limitation = "unverified runtime dependency"
     limited.manifest = contract_fingerprint(limited)

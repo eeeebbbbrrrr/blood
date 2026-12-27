@@ -617,6 +617,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
+            try { contract_sources(mut cs, units, bodies, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             contract_manifest(prog, units, bodies, sites, mut contract_rep)
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }

@@ -37,7 +37,9 @@ priv fn callback_handle(pr: blood.smt.Proc, ty: u32) -> bool {
 
 priv fn callback_record(mut defs: Vec<CallbackValue>, handles: Vec<bool>, id: u64, value: CallbackValue) -> bool {
     if id >= defs.len() || !handles[id] || !(defs[id] is .Missing) { return false }
-    if value is .Copy { value: src } && (src >= handles.len() || !handles[src]) { return false }
+    if value is .Copy { value: src } {
+        if src >= handles.len() || !handles[src] { return false }
+    }
     defs[id] = value
     true
 }
@@ -158,9 +160,9 @@ priv fn callback_edge(p: blood.smt.Program, caller: blood.smt.Proc, b: u64, i: u
 priv fn callback_borrows(pr: blood.smt.Proc) -> bool {
     for block in pr.f.blocks {
         for inst in block.insts {
-            if inst.op is .MakeStackFn { dst, captures, .. } &&
-                !(compiler.bir_task_packet_dst_status(pr.types.view_of(), pr.f, dst, captures.len()) is .No) {
-                return false
+            if inst.op is .MakeStackFn { dst, captures, .. } {
+                let packet = compiler.bir_task_packet_dst_status(pr.types.view_of(), pr.f, dst, captures.len())
+                if !(packet is .No) { return false }
             }
         }
     }

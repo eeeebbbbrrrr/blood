@@ -679,8 +679,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 return contract_error("invalid_scope", "--no-wrap needs a unique wrapping arithmetic origin in this scope", fmt)
             }
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
-            if opts.explain != "" && proof_goal_position(contract_rep, opts.explain) is .Err(why) {
-                return contract_error("invalid_scope", why, fmt)
+            if opts.explain != "" {
+                if proof_goal_position(contract_rep, opts.explain) is .Err(why) {
+                    return contract_error("invalid_scope", why, fmt)
+                }
             }
             bind.Pack.pack(evidence, mut report_facts.items)
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)

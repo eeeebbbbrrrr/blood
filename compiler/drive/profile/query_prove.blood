@@ -394,6 +394,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
     let limit_opt: Option<u64> = if req.limit_explicit { Option.Some(req.limit) } else { Option<u64>.None }
 
     let disk = blood.drive_core.system_disk()
+    if req.mode is .Contracts { .. } { review.manifests = qv2_manifest_hash(mut disk, root) }
     let request = qv2_request(inv.db, inv.cmd, identity)
     request.copy_answers = false
     let store_dir = k2_store_dir(inv.db)
@@ -709,6 +710,9 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                     contract_rep.scope[units[roots[0]].member].kind != "function" {
                     return contract_error("invalid_scope", "--search-bound needs one concrete function body", fmt)
                 }
+            }
+            if !proof_imports(request, units, bodies, evidence, identity.image, review, mut policy, mut contract_rep) {
+                return contract_error("invalid_interface", "missing or incompatible package proof evidence", fmt)
             }
             let (origins, components) = try { contract_manifest(mut cs, prog, units, mut bodies, sites, mut contract_rep, .Some(move source_names), opts.search_bound)? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)

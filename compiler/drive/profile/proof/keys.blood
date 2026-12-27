@@ -81,6 +81,7 @@ priv fn proof_obligations(cache: ProofCache, m: ContractMember, checked: blood_c
     // check was requested. No other member's selector enters this digest.
     bind.Pack.pack(m.guards, mut raw.items)
     bind.Pack.pack(m.failure_rows, mut raw.items)
+    bind.Pack.pack(m.provider, mut raw.items)
     bind.Pack.pack(m.premises, mut raw.items)
     bind.Pack.pack(m.entry_boundary, mut raw.items)
     // Modular calls use the callee promise. Concrete reachability also
@@ -142,6 +143,7 @@ priv fn proof_exit_stamp(pr: blood.smt.Proc) -> Option<blood.Hash> {
 /// laws and optional proof-only error and write policy of that callee.
 priv fn proof_relation(m: ContractMember, pr: blood.smt.Proc) -> blood_core.ContentDigest {
     let raw = blood_core.packed(m.interface_status)
+    if m.provider is .Some(p) { bind.Pack.pack(p.promise, mut raw.items) }
     bind.Pack.pack(m.specialization, mut raw.items)
     bind.Pack.pack(m.callback, mut raw.items)
     bind.Pack.pack(m.relay, mut raw.items)

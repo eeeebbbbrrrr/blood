@@ -164,6 +164,7 @@ priv fn bool_goal(text: str, names: Map<str, SmtBinding>, limit: u64) -> bool {
 /// goals. Scan to a bounded line before tokenization. Only an accepted binding
 /// grows the symbol table, regardless of the numeric suffix in the input.
 pub fn validate(enc: Encoding) -> Result<(), str> {
+    if enc.term_error is .Some(why) { return .Err(why.clone()) }
     let scope = Bindings {}
     let start = 0u64
     let line = 1u64

@@ -1,0 +1,51 @@
+namespace blood.smt;
+
+test "arithmetic rejects implicit narrowing, sign changes and non-Boolean branch values" {
+    let wide = probe([.Scalar { scalar: .U16 }], [2, 4, 2], [])
+    wide.fr.regs[0] = .Int { t: "(_ bv0 8)", bits: 8, signed: false }
+    wide.fr.regs[1] = .Int { t: "(_ bv256 16)", bits: 16, signed: false }
+    feed(mut wide, [et_bin(2, 2, .ShlChecked, 0, 1)])
+    assert wide.ex.term_error is .Some(_)
+    let mixed = probe([], [2, 3, 2], [])
+    mixed.fr.regs[0] = .Int { t: "(_ bv0 8)", bits: 8, signed: false }
+    mixed.fr.regs[1] = .Int { t: "(_ bv255 8)", bits: 8, signed: true }
+    feed(mut mixed, [et_bin(2, 2, .IntMulWrap, 0, 1)])
+    assert mixed.ex.term_error is .Some(_)
+    let branch = Ex {}
+    let _ = as_bool(mut branch, .Int { t: "(_ bv1 8)", bits: 8, signed: false })
+    assert branch.term_error is .Some(_)
+}
+
+test "only explicit casts change signedness or width and only unsigned indices can widen" {
+    let q = probe([.Scalar { scalar: .U16 }], [2, 4, 3], [])
+    q.fr.regs[0] = .Int { t: "(_ bv255 8)", bits: 8, signed: false }
+    feed(mut q, [
+        .Cast { dst: 1, src_ty: 2, dst_ty: 4, kind: .IntExtendUnsigned, src: 0 }
+        .Cast { dst: 2, src_ty: 2, dst_ty: 3, kind: .Bitcast, src: 0 }
+    ])
+    assert q.ex.term_error is .None
+    assert q.fr.regs[1] is .Int { bits: 16, signed: false }
+    assert q.fr.regs[2] is .Int { bits: 8, signed: true }
+    let index = index_bits(mut q.ex, q.fr.regs[0])
+    let _ = as_bits(mut q.ex, .Int { t: index, bits: 64, signed: false }, 64)
+    assert q.ex.term_error is .None
+    let _ = index_bits(mut q.ex, q.fr.regs[2])
+    assert q.ex.term_error is .Some(_)
+    let wrong = probe([.Scalar { scalar: .U16 }], [2, 4], [])
+    wrong.fr.regs[0] = .Int { t: "(_ bv255 8)", bits: 8, signed: false }
+    feed(mut wrong, [.Cast { dst: 1, src_ty: 2, dst_ty: 4, kind: .IntExtendSigned, src: 0 }])
+    assert wrong.ex.term_error is .Some(_)
+}
+
+test "a constant branch cannot conceal a signedness mismatch at a join" {
+    let ex = Ex {}
+    let a = Val.Int { t: "(_ bv255 8)", bits: 8, signed: false }
+    let b = Val.Int { t: "(_ bv255 8)", bits: 8, signed: true }
+    assert join(mut ex, "true", a, b) is .Lost
+    assert ex.term_error is .Some(_)
+    let ok = Ex {}
+    let _ = join(mut ok, "true", a, a)
+    assert ok.term_error is .None
+    let _ = join(mut ok, "(_ bv0 8)", a, a)
+    assert ok.term_error is .Some(_)
+}

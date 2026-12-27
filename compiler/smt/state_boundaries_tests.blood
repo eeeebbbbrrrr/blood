@@ -84,7 +84,8 @@ test "multiple returns join Boolean fields, byte lengths, enum tags and payloads
         p.types.push(.Enum { def: 0 })
         p.types.push(.Tuple { items: [1, 4, 5] })
         let ex = Ex {}
-        let out = run(mut ex, Program { procs: [p.clone()] }, 0, [.Bool { t: "x" }], "true", .None, false, [0])
+        let cond = oracle_symbol(mut ex, "x", 0)
+        let out = run(mut ex, Program { procs: [p.clone()] }, 0, [.Bool { t: cond }], "true", .None, false, [0])
         let flag = field(mut ex, p, 6, out.value, 0, 1)
         let text = field(mut ex, p, 6, out.value, 1, 4)
         let choice = field(mut ex, p, 6, out.value, 2, 5)
@@ -109,7 +110,7 @@ test "multiple returns join Boolean fields, byte lengths, enum tags and payloads
 test "element writes forget elements, resize loses length and an indirect call widens every slot" {
     let q = probe([.Buf { elem: 2 }, .Scalar { scalar: .U64 }, .Fn { params: [], ret: 2 }],
         [5, 2, 5, 6, 2, 2, 4], [4, 2])
-    q.st.slots[0] = .Obj { key: "buf", vague: false }
+    q.st.slots[0].value = object(mut q.ex, "buf", false)
     feed(mut q, [
         .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }
         .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
@@ -117,18 +118,18 @@ test "element writes forget elements, resize loses length and an indirect call w
         .BufLen { dst: 2, source: .Place { place: et_place(0) } }
         .BufSet { place: et_place(0), index: 0, elem: 1, bounds: .Checked, taken: false }
     ])
-    assert q.fr.regs[2] is .Int { t, .. } && q.st.slots[0] is .Seq { len } && t == len
-    assert q.st.slots[1] == q.fr.regs[1]
+    assert q.fr.regs[2] is .Int { t, .. } && q.st.slots[0].value is .Seq { len } && t == len
+    assert q.st.slots[1].value == q.fr.regs[1]
     let after_set = q.st.pc.clone()
     feed(mut q, [.BufPush { place: et_place(0), elem: 1 }])
-    assert q.st.slots[0] is .Lost && q.st.slots[1] == q.fr.regs[1]
+    assert q.st.slots[0].value is .Lost && q.st.slots[1].value == q.fr.regs[1]
     feed(mut q, [
         .MakeFn { dst: 3, code: 0, captures: [] }
         .CallFn { dst: 4, callee: 3, args: [] }
         et_load(5, 1), et_load(6, 0)
     ])
     assert q.fr.regs[4] is .Lost && q.fr.regs[5] is .Lost && q.fr.regs[6] is .Lost
-    assert q.fr.escaped[0] is .Some(_) && q.fr.escaped[1] is .Some(_)
+    assert q.st.slots[0].escaped is .Some(_) && q.st.slots[1].escaped is .Some(_)
     let t = as_bits(mut q.ex, q.fr.regs[5], 8)
     assert taint_of(q.ex, t) is .Some(_) && q.st.pc == after_set
 }
@@ -207,15 +208,15 @@ test "buffer accesses use unsigned indices and only runtime guards produce preco
     let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 255 }, .Proved]
     for bounds in modes { for (store, view, take) in [(false, false, false), (false, true, false), (false, false, true), (true, false, false)] {
         let q = probe([.Buf { elem: 2 }, .View { elem: 4 }], [2, 2, 2], [if view { 5 } else { 4 }])
-        q.st.slots[0] = .Seq { len: "y" }
-        q.fr.regs[0] = .Int { t: "x", bits: 8, signed: false }
+        q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x", 8), bits: 8, signed: false }
+        q.st.slots[0].value = .Seq { len: oracle_symbol(mut q.ex, "y") }
         q.fr.regs[1] = .Int { t: "(_ bv17 8)", bits: 8, signed: false }
         let op = buffer_access(store, bounds, take)
         feed(mut q, [op.clone()])
-        if store { assert q.st.slots[0] == .Seq { len: "y" } }
+        if store { assert q.st.slots[0].value == .Seq { len: q.ex.inputs[1].sym.clone() } }
         else {
             assert q.fr.regs[2] is .Lost
-            assert (q.fr.escaped[0] is .Some(_)) == take
+            assert (q.st.slots[0].escaped is .Some(_)) == take
         }
         let proved = bounds is .Proved
         assert q.ex.goals.len() == (if proved { 0 } else { 1 })
@@ -239,12 +240,12 @@ test "buffer accesses use unsigned indices and only runtime guards produce preco
 test "unknown buffer lengths taint the guard without assuming the pre-resize length" {
     for (store, constant) in [(false, false), (true, false), (false, true)] {
         let q = probe([.Buf { elem: 2 }], [2, 2, 2], [4])
-        q.st.slots[0] = .Seq { len: "(_ bv3 64)" }
+        q.st.slots[0].value = .Seq { len: "(_ bv3 64)" }
         q.fr.regs[0] = .Int { t: "(_ bv3 8)", bits: 8, signed: false }
         q.fr.regs[1] = .Int { t: "(_ bv17 8)", bits: 8, signed: false }
         if !constant {
             feed(mut q, [.BufPush { place: et_place(0), elem: 1 }])
-            assert q.st.slots[0] is .Lost
+            assert q.st.slots[0].value is .Lost
         }
         if store {
             feed(mut q, [.BufSet { place: et_place(0), index: 0, elem: 1, bounds: .Checked, taken: false }])
@@ -254,7 +255,7 @@ test "unknown buffer lengths taint the guard without assuming the pre-resize len
         }
         assert taint_of(q.ex, q.st.pc) is .Some(_)
         assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
-        let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
+        let enc = export_terms(q.ex)
         assert st_verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
     }
 }
@@ -280,17 +281,20 @@ priv fn span_cases(bounds: compiler.Bounds) -> Vec<SpanCase> {
     ]
 }
 
-priv fn span_probe(c: SpanCase) -> Probe {
+priv fn span_probe(c: SpanCase, symbolic: bool = true) -> Probe {
     let align = c.op is .LaneOp { kind: .Alignr, .. }
     let q = probe([
         .Scalar { scalar: .U16 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }
         .Slice { elem: 2 }, .Slice { elem: 4 }
         .Simd { lane: .U16, width: 8 }, .Simd { lane: .U8, width: 16 }, .Array { elem: 1, len: 16 }
     ], [c.seq, if align { 5 } else { 6 }, c.value, c.result], [c.seq])
-    q.fr.regs[0] = .Seq { len: "y" }
-    q.fr.regs[1] = .Int { t: "x", bits: if align { 32 } else { 64 }, signed: false }
+    let bits = if align { 32u64 } else { 64u64 }
+    let x = if symbolic { oracle_symbol(mut q.ex, "x", bits) } else { bv(1, bits) }
+    let y = if symbolic { oracle_symbol(mut q.ex, "y") } else { bv(16, 64) }
+    q.fr.regs[0] = .Seq { len: y.clone() }
+    q.fr.regs[1] = .Int { t: x, bits, signed: false }
     q.fr.regs[2] = lost("the vector contents")
-    q.st.slots[0] = .Seq { len: "y" }
+    q.st.slots[0].value = .Seq { len: y }
     q
 }
 
@@ -353,7 +357,7 @@ test "lane and word bounds agree with the VM at exact, short, past-end and wrapp
             }
         }
         assert q.ex.goals.len() == (if proved { 0 } else { 1 })
-        if c.result == 0 { assert q.st.slots[0] == .Seq { len: "y" } }
+        if c.result == 0 { assert q.st.slots[0].value == .Seq { len: q.ex.inputs[1].sym.clone() } }
         else { assert q.fr.regs[3] is .Lost }
     } }
 }
@@ -361,19 +365,14 @@ test "lane and word bounds agree with the VM at exact, short, past-end and wrapp
 test "unknown offsets and lengths taint lane and word checks" {
     for c in span_cases(.Checked) { for offset in [true, false] {
         if !offset && c.op is .LaneGet | .LaneOp { kind: .Alignr, .. } { continue }
-        let q = span_probe(c)
-        // The VM oracle uses x and y. Give the solver a closed term for
-        // the known side without introducing any further source of taint.
-        q.fr.regs[0] = .Seq { len: "(_ bv16 64)" }
-        q.st.slots[0] = .Seq { len: "(_ bv16 64)" }
-        q.fr.regs[1] = .Int { t: "(_ bv1 64)", bits: 64, signed: false }
+        let q = span_probe(c, false)
         if offset { q.fr.regs[1] = lost("unknown index") }
-        else if c.result == 0 { q.st.slots[0] = lost("unknown slot length") }
+        else if c.result == 0 { q.st.slots[0].value = lost("unknown slot length") }
         else { q.fr.regs[0] = lost("unknown register length") }
         feed(mut q, [c.op.clone()])
         assert taint_of(q.ex, q.st.pc) is .Some(_)
         assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
-        let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
+        let enc = export_terms(q.ex)
         assert st_verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
     } }
 }

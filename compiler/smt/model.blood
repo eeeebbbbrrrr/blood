@@ -41,6 +41,11 @@ pub struct Proc {
 /// `scalars` holds the bits of every `bool` and integer constant, by the hash a unit ref names.
 pub struct Program { procs: Vec<Proc>, scalars: Map<blood.Hash, u64> = Map.new() }
 
+/// Identity is local to one encoding. Printed parameter and field labels
+/// are never used to decide whether two symbolic values coincide.
+@derive(Copy, Eq, Hash)
+pub struct ValueId { priv raw: u64 }
+
 /// A symbolic value. Terms are SMT-LIB text, always a literal, a name or a negated name, so
 /// sharing a value never copies an expression.
 @derive(Eq)
@@ -57,7 +62,7 @@ pub enum Val {
     /// `base` (one value) with some fields replaced.
     Upd { base: Vec<Val>, sets: Vec<Put> }
     /// An input read lazily: its parts become solver variables named after `key`.
-    Obj { key: str, vague: bool }
+    Obj { id: ValueId, key: str, vague: bool }
     /// A value the encoder does not follow. Reading it as a scalar yields a fresh variable that
     /// marks every goal it reaches as inexact.
     Lost { why: str }
@@ -116,4 +121,10 @@ pub struct Goal {
 }
 
 /// Everything one function needs from a solver run.
-pub struct Encoding { text: str, inputs: Vec<Input>, goals: Vec<Goal> }
+pub struct Encoding {
+    text: str
+    inputs: Vec<Input>
+    goals: Vec<Goal>
+    /// The first rejected term, including expressions no longer used by any goal.
+    term_error: Option<str> = .None
+}

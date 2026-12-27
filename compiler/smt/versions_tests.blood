@@ -1,0 +1,150 @@
+namespace blood.smt;
+
+test "lazy leaves use declaration and projection identities independently of printed labels" {
+    let ex = Ex {}
+    let p = et_proc("f", et_fn(0, 0, 0, [], []), [])
+    p.types.push(.Struct { def: 0 })
+    p.nominals.insert(0, Nominal { fields: ["item", "item"] })
+    let a = leaf(mut ex, p.types, 4, "arg", false, .Parameter { index: 0 })
+    let b = leaf(mut ex, p.types, 4, "arg", false, .Parameter { index: 1 })
+    let x = field(mut ex, p, 4, a, 0, 2)
+    let y = field(mut ex, p, 4, a, 1, 2)
+    let z = field(mut ex, p, 4, b, 0, 2)
+    assert x != y && x != z && y != z
+    assert field(mut ex, p, 4, a, 0, 2) == x
+    assert ex.inputs.len() == 3 && ex.inputs.all(|v| v.key == "arg.item")
+    assert validate(export_terms(ex)) is .Ok(_)
+    let _ = field(mut ex, p, 4, a, 0, 1)
+    assert ex.term_error is .Some(_)
+}
+
+test "identical writes are fresh but saved registers and an untouched branch retain their values" {
+    let q = probe([], [2, 2, 2, 2, 2], [2])
+    feed(mut q, [.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 9 } }, et_store(0, 0), et_load(1, 0)])
+    let before = q.st.clone()
+    feed(mut q, [et_store(0, 0)])
+    assert before.slots[0].id != q.st.slots[0].id
+    let after = q.st.slots[0].id
+    merge_state(mut q.ex, mut q.st, before)
+    assert q.st.slots[0].id != after && q.st.slots[0].id != before.slots[0].id
+    let shared = q.st.clone()
+    merge_state(mut q.ex, mut q.st, shared)
+    assert q.st.slots[0].id == shared.slots[0].id
+    feed(mut q, [.TakeSlot { dst: 2, slot: 0 }, et_load(3, 0)])
+    assert q.fr.regs[2] == q.fr.regs[1] && q.fr.regs[3] is .Lost
+    assert q.st.slots[0].id != shared.slots[0].id && before.slots[0].value == q.fr.regs[1]
+    feed(mut q, [et_store(0, 1), .DropSlot { slot: 0 }, et_load(4, 0)])
+    assert q.fr.regs[4] is .Lost && q.fr.regs[1] == .Int { t: "(_ bv9 8)", bits: 8, signed: false }
+}
+
+test "a projected ownership transfer invalidates the moved field but preserves its sibling" {
+    let q = probe([.Tuple { items: [2, 2] }], [2, 2, 4, 2, 2, 2], [4])
+    feed(mut q, [
+        .Const { dst: 0, value: .Scalar { scalar: .U8, bits: 17 } }
+        .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 23 } }
+        .MakeTuple { dst: 2, ty: 4, elems: [0, 1] }
+        et_store(0, 2)
+    ])
+    let place = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let sibling = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 2 }] }
+    let inst = et_inst(.LoadPlace { dst: 3, place: place.clone() })
+    inst.ownership = .Some(.Take { dst: 3, access: .Root { at: place.clone() } })
+    step(mut q.ex, q.program, 0, mut q.fr, mut q.st, inst, true, [0])
+    feed(mut q, [.LoadPlace { dst: 4, place }, .LoadPlace { dst: 5, place: sibling }])
+    assert q.fr.regs[3] == q.fr.regs[0] && q.fr.regs[4] is .Lost
+    assert q.fr.regs[5] == q.fr.regs[1] && q.ex.term_error is .None
+}
+
+test "a consumed register stays visible on a sibling path but cannot be reused at the join" {
+    let q = probe([], [2, 2, 2, 2], [])
+    let f = et_fn(1, 0, 2, [2], [et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })])
+    f.params[0].convention = .Move
+    f.slots[0].kind = .ParamSink
+    q.program.procs.push(et_proc("identity", f, []))
+    q.program.procs[0].callees = [.Some(1)]
+    feed(mut q, [.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 9 } }])
+    let sibling = q.st.clone()
+    feed(mut q, [.Call { dst: 1, callee: 0, args: [.ByValue { reg: 0, convention: .Move }] }])
+    assert q.fr.regs[1] == q.fr.regs[0]
+    step(mut q.ex, q.program, 0, mut q.fr, mut sibling, et_inst(.Copy { dst: 2, src: 0 }), true, [0])
+    assert q.ex.term_error is .None && q.fr.regs[2] == q.fr.regs[0]
+    merge_state(mut q.ex, mut sibling, q.st)
+    step(mut q.ex, q.program, 0, mut q.fr, mut sibling, et_inst(.Copy { dst: 3, src: 0 }), true, [0])
+    assert q.ex.term_error is .Some(_) && q.fr.regs[3] is .Lost
+}
+
+test "an unseen writer affects its own path then survives merging and another store" {
+    let q = probe([], [2, 2], [2])
+    feed(mut q, [.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 17 } }, et_store(0, 0)])
+    let other = q.st.clone()
+    escape_slot(mut q.ex, mut other, 0, "unseen writer")
+    assert other.slots[0].value is .Lost && q.st.slots[0].value == q.fr.regs[0]
+    merge_state(mut q.ex, mut q.st, other)
+    feed(mut q, [et_store(0, 0), et_load(1, 0)])
+    assert q.st.slots[0].escaped is .Some(_) && q.fr.regs[1] is .Lost
+}
+
+test "a nested overwrite agrees with the interpreter on both paths and all three leaves" {
+    for i in 0u64..3 {
+        let f = et_fn(1, 1, 1, [1, 2, 2, 2, 4, 5, 2, 2, 2], [
+            et_block(0, [
+                et_load(0, 0)
+                .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 31 } }
+                .Const { dst: 2, value: .Scalar { scalar: .U8, bits: 41 } }
+                .Const { dst: 3, value: .Scalar { scalar: .U8, bits: 51 } }
+                .MakeTuple { dst: 4, ty: 4, elems: [1, 2] }
+                .MakeTuple { dst: 5, ty: 5, elems: [4, 3] }
+                et_store(1, 5)
+                .Const { dst: 6, value: .Scalar { scalar: .U8, bits: 11 } }
+                .Const { dst: 7, value: .Scalar { scalar: .U8, bits: 22 } }
+            ], et_branch(0, 1, 2))
+            et_block(1, [.StorePlace { place: nested_field(0), src: 7 },
+                .StorePlace { place: nested_field(0), src: 6 }], .Jump { target: 3 })
+            et_block(2, [.StorePlace { place: nested_field(1), src: 7 }], .Jump { target: 3 })
+            et_block(3, [.LoadPlace { dst: 8, place: nested_field(i) }], .Return { value: 8, origin: .None })
+        ])
+        f.slots[0].kind = .ParamBorrow
+        f.slots[1].ty = 5
+        f.return_type = 2
+        let p = et_proc("overwrite", f.clone(), [])
+        p.types.push(.Tuple { items: [2, 2] })
+        p.types.push(.Tuple { items: [4, 2] })
+        let m = blood.eval.interp_module([compiler.BirFunctionEntry { def: 0, function: f }])
+        m.types = p.types.clone()
+        let ex = Ex {}
+        let cond = oracle_symbol(mut ex, "x", 0)
+        let out = run(mut ex, Program { procs: [p] }, 0, [.Bool { t: cond }], "true", .None, false, [0])
+        let terms = scalar_terms(ex, out.pc, out.value)
+        for flag in [false, true] {
+            let h = blood.eval.heap_new()
+            let .Bits(n) = blood.eval.run(m, 0, [.Bool(flag)], mut h, blood.eval.Budget { max_steps: 256 })? else {
+                assert false
+                continue
+            }
+            let expected: Vec<u64> = if flag { [11, 41, 51] } else { [31, 22, 51] }
+            assert n == expected[i]
+            assert terms_agree(mut terms, .B { v: flag }, byte_bits(0), .Bits(n), 8)
+        }
+    }
+}
+
+test "a loop forgets an ownership transfer even when the adjacent operation only reads" {
+    let f = et_fn(2, 0, 1, [1, 1, 1], [
+        et_block(0, [et_load(0, 1)], .Jump { target: 1 })
+        et_block(1, [], et_branch(0, 2, 3))
+        et_block(2, [et_load(1, 0)], .Jump { target: 1 })
+        et_block(3, [et_load(2, 0)], .Return { value: 2, origin: .None })
+    ])
+    assert all_writes(et_types(), f) == [false, false]
+    f.blocks[2].insts[0].ownership = .Some(.ScopeEnd { slots: [1] })
+    assert all_writes(et_types(), f) == [false, true]
+    f.blocks[2].insts[0].ownership = .Some(.Drop { access: .Root { at: et_place(0) }, flag: .None, reuse: .None })
+    assert all_writes(et_types(), f) == [true, false]
+    f.blocks[2].insts[0].ownership = .Some(.Take { dst: 1, access: .Root { at: et_place(0) } })
+    let ex = Ex {}
+    let cond = Val.Bool { t: oracle_symbol(mut ex, "x", 0) }
+    let out = run(mut ex, Program { procs: [et_proc("take", f, [])] }, 0,
+        [.Bool { t: "true" }, cond.clone()], "true", .None, false, [0])
+    assert out.value is .Lost && out.finals[1] == cond
+    assert ex.term_error is .None
+}

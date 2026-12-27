@@ -33,7 +33,7 @@ pub fn ExitClaim.description(claim: ExitClaim) -> str {
     }
 }
 
-priv fn ExitPromises.row(policy: ExitPromises, tag: u32) -> Option<u64> {
+priv fn failure_row_index(policy: ExitPromises, tag: u32) -> Option<u64> {
     let .Some(errors) = policy.errors else { return .None }
     for i in 0..errors.len() { if errors[i].variant == tag { return .Some(i) } }
     .None
@@ -49,7 +49,7 @@ pub fn Proc.exit_checks(pr: Proc, block: Option<u32>) -> Vec<SafetyPoint> {
         let tag = result_row(pr.f, b.to_u64()) ?? return []
         if tag == 0 { return [] }
         claims.push(.Permit { variant: tag })
-        if policy.errors is .Some(errors) && policy.row(tag) is .Some(i) {
+        if policy.errors is .Some(errors) && failure_row_index(policy, tag) is .Some(i) {
             if errors[i].post is .Some { claims.push(.Post { variant: tag }) }
             if errors[i].writes is .Some { claims.push(.Writes { variant: tag }) }
         }
@@ -77,6 +77,9 @@ priv fn check_success(mut ex: Ex, pr: Proc, args: Vec<Val>, admitted: str, norma
             let missing = negate(ex.typed_errors)
             bad = both(mut ex, reach, missing)
         }
+        // Do not use these restrictions to prove input feasibility,
+        // entry guards, safety or the postconditions of the callee.
+        if ex.used_contract { bad = both(mut ex, ex.choices, bad) }
         push_goal(mut ex, .Safety { point }, .None, .None, reach, bad, 0, ex.gap.clone())
     }
 }
@@ -106,7 +109,7 @@ priv fn frame_test(mut ex: Ex, f: compiler.BirFunction, st: State, allowed: Vec<
 priv fn failure_test(mut ex: Ex, claim: ExitClaim, pr: Proc, args: Vec<Val>, st: State, tag: u32, payload: Vec<Val>) -> Option<str> {
     let .Some(policy) = pr.promises else { return .None }
     let .Some(errors) = policy.errors else { return .None }
-    let .Some(index) = policy.row(tag) else { return .Some("false") }
+    let .Some(index) = failure_row_index(policy, tag) else { return .Some("false") }
     let row = errors[index]
     match claim {
         .Permit => if row.permitted is .Some(pred) { exit_test(mut ex, pred, pr.f, args, st, []) } else { .Some("true") }

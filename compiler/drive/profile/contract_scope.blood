@@ -20,6 +20,10 @@ pub struct ContractMember {
     failure_rows: Vec<ContractFailureRow> = []
     signature: str = ""
     body: str = ""
+    /// Direct executable calls are a subset of link and layout dependencies.
+    pub calls: Vec<ContractCall> = []
+    pub interface_digest: str = ""
+    pub interface_status: str = ""
     dependencies: Vec<str> = []
     premises: Vec<str> = []
 }

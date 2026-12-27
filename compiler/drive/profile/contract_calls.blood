@@ -1,0 +1,190 @@
+/// A publication supplies the formula for a call. The inventory still owes
+/// the callee's own implementation, exit and safety checks.
+namespace blood.drive;
+
+priv struct ContractCallBinding { digest: blood.Hash, status: str }
+
+/// Members are keyed by inventory index, including when exclusions made
+/// the index of a ready body differ from its position in the report.
+priv struct ContractBindings { digest: blood.Hash, members: Map<u64, ContractCallBinding> }
+
+priv fn contract_call_id(sigs: blood.Sigs, row: u32) -> Option<blood_core.DefId> {
+    let i = row.to_u64()
+    if i >= sigs.lineages.len() || i >= sigs.sig_count() { return .None }
+    let .Definition { hi, lo } = sigs.lineages[i] else { return .None }
+    .Some(blood_core.DefId { hi, lo })
+}
+
+/// Projected slots and linked signature slots can differ. Compare the
+/// declaration at each end and keep the link's ordinal for the ABI.
+priv fn contract_call_dependency(sigs: blood.Sigs, row: u32, original: blood.SlotPath,
+    p: blood.query.ProofInterface, projected: blood.SlotPath) -> Option<u32>
+{
+    if projected.forwarded || projected.slots.len() != 1 { return .None }
+    let k = projected.slots[0].to_u64()
+    if k >= p.dependencies.len() { return .None }
+    let target = blood.row_from(sigs, row, original)?
+    let dep = p.dependencies[k]
+    if contract_call_id(sigs, target)? != dep.id { return .None }
+    match (dep.kind, sigs.sig_view(target.to_u64()).node) {
+        (.Type { origin }, .Struct { origin: actual, .. }) if origin == actual => .Some(target)
+        (.Refinement { law }, .Refined { law: actual, .. }) if blood_core.packed(law) == blood_core.packed(actual) => .Some(target)
+        _ => .None
+    }
+}
+
+priv fn contract_call_type(sigs: blood.Sigs, row: u32, p: blood.query.ProofInterface,
+    ty: blood.TyId, pr: blood.smt.Proc, machine: u32) -> bool
+{
+    let i = blood.Ordinal.index(ty)
+    if i >= p.types.nodes.len() || machine.to_u64() >= pr.types.len() { return false }
+    let node = p.types.nodes[i]
+    match (node, pr.types[machine.to_u64()]) {
+        (.Unit, .Unit) | (.Bool, .Bool) => true
+        (.Int, .Scalar { scalar }) => blood.link.bir_scalar_of(node) == .Some(scalar)
+        (.Named { slot, args }, .Scalar { scalar }) if args.len() == 0 => {
+            let next = contract_call_dependency(sigs, row, slot, p, slot) ?? return false
+            contract_law(sigs, next, .Some(scalar)) is .Span { exact: true, .. }
+        }
+        _ => false
+    }
+}
+
+priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, row: u32,
+    pr: blood.smt.Proc, source: ContractSource, p: blood.query.ProofInterface) -> Option<blood.smt.CallSpec>
+{
+    let f = pr.f
+    let sig = prog.sigs.sig_view(row.to_u64())
+    let .Fn { params, ret, needs, fails: errors, forwards_fails, from: escapes, intrinsic, .. } = sig.node else { return .None }
+    let q = p.promises
+    if p.generics.len() != 0 || sig.generics.len() != 0 || intrinsic is .Some ||
+        p.dispatches.len() != 0 || p.selections.len() != 0 ||
+        params != p.params || ret != p.ret || sig.types.nodes != p.types.nodes ||
+        needs.len() != 0 || q.needs.len() != 0 || forwards_fails || q.forwards_failures ||
+        escapes.len() != 0 || q.escapes.len() != 0 || errors.len() != q.failures.len() ||
+        f.needs.len() != 0 || f.wired.len() != 0 || f.call_caps.len() != 0 || f.uses_arena || f.budget is .Some ||
+        f.blocks.len() == 0 || !contract_signature(prog.sigs, .Some(row), f) ||
+        source.pre.len() != p.requires_count || source.post.len() != p.ensures_count ||
+        !contract_corresponds(source, f) { return .None }
+    for i in 0..params.len() {
+        let arg = f.params[i]
+        if blood.binder_convention(params[i].binder) != arg.convention ||
+            !contract_call_type(prog.sigs, row, p, params[i].ty, pr, arg.ty) { return .None }
+    }
+    let result = if f.fails is .Some(decl) {
+        if !blood.smt.failure_abi(pr) { return .None }
+        decl.variants[0].fields[0].ty
+    } else { f.return_type }
+    if !contract_call_type(prog.sigs, row, p, ret, pr, result) { return .None }
+    let fields: Vec<Vec<blood.smt.ExitField>> = []
+    for i in 0..errors.len() {
+        let _ = contract_call_dependency(prog.sigs, row, errors[i], p, q.failures[i])?
+        let (_, payload) = exit_payload(prog, content, pr, (i + 1).to_u32())?
+        fields.push(move payload)
+    }
+    let d = p.header()?
+    blood.smt.call_spec(pr, d, fields)
+}
+
+/// The only empty relation we may construct is for an explicit, validated
+/// Missing declaration. Unavailable data, a private import and a formula
+/// outside the supported fragment all leave the call unresolved.
+priv fn contract_call_relation(prog: blood.query.ClosedBundle, content: blood.Hash, row: u32,
+    pr: blood.smt.Proc, member: ContractMember, publication: blood.query.ProofPublication,
+    external: bool) -> (str, Option<blood.smt.CallSpec>)
+{
+    let owner = contract_node_id(.Member { def: blood.query.as_lineage(publication.owner) })
+    if contract_call_id(prog.sigs, row) != .Some(publication.owner) || member.id != owner ||
+        prog.def_rows.lookup(content) != .Some(row) { return ("unsupported", .None) }
+    match publication.result {
+        .Unavailable(.Inaccessible) => ("inaccessible", .None)
+        .Unavailable(_) => ("unavailable", .None)
+        .Declared(p) | .Missing(p) => {
+            if external && !p.exported { return ("inaccessible", .None) }
+            let declared = publication.result is .Declared
+            let .Some(source) = member.source else { return ("unsupported", .None) }
+            if source.owner != owner || declared != (p.requires_count != 0 || p.ensures_count != 0) {
+                return ("unsupported", .None)
+            }
+            let spec = contract_call_spec(prog, content, row, pr, source, p)
+            if spec is .None { return ("unsupported", .None) }
+            (if declared { "declared" } else { "missing" }, move spec)
+        }
+    }
+}
+
+/// Gather the callee slots actually used by direct calls. A single Proc is
+/// shared by all its callers, so any cross-package call requires an export.
+priv fn contract_call_targets(units: Vec<ContractUnit>, bodies: ContractBodies) -> Map<u64, bool> {
+    let targets = Map.new<u64, bool>()
+    for i in 0..units.len() {
+        let pr = bodies.program.procs[i]
+        for block in pr.f.blocks {
+            for inst in block.insts {
+                let .Call { callee, .. } = inst.op else { continue }
+                let k = callee.to_u64()
+                if k >= pr.callees.len() { continue }
+                let .Some(t) = pr.callees[k] else { continue }
+                if t >= units.len() { continue }
+                let external = units[i].def.pkg != units[t].def.pkg
+                if external || !targets.contains(t) { targets.insert(t, external) }
+            }
+        }
+    }
+    targets
+}
+
+/// Keep the linked inspection intact even for seeded std and copied-answer
+/// sessions which cannot extend their read-only wave. Only the roots change.
+priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle,
+    units: Vec<ContractUnit>, mut bodies: ContractBodies, rep: ContractReport,
+    move owner: blood.store_v2.Session, request: blood.query.QueryRequest,
+) -> Result<ContractBindings, str> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    if units.len() != bodies.program.procs.len() { return .Err("incomplete call inventory") }
+    let members = Map.new<u64, ContractCallBinding>()
+    let evidence: Vec<u8> = []
+    let targets = contract_call_targets(units, bodies)
+    let selected: Vec<(u64, u32, blood_core.DefId, bool)> = []
+    let products: Vec<blood_core.Product> = []
+    for i in 0..units.len() {
+        bodies.program.procs[i].contract = .None
+        let .Some(external) = targets.lookup(i) else { continue }
+        let u = units[i]
+        if u.ui >= prog.units.len() || u.member >= rep.scope.len() { return .Err("invalid call target") }
+        let m = rep.scope[u.member]
+        let cu = prog.units[u.ui]
+        if m.kind != "function" || m.reason != "" || !(cu.unit.origin is .Plain) { continue }
+        let row = prog.def_rows.lookup(cu.content) ?? return .Err("missing callee signature")
+        let id = contract_call_id(prog.sigs, row) ?? return .Err("missing callee identity")
+        let def = cs.binding(id) ?? return .Err("missing callee binding")
+        if def != u.def || m.id != contract_node_id(.Member { def: blood.query.as_lineage(id) }) {
+            return .Err("inconsistent callee identity")
+        }
+        selected.push((i, row, id, external))
+        products.push(blood.query.proof_product(id))
+    }
+    if products.len() != 0 {
+        if blood.query.CacheStamp.of(owner) != cs.result.evaluated || owner.owner() != cs.result.owner {
+            return .Err("proof input changed before reading declarations")
+        }
+        let roots = blood.query.QueryRequest { scope: .Roots(move products), ..request.clone() }
+        let declarations = blood.query.QuerySession.inspect(move owner, roots)?
+        defer declarations.close()
+        if !declarations.is_clean() || declarations.result.evaluated != cs.result.evaluated ||
+            declarations.result.owner != cs.result.owner { return .Err("unsettled proof declarations") }
+        for (i, row, id, external) in selected {
+            let u = units[i]
+            let m = rep.scope[u.member]
+            let publication = declarations.proof_interface(id)?
+            let digest = publication.digest()
+            let (status, spec) = contract_call_relation(prog, prog.units[u.ui].content, row,
+                bodies.program.procs[i], m, publication, external)
+            bodies.program.procs[i].contract = move spec
+            bind.Pack.pack(m.id, mut evidence.items)
+            bind.Pack.pack(digest, mut evidence.items)
+            bind.Pack.pack(status, mut evidence.items)
+            members.insert(u.member, ContractCallBinding { digest, status })
+        }
+    }
+    .Ok(ContractBindings { digest: blood.digest("blood.proof.calls.v1", evidence), members })
+}

@@ -31,21 +31,117 @@ test "only the one error a missing model causes is excused" {
     assert st_one(.None, "@bad 0\nunsat\n(error \"the context is unsatisfiable\")\n@reach 0\nsat\n@end\n") is .Proved
     assert st_one(.None, "\"@bad 0\"\nunsat\n\"@reach 0\"\nsat\n\"@end\"\n") is .Proved
     // A second one may be a failed `pop`, which leaves the violation assumed from then on.
-    assert st_one(.None, "@bad 0\nunsat\n(error \"no model\")\n(error \"pop\")\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n(error \"model is not available\")\n(error \"pop\")\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n(error \"pop\")\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n(error \"line 2 column 3: pop failed\")(error \"line 4 column 6: model is not available\")\n@all\nsat\n@end\n") is .Open
     assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunsat\n(error \"pop\")\n@end\n") is .Open
     // Not knowing whether the check can be reached is not knowing whether the proof is empty.
     assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunknown\n@end\n") is .Open
 }
 
+test "even a missing model error is fatal without a get-value request" {
+    let g = st_goal(.None)
+    g.known = 0
+    let enc = st_enc([g])
+    let bad = "@bad 0\nunsat\n(error \"line 9 column 12: model is not available\")\n@all\nsat\n@end\n"
+    assert !script(enc, []).contains("get-value")
+    assert verdicts(enc, bad) == [.Open]
+    assert verdicts(enc, "@bad 0\nunsat\n@all\nsat\n@end\n") == [.Proved]
+    assert st_one(.None, bad) is .Proved
+    enc.goals[0].known = 1
+    enc.inputs[0].vague = true
+    assert !script(enc, []).contains("get-value")
+    assert verdicts(enc, bad) == [.Open]
+}
+
+test "an incomplete or malformed reply cannot settle even its first section" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let cut = "@bad 0\nunsat\n@reach 0\nsat\n@bad 1\n"
+    assert verdicts(enc, cut) == [.Open, .Open]
+    assert unreached(enc, cut) == []
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nsat\n@oops\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nsat\n@end\nsat\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nsat\n@end\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@all\nunsat\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@all\nunsat\n@end\n@reach 0\nsat\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@all\nunsat\n@end\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@all\nunknown\n@end\n@reach 0\nsat\n@end\n") is .Proved
+}
+
+test "a repeated status or question invalidates the reply" {
+    assert st_one(.None, "@bad 0\nunsat\nunsat\n@all\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\nsat\n@all\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@all\nsat\nunsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@bad 0\nsat\n@all\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nsat\n@reach 0\nsat\n@end\n") is .Open
+    let hit = "@bad 0\nsat\n((i0 #xff) (i1 #x00000001))\n"
+    assert st_one(.None, "$hit\nunsat\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "$hit\n@reach 0\nunsat\n@end\n") is .Open
+    assert st_one(.None, "$hit\n@all\nunsat\n@end\n") is .Open
+}
+
 test "a script can ask about one goal" {
-    let one = script(st_enc([st_goal(.None), st_goal(.None)]), [1])
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let one = script(enc, [1])
     assert one.contains("@bad 1") && !one.contains("@bad 0")
+    let reply = "\"@bad 1\"\nunsat\n\"@reach 1\"\nsat\n\"@end\"\n\n"
+    assert reply_matches(one, reply)
+    assert verdicts(enc, reply) == [.Open, .Proved]
+    assert !reply_matches(script(enc, []), reply)
+    assert !reply_matches(one, "@bad 0\nunsat\n@reach 0\nsat\n@end\n")
+    assert !reply_matches(one, "@reach 1\nsat\n@bad 1\nunsat\n@end\n")
+    assert !reply_matches(one, "@bad 1\nunsat\n@reach 1\nsat\n@en\n")
+    assert !reply_matches(one, "@bad 1\nunsat\n@end\n")
+    assert !reply_matches(one, "$reply\n@extra\n")
+    assert reply_matches(reaches(enc, [1]), "@reach 1\nsat\n@end\n")
 }
 
 test "a counterexample prints source values, and an inexact one is unknown" {
     let answer = "@bad 0\nsat\n((i0 #xff)\n (i1 #x00000001))\n@reach 0\nsat\n@end\n"
     assert st_one(.None, answer) == .Refuted { inputs: [("x", "-1"), ("s (variant)", "Sq")] }
     assert st_one(.Some("a loop"), answer) is .Unknown { why } && why.contains("a loop")
+}
+
+test "a model can reorder pairs and split values across lines" {
+    for value in ["#xFF", "#b11111111", "(_ bv255 8)"] {
+        let answer = "@bad 0\nsat\n ( (i1 (_\nbv1\t32)) ( i0\n$value ) )\n@all\nsat\n@end\n"
+        assert st_one(.None, answer) == .Refuted { inputs: [("x", "-1"), ("s (variant)", "Sq")] }
+    }
+}
+
+test "a malformed model cannot settle an exact or inexact goal" {
+    for body in [
+        "", "((i0 #xff))", "((i0 #xff) (i1 #x00000001)", "((i0 #xff) (i1 #x00000001)) junk",
+        "((i0 #xff) (i0 #xff))", "((i0 #xff) (i2 #x00000001))", "((i0 #xff) (i1 #x00000001) (i2 #x00))",
+        "((i0 #xff) (i1 #x00000002))", "((i0 #xff) (i1 #x00000001))\n((i0 #xff) (i1 #x00000001))"
+    ] {
+        let answer = "@bad 0\nsat\n$body\n@all\nsat\n@end\n"
+        assert st_one(.None, answer) is .Open
+        assert st_one(.Some("a loop"), answer) is .Open
+    }
+    for value in ["true", "#xffff", "#xf", "#x+1", "#xGG", "#b011", "#b11111112", "(_ bv256 8)", "(_ bv1 16)", "(_ bv1 8"] {
+        assert st_one(.None, "@bad 0\nsat\n((i0 $value) (i1 #x00000001))\n@all\nsat\n@end\n") is .Open
+    }
+}
+
+test "a missing model invalidates the batch but a goal without inputs needs no model" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    let reply = "@bad 0\nunsat\n@bad 1\nsat\n@all\nsat\n@end\n"
+    assert verdicts(enc, reply) == [.Open, .Open]
+    enc.goals[1].known = 0
+    assert verdicts(enc, reply) == [.Proved, .Refuted { inputs: [] }]
+}
+
+test "a model distinguishes Boolean and full width integer values" {
+    let enc = st_enc([st_goal(.None)])
+    enc.inputs[0].bits = 64
+    enc.inputs[1] = Input { key: "flag", sym: "i1", bits: 0, signed: false, vague: false }
+    for value in ["#xffffffffffffffff", "(_ bv18446744073709551615 64)"] {
+        let answer = "@bad 0\nsat\n((i0 $value) (i1 true))\n@all\nsat\n@end\n"
+        assert verdicts(enc, answer)[0] == .Refuted { inputs: [("x", "-1"), ("flag", "true")] }
+    }
+    assert verdicts(enc, "@bad 0\nsat\n((i0 (_ bv18446744073709551616 64)) (i1 false))\n@all\nsat\n@end\n") == [.Open]
+    assert verdicts(enc, "@bad 0\nsat\n((i0 #x0000000000000000) (i1 #b0))\n@all\nsat\n@end\n") == [.Open]
 }
 
 test "a payload of a variant the input does not hold is left out" {
@@ -70,6 +166,7 @@ test "one question about every check answers for each of them" {
     let all = script(enc, [])
     assert all.contains("(echo \"@all\")\n(push 1)\n(assert t2)\n(assert true)\n(check-sat)") && !all.contains("@reach")
     let yes = "@bad 0\nunsat\n@bad 1\nunsat\n@all\nsat\n@end\n"
+    assert reply_matches(all, yes)
     assert verdicts(enc, yes) == [.Proved, .Proved] && unreached(enc, yes) == []
     // No input reaches them together: that says nothing about either one.
     let no = "@bad 0\nunsat\n@bad 1\nsat\n((i0 #x01) (i1 #x00000000))\n@all\nunsat\n@end\n"

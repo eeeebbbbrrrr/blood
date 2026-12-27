@@ -399,7 +399,7 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option
                 .Unreachable => goal.verdict = "unreachable"
                 .Refuted { inputs } => { goal.verdict = "refuted"; goal.inputs = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in inputs] }
                 .Unknown { why } => { goal.verdict = "unknown"; goal.note = why.clone() }
-                .Open => { goal.verdict = "unknown"; goal.note = "no solver answered within ${SOLVER_RACE_MS / 1000}s" }
+                .Open => { goal.verdict = "unknown"; goal.note = "no solver returned a usable answer" }
             }
         }
         // Checking a clause's own arithmetic is part of checking the clause: worth a line only when

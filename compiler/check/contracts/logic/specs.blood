@@ -45,14 +45,14 @@ pub struct SpecBook {
     priv entries: Vec<SpecEntry>
 }
 
-pub fn SpecBook.checked_unit(book: SpecBook) -> view LogicalUnit from { book } { book.unit }
+priv fn SpecBook.checked_unit(book: SpecBook) -> view LogicalUnit from { book } { book.unit }
 
-pub fn SpecBook.entry(book: SpecBook, index: u64) -> Option<SpecEntry> {
+priv fn SpecBook.entry(book: SpecBook, index: u64) -> Option<SpecEntry> {
     if index >= book.entries.len() { return .None }
     .Some(book.entries[index].clone())
 }
 
-pub fn SpecBook.equation(book: SpecBook, caller: blood.Hash, node: u64) -> Option<SpecEquation> {
+priv fn SpecBook.equation(book: SpecBook, caller: blood.Hash, node: u64) -> Option<SpecEquation> {
     let entry = book.entries[book.local.lookup(caller)?]
     for call in entry.calls {
         if call.node != node { continue }
@@ -96,7 +96,7 @@ priv fn spec_charge(mut budget: u64, cost: u64, span: blood.TextSpan) fails { Lo
 
 /// Every declaration is re-resolved from source before any reveal can be
 /// consumed. Host obligations are preserved for their own proof pass.
-pub fn check_spec_library(tree: blood.Surface, module: blood.Hash, env: LogicCatalog, reveals: Vec<SpecReveal> = [],
+priv fn check_spec_library(tree: blood.Surface, module: blood.Hash, env: LogicCatalog, reveals: Vec<SpecReveal> = [],
                           owners: Vec<blood.ProofHostOwner> = []) -> SpecBook fails { LogicFault } {
     let unit = check_logical_module(tree, module, owners, env.clone())?
     checked_specs(tree, move unit, env, reveals)?

@@ -8,12 +8,12 @@ pub struct InductiveCase {
     pub fields: Vec<Option<blood.Hash>> = []
 }
 
-pub fn ModelLayout.ty(layout: ModelLayout) -> LogicType { layout.ty }
+priv fn ModelLayout.ty(layout: ModelLayout) -> LogicType { layout.ty }
 
 /// Bind the recursion markers before substituting the resulting type key.
 /// Requiring a base constructor rules out declarations with no finite value.
 /// As for products, only typed fields of the selected tag can be installed.
-pub fn logic_inductive(owner: blood.Hash, cases: Vec<InductiveCase>) -> Option<ModelLayout> {
+priv fn logic_inductive(owner: blood.Hash, cases: Vec<InductiveCase>) -> Option<ModelLayout> {
     if owner == blood.zero_hash() { return .None }
     let labels = Set.new<u64>()
     let base = false

@@ -52,8 +52,9 @@ test "reopened logical loop binds predicates against the selected member and cor
             let .Some(input) = warm.member_at(id)? else { assert false; return }
             let .Some(d) = expand_hydrate(input) else { assert false; return }
             let .Fn { func } = d.kind else { assert false; return }
-            let .Some(rows) = blood.check.loop_invariants(src, loops.cfg, loops.trace, func.logical, input.name.ns)
+            let .Some(header) = blood.check.loop_headers(src, loops.cfg, loops.trace, func.logical, input.name.ns)
                 else { assert false; return }
+            let rows = header.invariants
             assert rows.len() == 1 && rows[0].head == loops.trace.sites[0].head
             assert rows[0].bindings.len() == 1 && rows[0].bindings[0].local == blood.Ordinal.of<blood.LocalId>(0)
         }

@@ -193,7 +193,7 @@ priv fn quant_observe(unit: LogicalUnit, env: LogicCatalog, attachment: u64, inp
     quant_truth(quant_term(nodes, env, mut state, root)?, root)?
 }
 
-pub fn logic_quantify(unit: LogicalUnit, env: LogicCatalog, attachment: u64, node: u64,
+priv fn logic_quantify(unit: LogicalUnit, env: LogicCatalog, attachment: u64, node: u64,
                        options: QuantOptions = QuantOptions {}, inputs: Vec<QuantInput> = [],
                        cached: Option<QuantPlan> = .None) -> QuantReport fails { LogicFault } {
     let plan = logic_quant_plan(unit, attachment, node, options)?

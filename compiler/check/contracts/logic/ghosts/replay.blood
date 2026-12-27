@@ -122,7 +122,7 @@ priv fn ghost_step(mut run: GhostReplay, unit: LogicalUnit, a: u64, i: u64, mut 
 
 /// Visits name the concrete path. Require a fresh frame for another
 /// activation or loop visit. A missing capture is never a current read.
-pub fn observe_ghosts(unit: LogicalUnit, owner: blood.Hash, entry: Vec<GhostValue>, visits: Vec<GhostVisit>)
+priv fn observe_ghosts(unit: LogicalUnit, owner: blood.Hash, entry: Vec<GhostValue>, visits: Vec<GhostVisit>)
     -> Vec<GhostSample> fails { LogicFault }
 {
     let root = blood.TextSpan { lo: 0, hi: 0 }

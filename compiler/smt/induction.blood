@@ -10,7 +10,7 @@ priv fn iteration_term(mut ex: Ex, nodes: Vec<blood.codec.ProofNode>, start: u64
         let slot = blood.Ordinal.index(b.local)
         if slot >= st.slots.len() || st.slots[slot].escaped is .Some { return .None }
         match b.binding.referent {
-            .Binding { role: .Local, .. } => frame.locals.push((b.binding.clone(), st.slots[slot].value.clone()))
+            .Binding { role: .Local, .. } => frame.locals.push((b.binding, st.slots[slot].value.clone()))
             .Binding { role: .Parameter, index, scope: 0 } if index.to_u64() == slot && slot < args.len() => ()
             _ => return .None
         }

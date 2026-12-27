@@ -20,6 +20,8 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    priv expansion: ExpansionWork = ExpansionWork {}
+    priv expanded_specs: Set<blood.Hash> = Set.new()
     priv trace: WriteTrace = WriteTrace {}
     priv rank: Option<MeasureValue> = .None
     priv concrete_prefix: bool = false
@@ -1140,7 +1142,9 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let scalar = scalar_inout(pr, args)
     let split = projected && target is .Some(t) && projected_inout(pr, p.procs[t], args) &&
         !args.any(|a| a is .ByPlace { place, .. } && st.slots[place.root.to_u64()].escaped is .Some)
-    if ex.probes.modular && top && followable && target is .Some(t) && (scalar || split) {
+    let local = (top || pr.callback) && followable && target is .Some(cb) && p.procs[cb].callback &&
+        p.procs[cb].contract is .Some && scalar
+    if ex.probes.modular && !local && top && followable && target is .Some(t) && (scalar || split) {
         ex.entry_guards = 0
         let b = Blame { callee: label.clone(), at: t, site: origin }
         if joint {
@@ -1155,14 +1159,16 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
         if abstracted is .None { ex.goals.truncate(first_goal) }
         else { ex.used_contract = true }
     }
-    if target is .Some(t) && followable && (!ex.probes.modular || abstracted is .Some) {
+    if target is .Some(t) && followable && (!ex.probes.modular || local || abstracted is .Some) {
         if !scalar && !split {
             uncertain_path(mut ex, mut st, "unresolved mutable call argument")
         }
         if ex.probes.enabled() && projected && (!split || !vals.all(|v| exact_product(v))) {
             witness_gap(mut ex, "a projected call argument")
         }
-        if top && !ex.probes.modular { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
+        // A pinned local callback walks its body even in modular mode.
+        // Its relay and closure share the budget of the outermost call.
+        if top && (!ex.probes.modular || local) { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
         // The proved function's direct calls answer for the callee's `requires`. Further down, that
         // is the callee's own proof, unless the call is itself part of a clause being blamed.
         let blame: Option<Blame> = if top { .Some(Blame { callee: label.clone(), at: t, site: origin }) } else if clause { fr.blame.clone() } else { .None }

@@ -1,0 +1,15 @@
+namespace app;
+
+/// Greatest common key of two strictly increasing nonzero pairs, or zero.
+pub fn last_common(x: u8, y: u8, a: u8, b: u8) -> u8
+    requires 0u8 < x && x < y
+    requires 0u8 < a && a < b
+    ensures { k => k == 0u8 || ((k == x || k == y) && (k == a || k == b)) }
+    ensures { k => (x != a && x != b) || x <= k }
+    ensures { k => (y != a && y != b) || y <= k }
+{
+    let k = 0u8
+    if x == a || x == b { k = x }
+    if y == a || y == b { k = y }
+    k
+}

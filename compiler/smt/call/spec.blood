@@ -29,6 +29,15 @@ pub fn refinement_contract(pr: Proc) -> Option<CallSpec> {
 
 priv struct SpecTerm { priv sort: LogicalSort, priv op: SpecOp }
 
+/// The local callback relation is its pinned body. This shape admits
+/// the call but supplies no assumptions about results or writes.
+pub fn callback_contract(pr: Proc) -> Option<CallSpec> {
+    if !pr.callback || pr.promises is .Some || pr.f.fails is .Some || pr.f.needs.len() != 0 { return .None }
+    let params: Vec<LogicalSort> = []
+    for p in pr.f.params { params.push(spec_sort(pr, p.ty)?) }
+    .Some(CallSpec { params, result: spec_sort(pr, pr.f.return_type)? })
+}
+
 /// A binding is reusable across invocations. It contains neither body
 /// operations nor the values of any particular caller's arguments.
 pub struct CallSpec {

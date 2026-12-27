@@ -15,6 +15,8 @@ pub struct ContractOptions {
     cache_mode: str = ""
     /// Explicitly emit and rerun one script pair. Never populated from project metadata.
     replay: str = ""
+    /// Zero selects the standard deadlines. Only strict and replay modes can override them.
+    timeout_ms: u64 = 0
     minimize: bool = false
     /// Workspace-relative JSON from an explicit minimization run.
     reproduce: str = ""
@@ -297,9 +299,11 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     let program = bodies.program
     let ptr_width = bodies.ptr_width
     let modular = rep.interface_set != ""
+    let profile_expansion = goal != "" && !observe_edges
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width, rewrites, observe_edges, modular }, p.no_wrap, p.lemmas)
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true,
+                safety: true, ptr_width, rewrites, observe_edges, modular, profile_expansion }, p.no_wrap, p.lemmas)
         })
     }
     let out: Vec<ContractJob> = []

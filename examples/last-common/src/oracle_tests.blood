@@ -1,0 +1,25 @@
+namespace app;
+
+test "compare all pairs on a fixed alphabet by a nested join" {
+    let alphabet: [u8; 8] = [1, 2, 3, 4, 127, 128, 254, 255]
+    let checked = 0u64
+    for x in alphabet {
+        for y in alphabet {
+            if y <= x { continue }
+            for a in alphabet {
+                for b in alphabet {
+                    if b <= a { continue }
+                    let expected = 0u8
+                    for i in [x, y] {
+                        for j in [a, b] {
+                            if i == j && i > expected { expected = i }
+                        }
+                    }
+                    assert last_common(x, y, a, b) == expected
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 784
+}

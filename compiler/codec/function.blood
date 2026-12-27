@@ -25,13 +25,17 @@ pub const LOGIC_TRAILER: u8 = 80u8
 
 pub fn function_proofs(bs: [u8]) -> ProofDefinition fails { Malformed } {
     let d = proof_read(bs)?
-    let host = blood.zero_hash()
+    // proof_validate checks the signature and body per (module, owner).
+    // A function trailer may carry other modules' logical declarations,
+    // but its executable seats must all belong to that same pair.
+    let host: Option<(blood.Hash, blood.Hash)> = .None
     for a in d.attachments {
         if a.seat.body == blood.zero_hash() { continue }
-        if host == blood.zero_hash() { host = a.seat.owner }
-        if host != a.seat.owner { fail Malformed { at: 0 } }
+        let key = (a.seat.module, a.seat.owner)
+        if host is .Some(prior) && prior != key { fail Malformed { at: 0 } }
+        host = .Some(key)
     }
-    if host == blood.zero_hash() { fail Malformed { at: 0 } }
+    if host is .None { fail Malformed { at: 0 } }
     d
 }
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte

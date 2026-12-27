@@ -192,6 +192,19 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
             members.insert(u.member, ContractCallBinding { digest, status: "declared" })
             continue
         }
+        if bodies.program.procs[i].callback {
+            if external || !targets.contains(i) { continue }
+            let key = if m.callback is .Some(cb) { cb.digest.clone() }
+                      else if m.relay is .Some(r) { r.digest.clone() } else { continue }
+            let digest = (try blood.Hash.from_hex(key)).ok() ?? continue
+            let spec = blood.smt.callback_contract(bodies.program.procs[i]) ?? continue
+            bodies.program.procs[i].contract = .Some(move spec)
+            bind.Pack.pack(m.id, mut evidence.items)
+            bind.Pack.pack(digest, mut evidence.items)
+            bind.Pack.pack("callback", mut evidence.items)
+            members.insert(u.member, ContractCallBinding { digest, status: "callback" })
+            continue
+        }
         if bodies.program.procs[i].method is .Some(method) {
             if !targets.contains(i) { continue }
             let .Some(claim) = m.specialization else { continue }

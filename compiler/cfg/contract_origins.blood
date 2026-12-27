@@ -339,3 +339,16 @@ pub fn layer_origins(g: Cfg, d: blood.Def, captures: u64) -> Result<ContractOrig
     if !(d.kind is .Fn) { return .Err(.Function) }
     try origin_extract(g, d, captures)
 }
+
+/// A lifted callback retains expression ids in its parent, but its locals
+/// now start with the explicit arguments and the captured places. It has
+/// no independent source-level requires or ensures clauses.
+pub fn callback_origins(g: Cfg, parent: blood.Def) -> Result<ContractOrigins, ContractOriginGap> {
+    if !g.header.lifted || !(g.header.adapter is .None) || g.header.publish_local is .Some ||
+        g.header.param_count.to_u64() > g.locals.rows.len() || (try g.validate_shape()) is .Err ||
+        (try g.refuse_nonlocal()) is .Err { return .Err(.Function) }
+    let out = ContractOrigins { overflow: g.header.overflow, guards: guard_candidates(g) }
+    for i in 0..g.header.param_count.to_u64() { out.params.push(origin_binding(g, blood.Ordinal.of(i))) }
+    if (try origin_walk(g, parent, [], [], .None, mut out)) is .Err(gap) { return .Err(gap) }
+    .Ok(move out)
+}

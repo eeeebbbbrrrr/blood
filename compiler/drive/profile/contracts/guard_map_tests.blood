@@ -155,12 +155,32 @@ test "a checked operation cannot turn into bare wrapping or disappear without a 
     d.goals = []
     receipt.before = []
     let removed = guard_reconcile(mut d, member, p, receipt, [])
-    assert removed.len() == 1 && d.goals.len() == 1 && d.goals[0].clause == "unsupported"
+    assert removed.len() == 2 && d.goals.len() == 2 && d.goals.all(|g| g.clause == "unsupported")
+    assert removed[0].status == "invalid guard position offset"
+    assert removed[1].status == "missing or ambiguous guard position"
     d.goals = []
     contract_expect(mut d, p, "op/0/0/binary", .Safety, "int_add", "BIR proved")
     let gap = guard_reconcile(mut d, member, p, receipt, [n])
     assert gap.len() > 0 && d.goals.any(|g| g.clause == "unsupported")
     assert d.goals.all(|g| g.verdict == "unchecked")
+}
+
+test "a valid guard offset cannot hide an invalid offset in the same receipt" {
+    let p = ContractPoint { file: "app.blood", line: 1, col: 1, located: true }
+    let d = ContractDef { name: "app.f", file: p.file.clone(), goals: [], id: "f" }
+    let member = guard_example_member()
+    let a = blood.link.GuardFact { block: 0, inst: .Some(0), role: .Binary { op: .Add }, mode: .Checked }
+    let receipt = guard_example_receipt([guard_example_route(0, 0)], [a])
+    contract_expect(mut d, p, "op/0/0/binary", .Safety, "int_add", "checked")
+    let ok = guard_reconcile(mut d, member, p, receipt, [a])
+    assert ok.len() == 1 && ok[0].status == "retained"
+    receipt.runs[0].offsets.push(1)
+    let bad = guard_reconcile(mut d, member, p, receipt, [a])
+    assert bad.any(|r| r.status == "invalid guard position offset")
+    assert d.goals.any(|g| g.clause == "unsupported") && d.goals.all(|g| g.verdict == "unchecked")
+    receipt.runs[0].offsets = [0]
+    receipt.runs.push(blood.link.GuardRun { offsets: [std.u64.MAX] })
+    assert guard_pairs(receipt) is .None
 }
 
 test "equal guard counts cannot hide repeated source or destination identities" {

@@ -47,6 +47,22 @@ guards and termination. The supported fragment has read-only inputs, no failure
 or service effects and no nested calls. Unresolved defaults and generated bodies
 without a matching typed operation remain unsupported.
 
+The proof inventory lists each local closure as a separate member. Its
+`callback` identifies the enclosing request and lifted operation. Each
+`callback_sites` entry connects an invocation to its construction and
+captured slots. A stored `fn` value needs one definition and a complete
+non-escaping chain of copies. A helper receiving a borrowed closure can
+carry one captured scalar through a single known caller. Its `relay`
+identifies that restricted context. Selecting the helper itself as a root
+leaves its arbitrary callback parameter open.
+
+The proof walk executes the selected closure on each invocation and carries
+back mutable writes. The closure also owes its own guards and termination
+for all scalar inputs. The proof-only call substitution leaves the linked
+executable unchanged. Unknown targets, ambiguous assignments, nonlocal
+exits, forwarded failures, escaping views and unsupported capture shapes
+remain unresolved.
+
 Use [exit policies](exits.md) with `--exits FILE` to require successful returns, restrict typed
 failures and check postconditions or writes on specific errors.
 
@@ -479,6 +495,37 @@ flags, deadlines and size budgets. Each `queries[].script` is an SMT-LIB
 file. Save it privately and pass it to the same trusted solver with the
 recorded flags. The final echoed marker must equal the query's `request`.
 An untrusted report is data and cannot select an executable for the driver.
+
+To investigate a slow goal, add `--timeout-ms 10000` to the replay command.
+The deadline applies per solver and query and accepts 1 to 30,000 milliseconds.
+Replay defaults to 5,000. The same option with `--strict` sets both the
+batch and individual retry deadlines, normally 1,000 and 5,000 ms.
+Each attempt has its own limit. Neither the expansion budget nor the
+question changes. Strict runs bypass both caches. Use the same limit for
+`--review strict` and a strict comparison. The JSON metrics show each
+deadline and the receipt binds the selected resources. A different
+deadline changes the reviewed policy. Compare `request` values before
+comparing results. A timeout leaves that attempt inconclusive.
+
+The replay `comparison` distinguishes `agreement`, `matching-counterexample`,
+`base-counterexample`, `variable-coverage`, `inconclusive` and
+`inconclusive-timeout`. A conflict between conclusive variants or a failed
+equivalence check returns `suspended`. Resolve the conflict before relying on
+the claim. Backends that directly contradict one another stop the command
+with a tool error.
+
+`folded_owner` and `unfolded_owner` count the compiler's work for the whole
+selected function before slicing. Each binder assignment contributes one
+instance. The innermost binder of a group also counts a predicate instance.
+Calls after the first expansion of a specification count as repeated calls,
+including calls with different arguments. No solver instantiation is implied.
+
+Each query includes the exact request size, operation counts, guidance and
+timing. A symbolic product has two operands that both depend on declared
+symbols through the surviving definitions. This syntactic test can count
+products that simplify to constants. Timing sums wall time from launch
+through collection across the selected backends. It excludes encoding,
+script file writes and version checks. The counters never certify a result.
 
 The calculation uses numbered symbols and omits source snippets and named
 model values. Scripts can reveal constants and algorithm structure. The

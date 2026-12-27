@@ -1,0 +1,101 @@
+/// A lifted body is checked for every scalar input and captured value. A
+/// consumer uses its concrete body, including each final write, never an
+/// unconstrained function value or an external promise.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct CallbackClaim {
+    pub owner: str
+    pub request: str
+    pub parent: str
+    pub ordinal: u32
+    pub digest: str
+}
+
+priv fn callback_type(pr: blood.smt.Proc, sig: blood.Sig, source: blood.TyId, ty: u32) -> bool {
+    let i = blood.Ordinal.index(source)
+    if i >= sig.types.nodes.len() || !contract_scalar(pr, ty) { return false }
+    let node = sig.types.nodes[i]
+    match (node, pr.types[ty.to_u64()]) {
+        (.Unit, .Unit) | (.Bool, .Bool) => true
+        (.Int, .Scalar { scalar }) => blood.link.bir_scalar_of(node) == .Some(scalar)
+        _ => false
+    }
+}
+
+priv fn callback_signature(pr: blood.smt.Proc, cb: blood.query.CheckedCallback) -> bool {
+    let sig = cb.signature
+    let f = pr.f
+    let .Fn { params, ret, fails: errors, needs, has_requires, .. } = sig.node else { return false }
+    if cb.declaration.origins.calls.len() != 0 || cb.declaration.origins.failures.len() != 0 ||
+        cb.declaration.origins.cleanups.len() != 0 || sig.generics.len() != 0 || errors.len() != 0 ||
+        needs.len() != 0 || has_requires || params.len() != f.params.len() || f.needs.len() != 0 ||
+        f.fails is .Some || f.wired.len() != 0 || f.call_caps.len() != 0 || f.uses_arena ||
+        f.blocks.any(|b| b.loop_origin is .Some || b.insts.any(|i| i.op is .Call | .CallFn | .MakeFn | .MakeStackFn)) {
+        return false
+    }
+    for i in 0..params.len() {
+        if blood.binder_convention(params[i].binder) != f.params[i].convention ||
+            !callback_type(pr, sig, params[i].ty, f.params[i].ty) { return false }
+    }
+    callback_type(pr, sig, ret, f.return_type)
+}
+
+priv fn contract_callbacks(mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle,
+    units: Vec<ContractUnit>, mut bodies: ContractBodies, mut rep: ContractReport,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let children = Map.new<blood.Hash, u64>()
+    let groups: Vec<Vec<u64>> = []
+    for at in 0..units.len() {
+        let u = units[at]
+        let .Lifted { parent, .. } = prog.units[u.ui].unit.origin else { continue }
+        if !children.contains(parent) {
+            children.insert(parent, groups.len())
+            groups.push([])
+        }
+        if children.lookup(parent) is .Some(group) { groups[group].push(at) }
+    }
+    for u in units {
+        let id = prog.units[u.ui].content
+        let .Some(group) = children.lookup(id) else { continue }
+        let .Some(key) = u.key else { continue }
+        let parent = rep.scope[u.member].id.clone()
+        let callbacks = cs.contract_callbacks(key, id)?
+        for at in groups[group] {
+            let v = units[at]
+            let cu = prog.units[v.ui]
+            let .Lifted { ordinal, .. } = cu.unit.origin else { continue }
+            let .Some(cb) = callbacks.get_view(cu.content) else { continue }
+            let pr = bodies.program.procs[at]
+            let m = rep.scope[v.member]
+            if m.reason != "" || m.limitation != "" || m.kind != "closure" ||
+                v.key != .Some(cb.key) || m.id != contract_node_id(blood.query.close_node(cb.key)) ||
+                cb.ordinal != ordinal || !callback_signature(pr, cb) { continue }
+            let source = contract_source(m, prog.target, v.def, cb.declaration, pr.f)
+            let raw = blood_core.packed(cb.key)
+            bind.Pack.pack(parent, mut raw.items)
+            bind.Pack.pack(ordinal, mut raw.items)
+            bind.Pack.pack(cb.signature, mut raw.items)
+            bind.Pack.pack(m.body, mut raw.items)
+            bind.Pack.pack(cu.content_digest, mut raw.items)
+            let digest = blood.digest("blood.proof.callback.v1", raw).hex()
+            let claim = CallbackClaim { owner: source.owner.clone(), request: m.id.clone(),
+                parent: parent.clone(), ordinal, digest }
+            let laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Any for _ in pr.f.params] }
+            bodies.program.procs[at].laws = move laws
+            bodies.program.procs[at].callback = true
+            rep.scope[v.member].source = .Some(move source)
+            rep.scope[v.member].callback = .Some(move claim)
+        }
+    }
+    if groups.len() != 0 { callback_relays(prog, units, mut bodies, mut rep) }
+    for i in 0..units.len() {
+        let pr = bodies.program.procs[i]
+        if !pr.f.blocks.any(|b| b.insts.any(|inst| inst.op is .MakeFn | .MakeStackFn | .CallFn)) { continue }
+        let member = units[i].member
+        if callback_plan(bodies.program, i) is .Some(plan) {
+            rep.scope[member].callback_sites = [edge.site.clone() for edge in plan.edges]
+            lower_callbacks(mut bodies.program.procs[i], move plan)
+        } else { rep.scope[member].limitation = "indirect call lacks a unique local target or supported capture frame" }
+    }
+}

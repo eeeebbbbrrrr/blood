@@ -89,3 +89,35 @@ test "a direct call owes every logical precondition on the evaluated argument" {
     assert f.goals[1].kind is .Requires && f.goals[1].key == logical_call_key(0, 1, 1)
     assert f.goals[2].kind is .NormalExit
 }
+
+test "finite work is measured once per owner walk without changing its request" {
+    let pr = spec_proc("""
+        pub spec fn keep(x: u8) -> u8 { x }
+        pub fn id(x: u8) -> u8 @proof {
+            ensures { r => forall (p: bool) { p || r == keep(keep(x)) } };
+        } { x }
+        """)?
+    let regular = spec_encoding(pr)
+    let profiled = encode(Program { procs: [move pr] }, 0, et_params(),
+        Feasibility { safety: true, domain: true, normal_exit: true, profile_expansion: true })
+    assert validate(profiled) is .Ok && profiled.goals.len() == 3
+    let work = profiled.expansion
+    assert regular.expansion.binder_instances == 0 && regular.expansion.spec_calls == 0
+    assert work.binder_instances == 2 && work.predicate_instances == 2
+    assert work.spec_calls == 4 && work.repeated_spec_calls == 3
+    assert script(regular, [1]) == script(profiled, [1]) && script(profiled, [1]) != ""
+}
+
+test "nonlinear work follows symbols through definitions and ignores folded constants" {
+    let script = """
+        (declare-const i0 (_ BitVec 8))
+        (define-fun t0 () (_ BitVec 8) (bvmul i0 (_ bv3 8)))
+        (define-fun t1 () Int (ubv_to_int t0))
+        (define-fun t2 () Int (* 3 4))
+        (assert (= (* t1 t2) (* t1 (+ t1 1))))
+        (assert (= t0 (bvmul i0 t0)))
+        """
+    let cost = replay_arithmetic(script)
+    assert cost.definitions == 3 && cost.word_products == 2 && cost.integer_products == 3
+    assert cost.symbolic_products == 2
+}

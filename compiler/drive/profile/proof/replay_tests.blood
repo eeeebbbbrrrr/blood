@@ -31,3 +31,100 @@ test "a replay selector cannot be combined with listing or strict acceptance" {
     let cmd = parse_args(args, "/db", .Json)?.cmd
     assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.replay == "$hash/caller/post/1"
 }
+
+test "custom deadlines belong to replay and explicit strict policies only" {
+    let id = "${blood.zero_hash().hex()}/caller/post/1"
+    for bound in ["1", "30000"] {
+        let expected = std.num.parse_u64(bound)?
+        let parsed = parse_args(["proof", "--replay", id.clone(), "--timeout-ms", bound.clone(), "app"], "/db", .Json)?
+        assert parsed.cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+            options.replay == id && options.timeout_ms == expected
+        let live = parse_args(["proof", "--strict", "--timeout-ms", bound.clone(), "app"], "/db", .Json)?
+        assert live.cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+            options.strict && options.timeout_ms == expected
+        let plan = parse_args(["proof", "--review", "strict", "--timeout-ms", bound.clone(), "app"], "/db", .Json)?
+        assert plan.cmd is .Profile { req } && req.mode is .Contracts { options, .. } &&
+            !options.strict && options.review == "strict" && options.timeout_ms == expected
+    }
+    for bound in ["", "0", "-1", "+4", "2ms", "30001", "18446744073709551616"] {
+        assert (try parse_args(["proof", "--replay", id.clone(), "--timeout-ms", bound.clone(), "app"], "/db", .Json)) is .Err
+        assert (try parse_args(["proof", "--strict", "--timeout-ms", bound.clone(), "app"], "/db", .Json)) is .Err
+    }
+    let invalid: Vec<Vec<str>> = [["--review", "advisory"], ["--list"], ["--minimize", id.clone()], ["app"]]
+    for flags in invalid {
+        let args: Vec<str> = ["proof", "--timeout-ms", "20"]
+        for flag in flags { args.push(flag.clone()) }
+        assert (try parse_args(args, "/db", .Json)) is .Err
+    }
+}
+
+test "strict deadlines bind review, receipt resources and live attempts without reading warm answers" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "strict-deadline")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let solver = sv_solver(dir, "deadline", "if test -f '$dir/delay'; then sleep 3; fi\n$SV_PROVED")
+        let cache = cache_generation(dir)
+        assert pc_runs(dir, cache, solver, sv_enc()) == 1
+        let live = ContractOptions { strict: true, timeout_ms: 25 }
+        let plan = ContractOptions { review: "strict", timeout_ms: 25 }
+        let .Ok(review) = open_proof_review(dir, ["app"], plan, .Ok([solver.clone()]), .Json) else { assert false; return }
+        let .Ok(selected) = open_proof_review(dir, ["app"], live, .Ok([solver.clone()]), .Json) else { assert false; return }
+        assert blood_core.packed(review.resources) == blood_core.packed(selected.resources)
+        assert blood_core.packed(review.resources) != blood_core.packed(cache.resources)
+        let strict = cache.clone()
+        strict.policy.strict = true
+        strict.resources = selected.resources.clone()
+        assert proof_cache_tools(strict, [solver.clone()]) is .None
+        std.sys.Fs.write("$dir/delay", std.bytes.of_str("wait"))?
+        let work = ProofMetrics {}
+        let pending = ProofWrites {}
+        let .Ok(rows) = proof_run(strict, [solver.clone()], dir, [sv_enc()], 1, mut work, mut pending) else { assert false; return }
+        assert rows[0][0] is .Open && work.answer_hits == 0 && pending.keys.len() == 0
+        assert work.first_limit_ms == 25 && work.retry_limit_ms == 25 && work.solvers[0].timeouts == 2
+        let warm = ProofMetrics {}
+        let .Ok(saved) = proof_run(cache, [solver], dir, [sv_enc()], 1, mut warm, mut pending) else { assert false; return }
+        assert saved[0][0] is .Proved && warm.answer_hits == 1 && pending.keys.len() == 0
+    }
+}
+
+test "a replay timeout changes coverage and guidance without changing the question" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-replay-time")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let rep = ContractReport { ok: true, targets: ["app"] }
+        let solver = sv_solver(dir, "slow", "sleep 10")
+        let good = sv_solver(dir, "fast", SV_PROVED)
+        let .Ok(slow) = replay_run("example", rep, [solver], [sv_enc(), sv_enc()], blood.zero_hash(), 25) else { assert false; return }
+        let .Ok(done) = replay_run("example", rep, [good], [sv_enc(), sv_enc()], blood.zero_hash(), SOLVER_RETRY_MS) else { assert false; return }
+        assert slow.deadline_ms == 25 && !slow.agrees && done.agrees
+        assert slow.comparison == "inconclusive-timeout" && done.comparison == "agreement"
+        let probe = done.queries.clone()
+        probe[1].verdict = "unknown"
+        assert replay_comparison(probe) == "variable-coverage"
+        probe[1].verdict = "refuted"
+        assert replay_comparison(probe) == "suspended"
+        probe[0].verdict = "refuted"
+        assert replay_comparison(probe) == "matching-counterexample"
+        probe.push(ReplayQuery { variant: "equivalence", ..done.queries[0].clone() })
+        probe[2].verdict = "refuted"
+        assert replay_comparison(probe) == "suspended"
+        probe[2].variant = "folded-base"
+        probe[0].verdict = "unknown"
+        probe[1].verdict = "unknown"
+        assert replay_comparison(probe) == "base-counterexample"
+        probe[0].verdict = "unreachable"
+        assert replay_comparison(probe) == "suspended"
+        probe[1].verdict = "unreachable"
+        assert replay_comparison(probe) == "suspended"
+        for i in 0..2 {
+            let q = slow.queries[i]
+            let p = done.queries[i]
+            assert q.timing.timeouts == 1 && q.timing.attempts == 1 && q.timing.elapsed_ns > 0
+            assert q.verdict == "unknown" && q.guidance.any(|s| s.contains("--timeout-ms"))
+            assert p.timing.timeouts == 0 && p.verdict == "proved"
+            assert q.request == p.request && q.script == p.script && q.request_bytes == p.script.len()
+        }
+    }
+}

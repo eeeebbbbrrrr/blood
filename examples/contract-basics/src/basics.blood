@@ -1,0 +1,17 @@
+namespace app;
+
+/// Construction is a proof obligation at this boundary.
+pub type Level = u8 where self >= 1 && self <= 5
+
+pub fn level(x: u8) -> Level
+    requires x >= 1 && x <= 5
+{ Level(x) }
+
+/// Negative control. The caller can pass zero.
+pub fn unchecked_level(x: u8) -> Level { Level(x) }
+
+/// Negative control. A valid input can overflow the intermediate sum.
+pub fn bad_midpoint(lo: u32, hi: u32) -> u32
+    requires lo < hi
+    ensures { r => lo <= r && r < hi }
+{ (lo + hi) / 2 }

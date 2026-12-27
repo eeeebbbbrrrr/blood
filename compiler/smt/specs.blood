@@ -129,6 +129,10 @@ priv fn numeric_spec(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec
     let resume = frame.at
     let outer = std.mem.take(mut frame.bound)
     frame.bound = move actuals
+    if ex.probes.profile_expansion {
+        ex.expansion.spec_calls += 1
+        if !ex.expanded_specs.insert(id) { ex.expansion.repeated_spec_calls += 1 }
+    }
     let result = spec_body(mut ex, mut frame, callee, depth + 1, move valid)
     frame.at = resume
     frame.bound = move outer

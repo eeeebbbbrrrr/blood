@@ -7,7 +7,7 @@
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v17"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v18"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, answers: Vec<blood.query.ProofRecord> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v38"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v39"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -108,7 +108,8 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: 
     let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
     let .Some(base) = who else {
         let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
-        let results = match solver_run(solvers, dir, encs, width, mut metrics) {
+        let charges = SolverCharges { first_ms: cache.resources.first_ms, retry_ms: cache.resources.retry_ms }
+        let results = match solver_schedule(solvers, dir, encs, width, mut metrics, false, mut charges) {
             .Ok(a) => move a
             .Err(why) => return .Err(why)
         }
@@ -159,6 +160,38 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: 
     answers
 }
 
+/// The packed representation of Vec<T> is a count followed by the rows.
+/// Charge the actual encoded count (its width can grow), and the envelope,
+/// before accepting a row. Keep the newest prefix that fits. One oversized
+/// request must not permanently prevent all subsequent cache updates.
+priv struct ProofRows {
+    count: u64 = 0
+    header: Vec<u8> = []
+    data: Vec<u8> = []
+}
+
+priv fn proof_append<T: bind.Pack>(mut rows: ProofRows, row: T, limit: u64) -> bool {
+    let before = rows.data.len()
+    bind.Pack.pack(row, mut rows.data.items)
+    rows.header.clear()
+    bind.Pack.pack(rows.count + 1, mut rows.header.items)
+    let size = rows.header.len() + rows.data.len()
+    if size > blood.store_v2.MAX_FRAME || size + blood.store_v2.ENVELOPE_OVERHEAD > limit {
+        rows.data.truncate(before)
+        return false
+    }
+    rows.count += 1
+    true
+}
+
+priv fn proof_publish_rows(file: CheckoutFile, tag: str, rows: ProofRows) needs { ProofInterrupt, std.sys.Fs } {
+    if rows.count == 0 || solver_cancelled() { return }
+    let body = blood_core.packed(rows.count)
+    body.push_bytes(rows.data.view_of())
+    let bytes = blood.store_v2.envelope(tag, body.view_of())
+    if !solver_cancelled() { let _ = file.save(bytes) }
+}
+
 /// Keeps the settled ones of `answers`, then the older `rows` while there is room. A failed write
 /// only costs asking again.
 priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>, answers: Vec<Vec<blood.smt.Verdict>>) needs { ProofInterrupt, std.sys.Fs } {
@@ -170,20 +203,20 @@ priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>,
     // Merge only with the latest generation while holding the writer lock.
     let rows = if cache.refresh { [] } else { proof_cache_rows(cache) }
     let seen: Set<blood_core.ContentDigest> = []
-    let keep: Vec<ProofCacheRow> = []
+    let keep = ProofRows {}
     for i in 0..keys.len() {
-        if !proof_settled(answers[i]) || !seen.insert(keys[i]) { continue }
+        if keys[i].is_zero() || answers[i].len() > SOLVER_GOALS || !proof_settled(answers[i]) || !seen.insert(keys[i]) { continue }
         let cells = [blood.query.ProofRecord.Answer { question: proof_observation_key(keys[i], j), observed: answers[i][j].clone() }
                      for j in 0..answers[i].len()]
-        keep.push(ProofCacheRow { key: keys[i], answers: move cells })
+        let row = ProofCacheRow { key: keys[i], answers: move cells }
+        if !proof_append(mut keep, row, file.limit) && keep.count != 0 { break }
     }
-    if keep.len() == 0 { return }
+    if keep.count == 0 { return }
     for r in rows {
-        if keep.len() >= PROOF_CACHE_MAX { break }
-        if seen.insert(r.key) { keep.push(r.clone()) }
+        if keep.count >= PROOF_CACHE_MAX { break }
+        if seen.insert(r.key) && !proof_append(mut keep, r, file.limit) { break }
     }
-    let bytes = blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(keep).view_of())
-    if !solver_cancelled() { let _ = file.save(bytes) }
+    proof_publish_rows(file, PROOF_CACHE_TAG, keep)
 }
 
 /// A fresh attempt may resolve a timeout or a backend's explicit unknown.
@@ -219,12 +252,13 @@ priv fn proof_report_keep(cache: ProofCache, key: blood_core.ContentDigest, repo
         report.unchecked != (if report.listed { report.expected } else { 0 }) { return }
     let lock = proof_publication_lock(file) ?? return
     defer std.sys.close_quiet(move lock)
-    let keep: Vec<ProofReportRow> = [ProofReportRow { key, report: report.clone(), receipt: receipt.clone() }]
+    let keep = ProofRows {}
+    let row = ProofReportRow { key, report: report.clone(), receipt: receipt.clone() }
+    if key.is_zero() || !proof_append(mut keep, row, file.limit) { return }
     let rows = if cache.refresh { [] } else { proof_report_rows(cache) }
     for r in rows {
-        if keep.len() >= PROOF_REPORT_MAX { break }
-        if r.key != key { keep.push(r.clone()) }
+        if keep.count >= PROOF_REPORT_MAX { break }
+        if r.key != key && !proof_append(mut keep, r, file.limit) { break }
     }
-    let bytes = blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(keep).view_of())
-    if !solver_cancelled() { let _ = file.save(bytes) }
+    proof_publish_rows(file, PROOF_REPORT_TAG, keep)
 }

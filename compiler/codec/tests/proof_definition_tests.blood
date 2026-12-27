@@ -336,6 +336,37 @@ test "proof expression and control tags survive math lifts, narrowing, indexing,
     for tag in tags { assert p.definition.attachments[0].nodes.any(|n| n.code == tag) }
 }
 
+test "a function admits other modules' declarations but only one executable module and owner" {
+    let t = blood.parse_proof_source("fn f(x: bool) -> bool @proof { requires facts.ready(x); } { x }")?
+    let one = lower_proofs(t, pd_bindings(t)) ?? fail Malformed { at: 0 }
+    let d = one.definition.clone()
+    let spec = blood.parse_proof_source("spec fn ready(x: bool) -> bool { x }")?
+    let b = pd_bindings(spec)
+    b.scopes[0].module = pd_key(7)
+    b.scopes[0].owner = pd_key(6)
+    b.declarations[0].module = pd_key(7)
+    b.declarations[0].owner = pd_key(6)
+    let other = lower_proofs(spec, b) ?? fail Malformed { at: 0 }
+    d.scopes.push(other.definition.scopes[0].clone())
+    d.attachments.push(other.definition.attachments[0].clone())
+    let bytes = pd_roundtrip(d)?
+    assert function_proofs(bytes.view_of())? == d
+
+    // The combined stream is well formed as a standalone inventory.
+    // Even matching seals do not make the second module part of f.
+    let scope = d.scopes[0].clone()
+    scope.module = pd_key(8)
+    d.scopes.push(move scope)
+    let copy = d.attachments[0].clone()
+    copy.seat.module = pd_key(8)
+    d.attachments.push(move copy)
+    let mixed = pd_roundtrip(d)?
+    assert (try function_proofs(mixed.view_of())).ok() is .None
+    d.attachments[0].seat.body = pd_key(9)
+    let changed = pd_roundtrip(d)?
+    assert (try function_proofs(changed.view_of())).ok() is .None
+}
+
 test "proof owners keep identical binder ordinals separate and inventory input order is immaterial" {
     let t = blood.parse_proof_source("namespace a; spec fn f(x: bool) -> bool { x }\nnamespace b; spec fn f(x: bool) -> bool { x }")?
     let b = pd_bindings(t)

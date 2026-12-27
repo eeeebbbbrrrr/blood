@@ -11,6 +11,9 @@ priv const SOLVER_FIRST_MS: u64 = 1000
 /// A longer deadline per backend for each remaining single-goal retry.
 priv const SOLVER_RETRY_MS: u64 = 5000
 
+/// Strict and diagnostic runs can choose a bounded deadline per solver attempt.
+priv const SOLVER_MAX_MS: u64 = 30000
+
 priv struct Solver { path: str, args: Vec<str> }
 
 /// The flags `program` needs to answer several questions and print models. An unknown solver gets
@@ -57,11 +60,24 @@ priv fn solver_reply(got: std.sys.Output) -> SolverReply {
     .Text { text: got.stdout.clone(), code }
 }
 
-@derive(Copy)
+/// Only explicit replay runs populate these observations. Each variant
+/// runs on one lane, once per selected backend, without a second retry.
+@derive(Copy, std.Json)
+priv struct ReplayTiming {
+    elapsed_ns: u64 = 0
+    attempts: u64 = 0
+    timeouts: u64 = 0
+}
+
 priv struct SolverCharges {
     priv attempts: u64 = 0
     priv scripts: u64 = 0
     priv replies: u64 = 0
+    priv first_ms: u64 = SOLVER_FIRST_MS
+    priv retry_ms: u64 = SOLVER_RETRY_MS
+    priv replay_ms: u64 = 0
+    priv started_ns: u64 = 0
+    priv timings: Vec<ReplayTiming> = []
 }
 
 /// For a small batch with different reach conditions, ask each question
@@ -102,7 +118,12 @@ priv fn solver_start(s: Solver, enc: blood.smt.Encoding, req: SolverRequest, pat
         return .Err("proof cancelled")
     }
     charges.attempts += 1
-    let limit = if req.goal is .Some { SOLVER_RETRY_MS } else { SOLVER_FIRST_MS }
+    let limit = if charges.replay_ms > 0 { charges.replay_ms }
+        else if req.goal is .Some { charges.retry_ms } else { charges.first_ms }
+    if charges.replay_ms > 0 {
+        charges.timings[req.batch].attempts += 1
+        charges.started_ns = std.rt.monotonic_ns()
+    }
     let child = (try std.sys.spawn_captured(solver_command(s, path, limit), SOLVER_STREAM_BYTES, SOLVER_MEMORY_BYTES)).ok()
     .Ok(move child)
 }
@@ -155,6 +176,10 @@ priv fn solver_pass(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding
                 continue
             } else {
                 let reply = solver_collect(move child)
+                if charges.replay_ms > 0 {
+                    charges.timings[req.batch].elapsed_ns += std.rt.monotonic_ns() - charges.started_ns
+                    if reply is .Timeout { charges.timings[req.batch].timeouts += 1 }
+                }
                 match reply {
                     .Text { text, .. } => {
                         charges.replies += text.len()
@@ -181,8 +206,23 @@ priv fn solver_pass(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding
 /// Never accept a completed result before checking the other selected
 /// backends. A retry cannot erase an earlier definite answer or conflict.
 priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics, single: bool = false) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let charges = SolverCharges {}
+    solver_schedule(solvers, dir, encs, width, mut metrics, single, mut charges)
+}
+
+priv fn solver_schedule(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64,
+                        mut metrics: ProofMetrics, single: bool, mut charges: SolverCharges)
+    -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     if solvers.len() == 0 { return .Err("no solver selected") }
     if width == 0 { return .Err("no solver workers") }
+    if charges.first_ms == 0 || charges.first_ms > SOLVER_MAX_MS ||
+        charges.retry_ms == 0 || charges.retry_ms > SOLVER_MAX_MS { return .Err("invalid solver deadline") }
+    metrics.first_limit_ms = charges.first_ms
+    metrics.retry_limit_ms = charges.retry_ms
+    if charges.replay_ms > 0 {
+        if !single || width != 1 || charges.replay_ms > SOLVER_MAX_MS { return .Err("invalid replay resource policy") }
+        charges.timings = Vec.filled(encs.len(), ReplayTiming {})
+    }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
     let workers = if width < SOLVER_WORKERS { width } else { SOLVER_WORKERS }
     metrics.workers = workers
@@ -198,7 +238,6 @@ priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>
         } else if goals.any(|g| g.value is .Open) { first.push((i, .None)) }
         out.push(SolverBatch { goals: move goals })
     }
-    let charges = SolverCharges {}
     if solver_pass(solvers, dir, encs, first, workers, mut out, mut charges, mut metrics.solvers) is .Some(why) { return .Err(why) }
     let retry: Vec<(u64, Option<u64>)> = []
     for i in 0..out.len() {

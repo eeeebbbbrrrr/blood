@@ -456,8 +456,10 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
     let mode = if contracts is .Some(o) { o.cache_mode.clone() } else { "" }
     let kept = proof_cache(if strict || replaying || mode == "off" { "" } else { inv.db.clone() }, inv.frozen || mode == "read", identity.image)
     kept.refresh = mode == "refresh"
+    kept.resources = review.resources.clone()
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
+        metrics: ProofMetrics { first_limit_ms: kept.resources.first_ms, retry_limit_ms: kept.resources.retry_ms },
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
         no_wrap: if contracts is .Some(o) { o.no_wrap.clone() } else { [] },
     }
@@ -773,7 +775,8 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 }
                 let folded = contract_jobs(units, bodies, sites, contract_rep, .Audit, id)
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
-                let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image)
+                let limit = if opts.timeout_ms == 0 { SOLVER_RETRY_MS } else { opts.timeout_ms }
+                let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image, limit)
                 if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }

@@ -209,7 +209,7 @@ priv fn contract_discover(
     let body = contract_point(d.file, .None, ctx)
     contract_logical_goals(mut d, member, ctx, body, pr)
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
-    let needs_exit = failure_types.len() != 0 || f.fails is .Some
+    let needs_exit = pr.callback || failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []
     if member.specialization is .Some(s) && s.service is .Some(op) {
         needs_exit = true
@@ -273,7 +273,10 @@ priv fn contract_discover(
     let domain = pr.induction is .Some || pr.ghosts.len() > 0 || blood.smt.recurrence_group(pr) is .Some ||
         pr.promises is .Some || pr.logical.len() > 0 || pr.logical_gap is .Some
     contract_exit_checks(mut d, body, member, pr, .None)
-    if member.kind == "closure" {
+    if member.kind == "closure" && member.callback is .Some {
+        assumptions.push("All scalar arguments and captures of the selected closure are checked independently")
+    }
+    if member.kind == "closure" && member.callback is .None {
         assumptions.push("Closure arguments and captures have no known relationship")
         limitation = "unverified closure environment"
     } else {
@@ -517,7 +520,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v11", raw).hex()
+    blood.digest("blood.proof.manifest.v12", raw).hex()
 }
 
 /// Resolve original definitions against the evaluated pin. They need not be

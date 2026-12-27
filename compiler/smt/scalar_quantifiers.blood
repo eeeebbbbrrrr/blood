@@ -125,6 +125,7 @@ priv fn scalar_group(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec
     if depth >= 128 || next >= nodes.len() || ex.exhausted { return .None }
     let body = start + nodes[start].arity
     if next == body {
+        if ex.probes.profile_expansion { ex.expansion.predicate_instances += 1 }
         frame.at = body
         let answer = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth)?
         if !(answer.ty is .Bool) { return .None }
@@ -156,6 +157,7 @@ priv fn scalar_group(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec
         if frame.fuel == 0 { return .None }
         frame.fuel -= 1
         let value = scalar_instance(range, ty, k)?
+        if ex.probes.profile_expansion { ex.expansion.binder_instances += 1 }
         frame.bound.push(ScalarBinding { binding, value })
         let current = scalar_group(mut ex, mut frame, nodes, args, out, entry, depth + 1, start, next + 1)?
         frame.bound.truncate(mark)

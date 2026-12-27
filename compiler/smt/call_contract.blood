@@ -41,13 +41,33 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>) {
 /// block and instruction, so two calls to the same callee stay distinct.
 priv fn recover_call_entries(mut ex: Ex, probe: Ex) {
     let by_key = Map.new<str, u64>()
+    let guards = Map.new<str, u64>()
     for i in 0..probe.goals.len() {
         let q = probe.goals[i]
+        if q.kind is .RequiresTrap { ordinal, .. } {
+            let key = "${q.key}/$ordinal"
+            if guards.contains(key) { return }
+            guards.insert(key, i)
+        }
         if !(q.kind is .CallEntry) { continue }
         if by_key.contains(q.key) { return }
         by_key.insert(q.key.clone(), i)
     }
     for g in mut ex.goals {
+        if g.kind is .RequiresTrap { ordinal, callee } && g.route.len() == 1 {
+            // Diagnostic projection only. Match the same direct call,
+            // guard ordinal and machine check before copying the location.
+            let .Some(at) = guards.lookup("${g.key}/$ordinal") else { continue }
+            let q = probe.goals[at]
+            if q.kind is .RequiresTrap { callee: name, .. } && name == callee &&
+                q.site == g.site && q.clause == g.clause && q.route.len() == 2 &&
+                q.route[0].proc == g.route[0].proc && q.route[0].block == g.route[0].block &&
+                q.route[0].inst == g.route[0].inst && g.route[0].guard is .Some &&
+                g.route[0].guard == q.route[1].guard {
+                g.route = q.route.clone()
+            }
+            continue
+        }
         let .CallEntry { callee, .. } = g.kind else { continue }
         if g.blocked != .Some(ABSTRACT_EXIT) { continue }
         let .Some(at) = by_key.lookup(g.key) else { continue }

@@ -1699,6 +1699,13 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
             if g.kind is .Ensures && g.blocked is .None { g.blocked = .Some(why.clone()) }
         }
     }
+    if probes.modular {
+        // A header guard initially has only the caller's Call. Retain
+        // a diagnostic frame only after locating the actual operation.
+        for g in mut ex.goals {
+            if g.kind is .RequiresTrap && g.route.len() < 2 { g.route.clear() }
+        }
+    }
     let replacements = ex.differences.len()
     let difference = any_difference(mut ex)
     let out = bounded_goals(export_terms(ex), ex.exhausted)

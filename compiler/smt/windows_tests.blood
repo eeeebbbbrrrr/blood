@@ -40,7 +40,8 @@ test "nested bounds distinguish an empty view, its first read and a range outsid
         m.types = p.procs[0].types.clone()
         let enc = encode(p, 0, et_params(), Feasibility { safety: true, normal_exit: true })
         assert request_fits(enc) && enc.inputs.len() == 2
-        assert enc.goals.len() == 5 && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        let expected = if repeated { 6u64 } else { 5u64 }
+        assert enc.goals.len() == expected && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
         let outer = safety_row(enc, "op/0/11/bounds")
         let inner = safety_row(enc, "op/0/12/bounds")
         let read = safety_row(enc, "op/0/15/index/0/0")

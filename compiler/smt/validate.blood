@@ -222,6 +222,9 @@ pub fn validate(enc: Encoding) -> Result<(), str> {
         let limit = if probe { scope.inputs } else { g.known }
         if !bool_goal(g.reach, scope.names, limit, enc.mathematical) { return .Err("invalid SMT reachability for goal $i") }
         if !bool_goal(g.bad, scope.names, limit, enc.mathematical) { return .Err("invalid SMT violation for goal $i") }
+        if g.base_bad is .Some(bad) && (!(g.kind is .Ensures) || g.blocked is .Some ||
+            g.inexact is .None || enc.witness_start is .None || !g.key.starts_with("post/") ||
+            !bool_goal(bad, scope.names, limit, enc.mathematical)) { return .Err("invalid recursive witness for goal $i") }
     }
     .Ok(())
 }

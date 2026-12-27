@@ -55,7 +55,7 @@ priv fn contract_guarded(d: ContractDef, first: u64, key: str, op: compiler.BirO
         .Binary => "binary"
         .RtTrap => "trap"
         .TestCheck => "test"
-        .CheckBounds | .BufSlice | .SliceSub => "bounds"
+        .CheckBounds | .BufSlice | .SliceSub | .MakeArrayRepeat => "bounds"
         _ => return false
     }
     let id = "${d.id}/$key/$role"
@@ -118,6 +118,7 @@ priv fn contract_guards(mut d: ContractDef, p: ContractPoint, key: str, pr: bloo
                 contract_expect(mut d, p, "$key/binary", .Safety, what, if proved { "BIR proved" } else { "checked" })
             }
         }
+        .MakeArrayRepeat => contract_expect(mut d, p, "$key/bounds", .Safety, "MakeArrayRepeat", "array length and byte span")
         // Both endpoints must be character boundaries even for a proved byte range.
         .StrSlice => contract_expect(mut d, p, "$key/utf8", .Safety, compiler.trap_name(.Utf8Boundary), "checked")
         .RtTrap => contract_expect(mut d, p, "$key/trap", .Safety, "runtime trap")

@@ -19,7 +19,7 @@ test "blocking premises distinguish service, callback, foreign, host and schedul
     progress_terminator(mut plan, .Trap { kind: .Deadlock, origin: .None }, 3)
     let reasons: Vec<str> = [s.reason.clone() for s in plan.premises]
     assert reasons == ["service", "callback", "foreign call", "host operation", "blocking wait", "interruption", "deadlock"]
-    assert plan.premises[1].site == "op/0/2" && plan.premises[7].site == "term/3"
+    assert plan.premises[1].site == "op/0/2" && plan.premises[6].site == "term/3"
 }
 
 test "strict success requires progress in addition to the existence of one good branch" {

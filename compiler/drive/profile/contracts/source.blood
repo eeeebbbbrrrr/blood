@@ -150,11 +150,11 @@ priv fn contract_sources(
                     source.logical.len() == 1 && source.logical[0].role == "decreases" {
                     let _ = blood.smt.load_recurrence(mut bodies.program.procs[at], declaration.origins.logical.view_of())
                 }
-                if declaration.expansion is .None && declaration.origins.calls.len() == 0 &&
+                if declaration.expansion is .None && (declaration.origins.calls.len() == 0 || f.blocks.any(|b| b.loop_origin is .Some)) &&
                     f.fails is .None && f.needs.len() == 0 && f.params.all(|p| p.convention is .Read) {
                     if source.logical.any(|step| step.role == "invariant" || step.role == "decreases") {
                         let context = sites.context(u.def)
-                        let loops = try cs.proof_loops(declaration.id)
+                        let loops = try cs.proof_loops(declaration.id, true)
                         match move loops {
                             .Ok(trace) => {
                                 let _ = contract_induction(mut bodies.program.procs[at], context, u.def.ns, trace,
@@ -165,7 +165,7 @@ priv fn contract_sources(
                             }
                             .Err(fault) => fail fault
                         }
-                    } else {
+                    } else if declaration.origins.calls.len() == 0 {
                         blood.smt.load_scalar_claims(mut bodies.program.procs[at], declaration.origins.logical.view_of())
                     }
                 }

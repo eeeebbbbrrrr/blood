@@ -116,13 +116,19 @@ impl RoleSink for LoopWrites {
 
 /// Reuse each_role for the checked access to every place. Even an effect
 /// through a temp, callback, intrinsic or opaque call must stay visible
-/// until a later alias and frame check can bound it.
-pub fn LoopSite.collect_writes(mut site: LoopSite, g: Cfg) {
+/// until a later alias and frame check can bound it. Only a replay that
+/// has checked the final scalar signatures and direct call targets may
+/// discharge the conservative call marker. Keep every operand effect.
+pub fn LoopSite.collect_writes(mut site: LoopSite, g: Cfg, scalar_calls: bool = false) {
     let writes = LoopWrites {}
     for bb in site.members {
         for id in g.blocks.rows[blood.Ordinal.index(bb)].ops {
             let op = g.ops.rows[blood.Ordinal.index(id)]
-            if op is .Call | .Intrinsic | .Closure | .SpliceMut { writes.opaque = true }
+            if op is .Call | .Intrinsic | .Closure | .SpliceMut {
+                if !(scalar_calls && op is .Call { callee: .Slot, conventions, .. } && conventions.all(|a| a is .View)) {
+                    writes.opaque = true
+                }
+            }
             Cfg.each_role<LoopWrites>(g, op, mut writes)
         }
     }

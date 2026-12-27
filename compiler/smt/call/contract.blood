@@ -30,6 +30,8 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pref
         return
     }
     recover_call_entries(mut ex, probe)
+    if prefix && recurrence_group(p.procs[at]) is .Some && p.procs[at].logical.len() == 0 &&
+        p.procs[at].logical_gap is .None { recursive_violations(mut ex, probe) }
     let reach = exact.pc.clone()
     if prefix {
         // This underapproximation may prove existence only. Preserve
@@ -46,6 +48,28 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pref
         let why = if recurrence_group(p.procs[at]) is .Some { "no successful path before the first recursive call" }
                   else { "no successful path before the first loop continuation" }
         ex.goals[ex.goals.len() - 1].inexact = .Some(why)
+    }
+}
+
+/// A raw prefix drops recursive edges altogether. Its native postcondition
+/// trap includes the executable preconditions and all branches to that trap.
+/// Match the exact root trap, never a hypothetical return from a peer.
+priv fn recursive_violations(mut ex: Ex, probe: Ex) {
+    let by_key = Map.new<str, u64>()
+    for i in 0..probe.goals.len() {
+        let q = probe.goals[i]
+        if !(q.kind is .Ensures) || !q.key.starts_with("post/") { continue }
+        if by_key.contains(q.key) { return }
+        by_key.insert(q.key.clone(), i)
+    }
+    for g in mut ex.goals {
+        if !(g.kind is .Ensures) || g.inexact is .None || g.blocked is .Some { continue }
+        let .Some(i) = by_key.lookup(g.key) else { continue }
+        let q = probe.goals[i]
+        if q.site == g.site && q.known == g.known && q.blocked is .None && q.inexact is .None &&
+            q.bad != "false" && q.route.len() == 1 && q.route == g.route {
+            g.base_bad = .Some(q.bad.clone())
+        }
     }
 }
 

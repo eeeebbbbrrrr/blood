@@ -14,7 +14,7 @@ test "proof declarations, ghost binders and state leave the stripped graph and o
     let header = "pub fn f(x: u8) -> u8 requires x > 0 ensures { r => r == x }"
     let plain = erasure_checked(blood.resolve.parse_for_path("input.blood", "$header { let a = x; a }")?)?
     let text = """
-        spec fn positive(n: u8) -> bool { n > 0 }
+        pub spec fn positive(n: u8) -> bool { n > 0 }
         $header
         @proof { ghost(y: u8); requires y == x; ensures { r => positive(r) }; }
         {
@@ -24,6 +24,8 @@ test "proof declarations, ghost binders and state leave the stripped graph and o
             a
         }
         """
+    let private: Option<blood.Surface> = try blood.resolve.parse_for_path("input.blood", text.replace("pub spec", "priv spec"))
+    assert private is .None
     let tree = blood.resolve.parse_for_path("input.blood", text)?
     let annotated = erasure_checked(tree)?
     assert erasure_inventory(plain.def) is .None && erasure_inventory(annotated.def) is .Some

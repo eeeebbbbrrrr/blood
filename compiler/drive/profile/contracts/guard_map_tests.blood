@@ -75,6 +75,8 @@ test "guard origins survive two inlines and two instances, nested projections, f
                 "app.repeat" => {
                     assert g.len() == 2 && g[0].status == "retained" && g[0].bir_inst is .Some
                     assert g[1].status == "generated retained" && g[1].bir_inst is .None
+                    assert g[1].origin != "" && g[1].origin != g[0].origin && g[1].block is .None
+                    assert g[0].goal.ends_with("/bounds") && g[1].goal.contains("/trap/")
                 }
                 "app.plus" => { assert g.len() == 1 && g[0].status == "retained" && m.coverage == "safety" }
                 "app.halfway" => {

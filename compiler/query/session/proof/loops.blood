@@ -7,6 +7,8 @@ pub struct ProofLoops {
     pub owner: blood_core.DefId
     pub cfg: blood.cfg.Cfg
     pub trace: blood.cfg.LoopTrace
+    pub peers: Vec<blood.check.LoopPeer> = []
+    priv loans: Vec<Option<blood.FactsSig>> = []
 }
 
 /// Lend the pinned inputs, restoring every table even on a read fault. A
@@ -56,31 +58,40 @@ priv fn loop_observation(mut r: PinnedQuery, product: blood_core.Product, expect
     fail QueryFault.Unsettled
 }
 
-pub fn QuerySession.proof_loops(mut cs: QuerySession, id: blood_core.DefId)
+pub fn QuerySession.proof_loops(mut cs: QuerySession, id: blood_core.DefId, calls: bool = false)
     -> ProofLoops needs { std.sys.Fs } fails { QueryFault } {
     if cs.released is .Some { fail QueryFault.Unavailable }
     live_fence(cs)?
     let product = member_product(id, .Check)
     let raw = cs.output_nocache(product, .TypedCore)? ?? fail QueryFault.MissingFacet
     let core = decode_answer<CheckCore>(raw.view_of()) ?? fail QueryFault.Read(.Inconsistent)
-    let .Checked { cfg, body_kind: .Fn, .. } = move core.types else { fail QueryFault.MissingTrace }
+    let .Checked { cfg, body_kind: .Fn, slot_lineages, slot_hashes, closing, .. } = move core.types else { fail QueryFault.MissingTrace }
     let trace = loop_observation(mut cs.reader, product, raw.view_of())?
+    let loops = ProofLoops { owner: id, cfg, trace }
+    if calls && loops.cfg.ops.rows.any(|op| op is .Call) {
+        if closing.len() != 0 || !loop_call_inputs(mut cs, mut loops, slot_lineages, slot_hashes)? { fail QueryFault.MissingTrace }
+    }
     live_fence(cs)?
-    ProofLoops { owner: id, cfg, trace }
+    move loops
 }
 
 /// Replay only closed scalar bodies. The exact solved identity and original
 /// BIR function from validate_proof_units must both match. Unknown dispatch,
 /// nominal layouts and specializations need their own checked environments.
-pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved: blood.Hash)
+pub fn proof_loop_cuts(loops: ProofLoops, expected: compiler.BirFunction, solved: blood.Hash, linked: Vec<Option<blood.Hash>> = [])
     -> Option<Vec<blood.cfg.LoopCut>> {
     let g = loops.cfg
     if g.header.fails.len() != 0 || g.header.needs.len() != 0 || g.header.group is .Some ||
         g.closures.rows.len() != 0 || g.spliced_calls.len() != 0 || g.block_calls.len() != 0 ||
         g.types.nodes.any(|t| !(t is .Int | .Bool | .Unit | .Never)) ||
-        g.ops.rows.any(|op| op is .Call | .Closure | .Pure { scalar: .Const, .. }) { return .None }
-    let own = body_solve_own_input(move g.clone(), move blood.Sigs.empty(), [], .None).ok()?
-    let (planned, emitted) = (try blood.link.plan_unit_traced(own, [], blood.Sigs.empty())).ok()?
+        g.ops.rows.any(|op| op is .Closure | .Pure { scalar: .Const, .. }) { return .None }
+    let env = loop_call_env(loops)?
+    let own = body_solve_own_input(move g.clone(), move env.clone(), move loops.loans.clone(), .None).ok()?
+    let (planned, emitted) = (try blood.link.plan_unit_traced(own, [], env)).ok()?
     if planned.unit.hash != solved || blood_core.packed(planned.function) != blood_core.packed(expected) { return .None }
-    blood.cfg.loop_cuts(g, loops.trace, expected, emitted)
+    if loops.peers.len() == 0 { return blood.cfg.loop_cuts(g, loops.trace, expected, emitted) }
+    if !loop_calls_match(loops, expected, planned.unit.refs, linked) { return .None }
+    let trace = loops.trace.clone()
+    for site in mut trace.sites { site.collect_writes(g, true) }
+    blood.cfg.loop_cuts(g, trace, expected, emitted)
 }

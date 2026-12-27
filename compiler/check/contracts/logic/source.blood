@@ -21,9 +21,9 @@ priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash,
     let env = blood.Sigs.empty()
     let namespaces: Vec<Option<str>> = []
     for slot in p.draft.def.slots {
-        let peer = peers.declarations.get_view(slot.target) ?? fail logic_fault(item.span, "missing measured peer")
+        let peer = peers.declarations.get_view(slot.target) ?? fail logic_fault(item.span, "missing checked peer")
         if !peers.ids.contains(index) || slot.iface || !slot.calls || peer.ns != item.ns {
-            fail logic_fault(item.span, "unsupported measured call")
+            fail logic_fault(item.span, "unsupported direct call")
         }
         let row = env.push_instance(slot.target, peer.sig, Vec.filled(peer.slots, Option<u32>.None))
         env.slot.push(row)
@@ -75,12 +75,17 @@ priv fn logic_closed_tree(tree: blood.Surface, module: blood.Hash, stored: Optio
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
     let group = names.clone()
     let peers = logic_recursive_peers(tree, module, mut group)?
+    let helpers = names.clone()
+    let loops = logic_loop_peers(tree, module, mut helpers)
     let rows: Vec<blood.ProofHostOwner> = []
     let env = LogicCatalog {}
     for i in 0..tree.items.len() {
         if !logic_annotated(tree, tree.items[i].span) { continue }
         if peers.ids.contains(i) {
             let (owner, _, _) = logic_host_evidence(tree, i, module, group, false, mut env, peers)?
+            rows.push(move owner)
+        } else if loops.ids.contains(i) {
+            let (owner, _, _) = logic_host_evidence(tree, i, module, helpers, false, mut env, loops)?
             rows.push(move owner)
         } else {
             let (owner, _, _) = logic_host_evidence(tree, i, module, names, false, mut env)?

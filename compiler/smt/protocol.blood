@@ -70,6 +70,7 @@ priv fn within_budget(enc: Encoding, only: Vec<u64>) -> bool {
         if g.prior is .Some(key) { bytes += key.len() }
         if g.blocked is .Some(why) { bytes += why.len() }
         if g.inexact is .Some(why) { bytes += why.len() }
+        if g.base_bad is .Some(bad) { bytes += bad.len() }
         match g.kind {
             .Requires { callee } | .RequiresTrap { callee, .. } | .CallEntry { callee, .. } => bytes += callee.len()
             _ => ()
@@ -96,6 +97,7 @@ priv fn bounded_goals(move enc: Encoding, exhausted: bool) -> Encoding {
         g.reach = "false"
         g.known = 0
         g.inexact = .None
+        g.base_bad = .None
     }
     enc
 }

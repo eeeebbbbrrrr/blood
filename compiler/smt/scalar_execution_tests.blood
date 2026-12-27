@@ -3,6 +3,7 @@
 /// or an explicit case split at the width, independent of the SMT encoder.
 namespace blood.smt;
 
+@derive(Copy)
 priv struct WordRun {
     word: u64, widened: i64, narrowed: i64
     before: bool, signed_before: bool

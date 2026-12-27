@@ -71,7 +71,7 @@ priv fn within_budget(enc: Encoding, only: Vec<u64>) -> bool {
         if g.blocked is .Some(why) { bytes += why.len() }
         if g.inexact is .Some(why) { bytes += why.len() }
         match g.kind {
-            .Requires { callee } | .RequiresTrap { callee } | .CallEntry { callee } => bytes += callee.len()
+            .Requires { callee } | .RequiresTrap { callee, .. } | .CallEntry { callee, .. } => bytes += callee.len()
             _ => ()
         }
         if g.bad != "false" && g.blocked is .None && (only.len() == 0 || selected.contains(i)) {

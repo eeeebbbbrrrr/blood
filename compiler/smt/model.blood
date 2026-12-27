@@ -99,14 +99,15 @@ pub enum GoalKind {
     Ensures
     /// A `requires` clause of `callee`, at a call in the function.
     Requires { callee: str }
-    /// Evaluating a `requires` clause of `callee` itself traps, for example by overflowing.
-    RequiresTrap { callee: str }
+    /// One possible fault in ordered entry evaluation, numbered per call.
+    RequiresTrap { callee: str, ordinal: u64 }
     /// At least one input passes every entry clause.
     Domain
     /// At least one admitted execution returns successfully.
     NormalExit
-    /// Whether the caller can start evaluating the callee's preconditions.
-    CallEntry { callee: str }
+    /// Reachability before the first predicate, and the number of guard
+    /// results the caller needs before accepting the whole evaluation.
+    CallEntry { callee: str, expected: u64 }
 }
 
 /// BIR coordinates within one concrete procedure. A call can check several clauses at

@@ -269,21 +269,20 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     out
 }
 
-/// A missing encoding is an open obligation, never a successful proof. Each ordinary
-/// clause gets one answer. A callee can trap at several points while evaluating its
-/// preconditions. Any counterexample refutes evaluation safety. The current encoder
-/// does not establish completeness of those guards, so absence of a witness stays open.
-priv fn contract_answer(mut goal: ContractGoal, answer: blood.smt.Verdict, guard: bool) {
-    if guard && (goal.verdict == "refuted" || answer is .Proved | .Unreachable) { return }
-    if guard && answer is .Open && goal.gap == "inconclusive" { return }
+/// The selected answer and its diagnostic route must always come from
+/// the same question. Missing encodings stay unresolved.
+priv fn contract_answer(mut goal: ContractGoal, answer: blood.smt.Verdict) {
     goal.note = ""
     goal.gap = ""
     match answer {
         .Proved => goal.verdict = "proved"
-        .Unreachable => goal.verdict = "unreachable"
+        .Unreachable => {
+            goal.verdict = "unreachable"
+            if goal.clause == "requires-safety" { goal.note = "the call is never entered" }
+        }
         .Refuted { inputs } => {
             goal.verdict = "refuted"
-            if guard { goal.note = "evaluating the precondition traps" }
+            if goal.clause == "requires-safety" { goal.note = "evaluating the precondition traps" }
             goal.inputs = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in inputs]
         }
         .Unknown { why } => { goal.verdict = "unknown"; goal.gap = "inconclusive"; goal.note = why.clone() }
@@ -297,6 +296,7 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
     let by_id = Map.with_capacity<str, u64>(d.goals.len())
     for i in 0..d.goals.len() { by_id.insert(d.goals[i].id.clone(), i) }
     let seen: Set<u64> = []
+    let evaluations: Vec<Vec<u64>> = [[] for _ in d.goals]
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         let id = "${d.id}/${g.key}"
@@ -313,6 +313,7 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
             }
         }
         if d.goals[at].clause != kind { return .Err("wrong goal kind for $id") }
+        if g.blocked is .Some(_) && !(answers[i] is .Unknown | .Open) { return .Err("answer for blocked proof goal $id") }
         if g.prior is .Some(key) {
             let prior = "${d.id}/$key"
             let .Some(j) = by_id.lookup(prior) else { return .Err("missing preceding guard for $id") }
@@ -321,26 +322,14 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
             }
             d.goals[at].after_guard = .Some(move prior)
         }
-        let guard = g.kind is .RequiresTrap
-        if !guard && !seen.insert(at) { return .Err("duplicate proof goal $id") }
-        if g.kind is .CallEntry {
-            if answers[i] is .Refuted { return .Err("unexpected call-entry counterexample for $id") }
-            if answers[i] is .Unknown | .Open { contract_answer(mut d.goals[at], answers[i], true) }
-            if answers[i] is .Unreachable && d.goals[at].verdict != "refuted" {
-                d.goals[at].verdict = "unreachable"
-                d.goals[at].gap = ""
-                d.goals[at].note = "the call is never entered"
-            }
+        if g.kind is .RequiresTrap | .CallEntry {
+            evaluations[at].push(i)
             continue
         }
-        if guard && d.goals[at].verdict == "unreachable" && !(answers[i] is .Refuted) { continue }
+        if !seen.insert(at) { return .Err("duplicate proof goal $id") }
         if g.kind is .Domain | .NormalExit && answers[i] is .Refuted { return .Err("unexpected feasibility counterexample for $id") }
-        // Keep the same counterexample, input and instruction across all the
-        // checks contributing to one precondition evaluation.
-        if answers[i] is .Refuted && d.goals[at].verdict != "refuted" && routes.len() != 0 {
-            d.goals[at].failure = routes[i].clone()
-        }
-        contract_answer(mut d.goals[at], answers[i], guard)
+        if answers[i] is .Refuted && routes.len() != 0 { d.goals[at].failure = routes[i].clone() }
+        contract_answer(mut d.goals[at], answers[i])
         if answers[i] is .Unreachable {
             if g.kind is .Domain {
                 d.goals[at].verdict = "empty-domain"
@@ -351,6 +340,14 @@ priv fn contract_record(mut d: ContractDef, enc: blood.smt.Encoding, answers: Ve
                 d.goals[at].note = "no admitted input can return successfully"
             }
         }
+    }
+    for at in 0..evaluations.len() {
+        if evaluations[at].len() == 0 { continue }
+        let .Some(i) = evaluation_answer(enc, answers, evaluations[at]) else {
+            return .Err("inconsistent precondition evaluation for ${d.goals[at].id}")
+        }
+        if answers[i] is .Refuted && routes.len() != 0 { d.goals[at].failure = routes[i].clone() }
+        contract_answer(mut d.goals[at], answers[i])
     }
     .Ok(())
 }

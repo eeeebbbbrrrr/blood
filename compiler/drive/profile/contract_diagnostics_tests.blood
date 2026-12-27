@@ -201,8 +201,8 @@ test "an inconclusive call entry is retained across unanswered guards and never 
     d.goals[0].verdict = "unknown"
     d.goals[0].gap = "missing"
     let enc = blood.smt.Encoding { text: "", inputs: [], goals: [
-        blood.smt.Goal { key: key.clone(), kind: .CallEntry { callee: "check" }, site: .None, known: 0, bad: "false", reach: "true" }
-        blood.smt.Goal { key, kind: .RequiresTrap { callee: "check" }, site: .None, known: 0, bad: "false", reach: "true" }
+        blood.smt.Goal { key: key.clone(), kind: .CallEntry { callee: "check", expected: 1 }, site: .None, known: 0, bad: "false", reach: "true" }
+        blood.smt.Goal { key, kind: .RequiresTrap { callee: "check", ordinal: 0 }, site: .None, known: 0, bad: "false", reach: "true" }
     ] }
     assert contract_record(mut d, enc, [.Unknown { why: "imprecise call" }, .Open], []) is .Ok
     assert d.goals[0].gap == "inconclusive" && d.goals[0].note == "imprecise call"

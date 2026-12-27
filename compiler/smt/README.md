@@ -33,10 +33,9 @@ needs a reason. A trivial member has no checks at this level. A zero count on an
 member says nothing about its behavior.
 
 Follow each member ID to its entry in `defs` when the count is positive. A check ID includes
-the member and its BIR coordinates. Two returns can have separate checks even when they quote
-one source clause. Each direct call with preconditions also has an obligation for safe evaluation
-of those preconditions. A single trap refutes it. The advisory encoder can miss guards, so the
-absence of such a counterexample leaves safety open.
+the member and its BIR coordinates. Early returns join at the saved result used by the
+postconditions. Each direct call with preconditions also has an obligation for safe evaluation
+of those preconditions. A single trap refutes it.
 
 ### Following a clause across edits
 
@@ -118,8 +117,17 @@ An input witness must pass all ordered entry clauses. A separate exit witness mu
 successful return. A witness establishes possibility only. An uninhabited domain and a missing
 normal exit have separate counts and verdicts. Strict mode accepts neither as an exception.
 Calling an unreachable branch dead requires evidence that the enclosing function can return.
-A call that is never entered also cannot trap while evaluating its preconditions. For reached
-calls, precondition evaluation safety can still be unresolved.
+A caller must establish every precondition in order. The `requires-safety` result combines
+call reachability and each guard encountered during evaluation, including nested helper
+calls. The expected guard count and individual ordinals must match. A false
+clause has a separate `requires` result at the caller. Only the passing edge supplies that
+clause as an assumption. An unentered call is unreachable. Incomplete execution evidence
+leaves safety unresolved.
+
+Every successful return path must pass all postconditions in declaration order. The
+encoder follows the lowered saved result and the state at each clause, including returns
+that join after different assignments. Missing, repeated or bypassed checks prevent strict
+acceptance.
 
 Strict success covers the recorded obligations under the stated scalar BIR premises. The driver
 trusts the front end, typed scalar ownership bookkeeping, lowering and solver. External services,

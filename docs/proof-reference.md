@@ -102,9 +102,18 @@ naturals. A recursive call needs a comparable decrease along the cycle.
 A measure for one edge cannot establish a whole cycle if other edges are
 missing. Partial correctness alone leaves termination open.
 
-A local `@proof { ghost k: math.nat = 0; snapshot start; set k = k + 1;
-assert k > old[start](k); }` creates logical state and names a previous
-version. A snapshot must dominate each use. Only ghost locals may be set.
+A local block can name an earlier version of logical state.
+
+```blood
+@proof {
+    ghost k: math.nat = 0;
+    snapshot start;
+    set k = k + 1;
+    assert k > old[start](k);
+}
+```
+
+A snapshot must dominate each use. Only ghost locals may be set.
 `ghost(x: T);` in a header and `@proof(value)` on a call express logical
 parameters and actuals. Each observation needs a matching checked program
 point. The entry encoder sees inputs before the first executable statement.

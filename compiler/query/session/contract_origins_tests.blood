@@ -128,6 +128,17 @@ test "origin lookup never schedules a missing check or pairs another function's 
     }
 }
 
+/// This derivative of the companion fixture computes x from an addition.
+/// The source graph and instance should retain the site even after a fold.
+priv fn guard_companion_deriver() -> str {
+    ps_target_fn_deriver()
+        .replace("pub enum ENode {", "pub enum BOp { Add }\npub enum ENode {")
+        .replace("E2, E3, E4, E5", "E2, E3, Binary { op: BOp, lhs: EId, rhs: EId }, E5")
+        .replace("let fi: buf<d.FInit>", "std.test_probe.bpush(mut es, d.ENode.Binary { op: d.BOp.Add, lhs: d.EId { id: 0u64 }, rhs: d.EId { id: 0u64 } })\n    let fi: buf<d.FInit>")
+        .replace("value: d.EId { id: 0u64 }", "value: d.EId { id: 1u64 }")
+        .replace("body: d.EId { id: 1u64 }", "body: d.EId { id: 2u64 }")
+}
+
 test "a generated function requires its exact primary and one unambiguous declared output" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -139,7 +150,7 @@ test "a generated function requires its exact primary and one unambiguous declar
             ]
             ps_ingest_into(mut owner, pkgs, [
                 ("std/src/probe.blood", "std", LIVE_DERIVER_STD_SRC)
-                ("app/src/make.blood", "app", ps_target_fn_deriver())
+                ("app/src/make.blood", "app", guard_companion_deriver())
                 ("app/src/todo.blood", "app", "namespace app.a;\n@derive(app.Make)\npub struct S.Todo { priv x: u64 }\n")
             ])?
             let runtime: Vec<RuntimeRoot> = []
@@ -154,7 +165,7 @@ test "a generated function requires its exact primary and one unambiguous declar
             let .Some(id) = target else { assert false; return }
             owner.publish(mut cuts)?
             let req = ps_request(pkgs, .Cold)
-            req.scope = .Roots([member_product(id, .Check)])
+            req.scope = .Roots([member_product(id, .Instance)])
             req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }))
             let cs = QuerySession.inspect(blood.store_v2.recover_tip("/ps-store")?, req)?
             defer cs.close()
@@ -167,6 +178,18 @@ test "a generated function requires its exact primary and one unambiguous declar
             assert source.id == id && source.origins.returns.len() == 1
             assert source.expansion is .Some(slot) && slot.primary == primary && slot.index == index
             assert cs.reader.cache.objects.len() == count
+            let guards = source.origins.guards
+            assert guards.len() == 1 && guards[0].kind is .Binary { op: .Add, wrapping: false }
+            let .Some(bytes) = cs.output_nocache(member_product(id, .Instance), .CheckedUnit)? else { assert false; return }
+            let planned = decode_instance_body(bytes.view_of())?
+            let .Some(receipt) = blood.link.guard_receipt(planned.unit) else { assert false; return }
+            assert receipt.routes.len() == 1 && receipt.routes[0].site.source == guards[0]
+            assert receipt.runs.len() == 1 && receipt.routes[0].run == 0
+            assert receipt.runs[0].offsets == [0u64] && receipt.before.len() == 1
+            assert receipt.before[0].mode is .Checked
+            let lu = blood.link.LinkUnit { id: planned.id, unit: planned.unit, refs: planned.refs }
+            let after = blood.link.guard_facts(blood.link.decode_unit_body(lu)?)
+            assert after.len() == 1 && after[0].mode is .Proved
 
             let product = member_product(primary, .Expand)
             let .Some(raw) = cs.output_nocache(product, .Generated)? else { assert false; return }

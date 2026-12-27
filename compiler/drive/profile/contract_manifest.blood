@@ -286,6 +286,13 @@ priv fn contract_discover(
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
                         if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", .Unsupported, "recursive call") }
                         let called = rep.scope[units[t].member]
+                        if rep.interface_set != "" {
+                            needs_exit = true
+                            if !usable_promise(called) || bodies.program.procs[t].contract is .None {
+                                limitation = "unavailable proof interface for ${called.name}"
+                                contract_expect(mut d, p, "$key/interface", .Unsupported, "unavailable public contract")
+                            }
+                        }
                         let first = d.goals.len()
                         contract_call_checks(mut d, p, b, i, bodies.program.procs[t], called, contract_context(sites, units[t].def, called))
                         if inst.origin is .Some(expr) {
@@ -400,6 +407,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
     bind.Pack.pack(rep.targets, mut raw.items)
     bind.Pack.pack(rep.instance, mut raw.items)
     bind.Pack.pack(rep.no_wrap, mut raw.items)
+    bind.Pack.pack(rep.interface_set, mut raw.items)
     bind.Pack.pack(rep.exit_digest, mut raw.items)
     bind.Pack.pack(rep.premises, mut raw.items)
     bind.Pack.pack(rep.scope, mut raw.items)
@@ -465,17 +473,22 @@ priv fn contract_freeze(mut rep: ContractReport) {
     rep.premises = [
         "Inventory relates typed guards to linked BIR. Source lowering, typing, ownership and layout are trusted.",
         "Advisory contract verdicts cover successful paths only. BIR proof annotations are not independent safety verdicts.",
-        "Calls use available bodies. Indirect calls, external effects, resources, cleanup and termination lack full models.",
+        if rep.interface_set != "" {
+            "Direct calls assume the listed public promises. Successful exit witnesses consult the listed implementations. Strict success requires discharged dependencies."
+        } else {
+            "Body expansion is a diagnostic analysis. It cannot justify modular dependencies."
+        },
         "Inputs have valid representations. Sequence lengths fit 48 bits. Unverified callers must check preconditions.",
         "Solver results trust the encoder and the selected external solver. Runtime checks remain enabled.",
     ]
     rep.manifest = contract_fingerprint(rep)
     rep.unchecked = rep.expected
+    rep.discharge = discharge_calls(rep)
     rep.ok = contract_success(rep)
 }
 
 priv fn contract_reconciled(rep: ContractReport) -> bool {
-    if !contract_wrap_complete(rep) { return false }
+    if !contract_wrap_complete(rep) || rep.discharge != discharge_calls(rep) { return false }
     if rep.schema_version != 1 || rep.diagnostics_version != 2 || rep.guarantee != contract_guarantee(rep) { return false }
     if rep.manifest == "" || rep.manifest != contract_fingerprint(rep) { return false }
     if rep.ok != contract_success(rep) || (rep.unchecked != 0 && rep.unchecked != rep.expected) { return false }

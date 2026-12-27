@@ -1,0 +1,58 @@
+namespace blood.drive;
+
+priv fn discharge_fixture() -> ContractReport {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let digest = blood.digest("contract-discharge-test", []).hex()
+    rep.interface_set = digest.clone()
+    let other = rep.scope[0].clone()
+    other.id = "helper"
+    other.root = false
+    other.interface_status = "declared"
+    other.interface_digest = digest.clone()
+    rep.scope.push(move other)
+    let goals = rep.defs[0].clone()
+    goals.id = "helper"
+    rep.defs.push(move goals)
+    rep.scope[0].calls.push(ContractCall { target: "helper", promise: digest, witness_body: "b", block: 0, instruction: 1 })
+    rep
+}
+
+test "local consequences survive a broken implementation but discharged evidence does not" {
+    let rep = discharge_fixture()
+    let valid = discharge_calls(rep)
+    assert valid.len() == 2 && valid.all(|r| r.conditional && r.feasible && r.closed)
+    rep.defs[1].goals[1].verdict = "refuted"
+    let broken = discharge_calls(rep)
+    assert broken[0].conditional && !broken[0].closed && !broken[1].conditional
+    assert broken[0].outstanding == ["helper"]
+    rep.defs[1].goals[1].verdict = "proved"
+    rep.defs[0].goals[2].verdict = "no-exit"
+    let absent = discharge_calls(rep)
+    assert absent[0].conditional && !absent[0].feasible && !absent[0].closed && absent[1].closed
+}
+
+test "stale body and interface identities or missing dependencies cannot certify a call" {
+    let rep = discharge_fixture()
+    rep.scope[1].body = "other"
+    assert !discharge_calls(rep)[0].closed
+    rep.scope[1].body = "b"
+    rep.scope[1].interface_status = "unavailable"
+    assert !discharge_calls(rep)[0].closed
+    rep.scope[1].interface_status = "declared"
+    rep.scope[1].interface_digest = blood.digest("other-test-contract", []).hex()
+    assert !discharge_calls(rep)[0].closed
+    rep.scope.truncate(1)
+    assert !discharge_calls(rep)[0].closed
+}
+
+test "a cycle of locally proved helpers has no independent basis" {
+    let rep = discharge_fixture()
+    rep.scope[0].interface_status = "declared"
+    rep.scope[0].interface_digest = rep.interface_set.clone()
+    rep.scope[1].calls.push(ContractCall { target: "f", promise: rep.interface_set.clone(), witness_body: "b", block: 0, instruction: 1 })
+    let cycle = discharge_calls(rep)
+    assert cycle.all(|r| r.conditional && !r.closed && r.outstanding.len() == 1)
+    rep.scope[1].calls[0].target = "helper"
+    let self_call = discharge_calls(rep)
+    assert self_call.all(|r| !r.closed)
+}

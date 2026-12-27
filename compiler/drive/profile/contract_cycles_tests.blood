@@ -51,7 +51,10 @@ test "proof inventory records direct and mutual recursion at the cyclic calls on
         assert listed.code == 0
         let rep = std.json.decode<ContractReport>(listed.text.trim())?
         assert contract_reconciled(rep) && rep.scope.len() == 4
-        assert rep.scope.any(|m| m.name == "app.caller" && m.coverage == "trivial")
+        // The caller has one exit probe. Its outgoing dependency does
+        // not make it a member of the recursive component.
+        assert rep.scope.any(|m| m.name == "app.caller" && m.coverage == "safety" && m.calls.len() == 1)
+        assert rep.defs.any(|d| d.name == "app.caller" && d.goals.len() == 1 && d.goals[0].clause == "exit")
         for name in ["app.again", "app.left", "app.right"] {
             assert rep.scope.any(|m| m.name == name && m.coverage == "unsupported")
             let hits = 0u64

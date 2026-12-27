@@ -1,0 +1,189 @@
+/// A direct call denotes the union of its permitted exits. Each row
+/// has a disjoint guard. A fresh result (or a changed slot) is an
+/// overapproximation, never a concrete counterexample by itself.
+namespace blood.smt;
+
+priv const ABSTRACT_EXIT: str = "an abstract result permitted by a callee contract"
+
+priv fn call_fresh(mut ex: Ex, sort: LogicalSort) -> Val {
+    match sort {
+        .Unit => .Unit
+        .Bool => .Bool { t: fresh(mut ex, "Bool", ABSTRACT_EXIT) }
+        .Machine { bits, signed } => .Int { bits, signed, t: fresh(mut ex, "(_ BitVec $bits)", ABSTRACT_EXIT) }
+        _ => lost(ABSTRACT_EXIT)
+    }
+}
+
+/// Feasibility needs a real execution. Only a disjoint set of fresh
+/// definitions may be appended to the universal proof. Never import
+/// assertions or body-derived verification conditions from this walk.
+priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>) {
+    let probes = Feasibility { normal_exit: true, safety: true, rewrites: .Raw, ptr_width: ex.probes.ptr_width }
+    let probe = Ex { probes, bindings: ex.bindings.clone(), inputs: ex.inputs.clone(),
+        next_value: ex.next_value, taint: ex.taint.clone(), gap: ex.gap.clone() }
+    let exact = run(mut probe, p, at, move args, "true", .None, false, [at])
+    if probe.term_error is .Some || probe.exhausted || probe.inputs.len() != ex.inputs.len() ||
+        probe.text.contains("(assert ") || probe.text.len() >= REQUEST_LIMIT - ex.text.len() ||
+        probe.incomplete is .Some || probe.gap is .Some || exact.uncertain is .Some {
+        let why = probe.term_error ?? probe.gap ?? probe.incomplete ?? "no exact call execution available"
+        push_goal(mut ex, .NormalExit, .None, .None, "false", "false", 0, .Some(why.clone()))
+        return
+    }
+    recover_call_entries(mut ex, probe)
+    let why = taint_of(probe, exact.pc)
+    ex.text.push(probe.text)
+    ex.bindings = move probe.bindings
+    push_goal(mut ex, .NormalExit, .None, .None, exact.pc, "false", 0, why)
+}
+
+/// Only reachability is existential. Keep the published guard count
+/// and every universal formula intact. The key includes the root call
+/// block and instruction, so two calls to the same callee stay distinct.
+priv fn recover_call_entries(mut ex: Ex, probe: Ex) {
+    let by_key = Map.new<str, u64>()
+    let guards = Map.new<str, u64>()
+    for i in 0..probe.goals.len() {
+        let q = probe.goals[i]
+        if q.kind is .RequiresTrap { ordinal, .. } {
+            let key = "${q.key}/$ordinal"
+            if guards.contains(key) { return }
+            guards.insert(key, i)
+        }
+        if !(q.kind is .CallEntry) { continue }
+        if by_key.contains(q.key) { return }
+        by_key.insert(q.key.clone(), i)
+    }
+    for g in mut ex.goals {
+        if g.kind is .RequiresTrap { ordinal, callee } && g.route.len() == 1 {
+            // Diagnostic projection only. Match the same direct call,
+            // guard ordinal and machine check before copying the location.
+            let .Some(at) = guards.lookup("${g.key}/$ordinal") else { continue }
+            let q = probe.goals[at]
+            if q.kind is .RequiresTrap { callee: name, .. } && name == callee &&
+                q.site == g.site && q.clause == g.clause && q.route.len() == 2 &&
+                q.route[0].proc == g.route[0].proc && q.route[0].block == g.route[0].block &&
+                q.route[0].inst == g.route[0].inst && g.route[0].guard is .Some &&
+                g.route[0].guard == q.route[1].guard {
+                g.route = q.route.clone()
+            }
+            continue
+        }
+        let .CallEntry { callee, .. } = g.kind else { continue }
+        if g.blocked != .Some(ABSTRACT_EXIT) { continue }
+        let .Some(at) = by_key.lookup(g.key) else { continue }
+        let q = probe.goals[at]
+        let .CallEntry { callee: name, .. } = q.kind else { continue }
+        if callee == name && q.clause == g.clause && q.site == g.site && q.blocked is .None &&
+            taint_of(probe, q.reach) is .None && q.bad == "false" {
+            g.reach = q.reach.clone()
+            g.blocked = .None
+        }
+    }
+}
+
+priv fn call_range(mut ex: Ex, pc: str, v: Val, rule: ParamRule) -> Option<str> {
+    if rule is .Any { return .Some(pc.clone()) }
+    let .Span { lo, hi, exact: true } = rule else { return .None }
+    let .Int { t, bits, signed } = v else { return .None }
+    let holds = define_bool(mut ex, span_test(t, bits, signed, lo, hi))
+    .Some(both(mut ex, pc, holds))
+}
+
+priv fn call_row(mut ex: Ex, pr: Proc, spec: CallSpec, args: Vec<Val>, pc: str,
+                 tag: str, row: u64) -> Option<(State, Val)> {
+    let f = pr.f
+    let state = State { slots: [], pc: pc.clone(), written: Vec.filled(args.len(), "false") }
+    for _ in f.slots { state.slots.push(slot_value(mut ex, .Unit)) }
+    if spec.errors.len() > 0 {
+        let selected = define_bool(mut ex, "(= $tag ${bv(row, 32)})")
+        state.pc = both(mut ex, state.pc, selected)
+    }
+    let allowed: Option<Vec<u32>> = .None
+    if pr.promises is .Some(policy) {
+        if row == 0 && policy.only_errors { state.pc = "false" }
+        if row != 0 {
+            if policy.success is .Some(pred) {
+                let required = exit_test(mut ex, pred, f, args, state, [])?
+                state.pc = both(mut ex, state.pc, negate(required))
+            }
+            if policy.errors is .Some(errors) {
+                if failure_row_index(policy, row.to_u32()) is .Some(k) { allowed = errors[k].writes.clone() }
+                else { state.pc = "false" }
+            }
+        }
+    }
+    let finals = args.clone()
+    for i in 0..args.len() {
+        let q = f.params[i]
+        let slot = q.slot.to_u64()
+        if slot >= state.slots.len() { return .None }
+        // An owned parameter is local to the callee. Its final value
+        // may differ from the saved actual, including on failure. It
+        // never writes back to the caller, even when no writes are allowed.
+        if q.convention is .Move {
+            finals[i] = call_fresh(mut ex, spec.params[i])
+        } else if q.convention is .Inout && !(allowed is .Some(list) && !list.contains(i.to_u32())) {
+            finals[i] = call_fresh(mut ex, spec.params[i])
+            if i < pr.laws.params.len() {
+                state.pc = call_range(mut ex, state.pc, finals[i], pr.laws.params[i])?
+            }
+            // A permitted write may also restore the incoming value.
+            let wrote = fresh(mut ex, "Bool", ABSTRACT_EXIT)
+            state.written[i] = both(mut ex, state.pc, wrote)
+        }
+        set_slot(mut ex, mut state, slot, finals[i].clone())
+    }
+    let value: Val = if row == 0 {
+        let result = if pr.laws.predicate is .Span { lo, hi, exact: true } {
+            if !(spec.result is .Bool) || args.len() != 1 { return .None }
+            let .Int { t, bits, signed } = args[0] else { return .None }
+            Val.Bool { t: define_bool(mut ex, span_test(t, bits, signed, lo, hi)) }
+        } else { call_fresh(mut ex, spec.result) }
+        state.pc = call_range(mut ex, state.pc, result, pr.laws.result)?
+        let env = Invocation { actual: move finals, result: result.clone() }
+        state.pc = call_success(mut ex, spec, env, state.pc)?
+        result
+    } else {
+        let fields: Vec<Val> = []
+        for sort in spec.errors[row - 1] { fields.push(call_fresh(mut ex, sort)) }
+        if pr.promises is .Some(policy) && policy.errors is .Some(errors) &&
+            failure_row_index(policy, row.to_u32()) is .Some(k) {
+            let item = errors[k]
+            if item.permitted is .Some(pred) {
+                let ok = exit_test(mut ex, pred, f, args, state, [])?
+                state.pc = both(mut ex, state.pc, ok)
+            }
+            if item.post is .Some(pred) {
+                let ok = exit_test(mut ex, pred, f, args, state, fields)?
+                state.pc = both(mut ex, state.pc, ok)
+            }
+        }
+        .Rec { fields: move fields }
+    }
+    if spec.errors.len() != 0 {
+        let alt = Alt { variant: row.to_u32(), fields: [move value] }
+        value = .Var { tag: bv(row, 32), alts: [move alt] }
+    }
+    .Some((move state, move value))
+}
+
+priv fn modular_call(mut ex: Ex, pr: Proc, args: Vec<Val>, pc: str, blame: Blame) -> Option<Outcome> {
+    let .Some(spec) = pr.contract else { return .None }
+    let f = pr.f
+    if spec.params.len() != args.len() || f.params.len() != args.len() || f.needs.len() != 0 ||
+        f.budget is .Some || f.wired.len() != 0 || f.uses_arena { return .None }
+    let env = Invocation { actual: args.clone(), result: .Unit }
+    let admitted = call_domain(mut ex, pr, spec, env, pc, blame)?
+    let tag = if spec.errors.len() == 0 { "" } else { fresh(mut ex, "(_ BitVec 32)", ABSTRACT_EXIT) }
+    let rows: Vec<(State, Val)> = []
+    for row in 0..(spec.errors.len() + 1) {
+        rows.push(call_row(mut ex, pr, spec, args, admitted, tag, row)?)
+    }
+    let out = finish_exits(mut ex, f, move rows, .None, "false")
+    // A universally quantified fresh result outside the promised range
+    // is not evidence of divergence. Reached calls must take an allowed
+    // exit. An unentered branch or a failed precondition imposes no choice.
+    let permitted = define_bool(mut ex, "(or ${negate(admitted)} ${out.pc})")
+    ex.choices = both(mut ex, ex.choices, permitted)
+    .Some(move out)
+}

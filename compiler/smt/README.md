@@ -478,8 +478,10 @@ trust the compiler and its query store.
 ## What a verdict covers
 
 - `ensures` is proved for the function's own body, assuming its `requires` and its parameters' refined
-  types. `requires` is proved at each direct call in the function's body. Calls are followed into their
-  bodies up to a limit, so a callee's `ensures` is not needed and not assumed.
+  types. `requires` is proved at each direct call in the function's body. A supported direct
+  call uses the [published contract](modular_calls.md). The strict result also needs current
+  proof of every reachable implementation. A separate execution witness can establish that
+  the function returns on some input.
 - Integer terms use machine widths. A path that traps ends there. Arithmetic and bounds guards
   have their own inventory entries, including guards the earlier BIR pass marked proved.
   A proved postcondition still permits an arithmetic trap before the function returns.

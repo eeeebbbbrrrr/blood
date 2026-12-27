@@ -7,7 +7,7 @@ priv fn manifest_inventory(rep: ContractReport) {
         ("app.add", "function", "safety", ["safety", "exit"])
         ("app.idle", "function", "trivial", [])
         ("app.apply", "function", "unsupported", ["unsupported"])
-        ("app.capture", "function", "unsupported", ["unsupported"])
+        ("app.capture", "function", "unsupported", ["unsupported", "unsupported", "exit"])
         ("app.capture", "closure", "safety", ["safety", "exit"])
         ("app.bounded", "function", "contract", ["domain", "ensures", "exit"])
         ("app.caller", "function", "contract", ["requires", "requires-safety", "exit"])
@@ -17,7 +17,7 @@ priv fn manifest_inventory(rep: ContractReport) {
     assert rep.manifest != ""
     assert rep.premises.any(|p| p.contains("linked BIR"))
     assert rep.premises.any(|p| p.contains("Runtime checks remain enabled"))
-    assert rep.defs.len() == 6 && rep.expected == 12 && rep.unchecked == rep.expected
+    assert rep.defs.len() == 6 && rep.expected == 14 && rep.unchecked == rep.expected
     assert rep.proved == 0 && rep.refuted == 0 && rep.unreachable == 0 && rep.unknown == 0
     let members: Set<str> = []
     let goals: Set<str> = []
@@ -37,21 +37,27 @@ priv fn manifest_inventory(rep: ContractReport) {
         assert rows.len() == 1
         let d = rep.defs[rows[0]]
         assert d.name == name && d.goals.len() == clauses.len()
-        for clause in clauses { assert d.goals.any(|g| g.clause == clause) }
+        for clause in clauses {
+            let actual = [i for i in 0..d.goals.len() if d.goals[i].clause == clause]
+            let wanted = [i for i in 0..clauses.len() if clauses[i] == clause]
+            assert actual.len() == wanted.len()
+        }
+        if name == "app.capture" && kind == "function" {
+            assert d.goals.any(|g| g.clause == "unsupported" && (g.operation == "MakeFn" || g.operation == "MakeStackFn"))
+            assert d.goals.any(|g| g.clause == "unsupported" && g.operation == "unavailable public contract")
+            assert d.goals.any(|g| g.clause == "exit" && g.operation == "possible successful return")
+        }
         for g in d.goals {
             assert g.id != "" && goals.insert(g.id.clone())
             assert g.verdict == "unchecked" && g.inputs.len() == 0
             if g.clause == "safety" { assert g.operation == "int_add" && g.mode == "checked" }
             if name == "app.apply" { assert g.operation == "CallFn" }
-            if name == "app.capture" && kind == "function" {
-                assert g.operation == "MakeFn" || g.operation == "MakeStackFn"
-            }
             if g.clause == "requires" || g.clause == "requires-safety" {
                 assert g.callee == "app.bounded" && rep.scope.any(|m| m.name == g.callee && m.id == g.callee_id)
             }
         }
     }
-    assert goals.len() == 12
+    assert goals.len() == 14
 }
 
 /// Exercise deletion and duplication separately. Also replace one entry with a
@@ -144,7 +150,7 @@ test "proof list accounts for every body and obligation without a solver and rej
         let shown = render_contract_report(rep, .Compact)
         assert shown.code == 0
         for m in rep.scope { assert shown.text.contains(m.id) && shown.text.contains(m.name) }
-        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "12 obligations, none tried"] {
+        for word in ["trivial", "safety int_add", "unsupported CallFn", "contract", "excluded", "test harness required", "requires of app.bounded", "UNCHECKED", "14 obligations, none tried"] {
             assert shown.text.contains(word)
         }
         // The missing solver really does prevent a run when list mode is off.

@@ -1,0 +1,128 @@
+/// The identity imported at a call is separate from the current body
+/// needed for successful-exit feasibility and build-wide discharge.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractCall {
+    pub block: u64
+    pub instruction: u64
+    pub target: str
+    pub promise: str
+    pub witness_body: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractDischarge {
+    pub member: str
+    pub conditional: bool
+    pub feasible: bool
+    pub closed: bool = false
+    pub outstanding: Vec<str> = []
+}
+
+priv fn usable_promise(m: ContractMember) -> bool {
+    (m.interface_status == "declared" || m.interface_status == "refinement" || m.interface_status == "missing") &&
+        (try blood.Hash.from_hex(m.interface_digest)).ok() is .Some(h) && h != blood.zero_hash()
+}
+
+priv fn contract_premises(units: Vec<ContractUnit>, bodies: ContractBodies, bindings: ContractBindings, mut rep: ContractReport) {
+    rep.interface_set = bindings.digest.hex()
+    for u in units {
+        if bindings.members.get_view(u.member) is .Some(entry) {
+            rep.scope[u.member].interface_status = entry.status.clone()
+            rep.scope[u.member].interface_digest = entry.digest.hex()
+        }
+    }
+    for at in 0..units.len() {
+        let pr = bodies.program.procs[at]
+        let rows: Vec<ContractCall> = []
+        for b in 0..pr.f.blocks.len() {
+            let block = pr.f.blocks[b]
+            for i in 0..block.insts.len() {
+                let .Call { callee, .. } = block.insts[i].op else { continue }
+                if callee.to_u64() >= pr.callees.len() { continue }
+                let .Some(t) = pr.callees[callee.to_u64()] else { continue }
+                if t >= units.len() { continue }
+                let target = rep.scope[units[t].member]
+                rows.push(ContractCall { block: b, instruction: i, target: target.id.clone(),
+                    promise: target.interface_digest.clone(), witness_body: target.body.clone() })
+            }
+        }
+        rep.scope[units[at].member].calls = move rows
+    }
+}
+
+priv fn conditional_derivation(m: ContractMember, rep: ContractReport, d: Option<u64>) -> ContractDischarge {
+    let row = ContractDischarge { member: m.id.clone(), conditional: false, feasible: false }
+    if m.kind == "declaration" && m.root && m.coverage == "excluded" {
+        row.closed = true
+        return row
+    }
+    if rep.listed || m.kind != "function" || m.limitation != "" || m.source is .None ||
+        m.body == "" || m.signature == "" || m.body == blood.zero_hash().hex() ||
+        m.signature == blood.zero_hash().hex() { return row }
+    if m.coverage == "trivial" {
+        row.conditional = m.expected == 0 && m.calls.len() == 0 && d is .None
+        row.feasible = row.conditional
+        return row
+    }
+    let .Some(i) = d else { return row }
+    let goals = rep.defs[i].goals
+    if goals.len() == 0 || goals.len() != m.expected { return row }
+    // Witnesses answer a different question. A broken callee can remove
+    // the only concrete success without changing the caller's derivation.
+    row.conditional = goals.all(|g| g.clause == "exit" || g.clause == "domain" ||
+        (g.clause != "unsupported" && (g.verdict == "proved" || g.verdict == "unreachable")))
+    row.feasible = goals.any(|g| g.clause == "exit" && g.verdict == "proved") &&
+        !goals.any(|g| g.clause == "domain" && g.verdict != "proved")
+    row
+}
+
+/// A node becomes available only after every real callee has independently
+/// discharged its own obligations. No member of an unsupported cycle can
+/// enter the queue by appealing to another member of the same cycle.
+priv fn discharge_calls(rep: ContractReport) -> Vec<ContractDischarge> {
+    if rep.interface_set == "" { return [] }
+    let n = rep.scope.len()
+    let by_id = Map.with_capacity<str, u64>(n)
+    let defs = Map.with_capacity<str, u64>(rep.defs.len())
+    for i in 0..n { by_id.insert(rep.scope[i].id.clone(), i) }
+    for i in 0..rep.defs.len() { defs.insert(rep.defs[i].id.clone(), i) }
+    let result: Vec<ContractDischarge> = []
+    let parents: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let pending = Vec.filled(n, 0u64)
+    let ready: Vec<u64> = []
+    for i in 0..n {
+        let m = rep.scope[i]
+        let row = conditional_derivation(m, rep, defs.lookup(m.id))
+        for edge in m.calls {
+            pending[i] += 1
+            let .Some(t) = by_id.lookup(edge.target) else { continue }
+            let dep = rep.scope[t]
+            if usable_promise(dep) && edge.promise == dep.interface_digest && edge.witness_body == dep.body {
+                parents[t].push(i)
+            }
+        }
+        if pending[i] == 0 && row.conditional && row.feasible { ready.push(i) }
+        result.push(move row)
+    }
+    let cursor = 0u64
+    while cursor < ready.len() {
+        let t = ready[cursor]
+        cursor += 1
+        result[t].closed = true
+        for i in parents[t] {
+            pending[i] -= 1
+            if pending[i] == 0 && result[i].conditional && result[i].feasible { ready.push(i) }
+        }
+    }
+    for i in 0..n {
+        if pending[i] == 0 { continue }
+        for edge in rep.scope[i].calls {
+            if by_id.lookup(edge.target) is .Some(t) && result[t].closed && usable_promise(rep.scope[t]) &&
+                edge.promise == rep.scope[t].interface_digest && edge.witness_body == rep.scope[t].body { continue }
+            result[i].outstanding.push(edge.target.clone())
+        }
+    }
+    result
+}

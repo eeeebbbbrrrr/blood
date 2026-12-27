@@ -1,0 +1,166 @@
+namespace blood.drive;
+
+/// Start with an actual declaration encoding so an inadvertently rejected
+/// header cannot make all the substitution controls pass.
+priv fn call_test_interface(post: bool) -> blood.query.ProofInterface
+    fails { blood.Rejected, blood.Unsupported, blood.codec.Unsupported, std.Malformed }
+{
+    let clause = if post { "ensures { r => r >= x }" } else { "" }
+    let source = blood.parse("namespace app; pub fn choose(x: u64) -> u64 $clause { x }")?
+    let d = blood.resolve.resolve(source, 0, blood.resolve.spec_names([]))?.def
+    let .Fn { func } = d.kind else { fail std.Malformed { at: 0 } }
+    d.exprs[func.body.id] = .Lit { lit: .Unit }
+    d.kind = .Fn { func: blood.DefFn { overflow: .Trap, ..func.clone() } }
+    let promises = blood.query.ProofPromises { termination: .Unspecified, may_write: [], consumes: [],
+        needs: [], failures: [], forwards_failures: false, escapes: [], realm: 0, premises: [] }
+    blood.query.ProofInterface {
+        params: [blood.SigParam { binder: .View, ty: blood.TY_ZERO }], ret: blood.TY_ZERO, generics: [],
+        types: blood.Types { nodes: [.Int { bits: 64, signed: false }] }, promises, exported: false,
+        declaration: blood.codec.encode(d)?, requires_count: 0, ensures_count: if post { 1 } else { 0 },
+    }
+}
+
+test "a caller can use only its own checked scalar declaration and must distinguish missing clauses from missing evidence" {
+    let id = blood_core.DefId { hi: 11, lo: 7 }
+    let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    let content = subject.id()
+    let prog = blood.query.ClosedBundle {
+        target: "x86_64-unknown-linux-gnu", entry: .Exports { exports: [] }, units: [],
+        unit_by_id: Map.new(), unit_by_hash: Map.new(), consts: [], const_by_id: Map.new(),
+        nominals: Map.new(), nominal_order: [], runtime: [], rt_by_name: Map.new(), sigs: blood.Sigs.empty(), def_rows: Map.new(),
+    }
+    let p = call_test_interface(true)?
+    assert p.header() is .Some
+    let sig = blood.Sig { hash: content, generics: [], types: p.types.clone(), node: .Fn {
+        params: p.params.clone(), ret: p.ret, needs: [], fails: [], has_requires: false, intrinsic: .None,
+        inline: false, budget: .None, from: [],
+    } }
+    let row = prog.sigs.push_owned_row(content, subject, move sig, [])
+    prog.def_rows.insert(content, row)
+    let f = contract_missing_body()
+    f.params = [compiler.BirParam { name: "x", slot: 0, ty: 0, convention: .Read }]
+    f.slots = [compiler.BirSlot { id: 0, name: "x", ty: 0, kind: .ParamValue }]
+    let terms: Vec<compiler.BirTerminator> = [
+        .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }
+        .Return { value: 0, origin: .None }
+        .Trap { kind: .EnsuresViolation, origin: .Some(8) }
+    ]
+    f.reg_types = [0, 1]
+    for i in 0..terms.len() {
+        f.blocks.push(compiler.BirBlock { id: i.to_u32(), label: "b", insts: [], term: terms[i].clone(), loop_origin: .None })
+    }
+    let pr = blood.smt.Proc { name: "app.choose", f, types: [.Scalar { scalar: .U64 }, .Bool], refs: [], callees: [] }
+    let key = contract_node_id(.Member { def: blood.query.as_lineage(id) })
+    let source = ContractSource { key: key.clone(), owner: key.clone(), overflow: "default", ownership: "",
+        params: [ContractBinding { local: 0, ty: 0, binder: "view" }], result: .Some(ContractBinding { local: 1, ty: 0, binder: "view" }),
+        pre: [], post: [ContractClauseSite { expr: 8, branch: 0, trap: 2 }],
+        calls: [], returns: [], failures: [], cleanups: [], trapping: [] }
+    let member = ContractMember { id: key, name: "app.choose", package: "app", file: "", kind: "function",
+        root: false, source: .Some(source.clone()) }
+    let publication = blood.query.ProofPublication { owner: id, result: .Declared(p.clone()) }
+    let (declared, spec) = contract_call_relation(prog, content, row, pr, member, publication, false)
+    assert declared == "declared" && spec is .Some
+    let (hidden, imported) = contract_call_relation(prog, content, row, pr, member, publication, true)
+    assert hidden == "inaccessible" && imported is .None
+    let other = blood.query.ProofPublication { owner: blood_core.DefId { hi: 11, lo: 8 }, result: .Declared(p.clone()) }
+    assert contract_call_relation(prog, content, row, pr, member, other, false).1 is .None
+    for ty in [compiler.BirScalar.I64, compiler.BirScalar.U32] {
+        let changed = pr.clone()
+        changed.types[0] = .Scalar { scalar: ty }
+        assert contract_call_relation(prog, content, row, changed, member, publication, false).1 is .None
+    }
+    let changed = pr.clone()
+    changed.f.params[0].convention = .Inout
+    assert contract_call_relation(prog, content, row, changed, member, publication, false).1 is .None
+    changed = pr.clone()
+    changed.f.return_type = 1
+    assert contract_call_relation(prog, content, row, changed, member, publication, false).1 is .None
+
+    let empty = call_test_interface(false)?
+    let missing = blood.query.ProofPublication { owner: id, result: .Missing(empty.clone()) }
+    assert contract_call_relation(prog, content, row, pr, member, missing, false).1 is .None
+    pr.f.blocks = [compiler.BirBlock { id: 0, label: "b", insts: [], term: terms[1].clone(), loop_origin: .None }]
+    source.post = []
+    source.result = .None
+    member.source = .Some(move source)
+    let (bare, free) = contract_call_relation(prog, content, row, pr, member, missing, false)
+    assert bare == "missing" && free is .Some
+    let broken = blood.query.ProofPublication { owner: id, result: .Unavailable(.Unchecked) }
+    let (gap, none) = contract_call_relation(prog, content, row, pr, member, broken, false)
+    assert gap == "unavailable" && none is .None
+    empty.declaration = []
+    let malformed = blood.query.ProofPublication { owner: id, result: .Missing(move empty) }
+    assert contract_call_relation(prog, content, row, pr, member, malformed, false).1 is .None
+}
+
+test "a projected failure slot identifies the nominal declaration even when both payloads are empty" {
+    let p = call_test_interface(false)?
+    let sigs = blood.Sigs.empty()
+    let path = blood.SlotPath { slots: [0] }
+    let remapped = blood.SlotPath { slots: [1] }
+    for lo in [1u64, 2u64] {
+        let subject = blood.DefSubject.Definition { hi: 11, lo }
+        let origin = blood.NominalOrigin { a: 33, b: lo }
+        let sig = blood.Sig { hash: subject.id(), generics: [], types: blood.Types { nodes: [] },
+            node: .Struct { origin, fields: [], ownership: .Affine } }
+        let _ = sigs.push_owned_row(subject.id(), subject, move sig, [])
+        p.dependencies.push(blood.query.ProofDependency { id: blood_core.DefId { hi: 11, lo },
+            signature: subject.id(), kind: .Type { origin } })
+    }
+    let owner = blood.DefSubject.Definition { hi: 11, lo: 3 }
+    let sig = blood.Sig { hash: owner.id(), generics: [], types: p.types.clone(), node: .Fn {
+        params: p.params.clone(), ret: p.ret, needs: [], fails: [path.clone()], has_requires: false, intrinsic: .None,
+        inline: false, budget: .None, from: [],
+    } }
+    let row = sigs.push_owned_row(owner.id(), owner, move sig, [.Some(1)])
+    assert contract_call_dependency(sigs, row, path, p, remapped) == .Some(1)
+    assert contract_call_dependency(sigs, row, path, p, path) is .None
+    p.dependencies[1].kind = .Type { origin: blood.NominalOrigin { a: 33, b: 1 } }
+    assert contract_call_dependency(sigs, row, path, p, remapped) is .None
+}
+
+test "listed calls bind a private helper and seeded std at every revision and distinguish body edits from clause edits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-calls")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 158)?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        let original = """
+            namespace app;
+            priv fn choose(x: u64) -> u64 requires x < 20u64 ensures { r => r >= x } { x }
+            pub fn run(x: u64) -> u64 { std.std_helper(choose(x)) }
+            """
+        let changed = original.replace("{ x }", "{ x + 1u64 }")
+        let revisions: Vec<str> = [original, changed.clone(), changed.replace("r >= x", "r > x")]
+        let reports: Vec<ContractReport> = []
+        let helper: Vec<ContractMember> = []
+        for source in revisions {
+            b2b_put("$dir/ws", "src/lib.blood", source)
+            let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.run"])?
+            if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+            let rep = std.json.decode<ContractReport>(listed.text.trim())?
+            let root = [m.clone() for m in rep.scope if m.name == "app.run"]
+            let local = [m.clone() for m in rep.scope if m.name == "app.choose"]
+            let library = [m.clone() for m in rep.scope if m.name == "std.std_helper"]
+            if root.len() != 1 || local.len() != 1 || library.len() != 1 {
+                let _ = dbg(listed.text.clone())
+                assert false
+                return
+            }
+            assert rep.interface_set != "" && root[0].calls.len() == 2
+            assert local[0].interface_status == "declared" && library[0].interface_status == "missing"
+            for callee in [local[0].clone(), library[0].clone()] {
+                assert callee.interface_digest != "" && callee.interface_digest != blood.zero_hash().hex()
+                assert root[0].calls.any(|c| c.target == callee.id && c.promise == callee.interface_digest &&
+                    c.witness_body == callee.body)
+            }
+            helper.push(local[0].clone())
+            reports.push(move rep)
+        }
+        assert helper[0].body != helper[1].body && helper[0].interface_digest == helper[1].interface_digest
+        assert helper[1].interface_digest != helper[2].interface_digest
+        assert reports[0].interface_set == reports[1].interface_set && reports[1].interface_set != reports[2].interface_set
+    }
+}

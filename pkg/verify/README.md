@@ -121,6 +121,28 @@ blocked prefix and the repeating schedules against the transition function.
 - `refine` explores every reachable concrete `(Snapshot, observe)` realization via BFS with one `reset`, checking legal edges (up to `max_stutter` stuttering retries), illegal actions (`Model.step == None` -> `Refused`), and `Snapshot.restore` soundness (capped at 64 realizations per abstract state and `max(16 * states, 4096)` total -> `Unknown(.BudgetExceeded)`).
 - `Sut.apply` returns `()`; to verify per-step outputs, store the latest output on the SUT (excluded from `Sut.observe` and `Snapshot.save` identity, overwritten or cleared on every accepted `apply`) and inspect it via `refine_out` / `try_refine_out`.
 
+### Checking all inputs of a finite implementation
+
+Use [BitMachine](binary.blood) when each request is a Boolean, reset is deterministic
+and a single `u64` describes every mutable bit of state. A transition returns the new
+state and an observable answer, or refuses the request without changing state. Keep
+the machine configuration immutable. External effects, hidden data, nondeterminism
+and projections that depend on unrecorded history are outside this interface.
+
+`refine_bits` first checks the model's `BitInvariant` over the reachable graph. Then
+it checks reset, the projected successor, acceptance or refusal, and output equality
+on both requests at every reachable concrete state. Offering both bits catches actions
+that are absent from the entire abstract machine. General `try_refine_out` uses the
+alphabet discovered by `Model.actions`. The Boolean adapter keeps distinct concrete
+realizations even when the projection is identical. It assumes deterministic operations
+and faithful output equality. State limits or incomplete walks withhold safety transfer.
+A successful proof covers the invariant on the projected implementation state.
+
+`compare_bits` samples those same transitions through `check_compare` with its usual
+shrink and replay options. In the [counter example](binary_tests.blood), one-bit tests
+pass. Exhaustive refinement catches an extra action after two requests. A longer
+sample shrinks to `[false, false, true]` and replays from the recorded tape.
+
 ## Examples
 
 ### Exhaustive check, liveness, refinement, and mutation gate

@@ -420,6 +420,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
+        no_wrap: if contracts is .Some(o) { o.no_wrap.clone() } else { [] },
     }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
     // Reading every file's source costs as much as the rest of a small run, so read only what the
@@ -629,6 +630,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             }
             try { contract_sources(mut cs, units, bodies, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             contract_manifest(prog, units, bodies, sites, mut contract_rep)
+            if !contract_wrap_complete(contract_rep) {
+                return contract_error("invalid_scope", "--no-wrap needs a unique wrapping arithmetic origin in this scope", fmt)
+            }
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
             bind.Pack.pack(evidence, mut report_facts.items)
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
@@ -690,6 +694,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     }
     if contracts is .Some(_) {
         if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
+        if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
         if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }

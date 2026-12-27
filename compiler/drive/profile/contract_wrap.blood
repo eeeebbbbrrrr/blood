@@ -1,0 +1,57 @@
+/// Target a wrapping arithmetic occurrence by its typed source origin. The
+/// request belongs to this inventory and can never make the operation trap.
+namespace blood.drive;
+
+priv const WRAP_CLAIM: str = "no wrap requested"
+
+priv fn contract_wrap_goals(mut d: ContractDef, f: compiler.BirFunction, ctx: Option<blood.diag.StoreSpanContext>,
+                            mut guards: Vec<ContractGuard>, selected: Set<str>) {
+    for row in mut guards {
+        if !row.can_check_wrap || !selected.contains(row.origin) { continue }
+        let b = (row.bir_block ?? continue).to_u64()
+        let i = (row.bir_inst ?? continue).to_u64()
+        if b >= f.blocks.len() || i >= f.blocks[b].insts.len() { continue }
+        let inst = f.blocks[b].insts[i]
+        let (role, name) = match inst.op {
+            .Binary { op: .IntAddWrap } => ("binary", "int_add")
+            .Binary { op: .IntSubWrap } => ("binary", "int_sub")
+            .Binary { op: .IntMulWrap } => ("binary", "int_mul")
+            .Unary { op: .IntNegWrap } => ("neg", "int_neg")
+            _ => continue
+        }
+        let p = contract_point(d.file, inst.origin, ctx)
+        let at = d.goals.len()
+        contract_expect(mut d, p, "op/$b/$i/$role", .Safety, name, WRAP_CLAIM)
+        d.goals[at].origin = row.origin.clone()
+        row.goal = d.goals[at].id.clone()
+    }
+}
+
+/// A stale, missing, repeated or out-of-scope selector is a request error.
+/// Require one actual inventory entry per origin, even for advisory reuse.
+priv fn contract_wrap_complete(rep: ContractReport) -> bool {
+    let wanted: Set<str> = []
+    for id in rep.no_wrap {
+        if id.len() != 64 || !prof_is_lower_hex(id) || !wanted.insert(id.clone()) { return false }
+    }
+    let matches = Map.new<str, str>()
+    for member in rep.scope {
+        for row in member.guards {
+            if wanted.contains(row.origin) {
+                if !row.can_check_wrap || row.after != "wrapping" || row.goal == "" ||
+                    !row.goal.starts_with("${member.id}/op/") || matches.contains(row.origin) { return false }
+                matches.insert(row.origin.clone(), row.goal.clone())
+            } else if row.can_check_wrap && row.goal != "" { return false }
+        }
+    }
+    if matches.len() != wanted.len() { return false }
+    let count = 0u64
+    for d in rep.defs {
+        for g in d.goals {
+            if g.mode != WRAP_CLAIM { continue }
+            if g.clause != "safety" || matches.lookup(g.origin) != .Some(g.id.clone()) { return false }
+            count += 1
+        }
+    }
+    count == wanted.len()
+}

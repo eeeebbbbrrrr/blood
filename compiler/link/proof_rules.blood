@@ -57,7 +57,9 @@ priv fn proof_binary(types: Vec<compiler.BirTypeNode>, ty: u32, op: compiler.Bir
         .IntSubWrap => proof_builtin(.WrappingSub)
         .IntMulWrap => proof_builtin(.WrappingMul)
         .ShlWrap | .ShrWrap | .BitAnd | .BitOr | .BitXor | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .Modeled
-        .IntMulHigh | .RotateRight | .RotateLeft | .Clmul
+        .RotateRight => if integer { proof_builtin(.RotateRight) } else { .Unsupported }
+        .RotateLeft => if integer { proof_builtin(.RotateLeft) } else { .Unsupported }
+        .IntMulHigh | .Clmul
         | .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => .Unsupported
     }
 }

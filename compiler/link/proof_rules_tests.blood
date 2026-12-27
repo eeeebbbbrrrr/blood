@@ -70,7 +70,7 @@ test "changing a suboperation or type changes its proof requirements" {
         (.IntAddWrap, 3, .Modeled), (.ShlWrap, 0, .Modeled), (.ShlInRange, 0, .Evidence { need: .Guard }),
         (.IntRemNonZero, 3, .Evidence { need: .Guard }), (.IntDivChecked, 2, .Evidence { need: .Guard }),
         (.Eq, 1, .Modeled), (.Eq, 6, .Unsupported), (.Lt, 1, .Unsupported), (.Eq, 99, .Unsupported),
-        (.IntMulHigh, 3, .Unsupported), (.RotateLeft, 3, .Unsupported), (.Clmul, 4, .Unsupported)
+        (.IntMulHigh, 3, .Unsupported), (.RotateLeft, 3, .Modeled), (.RotateRight, 3, .Modeled), (.Clmul, 4, .Unsupported)
     ]
     for (op, operand_ty, rule) in arithmetic {
         assert proof_op(f, types, .Binary { dst: 0, operand_ty, op, lhs: 1, rhs: 2 }) == rule
@@ -116,6 +116,7 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         assert row.id == ids[i]
         let want: ProofRule = match ids[i] {
             .BlackBox | .Cast | .WrappingAdd | .WrappingSub | .WrappingMul | .BufLen | .StrLen | .SliceLen => .Modeled
+            .RotateLeft | .RotateRight => .Modeled
             .SliceSub | .BufSlice | .BufSliceMut | .RtTrap => .Evidence { need: .Guard }
             _ => .Unsupported
         }

@@ -30,6 +30,7 @@ priv struct Ex {
     /// While following a call, retain the instruction in the caller being proved.
     root_block: u64 = 0
     root_inst: u64 = 0
+    no_wrap: Set<(u64, u64)> = Set.new()
     text: str = ""
     bindings: Bindings = Bindings {}
     term_error: Option<str> = .None
@@ -786,6 +787,13 @@ priv fn arith(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bit
     if checked {
         let ok = fits(mut ex, op, a, b, bits, signed)
         assume(mut ex, fr, mut st, ok, role)
+    } else if fr.safety && ex.no_wrap.contains((ex.root_block, ex.root_inst)) {
+        // This stronger property is observational. Even when it fails,
+        // following code receives the actual modular result.
+        let ok = fits(mut ex, op, a, b, bits, signed)
+        let point = SafetyPoint { block: ex.root_block.to_u32(), inst: .Some(ex.root_inst.to_u32()), role }
+        let bad = both(mut ex, st.pc, negate(ok))
+        push_goal(mut ex, .Safety { point }, fr.site, .None, st.pc, bad, 0, st.uncertain, st.prior)
     }
     .Int { t: define_bv(mut ex, bits, "($op $a $b)"), bits, signed }
 }
@@ -814,6 +822,17 @@ priv fn shift(mut ex: Ex, fr: Frame, mut st: State, op: str, a: str, b: str, bit
     }
     let by = if masked { "(bvand $b ${bv(bits - 1, bits)})" } else { b.clone() }
     .Int { t: define_bv(mut ex, bits, "($op $a $by)"), bits, signed }
+}
+
+/// Scalar rotates use the low count bits even for signed operands. Both
+/// halves shift logically, including the complementary shift by zero.
+priv fn rotate(mut ex: Ex, left: bool, a: str, b: str, bits: u64, signed: bool) -> Val {
+    let mask = bv(bits - 1, bits)
+    let count = define_bv(mut ex, bits, "(bvand $b $mask)")
+    let rest = define_bv(mut ex, bits, "(bvand (bvsub ${bv(0, bits)} $count) $mask)")
+    let (l, r) = if left { (count, rest) } else { (rest, count) }
+    let t = define_bv(mut ex, bits, "(bvor (bvshl $a $l) (bvlshr $a $r))")
+    .Int { t, bits, signed }
 }
 
 priv fn compare(mut ex: Ex, op: compiler.BirBinOp, a: str, b: str, signed: bool) -> Val {
@@ -865,11 +884,12 @@ priv fn binary(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, op: comp
                 .ShrChecked => shift(mut ex, fr, mut st, if signed { "bvashr" } else { "bvlshr" }, a, b, bits, signed, true, false)
                 .ShrInRange => shift(mut ex, fr, mut st, if signed { "bvashr" } else { "bvlshr" }, a, b, bits, signed, recheck, false)
                 .ShrWrap => shift(mut ex, fr, mut st, if signed { "bvashr" } else { "bvlshr" }, a, b, bits, signed, false, true)
+                .RotateLeft | .RotateRight => rotate(mut ex, op is .RotateLeft, a, b, bits, signed)
                 .BitAnd => .Int { t: define_bv(mut ex, bits, "(bvand $a $b)"), bits, signed }
                 .BitOr => .Int { t: define_bv(mut ex, bits, "(bvor $a $b)"), bits, signed }
                 .BitXor => .Int { t: define_bv(mut ex, bits, "(bvxor $a $b)"), bits, signed }
                 .Eq | .Ne | .Lt | .Le | .Gt | .Ge => compare(mut ex, op, a, b, signed)
-                _ => lost("a rotate or wide-multiply operation")
+                _ => lost("an unsupported integer operation")
             }
         }
         _ => lost("a comparison of values that are not integers")
@@ -1424,8 +1444,9 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
 /// Encodes every contract goal of `p.procs[at]`: its own `ensures` clauses, and the `requires`
 /// clauses of the functions it calls directly. Optional feasibility goals share that walk.
 /// The normal exit probe asks for one successful execution and enables call entry probes.
-pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}) -> Encoding {
+pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Feasibility {}, no_wrap: Vec<(u64, u64)> = []) -> Encoding {
     let ex = Ex { probes }
+    for pair in no_wrap { let _ = ex.no_wrap.insert(pair) }
     let pr = p.procs[at]
     let args: Vec<Val> = []
     for i in 0..pr.f.params.len() {

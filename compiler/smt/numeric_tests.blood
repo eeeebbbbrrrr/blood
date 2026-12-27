@@ -44,6 +44,12 @@ priv fn exact_binary(op: compiler.BirBinOp, bits: u64, signed: bool, x: u64, y: 
             if op is .ShlChecked | .ShlInRange | .ShlWrap { low_bits(a.shl(count), bits) }
             else { low_bits(a.shr(count), bits) }
         }
+        .RotateLeft | .RotateRight => {
+            // Select one word from two consecutive copies of the raw bits.
+            let word = std.bigint.BigInt.from_u64(x)
+            let skip = if op is .RotateLeft { bits - y % bits } else { y % bits }
+            low_bits(word.shl(bits).add(word).shr(skip), bits)
+        }
         .BitAnd => low_bits(a.bit_and(b), bits)
         .BitOr => low_bits(a.bit_or(b), bits)
         .BitXor => low_bits(a.bit_xor(b), bits)
@@ -101,7 +107,7 @@ test "all integer binary rules agree at the boundaries of every machine width" {
             } }
         }
     }
-    assert count == 8 * 28 * 18 * 18
+    assert count == 8 * 30 * 18 * 18
     assert traps == 1639 + 1629 + 1627 + 1627 && undefined == traps
     assert extra == 4 * 2 * (18 * 4 - 1)
 }
@@ -245,7 +251,7 @@ test "literal operands preserve arithmetic and guards after constant folding" {
 
 test "unsupported scalar integer operations taint equality with a known operand" {
     let unary: Vec<compiler.BirUnaryOp> = [.TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes]
-    let binary: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul, .RotateLeft, .RotateRight]
+    let binary: Vec<compiler.BirBinOp> = [.IntMulHigh, .Clmul]
     let count = 0u64
     for id in 2u32..10 {
         let ops = [compiler.BirOp.Unary { dst: 3, ty: id, op, src: 0 } for op in unary]
@@ -262,5 +268,37 @@ test "unsupported scalar integer operations taint equality with a known operand"
             count += 1
         }
     }
-    assert count == 8 * 6 + 4 + 1
+    assert count == 8 * 4 + 4 + 1
+}
+
+test "width-sized counts trap on checked shifts and invalidate in-range claims but rotate or wrap by zero" {
+    let ops: Vec<compiler.BirBinOp> = [
+        .ShlChecked, .ShrChecked, .ShlInRange, .ShrInRange, .ShlWrap, .ShrWrap, .RotateLeft, .RotateRight
+    ]
+    for id in 2u32..10 {
+        let bits = scalar_width(id)
+        let x = (1u64 << (bits - 1)) + 1
+        for op in ops {
+            let guarded = op is .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange
+            let p = et_op_fn(2, op)
+            p.procs[0].types[2] = .Scalar { scalar: scalar_type(id) }
+            let enc = encode(p, 0, et_params(), SAFETY)
+            assert request_fits(enc) && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+            assert enc.goals.len() == (if guarded { 2 } else { 1 })
+            let post = safety_row(enc, "post/2")
+            for y in [0u64, 1, bits - 1, bits, bits + 1, max_word(bits)] {
+                let invalid = guarded && y >= bits
+                let want = exact_binary(op, bits, id % 2 == 1, x, y)
+                let result = if want is .Bits(r) { r } else { 0u64 }
+                let vals: Vec<u64> = [x, y, result]
+                if guarded {
+                    let guard = safety_row(enc, "op/0/3/binary")
+                    assert guard.reach == "true" && ev_holds(enc, vals, guard.bad) == invalid
+                }
+                assert ev_holds(enc, vals, post.reach) == !invalid && !ev_holds(enc, vals, post.bad)
+                assert ev_holds(enc, [x, y, result ^ 1], post.bad) == !invalid
+                if !guarded && y == bits { assert result == x }
+            }
+        }
+    }
 }

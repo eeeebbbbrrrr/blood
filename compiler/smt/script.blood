@@ -235,6 +235,7 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
         bind.Pack.pack(g.bad, mut out.items)
         bind.Pack.pack(g.blocked, mut out.items)
         bind.Pack.pack(g.inexact, mut out.items)
+        bind.Pack.pack(g.base_bad, mut out.items)
     }
 }
 

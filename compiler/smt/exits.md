@@ -81,6 +81,49 @@ reject that lack of a successful exit. A missing continuation, loop without a pr
 unknown write or unsupported effect cannot establish total success. A trap remains a
 separate safety violation even where a typed failure would have been permitted.
 
+## Checked service operations
+
+Use the linked provider's member ID, or its unambiguous name and operation,
+from `--list`. Each route identifies the selected service, provider, operation,
+and read-only captures. The supported provider admits the whole declared scalar
+domain. An extra entry condition, a mutable capture, an unbound requirement or
+an opaque host effect prevents discharge. This rule does not authorize host access.
+
+For `fn sample() -> u32 needs { Reading }`, a call under
+`provide { First }` may prove the concrete specialization of `sample`.
+Its inventory lists the required service in `arguments` and the chosen
+layer and signature in `evidence`. This supports one stateless provider
+with directly implemented operations and no further requirements.
+The caller uses the wrapper's declared postconditions. The proof for
+the wrapper must establish them from the selected operation guarantees.
+Direct operation calls can also pass scalar captures by read-only view.
+
+```blood
+[
+    Exits { member: "app.Time.read", observation: "clock" },
+    Exits {
+        member: "app.Device.store",
+        post: returned.value == arg0,
+        writes: [arg0],
+        errors: [Failure { variant: 1, post: error.code == 9, writes: [arg0] }]
+    }
+]
+```
+
+Use `arg0`, `arg1`, and so on for the operation arguments in ABI order.
+Continue numbering through the read-only captures after the explicit
+arguments. The top-level `post` and `writes` apply only on success.
+They must hold on the provider body before a caller can rely on them.
+The example allows a write before failure as well. Use `writes: []` on a
+particular outcome to forbid even a write that restores the original value.
+
+For a read-only infallible scalar operation, `observation` accepts `"clock"`,
+`"random"` or `"external"`. Each invocation has its own result subject to
+the declared limits. Two unrestricted reads can differ. A counterexample
+using these choices describes the environment model and cannot be replayed
+as ordinary caller parameters. The environment may block, so a claim requiring
+eventual success remains open. No ordering or probability law is implicit.
+
 ## Termination
 
 Read `scope[].progress` for the planned loop checks and external dependencies.

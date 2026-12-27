@@ -11,6 +11,9 @@ pub struct FailurePromise {
 
 pub struct ExitPromises {
     stamp: blood.Hash
+    post: Option<ExitPredicate> = .None
+    writes: Option<Vec<u32>> = .None
+    observation: Option<ServiceObservation> = .None
     success: Option<ExitPredicate> = .None
     only_errors: bool = false
     errors: Option<Vec<FailurePromise>> = .None
@@ -29,6 +32,9 @@ pub fn ExitPromises.semantic_stamp(policy: ExitPromises) -> blood.Hash {
     let raw: Vec<u8> = []
     bind.Pack.pack(policy.only_errors, mut raw.items)
     pack_exit_predicate(policy.success, mut raw)
+    bind.Pack.pack(policy.observation, mut raw.items)
+    pack_exit_predicate(policy.post, mut raw)
+    bind.Pack.pack(policy.writes, mut raw.items)
     bind.Pack.pack(policy.errors is .Some, mut raw.items)
     if policy.errors is .Some(rows) {
         bind.Pack.pack(rows.len(), mut raw.items)
@@ -39,7 +45,7 @@ pub fn ExitPromises.semantic_stamp(policy: ExitPromises) -> blood.Hash {
             bind.Pack.pack(row.writes, mut raw.items)
         }
     }
-    blood.digest("blood.proof.exit-policy.v1", raw)
+    blood.digest("blood.proof.exit-policy.v2", raw)
 }
 
 @derive(Copy, Eq, bind.Pack)
@@ -54,7 +60,9 @@ pub fn ExitClaim.description(claim: ExitClaim) -> str {
         .Conditional => "success required when the entry condition holds"
         .ErrorsOnly => "only typed errors permitted"
         .Permit { variant } => "permission for failure $variant"
+        .Post { variant: 0 } => "service success postcondition"
         .Post { variant } => "postcondition of failure $variant"
+        .Writes { variant: 0 } => "allowed writes on service success"
         .Writes { variant } => "allowed writes before failure $variant"
     }
 }
@@ -71,13 +79,16 @@ pub fn Proc.exit_checks(pr: Proc, block: Option<u32>) -> Vec<SafetyPoint> {
     let .Some(policy) = pr.promises else { return [] }
     let claims: Vec<ExitClaim> = []
     if block is .Some(b) {
-        if policy.errors is .None { return [] }
         let tag = result_row(pr.f, b.to_u64()) ?? return []
-        if tag == 0 { return [] }
-        claims.push(.Permit { variant: tag })
-        if policy.errors is .Some(errors) && failure_row_index(policy, tag) is .Some(i) {
-            if errors[i].post is .Some { claims.push(.Post { variant: tag }) }
-            if errors[i].writes is .Some { claims.push(.Writes { variant: tag }) }
+        if tag == 0 {
+            if policy.post is .Some { claims.push(.Post { variant: 0 }) }
+            if policy.writes is .Some { claims.push(.Writes { variant: 0 }) }
+        } else if policy.errors is .Some(errors) {
+            claims.push(.Permit { variant: tag })
+            if failure_row_index(policy, tag) is .Some(i) {
+                if errors[i].post is .Some { claims.push(.Post { variant: tag }) }
+                if errors[i].writes is .Some { claims.push(.Writes { variant: tag }) }
+            }
         }
     } else if policy.only_errors {
         claims.push(.ErrorsOnly)
@@ -154,7 +165,9 @@ priv fn check_failure(mut ex: Ex, pr: Proc, args: Vec<Val>, st: State, b: u64, s
     for point in pr.exit_checks(.Some(b.to_u32())) {
         let .Exit { claim, .. } = point.role else { continue }
         let ok: Option<str> = .None
-        if result is .Var { alts, .. } && alts.len() == 1 && alts[0].fields.len() == 1 &&
+        if result_row(pr.f, b) == .Some(0) {
+            ok = service_success(mut ex, pr, args, st, result, claim)
+        } else if result is .Var { alts, .. } && alts.len() == 1 && alts[0].fields.len() == 1 &&
             result_row(pr.f, b) == .Some(alts[0].variant) && alts[0].fields[0] is .Rec { fields } {
             ok = failure_test(mut ex, claim, pr, args, st, alts[0].variant, fields)
         }
@@ -164,7 +177,7 @@ priv fn check_failure(mut ex: Ex, pr: Proc, args: Vec<Val>, st: State, b: u64, s
             push_goal(mut ex, .Safety { point }, site, .None, st.pc, bad, 0, st.uncertain, st.prior, guard)
         } else {
             push_goal(mut ex, .Safety { point }, site, .None, st.pc, st.pc, 0,
-                .Some("unresolved failure state or payload"), st.prior, guard)
+                .Some("unresolved exit state or payload"), st.prior, guard)
         }
     }
 }

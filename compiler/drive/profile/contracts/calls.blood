@@ -58,10 +58,15 @@ priv fn contract_call_spec(prog: blood.query.ClosedBundle, content: blood.Hash, 
     let sig = prog.sigs.sig_view(row.to_u64())
     let .Fn { params, ret, needs, fails: errors, forwards_fails, from: escapes, intrinsic, .. } = sig.node else { return .None }
     let q = p.promises
-    if (sig.generics.len() != 0) != specialized || blood_core.packed(sig.generics) != blood_core.packed(p.generics) || intrinsic is .Some ||
+    if needs.len() != 0 || q.needs.len() != 0 {
+        if !specialized || sig.generics.len() != 0 || needs.len() != 1 || q.needs.len() != 1 ||
+            !service_publication(prog.sigs, row, needs[0], p, q.needs[0]) { return .None }
+    }
+    if (sig.generics.len() != 0 || needs.len() != 0) != specialized ||
+        blood_core.packed(sig.generics) != blood_core.packed(p.generics) || intrinsic is .Some ||
         p.dispatches.len() != 0 || p.selections.len() != 0 ||
         params != p.params || ret != p.ret || sig.types.nodes != p.types.nodes ||
-        needs.len() != 0 || q.needs.len() != 0 || forwards_fails || q.forwards_failures ||
+        forwards_fails || q.forwards_failures ||
         escapes.len() != 0 || q.escapes.len() != 0 || errors.len() != q.failures.len() ||
         f.needs.len() != 0 || f.wired.len() != 0 || f.call_caps.len() != 0 || f.uses_arena || f.budget is .Some ||
         f.blocks.len() == 0 || !contract_signature(prog.sigs, .Some(row), f) ||
@@ -170,6 +175,23 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
         let m = rep.scope[u.member]
         let cu = prog.units[u.ui]
         if !contract_function(m) || m.reason != "" { continue }
+        if bodies.program.procs[i].service is .Some(service) {
+            if !targets.contains(i) { continue }
+            let .Some(claim) = m.specialization else { continue }
+            if !(claim.service is .Some(slot) && slot.id == service.stamp.hex() && slot.provider == claim.template) {
+                continue
+            }
+            let (spec, rows) = service_binding(prog, u, bodies.program.procs[i]) ?? continue
+            if rows != m.failure_rows { continue }
+            bodies.program.procs[i].contract = .Some(move spec)
+            let policy = proof_exit_stamp(bodies.program.procs[i])
+            let digest = blood.digest("blood.proof.service-interface.v1", blood_core.packed((service.stamp, policy)))
+            bind.Pack.pack(m.id, mut evidence.items)
+            bind.Pack.pack(digest, mut evidence.items)
+            bind.Pack.pack("declared", mut evidence.items)
+            members.insert(u.member, ContractCallBinding { digest, status: "declared" })
+            continue
+        }
         if bodies.program.procs[i].method is .Some(method) {
             if !targets.contains(i) { continue }
             let .Some(claim) = m.specialization else { continue }

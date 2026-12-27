@@ -1,0 +1,107 @@
+namespace blood.smt;
+
+priv fn read_pair(kind: ServiceObservation, move post: Option<ExitPredicate>) -> Program {
+    let root = et_fn(0, 0, 2, [2, 2, 1], [
+        et_block(0, [.Call { dst: 0, callee: 0, args: [] }, .Call { dst: 1, callee: 0, args: [] },
+            et_bin(2, 2, .Eq, 0, 1)], et_branch(2, 1, 2))
+        et_block(1, [], .Return { value: 0, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(9) })
+    ])
+    let f = et_fn(0, 0, 2, [2], [
+        et_block(0, [.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 7 } }], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("provider", move f, [])
+    let op = readonly_operation()
+    op.shape.params.clear()
+    op.shape.state.clear()
+    pr.contract = service_contract(pr, op, [])
+    pr.service = .Some(move op)
+    let policy = ExitPromises { stamp: blood.zero_hash(), observation: .Some(kind), post }
+    policy.stamp = policy.semantic_stamp()
+    pr.promises = .Some(move policy)
+    Program { procs: [et_proc("caller", move root, [.Some(1)]), move pr] }
+}
+
+priv fn read_post(expr: str) -> ExitPredicate fails { blood.Rejected, InvalidExit } {
+    let (tree, id) = blood.parse_data_expr(expr)?
+    let payload = ExitField { name: "value", ty: .Scalar { scalar: .U8 }, returned: true }
+    exit_predicate(tree, id, [], .Some([move payload]))?
+}
+
+test "repeated environment observations are independent unless a postcondition ties them down" {
+    let mode = Feasibility { modular: true, safety: true, domain: true, normal_exit: true, rewrites: .Raw }
+    let stamps: Vec<blood.Hash> = []
+    for kind in [ServiceObservation.Clock, .Random, .External] {
+        for restricted in [false, true] {
+            let post: Option<ExitPredicate> = if restricted { .Some(read_post("returned.value == 7")?) } else { .None }
+            let p = read_pair(kind, move post)
+            let .Some(policy) = p.procs[1].promises else { assert false; return }
+            assert !stamps.contains(policy.stamp)
+            stamps.push(policy.stamp)
+            let enc = encode(p, 0, [], mode)
+            assert validate(enc) is .Ok && enc.inputs.len() == 2
+            assert enc.inputs[0].sym != enc.inputs[1].sym && enc.inputs[0].key != enc.inputs[1].key
+            assert enc.inputs.all(|i| i.key.starts_with("environment.${kind.name()}."))
+            let found = false
+            for g in enc.goals {
+                if !(g.kind is .Ensures) { continue }
+                assert g.blocked is .None && g.inexact is .None
+                assert !ev_holds(enc, [7, 7], g.bad)
+                assert ev_holds(enc, [7, 8], g.bad) == !restricted
+                found = true
+            }
+            assert found
+        }
+    }
+}
+
+test "an environment field is neither an error payload nor an arbitrary mutable choice" {
+    assert (try read_post("error.value == 7")).ok() is .None
+    let ex = Ex {}
+    let pr = read_pair(.Clock, .None).procs[1].clone()
+    let sort = LogicalSort.Machine { bits: 8, signed: false }
+    assert observation(mut ex, pr, .Clock, .Bool) is .None
+    let op = readonly_operation()
+    op.shape.params[0].writable = true
+    pr.service = .Some(move op)
+    assert observation(mut ex, pr, .Clock, sort) is .None
+    pr.service = .None
+    assert observation(mut ex, pr, .Clock, sort) is .None
+    assert ex.inputs.len() == 0
+}
+
+test "success frames check writes even when the provider restores the value" {
+    for allowed in [false, true] {
+        let f = et_fn(1, 0, 2, [2], [
+            et_block(0, [et_load(0, 0), et_store(0, 0)], .Return { value: 0, origin: .None })
+        ])
+        f.params[0].convention = .Inout
+        let pr = et_proc("provider", move f, [])
+        let op = readonly_operation()
+        op.shape.params.truncate(1)
+        op.shape.params[0].writable = true
+        op.shape.state.clear()
+        assert service_contract(pr, op, []) is .Some
+        pr.service = .Some(move op)
+        let writes: Vec<u32> = if allowed { [0] } else { [] }
+        pr.promises = .Some(ExitPromises { stamp: blood.zero_hash(), writes: .Some(move writes),
+            post: .Some(read_post("returned.value == 7")?) })
+        let mode = Feasibility { safety: true, domain: true, normal_exit: true }
+        let enc = encode(Program { procs: [move pr] }, 0, et_params(), mode)
+        let checks = 0u64
+        for g in enc.goals {
+            if g.kind is .Safety { point } && point.role is .Exit { claim, .. } {
+                assert g.blocked is .None
+                match claim {
+                    .Post { variant: 0 } => {
+                        assert ev_holds(enc, [6], g.bad) && !ev_holds(enc, [7], g.bad)
+                    }
+                    .Writes { variant: 0 } => assert ev_holds(enc, [7], g.bad) == !allowed
+                    _ => assert false
+                }
+                checks += 1
+            }
+        }
+        assert checks == 2
+    }
+}

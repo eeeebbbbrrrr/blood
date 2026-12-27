@@ -135,6 +135,36 @@ test "byte operations bind live storage, access mode and the string slice runtim
     }
 }
 
+test "portable byte lanes disclose snapshot writes, ordering and runtime glue" {
+    let operations: Vec<compiler.BirOp> = [
+        .LaneOp { dst: .Some(1), ty: 1, kind: .Load, args: [0, 2], place: .None, bounds: .Checked }
+        .LaneOp { dst: .None, ty: 1, kind: .Store, args: [1, 2],
+            place: .Some(compiler.BirPlace { root: 0, projections: [] }), bounds: .Checked }
+        .LaneSplat { dst: 3, ty: 1, src: 2 }
+        .LaneGet { dst: 2, ty: 1, src: 1, index: 0, bounds: .Checked }
+        .LaneBinary { dst: 4, ty: 1, op: .Lt, lhs: 1, rhs: 3 }
+        .LaneOp { dst: .Some(5), ty: 2, kind: .Movemask, args: [4], place: .None, bounds: .Proved }
+        .LaneOp { dst: .Some(6), ty: 1, kind: .Compress, args: [1, 4], place: .None, bounds: .Proved }
+    ]
+    let names = ["simd_load", "simd_store", "simd_splat", "simd_lane", "simd_u8x16_lt", "simd_movemask", "simd_compress"]
+    let buf = boundary_glue([.Buf { elem: 1 }, .Scalar { scalar: .U8 }])
+    for i in 0..operations.len() {
+        let op = operations[i]
+        assert boundary_intrinsic(op) == .Some(names[i].clone())
+        let model = BoundaryModel { authority: "modeled", kind: "intrinsic", symbol: names[i].clone(), target: "host" }
+        boundary_storage(op, mut model)
+        assert model.effects != "deterministic"
+        if i == 1 { assert model.effects.contains("all 16 bytes") && model.effects.contains("snapshot") }
+        if i == 6 { assert model.effects.contains("lane order") && model.effects.contains("zero") }
+        assert model.pointers.contains("16 initialized bytes") == (i < 2)
+        assert model.aliasing.contains("checked loans") == (i < 2)
+        assert (model.mutation == "exclusive destination") == (i == 1)
+        assert boundary_bits(op, buf) == (if i < 2 { buf } else { 0u64 })
+    }
+    assert boundary_intrinsic(.LaneOp { dst: .Some(6), ty: 1, kind: .Swizzle, args: [1, 4],
+        place: .None, bounds: .Proved }) is .None
+}
+
 test "a reissued receipt must identify the same trusted rule, compiler and review" {
     let image = blood.digest("test-implementation", [])
     let cache = ProofCache { file: .None, write: false, compiler: image, policy: ProofPolicy { strict: true } }

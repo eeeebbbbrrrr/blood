@@ -1,0 +1,102 @@
+/// Portable u8x16 operations. The driver's typed classifier admits only
+/// this lane shape and the exact operations below. A mask is a Boolean
+/// array in BIR. Read it from the same version as scalar indexing.
+namespace blood.smt;
+
+priv fn byte_lanes(v: Val) -> Option<Vec<Val>> {
+    let .Rec { fields } = v else { return .None }
+    if fields.len() != 16 || !fields.all(|x| x is .Int { bits: 8, signed: false }) { return .None }
+    .Some(fields.clone())
+}
+
+priv fn mask_lanes(mut ex: Ex, pr: Proc, fr: Frame, reg: u32) -> Option<Vec<str>> {
+    let .Array { elem, len: 16 } = node(pr.types, pr.f.reg_types[reg.to_u64()]) else { return .None }
+    if !(node(pr.types, elem) is .Bool) { return .None }
+    let lanes: Vec<str> = []
+    for i in 0..16 {
+        let .Bool { t } = sequence_item(mut ex, pr, fr.regs[reg.to_u64()], elem, bv(i, 64)) else { return .None }
+        lanes.push(t.clone())
+    }
+    .Some(move lanes)
+}
+
+priv fn compare_lanes(mut ex: Ex, pr: Proc, mut st: State, ty: u32, a: Val, b: Val) -> Option<Val> {
+    let x = byte_lanes(a)?
+    let y = byte_lanes(b)?
+    let lanes: Vec<Val> = []
+    for i in 0..16 {
+        let left = as_bits(mut ex, x[i], 8)
+        let right = as_bits(mut ex, y[i], 8)
+        lanes.push(compare(mut ex, .Lt, left, right, false))
+    }
+    .Some(array_window(mut ex, pr, mut st, ty, 16, move lanes))
+}
+
+/// Lane i contributes exactly bit i. The upper half is always zero.
+priv fn mask_bits(mut ex: Ex, lanes: Vec<str>) -> Val {
+    let word = bv(0, 32)
+    for i in 0..16 {
+        let bit = define_bv(mut ex, 32, "(ite ${lanes[i]} ${bv(1u64 << i, 32)} (_ bv0 32))")
+        word = define_bv(mut ex, 32, "(bvor $word $bit)")
+    }
+    .Int { t: word, bits: 32, signed: false }
+}
+
+/// Each accepted byte writes the number of earlier accepted lanes.
+/// The counter is in 0..=16 and needs five bits. No masked-off lane
+/// contributes either a byte or a count. Unwritten output bytes are zero.
+priv fn compact_lanes(mut ex: Ex, values: Vec<Val>, lanes: Vec<str>) -> Val {
+    let out = Vec.filled(16, Val.Int { t: bv(0, 8), bits: 8, signed: false })
+    let rank = bv(0, 5)
+    for i in 0..16 {
+        for j in 0..=i {
+            let writes = define_bool(mut ex, "(and ${lanes[i]} (= $rank ${bv(j, 5)}))")
+            out[j] = join(mut ex, writes, values[i], out[j])
+        }
+        rank = define_bv(mut ex, 5, "(bvadd $rank (ite ${lanes[i]} (_ bv1 5) (_ bv0 5)))")
+    }
+    .Rec { fields: move out }
+}
+
+priv fn lane_value(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, op: compiler.BirOp) -> Option<Val> {
+    if !ex.probes.safety { return .None }
+    match op {
+        .LaneSplat { ty, src, .. } if node(pr.types, ty) is .Simd { lane: .U8, width: 16 } => {
+            let item = fr.regs[src.to_u64()]
+            if !(item is .Int { bits: 8, signed: false }) { return .None }
+            .Some(.Rec { fields: Vec.filled(16, item.clone()) })
+        }
+        .LaneBinary { ty, dst, op: .Lt, lhs, rhs } if node(pr.types, ty) is .Simd { lane: .U8, width: 16 } =>
+            compare_lanes(mut ex, pr, mut st, pr.f.reg_types[dst.to_u64()], fr.regs[lhs.to_u64()], fr.regs[rhs.to_u64()])
+        .LaneGet { ty, src, index, .. } if node(pr.types, ty) is .Simd { lane: .U8, width: 16 } => {
+            let fields = byte_lanes(fr.regs[src.to_u64()])?
+            let at = index_bits(mut ex, fr.regs[index.to_u64()])
+            let value = fields[0].clone()
+            for i in 1..16 {
+                let selected = define_bool(mut ex, "(= $at ${bv(i, 64)})")
+                value = join(mut ex, selected, fields[i], value)
+            }
+            .Some(move value)
+        }
+        .LaneOp { kind: .Load, ty, args, .. } if args.len() == 2 && node(pr.types, ty) is .Simd { lane: .U8, width: 16 } => {
+            let fields = read_octets(mut ex, pr, fr, args[0], args[1], 16)?
+            .Some(.Rec { fields: move fields })
+        }
+        .LaneOp { kind: .Movemask, args, .. } if args.len() == 1 => {
+            let mask = mask_lanes(mut ex, pr, fr, args[0])?
+            .Some(mask_bits(mut ex, mask))
+        }
+        .LaneOp { kind: .Compress, ty, args, .. } if args.len() == 2 && node(pr.types, ty) is .Simd { lane: .U8, width: 16 } => {
+            let mask = mask_lanes(mut ex, pr, fr, args[1])?
+            let values = byte_lanes(fr.regs[args[0].to_u64()])?
+            .Some(compact_lanes(mut ex, values, mask))
+        }
+        _ => .None
+    }
+}
+
+priv fn lane_result(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, op: compiler.BirOp) -> Val {
+    if lane_value(mut ex, pr, fr, mut st, op) is .Some(value) { return value }
+    if ex.probes.safety { uncertain_path(mut ex, mut st, "unsupported vector operation or source") }
+    lost("the contents of a vector operation")
+}

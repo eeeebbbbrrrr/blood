@@ -12,6 +12,7 @@ priv fn contract_value_type(layouts: Map<blood.link.LayoutId, blood.link.Nominal
     match t {
         .Unit | .Bool => true
         .Str => depth == 0
+        .Simd => depth == 0 && blood.link.byte_vector(t)
         .Scalar { scalar } => !compiler.is_float(scalar)
         .Tuple { items } => {
             for item in items {
@@ -70,7 +71,7 @@ priv fn contract_values(prog: blood.query.ClosedBundle, pr: blood.smt.Proc) -> S
     }
     let fuel = 65536u64
     for k in 0..pr.types.len() {
-        if !(pr.types[k] is .Struct | .Enum | .Tuple | .Array | .Slice | .Buf | .Str) { continue }
+        if !(pr.types[k] is .Struct | .Enum | .Tuple | .Array | .Slice | .Buf | .Str | .Simd) { continue }
         if contract_value_type(prog.nominals, pr.types, refs, k.to_u32(), mut fuel, 0) {
             let _ = out.insert(k.to_u32())
         }

@@ -23,12 +23,25 @@ priv struct SequenceBinding {
 }
 
 /// A fixed input needs a complete witness of every element. Only the
-/// logical sequence path currently requests this expansion at entry.
+/// logical sequence path or a portable vector load requests this expansion
+/// at entry. The latter uses ordinary runtime contracts since checked logic
+/// in a standalone source cannot reference an imported std intrinsic.
 pub fn fixed_model_input(pr: Proc, ty: u32) -> bool {
     if ty.to_u64() >= pr.types.len() { return false }
     let .Array { elem, len } = pr.types[ty.to_u64()] else { return false }
-    len.to_u64() <= MODEL_ELEMENTS && elem.to_u64() < pr.types.len() &&
-        primitive_element(pr.types, elem) is .Some && pr.logical.any(|n| n.code is .Call | .Index | .Len | .Frame)
+    if len.to_u64() > MODEL_ELEMENTS || elem.to_u64() >= pr.types.len() || primitive_element(pr.types, elem) is .None {
+        return false
+    }
+    if pr.logical.any(|n| n.code is .Call | .Index | .Len | .Frame) { return true }
+    if !(pr.types[elem.to_u64()] is .Scalar { scalar: .U8 }) ||
+        pr.f.params.any(|p| p.ty == ty && !(p.convention is .Read)) { return false }
+    for block in pr.f.blocks {
+        for inst in block.insts {
+            if inst.op is .LaneOp { kind: .Load, ty: vector, .. } && vector.to_u64() < pr.types.len() &&
+                pr.types[vector.to_u64()] is .Simd { lane: .U8, width: 16 } { return true }
+        }
+    }
+    false
 }
 
 /// Materialize only unrefined fixed arrays of machine integers or booleans.

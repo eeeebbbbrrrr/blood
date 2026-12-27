@@ -1,0 +1,50 @@
+namespace blood.lsp;
+
+priv fn editor_request(op: str, ticket: str, version: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"blood/proof\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\",\"version\":$version},\"operation\":\"$op\",\"ticket\":\"$ticket\"}}"
+}
+
+priv fn editor_job_sample(mut s: Server) -> LspReply {
+    let events = s.step(editor_request("start", "", 3))
+    for event in move events {
+        if move event is .Action { action } { return null_reply(move action) }
+    }
+    .None
+}
+
+test "proof requests bind open versions and require the right ticket form" {
+    let s = Server.new("proof")
+    let host = lsp_test_host()
+    let init = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init[0].contains("\"bloodProof\":true")
+    let start = editor_request("start", "", 3)
+    assert lsp_test_step(mut s, mut host, start)[0].contains("-32801")
+    s.docs.open("file:///w/a.blood", "blood", 3, "fn f() {}")
+    for op in ["poll", "cancel", "other"] {
+        assert lsp_test_step(mut s, mut host, editor_request(op, "", 3))[0].contains("-32602")
+    }
+    assert lsp_test_step(mut s, mut host, editor_request("start", "4", 3))[0].contains("-32602")
+    assert lsp_test_step(mut s, mut host, editor_request("start", "", 2))[0].contains("-32801")
+    let reply = lsp_test_step(mut s, mut host, start)
+    assert reply[0].contains("\"status\":\"unavailable\"") && reply[0].contains("\"version\":3")
+}
+
+test "late proof responses lose to cancellation, identifier reuse and reopening the same version" {
+    let s = Server.new("proof")
+    let _ = s.step("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    s.docs.open("file:///w/a.blood", "blood", 3, "fn f() {}")
+    let a = editor_job_sample(mut s)
+    assert a is .Proof
+    let cancel = s.step("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":7}}")
+    assert cancel.len() == 1
+    let b = editor_job_sample(mut s)
+    assert server_apply(mut s, move a).is_empty()
+    assert server_apply(mut s, move b).len() == 1
+    let late = editor_job_sample(mut s)
+    let _ = s.step("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\"}}}")
+    s.docs.open("file:///w/a.blood", "blood", 3, "fn g() {}")
+    assert server_apply(mut s, move late)[0].contains("-32801")
+    let queued = editor_job_sample(mut s)
+    let _ = s.step_batch(["{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\",\"version\":4},\"contentChanges\":[{\"text\":\"fn h() {}\"}]}}"])
+    assert server_apply(mut s, move queued)[0].contains("-32801")
+}

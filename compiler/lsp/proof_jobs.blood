@@ -1,0 +1,52 @@
+/// On-demand proofs are independent of diagnostics and live-buffer queries.
+/// A result is delivered only to a matching request in its original editor
+/// epoch. Closing and reopening a document may reuse its version.
+namespace blood.lsp;
+
+@derive(std.Json, std.Eq)
+pub struct ProofCapabilities {
+    @std.Json(rename: "bloodProof") pub blood_proof: bool = true
+}
+
+@derive(std.Json)
+priv struct ProofParams {
+    @std.Json(rename: "textDocument") priv text_document: VersionedTextDocumentIdentifier
+    priv operation: str
+    priv ticket: str = ""
+}
+
+@derive(std.Json)
+pub struct ProofStatus {
+    pub uri: str
+    pub version: i64
+    pub ticket: str
+    pub status: str
+    @std.Json(omit_empty: true) pub report: Option<str> = .None
+}
+
+priv fn proof_request(mut s: Server, move id: RpcId, params_json: str) -> Vec<LspEvent> {
+    let params = std.json.decode<ProofParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "expected a versioned proof request")
+    let op = params.operation
+    if !(op == "start" || op == "poll" || op == "cancel") ||
+        (op == "start") != (params.ticket == "") || params.ticket.len() > 20 {
+        return single_err_reply(id, ERR_INVALID_PARAMS, "start a proof or poll/cancel an existing ticket")
+    }
+    let .Some(doc) = s.docs.get_cloned(params.text_document.uri) else {
+        return single_err_reply(id, ERR_CONTENT_MODIFIED, "proof document is closed")
+    }
+    if params.text_document.version != doc.version {
+        return single_err_reply(id, ERR_CONTENT_MODIFIED, "proof document has changed")
+    }
+    let token = record_in_flight(mut s, id, .Proof)
+    let ticket = if op == "start" { "$token" } else { params.ticket.clone() }
+    let status = ProofStatus { uri: doc.uri, version: doc.version, ticket, status: "unavailable" }
+    action_event(.Proof { id, request: move status, operation: op.clone(), token, epoch: s.proof_epoch })
+}
+
+priv fn proof_reply(mut s: Server, move id: RpcId, move result: ProofStatus, token: u64, epoch: u64) -> Vec<str> {
+    if !take_matching_in_flight(mut s, id, .Proof, token) { return [] }
+    if epoch != s.proof_epoch || s.docs.version(result.uri) != .Some(result.version) {
+        return [encode_rpc_response(rpc_err(id, ERR_CONTENT_MODIFIED, "proof inputs changed"))]
+    }
+    [encode_rpc_response(rpc_ok(id, std.json.encode<ProofStatus>(result)))]
+}

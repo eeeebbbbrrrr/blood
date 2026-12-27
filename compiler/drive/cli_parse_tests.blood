@@ -1339,7 +1339,14 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         return ["rewrite", "--pass", "namespace-semicolon", flag.clone()]
     }
     if verb == "proof" {
-        if flag == "--review" { return ["proof", "--review", "strict", "app.main"] }
+        if flag == "--review" { return ["--json", "proof", "--review", "strict", "app.main"] }
+        if flag == "--cache" { return ["proof", flag.clone(), "read", "app.main"] }
+        if flag == "--reproduce" || flag == "--exits" { return ["--json", "proof", flag.clone(), "case.json", "app.main"] }
+        let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        if flag == "--no-wrap" { return ["proof", flag.clone(), digest, "app.main"] }
+        if flag == "--explain" || flag == "--replay" || flag == "--minimize" {
+            return ["--json", "proof", flag.clone(), "$digest/goal", "app.main"]
+        }
         if flag == "--compare" { return ["proof", "--compare", "review.json", "app.main"] }
         if flag == "--solver" { return ["proof", "--solver", "z3", "app.main"] }
         if flag == "--target" { return ["proof", "--target", "wasm32", "app.main"] }

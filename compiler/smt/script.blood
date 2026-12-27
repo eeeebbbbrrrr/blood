@@ -178,8 +178,13 @@ priv fn bare(line: str) -> str {
 /// A trusted solver adapter may forward Z3's output and exit status. Accept
 /// exit 1 only for the exact Z3 diagnostic at this particular get-value.
 /// Matching the protocol does not authenticate the solver or its answers.
-priv fn missing_model(line: str, code: u8, at: u64, column: u64) -> bool {
+priv fn missing_model(line: str, code: u8, at: u64, column: u64, status: SatStatus) -> bool {
+    if status == .Sat { return false }
     if line == "(error \"line $at column $column: model is not available\")" { return true }
+    // cvc5 permits get-value after UNKNOWN. This diagnostic is legitimate only after UNSAT.
+    if line == "(error \"cannot get value unless after a SAT or UNKNOWN response.\")" {
+        return code == 0 && status == .Unsat
+    }
     code == 0 && (line == "(error \"the context is unsatisfiable\")" ||
         line == "(error \"model is not available\")" || line == "(error \"line $at: model is not available\")")
 }

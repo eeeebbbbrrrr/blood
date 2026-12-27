@@ -1,0 +1,40 @@
+/// Failure controls for the last two checks that separate a local theorem
+/// from a complete proof about the selected program.
+namespace blood.drive;
+
+test "a dropped postcondition cannot be hidden by two remaining successful witnesses" {
+    let rep = policy_case(true, "proved", "refuted", "proved")
+    assert contract_reconciled(rep) && !rep.ok && rep.refuted == 1
+    let rows = rep.defs[0].goals
+    assert rows[1].clause == "ensures"
+    rep.defs[0].goals = [rows[0].clone(), rows[2].clone()]
+    rep.refuted = 0
+    rep.manifest = contract_fingerprint(rep)
+    rep.ok = contract_success(rep)
+    assert !contract_reconciled(rep)
+    policy_codes(rep, 2)
+}
+
+test "reusing a successful dependency by promise alone contradicts the required current body" {
+    let before = discharge_fixture()
+    let warm = discharge_calls(before)
+    assert warm.len() == 2 && warm[0].closed && warm[1].closed
+    // One caller, one edge, one edited implementation. The old interface
+    // and successful local judgments still exist, but their body changed.
+    let edit = before.clone()
+    edit.scope[1].body = "changed"
+    let now = discharge_calls(edit)
+    assert now[0].conditional && !now[0].closed && now[0].outstanding == ["helper"]
+    // Mutant lookup ignores the implementation and returns the old closure.
+    let edge = edit.scope[0].calls[0]
+    let hit = edge.promise == edit.scope[1].interface_digest
+    assert hit && edge.witness_body != edit.scope[1].body
+    let stale = if hit { warm[0].closed } else { now[0].closed }
+    assert stale && stale != now[0].closed
+    edit.scope[0].calls[0].witness_body = "changed"
+    edit.defs[1].goals[1].verdict = "refuted"
+    let broken = discharge_calls(edit)
+    assert !broken[0].closed && !broken[1].closed && broken[0].outstanding == ["helper"]
+    edit.defs[1].goals[1].verdict = "proved"
+    assert discharge_calls(edit)[0].closed
+}

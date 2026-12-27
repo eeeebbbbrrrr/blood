@@ -19,6 +19,7 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    priv edges: Vec<str> = []
     differences: Vec<str> = []
     frames: bool = false
     /// Paths known to end at a typed failure of the root, after cleanup.
@@ -1589,6 +1590,11 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         }
         if in_clause && entry_gap is .None { entry_gap = st.uncertain.clone() }
         for (t, cond) in go {
+            // Include the path to the branch. An unvisited test must not
+            // constrain the input chosen by an independent minimization run.
+            if ex.probes.observe_edges && go.len() > 1 && ex.edges.len() <= WITNESS_EDGES {
+                ex.edges.push("(and ${st.pc} $cond)")
+            }
             // A back edge adds nothing: its header already forgot whatever this turn changed.
             if pos[t.to_u64()] <= pos[b] { continue }
             let next = both(mut ex, st.pc, cond)
@@ -1674,6 +1680,10 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     let replacements = ex.differences.len()
     let difference = any_difference(mut ex)
     let out = bounded_goals(export_terms(ex), ex.exhausted)
+    if out.term_error is .None && !ex.exhausted && out.inputs.len() == ex.inputs.len() {
+        out.origins = .Some(witness_origins(ex, pr, params))
+        if probes.observe_edges && ex.edges.len() <= WITNESS_EDGES { out.edges = .Some(ex.edges.clone()) }
+    }
     if replacements != 0 && out.text != "" {
         out.difference = difference
         out.replacements = replacements

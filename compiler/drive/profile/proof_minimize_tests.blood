@@ -1,0 +1,35 @@
+namespace blood.drive;
+
+test "minimization requires one fresh manifest selector and no other proof mode" {
+    let hash = blood.zero_hash().hex()
+    let id = "$hash/caller/post/1"
+    for flag in ["--strict", "--list"] {
+        let args: Vec<str> = ["proof", flag.clone(), "--minimize", id.clone(), "app"]
+        assert (try parse_args(args, "/db", .Json)).ok() is .None
+    }
+    assert (try parse_args(["proof", "--replay", id.clone(), "--minimize", id.clone(), "app"], "/db", .Json)).ok() is .None
+    assert (try parse_args(["proof", "--minimize", "bad/g", "app"], "/db", .Json)).ok() is .None
+    let cmd = parse_args(["proof", "--minimize", id.clone(), "app"], "/db", .Json)?.cmd
+    assert cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.minimize && options.replay == id
+}
+
+test "only a complete matching primitive signature supports reduced scalar inputs" {
+    let v = blood.smt.WitnessField { param: 0, key: "x", sym: "i0", path: [], kind: .Integer, bits: 8, signed: true,
+        raw: 128, value: "-128", old: false }
+    let w = blood.smt.Witness { complete_scalars: true, fields: [move v] }
+    let sig: Vec<WitnessType> = [WitnessType { bits: 8, signed: true }]
+    assert witness_constructible(.Some(sig.clone()), w)
+    assert !witness_constructible(.None, w)
+    assert !witness_constructible(.Some([]), w)
+    sig[0].signed = false
+    assert !witness_constructible(.Some(sig.clone()), w)
+    sig[0].signed = true
+    sig[0].bits = 16
+    assert !witness_constructible(.Some(sig.clone()), w)
+    sig[0].bits = 8
+    w.fields[0].path.push(.Field { index: 0 })
+    assert !witness_constructible(.Some(sig.clone()), w)
+    w.fields[0].path = []
+    w.complete_scalars = false
+    assert !witness_constructible(.Some(sig.clone()), w)
+}

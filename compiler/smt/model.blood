@@ -29,6 +29,8 @@ pub enum Rewrites { Fold, Audit, Raw }
 /// separate reachability checks at calls with preconditions.
 @derive(Copy)
 pub struct Feasibility {
+    /// Capture outgoing branch choices only for explicit model minimization.
+    pub observe_edges: bool = false
     pub rewrites: Rewrites = .Fold
     pub domain: bool = false
     pub normal_exit: bool = false
@@ -176,6 +178,11 @@ pub struct Goal {
 
 /// Everything one function needs from a solver run.
 pub struct Encoding {
+    /// Absent on ordinary proof jobs and when the observation budget was exhausted.
+    pub edges: Option<Vec<str>> = .None
+    /// Local source identities for interpreting a model. They have no
+    /// bearing on the solver question or a cached verdict.
+    pub origins: Option<WitnessOrigins> = .None
     /// The root tests whether any recorded replacement changes its value.
     pub difference: Option<str> = .None
     pub replacements: u64 = 0

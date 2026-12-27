@@ -194,6 +194,31 @@ types the maximum addressable byte span on the selected target gives an
 additional bound. If the layout is missing, the encoder cannot claim an
 exact length witness.
 
+The [witness decoder](witness.blood) binds each returned value to its
+parameter position and projections at entry. It keeps the original
+labels alongside integer widths and bit patterns. An inout argument
+reports its value before any writes. Only the selected variant contributes
+payloads. A sequence length supplies no element values. Complete scalar
+coverage still requires source construction and replay checks before a
+model can serve as an executable example.
+
+Use `blood --json proof --solver PATH --minimize MANIFEST/ID TARGET`
+with the selector from a prior refutation. Keep the same targets and
+proof options. The driver regenerates the raw obligation, bypasses the
+proof cache, asks for a fresh model and fixes all observed branch
+decisions. It minimizes the magnitude of each parameter in order,
+freezing each chosen value before proceeding. Equal magnitudes may
+have either sign. The driver rechecks the full assignment against
+the same violation, path and entry constraints.
+
+`checked-scalars` means the solver confirmed the reduced values for a
+matching primitive signature. `model-only` retains available observations
+when public construction cannot be established. `unconfirmed` also covers
+incomplete reduction or rechecking. At most 256 branch observations and
+196 solver jobs are allowed. After 30 seconds the driver schedules no
+further jobs. Individual solver timeouts still apply. This diagnostic
+never executes source code, establishes a proof or replaces a finding.
+
 ### Incomplete executions
 
 An opaque write invalidates affected values. If an unsupported operation

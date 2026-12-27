@@ -1,0 +1,189 @@
+/// Counterexample reduction is an isolated diagnostic run. No answer
+/// under a stronger constraint enters either verification cache.
+namespace blood.drive;
+
+@derive(Copy)
+priv struct WitnessType { priv bits: u64, priv signed: bool }
+
+/// Do not infer constructibility from an erased layout. A named type
+/// can have private fields, additional laws or a restricted constructor.
+priv fn witness_signature(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, member: u64) -> Option<Vec<WitnessType>> {
+    for u in units {
+        if u.member != member { continue }
+        if u.ui >= prog.units.len() { return .None }
+        let row = prog.def_rows.lookup(prog.units[u.ui].content)?
+        if row.to_u64() >= prog.sigs.sig_count() { return .None }
+        let sig = prog.sigs.sig_view(row.to_u64())
+        let .Fn { params, .. } = sig.node else { return .None }
+        if sig.generics.len() != 0 { return .None }
+        let out: Vec<WitnessType> = []
+        for p in params {
+            let at = blood.Ordinal.index(p.ty)
+            if at >= sig.types.nodes.len() { return .None }
+            match sig.types.nodes[at] {
+                .Bool => out.push(WitnessType { bits: 1, signed: false })
+                .Int { bits, signed } if bits == 8 || bits == 16 || bits == 32 || bits == 64 =>
+                    out.push(WitnessType { bits: bits.to_u64(), signed })
+                _ => return .None
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn witness_constructible(sig: Option<Vec<WitnessType>>, w: blood.smt.Witness) -> bool {
+    let .Some(types) = sig else { return false }
+    if !w.complete_scalars || types.len() != w.fields.len() { return false }
+    for i in 0..types.len() {
+        let f = w.fields[i]
+        if f.param != i || f.path.len() != 0 || f.bits != types[i].bits || f.signed != types[i].signed ||
+            (if f.bits == 1 { !(f.kind is .Bool) } else { !(f.kind is .Integer) }) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct MinimizedReport {
+    witness_version: u64 = 1
+    manifest: str
+    goal: str
+    compiler_id: str
+    tool_digests: Vec<str>
+    status: str = "model-only"
+    original: Vec<ContractInput>
+    decoded: Option<blood.smt.Witness> = .None
+    reduced: Option<blood.smt.Witness> = .None
+    path_checks: u64 = 0
+    queries: u64 = 0
+    executed: bool = false
+}
+
+priv struct WitnessSearch {
+    priv solvers: Vec<Solver>
+    priv dir: str
+    priv start: u64
+    priv queries: u64 = 0
+}
+
+priv fn witness_ask(mut search: WitnessSearch, move q: blood.smt.Encoding) -> Result<blood.smt.Verdict, str>
+    needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    if solver_cancelled() { return .Err("proof cancelled") }
+    if search.queries >= 196 || std.rt.monotonic_ns() - search.start >= 30000000000 {
+        return .Ok(.Unknown { why: "counterexample search budget" })
+    }
+    search.queries += 1
+    let metrics = ProofMetrics {}
+    let result = solver_run(search.solvers, search.dir, [move q], 1, mut metrics, true)
+    let rows = match result { .Ok(a) => move a, .Err(why) => return .Err(why) }
+    if rows.len() != 1 || rows[0].len() != 1 { return .Err("incomplete counterexample query") }
+    .Ok(rows[0][0].clone())
+}
+
+/// Earlier parameters are fixed exactly. Later parameters may change
+/// while we search for this parameter's least feasible magnitude.
+priv fn witness_reduce(mut search: WitnessSearch, enc: blood.smt.Encoding, mut best: blood.smt.Witness) -> Result<bool, str>
+    needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    for i in 0..best.fields.len() {
+        let lo = 0u64
+        let hi = blood.smt.witness_magnitude(best.fields[i])
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let .Some(q) = blood.smt.witness_trial(enc, best, i, .Some(mid)) else { return .Ok(false) }
+            match witness_ask(mut search, move q) {
+                .Err(why) => return .Err(why)
+                .Ok(.Proved) | .Ok(.Unreachable) => lo = mid + 1
+                .Ok(.Refuted { inputs }) => {
+                    let .Some(w) = blood.smt.decode_witness(enc, enc.goals[0], inputs) else { return .Ok(false) }
+                    if !w.complete_scalars || w.fields.len() != best.fields.len() { return .Ok(false) }
+                    for k in 0..i { if w.fields[k] != best.fields[k] { return .Ok(false) } }
+                    let magnitude = blood.smt.witness_magnitude(w.fields[i])
+                    if magnitude < lo || magnitude > mid { return .Ok(false) }
+                    best = move w
+                    hi = magnitude
+                }
+                _ => return .Ok(false)
+            }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn witness_check(mut search: WitnessSearch, enc: blood.smt.Encoding, w: blood.smt.Witness) -> Result<Option<blood.smt.Witness>, str>
+    needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let .Some(observe) = blood.smt.observe_witness(enc, w) else { return .Ok(.None) }
+    let pairs = match witness_ask(mut search, move observe) {
+        .Ok(.Refuted { inputs }) => move inputs
+        .Err(why) => return .Err(why)
+        _ => return .Ok(.None)
+    }
+    let .Some(path) = blood.smt.fix_witness_path(enc, w, pairs) else { return .Ok(.None) }
+    let best = w.clone()
+    let reduction = witness_reduce(mut search, path, mut best)
+    match reduction {
+        .Err(why) => return .Err(why.clone())
+        .Ok(false) => return .Ok(.None)
+        .Ok(true) => ()
+    }
+    // Validate the complete assignment once more against the raw
+    // obligation with its exact original path and entry constraints.
+    let .Some(q) = blood.smt.witness_trial(path, best, best.fields.len(), .None) else { return .Ok(.None) }
+    match witness_ask(mut search, move q) {
+        .Ok(.Refuted { inputs }) => {
+            let checked = blood.smt.decode_witness(path, path.goals[0], inputs)
+            if checked != .Some(best) { return .Ok(.None) }
+            .Ok(move checked)
+        }
+        .Err(why) => .Err(why)
+        _ => .Ok(.None)
+    }
+}
+
+priv fn witness_search(mut search: WitnessSearch, enc: blood.smt.Encoding, sig: Option<Vec<WitnessType>>,
+                       mut report: MinimizedReport) -> Result<(), str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let pairs = match witness_ask(mut search, enc.clone()) {
+        .Ok(.Refuted { inputs }) => move inputs
+        .Err(why) => return .Err(why)
+        _ => return .Err("a fresh refutation is required for minimization")
+    }
+    report.original = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in pairs]
+    let .Some(w) = blood.smt.decode_witness(enc, enc.goals[0], pairs) else { return .Ok(()) }
+    report.decoded = .Some(w.clone())
+    if !witness_constructible(sig, w) { return .Ok(()) }
+    report.status = "unconfirmed"
+    if enc.edges is .Some(edges) { report.path_checks = edges.len() }
+    match witness_check(mut search, enc, w) {
+        .Err(why) => return .Err(why)
+        .Ok(.Some(reduced)) => {
+            if !witness_constructible(sig, reduced) { return .Err("inconsistent reduced model") }
+            report.status = "checked-scalars"
+            report.reduced = .Some(move reduced)
+        }
+        .Ok(.None) => ()
+    }
+    .Ok(())
+}
+
+priv fn render_minimized(id: str, rep: ContractReport, move enc: blood.smt.Encoding, sig: Option<Vec<WitnessType>>,
+                         selected: Result<Vec<Solver>, str>, compiler_id: blood.Hash) -> blood.diag.Rendered
+    needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Ok(solvers) = selected else { return contract_error("solver_unavailable", "select a solver for minimization", .Json) }
+    let tools = replay_tools(solvers) ?? return contract_error("solver_unavailable", "unavailable solver identity", .Json)
+    let scratch = try { blood.drive_core.scratch_work_dir("blood-minimize")? } catch {
+        blood.drive_core.IoFailed { .. } => return contract_error("host_refused", "cannot create diagnostic directory", .Json)
+    }
+    let row = MinimizedReport { manifest: rep.manifest.clone(), goal: id.clone(), compiler_id: compiler_id.hex(),
+        original: [], tool_digests: tools.clone() }
+    let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
+        let search = WitnessSearch { solvers: solvers.clone(), dir, start: std.rt.monotonic_ns() }
+        let outcome = witness_search(mut search, enc, sig, mut row)
+        row.queries = search.queries
+        outcome
+    } else { Result<(), str>.Err("cannot resolve diagnostic directory") }
+    if (try std.os.remove_all(scratch)) is .Err { return contract_error("host_refused", "cannot remove diagnostic directory", .Json) }
+    if solver_cancelled() || replay_tools(solvers) != .Some(tools) {
+        return contract_error("minimization_failed", "cancelled or changed solver", .Json)
+    }
+    if result is .Err(why) { return contract_error("minimization_failed", why, .Json) }
+    blood.diag.Rendered.json(row, 1)
+}

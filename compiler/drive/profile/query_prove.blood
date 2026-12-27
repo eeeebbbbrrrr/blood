@@ -415,6 +415,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     // Strict acceptance always needs a fresh inventory and fresh solver answers.
     let strict = contracts is .Some(o) && o.strict
     let listed = contracts is .Some(o) && o.list
+    let observed_at = std.rt.monotonic_ns()
     let kept = proof_cache(if strict { "" } else { inv.db.clone() }, inv.frozen, identity.image)
     let contract_rep = ContractReport {
         ok: true, strict, listed, targets: targets.clone(), target: triple,
@@ -637,7 +638,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 && rep.manifest == contract_rep.manifest && rep.instance == opts.instance && rep.targets == targets
                 && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
                 if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-                return render_contract_report(rep, fmt)
+                let reused = rep.clone()
+                reused.metrics = report_reused(rep.metrics, observed_at)
+                return render_contract_report(reused, fmt)
             }
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
             let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep) {
@@ -645,6 +648,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
             }
             if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+            contract_rep.metrics.elapsed_ns = std.rt.monotonic_ns() - observed_at
             if settled && report_key is .Some(key) { proof_report_keep(kept, key, contract_rep) }
             return render_contract_report(contract_rep, fmt)
         }

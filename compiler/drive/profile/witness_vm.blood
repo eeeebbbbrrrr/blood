@@ -1,0 +1,204 @@
+/// A scalar-only replay program, assembled from the current checked
+/// inventory. No code, addresses or callable names come from the artifact.
+namespace blood.drive;
+
+priv const REPRODUCE_STEPS: u64 = 16384
+priv const REPRODUCE_CALLS: u64 = 64
+priv const REPRODUCE_DEPTH: u64 = 8
+priv const REPRODUCE_SIZE: u64 = 32768
+
+@derive(std.Json, Eq)
+priv struct Reproduction {
+    target: str
+    body: str
+    status: str = "unsupported"
+    trap: str = ""
+    steps: u64 = 0
+    step_limit: u64 = REPRODUCE_STEPS
+    /// Concrete call site and instruction of the requested failure.
+    route: Vec<ContractStep> = []
+}
+
+@derive(Copy)
+priv struct ReplayFrame {
+    priv proc: u64
+    priv depth: u64
+    priv selected: bool
+}
+
+priv struct ReplayProgram {
+    priv module: compiler.BirModule
+    priv selected: u32
+}
+
+/// Deny by default. No heap, foreign calls, test harness, service,
+/// interrupt, clock, runtime or indirect call instruction can enter.
+priv fn replay_op(op: compiler.BirOp) -> bool {
+    match op {
+        .Const { value } => value is .Unit | .Bool || (value is .Scalar { scalar } && !compiler.is_float(scalar))
+        .Copy | .ContractBegin | .ContractEnd | .DropSlot | .TakeSlot => true
+        .Unary { op: u, .. } => u is .IntNegChecked | .IntNegWrap | .IntNegNoWrap | .BoolNot |
+            .BitNot | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes
+        .Binary { op: b, .. } => b is .IntAddChecked | .IntSubChecked | .IntMulChecked | .IntDivChecked |
+            .IntRemChecked | .IntAddWrap | .IntSubWrap | .IntMulWrap | .IntMulHigh | .BitAnd | .BitOr |
+            .BitXor | .ShlChecked | .ShrChecked | .RotateRight | .RotateLeft | .Eq | .Ne | .Lt | .Le |
+            .Gt | .Ge | .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero |
+            .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap
+        .Cast { kind, .. } => kind is .IntExtendSigned | .IntExtendUnsigned | .IntTrunc
+        .LoadPlace { place, .. } | .StorePlace { place, .. } => place.projections.len() == 0
+        .Call { args, .. } => args.len() <= 32 && args.all(|a| a is .ByValue { convention: .Read | .Move, .. } ||
+            (a is .ByPlace { place, convention: .Read } && place.projections.len() == 0))
+        _ => false
+    }
+}
+
+priv fn replay_body(pr: blood.smt.Proc, mut remaining: u64) -> bool {
+    let f = pr.f
+    if f.needs.len() != 0 || f.wired.len() != 0 || f.call_caps.len() != 0 ||
+        f.fails is .Some || f.budget is .Some || f.target_features != 0 || f.target_mask != 255 ||
+        f.uses_arena || f.export_name is .Some || f.signal_safe || pr.promises is .Some ||
+        f.blocks.len() == 0 || f.blocks.len() > 256 || f.params.len() > 32 || pr.types.len() > 1024 ||
+        f.reg_types.len() > 1024 || f.slots.len() > 256 || !contract_scalar(pr, f.return_type) { return false }
+    let size = f.reg_types.len() + f.slots.len() + pr.types.len() + f.blocks.len()
+    for b in f.blocks {
+        size += b.insts.len()
+        if size > remaining || b.loop_origin is .Some || !(b.term is .Return | .Trap | .Branch | .Jump) { return false }
+        for inst in b.insts {
+            if !replay_op(inst.op) { return false }
+        }
+    }
+    remaining -= size
+    true
+}
+
+/// Give every direct call instruction its own function index, including
+/// two calls to the same body. Mark just the selected operation in that
+/// copy. A trap at another instruction with the same source span has no
+/// matching marker. The VM never sees an arbitrary artifact-supplied PC.
+priv fn replay_program(program: blood.smt.Program, allowed: Vec<bool>, root: u64, route: Vec<blood.smt.GoalSite>) -> Option<ReplayProgram> {
+    if route.len() == 0 || route.len() > REPRODUCE_DEPTH + 1 || route[0].proc != root { return .None }
+    let m = compiler.empty_module()
+    let queue: Vec<ReplayFrame> = [ReplayFrame { proc: root, depth: 0, selected: true }]
+    let found: Option<u32> = .None
+    let remaining = REPRODUCE_SIZE
+    while m.functions.len() < queue.len() {
+        let id = m.functions.len()
+        let frame = queue[id]
+        if frame.proc >= program.procs.len() || frame.proc >= allowed.len() || !allowed[frame.proc] ||
+            frame.depth > REPRODUCE_DEPTH { return .None }
+        let pr = program.procs[frame.proc]
+        if !replay_body(pr, mut remaining) { return .None }
+        let f = pr.f.clone()
+        // Call mutation summaries are keyed by the original callee. They
+        // can narrow writes only for inout arguments, excluded above.
+        // Reverify every relocated body without that optional premise.
+        f.call_muts = []
+        let depth = frame.depth
+        if frame.selected && (depth >= route.len() || route[depth].proc != frame.proc) { return .None }
+        for b in 0..f.blocks.len() {
+            let chosen = frame.selected && route[depth].block == b
+            for i in 0..f.blocks[b].insts.len() {
+                let here = chosen && route[depth].inst == .Some(i)
+                f.blocks[b].insts[i].origin = .None
+                if f.blocks[b].insts[i].op is .Call { dst, callee, args } {
+                    if queue.len() >= REPRODUCE_CALLS || callee.to_u64() >= pr.callees.len() { return .None }
+                    let target = pr.callees[callee.to_u64()]?
+                    if here && depth + 1 >= route.len() { return .None }
+                    let call = compiler.BirOp.Call { dst, callee: queue.len().to_u32(), args: args.clone() }
+                    f.blocks[b].insts[i].op = move call
+                    queue.push(ReplayFrame { proc: target, depth: depth + 1, selected: here })
+                } else if here {
+                    if depth + 1 != route.len() { return .None }
+                    f.blocks[b].insts[i].origin = .Some(1)
+                    found = .Some(id.to_u32())
+                }
+            }
+            if f.blocks[b].term is .Trap { kind, .. } {
+                let here = chosen && route[depth].inst is .None
+                if here {
+                    if depth + 1 != route.len() { return .None }
+                    found = .Some(id.to_u32())
+                }
+                f.blocks[b].term = .Trap { kind, origin: if here { .Some(1) } else { .None } }
+            }
+        }
+        if !blood.link.append_replay_body(mut m, pr.types, move f) { return .None }
+    }
+    let selected = found?
+    try {
+        let vm = blood.prove.VerifiedModule.new(m)?
+        vm.set_has_entry(false)
+        for entry in m.functions { vm.check_unit(entry.function)? }
+    } catch { blood.prove.BirFault { .. } => return .None }
+    .Some(ReplayProgram { module: move m, selected })
+}
+
+/// A wrapping operation itself cannot supply an overflow trap. Only
+/// checks with a corresponding executable failure admit reproduction.
+priv fn replay_traps(g: blood.smt.Goal) -> Vec<compiler.BirTrapKind> {
+    if g.route.len() == 0 || g.inexact is .Some || g.blocked is .Some { return [] }
+    let last = g.route[g.route.len() - 1]
+    match g.kind {
+        .Ensures if last.inst is .None && g.route.len() == 1 => return [.EnsuresViolation]
+        .Requires if last.inst is .None && g.route.len() == 2 => return [.RequiresViolation]
+        .Safety { point } if g.route.len() == 1 => {
+            let op: Option<u64> = if point.inst is .Some(i) { .Some(i.to_u64()) } else { .None }
+            if point.block.to_u64() != last.block || op != last.inst || g.key != point.key() { return [] }
+            if !(last.guard is .Some((role, _)) && role == point.role) { return [] }
+        }
+        .RequiresTrap if g.route.len() >= 2 => ()
+        _ => return []
+    }
+    let .Some((role, condition)) = last.guard else { return [] }
+    if role is .Trap { kind } && last.inst is .None && kind is .AssertionFailed { return [kind] }
+    if last.inst is .None || !(role is .Binary | .Neg) { return [] }
+    match condition {
+        .Fits | .SignedDivision => [.IntegerOverflow]
+        .Nonzero => [.DivisionByZero]
+        .Division => [.DivisionByZero, .IntegerOverflow]
+        .Shift => [.ShiftOutOfBounds]
+        _ => []
+    }
+}
+
+/// Use a new empty heap and never install a host adapter. Distinguish
+/// the intended fault from both a rejected input and a VM resource gap.
+priv fn replay_execute(m: ReplayProgram, w: blood.smt.Witness,
+                       traps: Vec<compiler.BirTrapKind>, mut result: Reproduction) {
+    let .Some(target) = compiler.target_from_triple(result.target) else { return }
+    if !w.complete_scalars || traps.len() == 0 || m.module.functions.len() == 0 { return }
+    let f = m.module.functions[0].function
+    if f.params.len() != w.fields.len() { return }
+    let args: Vec<blood.eval.Val> = []
+    for i in 0..f.params.len() {
+        let param = f.params[i]
+        let v = w.fields[i]
+        if param.ty.to_u64() >= m.module.types.len() || v.param != i || v.path.len() != 0 ||
+            v.old != (param.convention is .Inout) { return }
+        match m.module.types[param.ty.to_u64()] {
+            .Bool if v.kind is .Bool && v.raw <= 1 && v.bits == 1 && !v.signed =>
+                args.push(.Bool { b: v.raw == 1 })
+            .Scalar { scalar } if v.kind is .Integer && v.bits == compiler.bit_width(scalar) &&
+                v.signed == compiler.is_signed_int(scalar) && (v.bits == 64 || v.raw < (1u64 << v.bits)) =>
+                args.push(.Bits { bits: v.raw })
+            _ => return
+        }
+    }
+    let h = blood.eval.heap_new()
+    let budget = blood.eval.Budget { max_steps: REPRODUCE_STEPS, max_allocs: 0, max_bytes: 0, max_copies: 0 }
+    let how = blood.eval.EvalRun { budget, ptr_width: compiler.target_ptr_width(target), target_os: .Some(compiler.target_os_tag(target)) }
+    try {
+        let _ = blood.eval.eval_replay(m.module, 0, args, mut h, move how)?
+        result.status = "returned"
+    } catch {
+        blood.eval.Trap { kind, func, site, steps, .. } => {
+            result.steps = steps
+            result.trap = compiler.trap_name(kind)
+            result.status = if kind is .StepBudgetExceeded | .HeapBudgetExceeded | .HostMemoryLimit | .HostDepthLimit { "budget" }
+                else if kind is .RequiresViolation && func == 0 { "bad-precondition" }
+                else if site == .Some(1) && func == m.selected && traps.any(|k| k == kind) { "reproduced" }
+                else { "different-failure" }
+        }
+        blood.eval.Gap { .. } => result.status = "interpreter-gap"
+    }
+}

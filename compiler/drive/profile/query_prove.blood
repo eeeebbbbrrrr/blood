@@ -752,7 +752,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                         let reused = rep.clone()
                         reused.metrics = report_reused(rep.metrics, observed_at, tools)
                         reused.metrics.query_receipt = required
-                        return render_contract_report(reused, fmt, opts.explain)
+                        return proof_render(reused, fmt, opts.explain)
                     }
                     status = "invalid-receipt"
                 }
@@ -781,7 +781,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if settled && kept.write && (!needs_receipt || receipt is .Some) && report_key is .Some(key) {
                 proof_report_keep(kept, key, contract_rep, receipt)
             }
-            return render_contract_report(contract_rep, fmt, opts.explain)
+            return proof_render(contract_rep, fmt, opts.explain)
         }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
@@ -827,8 +827,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
-        if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-        return render_contract_report(contract_rep, fmt)
+        return proof_render(contract_rep, fmt)
     }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None

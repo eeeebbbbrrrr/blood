@@ -188,7 +188,7 @@ priv fn replay_execute(m: ReplayProgram, w: blood.smt.Witness,
     let budget = blood.eval.Budget { max_steps: REPRODUCE_STEPS, max_allocs: 0, max_bytes: 0, max_copies: 0 }
     let how = blood.eval.EvalRun { budget, ptr_width: compiler.target_ptr_width(target), target_os: .Some(compiler.target_os_tag(target)) }
     try {
-        let _ = blood.eval.eval_run(m.module, 0, args, mut h, move how)?
+        let _ = blood.eval.eval_replay(m.module, 0, args, mut h, move how)?
         result.status = "returned"
     } catch {
         blood.eval.Trap { kind, func, site, steps, .. } => {

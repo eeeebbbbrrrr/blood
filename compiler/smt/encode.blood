@@ -401,6 +401,16 @@ priv fn tag_register(mut ex: Ex, pr: Proc, dst: u32, tag: str) -> Val {
         return lost("invalid tag register")
     }
     let bits = compiler.bit_width(scalar)
+    // A caller can specialize a callee to a single possible variant. Keep a
+    // constant tag literal so dispatch discards the other payloads before
+    // witness checks, even when the target tag has fewer bits.
+    if fold_literal(tag) is .Some((value, 32)) {
+        if bits < 32 && value >= (1u64 << bits) {
+            term_fault(mut ex, "variant does not fit its tag register")
+            return lost("invalid variant tag")
+        }
+        return .Int { t: bv(value, bits), bits, signed: false }
+    }
     let t = if bits < 32 { define_bv(mut ex, bits, "((_ extract ${bits - 1} 0) $tag)") }
         else if bits > 32 { define_bv(mut ex, bits, "((_ zero_extend ${bits - 32}) $tag)") }
         else { tag.clone() }

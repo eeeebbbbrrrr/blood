@@ -194,15 +194,21 @@ test "an extracted tag uses the linked unsigned register width" {
         ])
         assert q.ex.term_error is .None && q.fr.regs[1] == q.fr.regs[2]
         let .Int { t, bits: width, signed: false } = q.fr.regs[1] else { assert false; return }
-        assert width == bits && ev_holds(export_terms(q.ex), [], "(= $t ${bv(1, bits)})")
+        assert width == bits && t == bv(1, bits)
+        let symbolic = object(mut q.ex, "choice", false)
+        q.fr.regs[0] = symbolic
+        feed(mut q, [.ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }])
+        let .Int { t: dynamic, bits: n, signed: false } = q.fr.regs[1] else { assert false; return }
+        assert n == bits && ev_holds(export_terms(q.ex), [1], "(= $dynamic ${bv(1, bits)})")
     }
 }
 
 test "only success owes the refined result while failure still owes refined mutable state" {
     for code in [7u64, 9] {
-        let f = et_fn(1, 0, 2, [2, 2, 1, 4, 4], [
+        let f = et_fn(1, 0, 2, [2, 2, 1, 4, 4, 2], [
             et_block(0, [et_load(0, 0), .Const { dst: 1, value: .Scalar { scalar: .U8, bits: code } },
-                et_bin(2, 2, .Lt, 0, 1)], et_branch(2, 1, 2))
+                .Const { dst: 5, value: .Scalar { scalar: .U8, bits: 10 } },
+                et_bin(2, 2, .Lt, 0, 5)], et_branch(2, 1, 2))
             et_block(1, [.MakeEnum { dst: 3, enum_hash: 7, variant_idx: 0, fields: [1] }], .Return { value: 3, origin: .Some(1) })
             et_block(2, [et_store(0, 1), .MakeEnum { dst: 4, enum_hash: 7, variant_idx: 1, fields: [0] }], .Return { value: 4, origin: .Some(2) })
         ])
@@ -212,7 +218,8 @@ test "only success owes the refined result while failure still owes refined muta
         let pr = et_proc("checked", f, [])
         pr.types.push(.Enum { def: 7 })
         pr.laws = Refinements { result: .Span { lo: 1, hi: 8, exact: true }, params: [.Span { lo: 8, hi: 12, exact: true }] }
-        let enc = encode(Program { procs: [pr] }, 0, et_params(), Feasibility { normal_exit: true, safety: true })
+        let params = [Param { name: "x", rule: pr.laws.params[0] }]
+        let enc = encode(Program { procs: [pr] }, 0, params, Feasibility { normal_exit: true, safety: true })
         let results = 0u64
         let writes = 0u64
         for g in enc.goals {
@@ -221,13 +228,13 @@ test "only success owes the refined result while failure still owes refined muta
             let .Refinement { crossing } = point.role else { assert false; return }
             if crossing is .Result {
                 results += 1
-                assert point.block == 1 && ev_holds(enc, [5], g.bad) == (code == 9)
+                assert point.block == 1 && ev_holds(enc, [8], g.bad) == (code == 9)
                 assert !ev_holds(enc, [11], g.reach)
             } else if crossing is .Preserve { index: 0 } {
                 writes += 1
                 if point.block == 2 {
                     assert ev_holds(enc, [11], g.bad) == (code == 7)
-                    assert !ev_holds(enc, [5], g.reach)
+                    assert !ev_holds(enc, [8], g.reach)
                 }
             }
         }

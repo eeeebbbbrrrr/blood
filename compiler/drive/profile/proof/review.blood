@@ -22,6 +22,7 @@ priv struct ProofReviewRequest {
     requirement: str = ""
     compare: str = ""
     sealed: Option<blood.Hash> = .None
+    manifests: Option<blood.Hash> = .None
     baseline: Option<ReviewManifest> = .None
     explicit: bool = false
     tools: Vec<Solver> = []
@@ -124,6 +125,10 @@ priv fn proof_review_current(root: str, r: ProofReviewRequest) -> bool needs { s
 }
 
 priv fn proof_policy_current(root: str, r: ProofReviewRequest) -> bool needs { std.os.Libc } {
+    if r.manifests is .Some(expected) {
+        let disk = blood.drive_core.system_disk()
+        if !qv2_manifest_matches(expected, qv2_manifest_hash(mut disk, root)) { return false }
+    }
     if r.sealed is .Some(expected) {
         let bytes = review_read(root, r.compare) ?? return false
         if blood.digest("blood.proof.review-file.v1", bytes) != expected { return false }

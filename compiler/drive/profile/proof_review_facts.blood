@@ -21,7 +21,7 @@ priv fn review_expression(d: blood.Def, e: std.meta.Expr, depth: u64 = 0) -> Opt
         .Param { index } => .Some("arg$index")
         .Local { name } => .Some(name.clone())
         .Lit { lit: .Str } => .None
-        .Lit { lit } => (try blood.print.literal_text(lit)).ok()
+        .Lit { lit } => .Some(blood.print.literal_text(lit) ?? return .None)
         .Unary { op, operand } => {
             let inner = review_expression(d, operand, depth + 1)?
             .Some("${blood.pratt_unop_spelling(op)}($inner)")

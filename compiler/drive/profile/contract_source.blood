@@ -1,0 +1,193 @@
+/// The checked declaration and the linked instance have separate identities.
+/// All numeric graph coordinates below belong to this revision alone.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractBinding { pub local: u64, pub ty: u64, pub binder: str }
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractClauseSite { pub expr: u32, pub branch: u64, pub trap: u64 }
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractCallSite { pub expr: u32, pub ordinal: u64, pub occurrence: u64, pub block: u64, pub op: u64, pub cleanup: Option<u64> }
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractReturnSite { pub expr: u32, pub explicit: bool, pub block: u64, pub value: u64 }
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractFailureSite {
+    pub expr: u32
+    pub block: u64
+    pub kind: str
+    pub targets: Vec<u64>
+    pub rows: Vec<u64>
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractCleanupSite { pub expr: u32, pub block: u64, pub begin: u64, pub end: u64 }
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractTrapSite { pub expr: u32, pub op: u64 }
+
+/// Clauses are indexed in declaration order. Exit values, ordered cleanup
+/// copies and the result binder belong to the checked graph before expansion.
+/// Ownership references the concrete unit, including the per-instruction rows.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractSource {
+    pub key: str
+    pub owner: str
+    pub expansion: str = ""
+    pub overflow: str
+    pub ownership: str
+    pub params: Vec<ContractBinding>
+    pub result: Option<ContractBinding>
+    pub pre: Vec<ContractClauseSite>
+    pub post: Vec<ContractClauseSite>
+    pub calls: Vec<ContractCallSite>
+    pub returns: Vec<ContractReturnSite>
+    pub failures: Vec<ContractFailureSite>
+    pub cleanups: Vec<ContractCleanupSite>
+    pub trapping: Vec<ContractTrapSite>
+}
+
+priv fn contract_binding(x: blood.cfg.ContractBindingOrigin) -> ContractBinding {
+    let binder = match x.binder { .View => "view", .Mut => "mut", .Move => "move" }
+    ContractBinding { local: blood.Ordinal.index(x.local), ty: blood.Ordinal.index(x.ty), binder }
+}
+
+priv fn contract_site(x: blood.cfg.ContractClauseOrigin) -> ContractClauseSite {
+    ContractClauseSite { expr: x.expr, branch: blood.Ordinal.index(x.branch), trap: blood.Ordinal.index(x.trap) }
+}
+
+priv fn contract_failure(x: blood.cfg.ContractFailureOrigin) -> ContractFailureSite {
+    let rows: Vec<u64> = []
+    let kind = match x.term {
+        .Fallible { failures, .. } => {
+            for c in failures { rows.push(blood.Ordinal.index(c.row)) }
+            "fallible"
+        }
+        .Raise { row, .. } => { rows.push(blood.Ordinal.index(row)); "raise" }
+        .Interrupt => "interrupt"
+        _ => "unsupported"
+    }
+    let targets = [blood.Ordinal.index(b) for b in blood.cfg.term_targets(x.term)]
+    ContractFailureSite { expr: x.expr, block: blood.Ordinal.index(x.block), kind, targets, rows }
+}
+
+/// Include the checked owner and concrete expansion. Never use a path, line,
+/// instruction index, snapshot or body digest to identify a declaration.
+priv fn contract_source(
+    m: ContractMember, target: str, name: blood_core.DefName,
+    declaration: blood.query.ContractDeclaration, f: compiler.BirFunction,
+) -> ContractSource {
+    let x = declaration.origins
+    let owner = contract_node_id(.Member { def: blood.query.as_lineage(declaration.id) })
+    let expansion = if declaration.expansion is .Some(slot) {
+        let primary = contract_node_id(.Member { def: blood.query.as_lineage(slot.primary) })
+        "$primary/output/${slot.index}"
+    } else { "" }
+    let raw = blood_core.packed(name)
+    bind.Pack.pack(owner, mut raw.items)
+    bind.Pack.pack(expansion, mut raw.items)
+    bind.Pack.pack(m.kind, mut raw.items)
+    bind.Pack.pack(m.id, mut raw.items)
+    bind.Pack.pack(m.signature, mut raw.items)
+    bind.Pack.pack(target, mut raw.items)
+    let key = blood.digest("blood.proof.source.v1", raw).hex()
+    let facts = blood_core.packed(f.counted)
+    bind.Pack.pack(f.params, mut facts.items)
+    bind.Pack.pack(f.call_muts, mut facts.items)
+    for block in f.blocks {
+        bind.Pack.pack(block.insts.len(), mut facts.items)
+        for inst in block.insts { bind.Pack.pack(inst.ownership, mut facts.items) }
+    }
+    let ownership = blood.digest("blood.proof.ownership.v1", facts).hex()
+    let overflow = match x.overflow { .Default => "default", .Trap => "trap", .Wrap => "wrap" }
+    let result: Option<ContractBinding> = if x.result is .Some(r) { .Some(contract_binding(r)) } else { .None }
+    ContractSource {
+        key, owner, expansion, overflow, ownership, result,
+        params: [contract_binding(p) for p in x.params],
+        pre: [contract_site(c) for c in x.pre],
+        post: [contract_site(c) for c in x.post],
+        calls: [ContractCallSite { expr: c.expr, ordinal: c.ordinal, occurrence: c.occurrence,
+            block: blood.Ordinal.index(c.block), op: blood.Ordinal.index(c.op),
+            cleanup: if c.cleanup is .Some(op) { .Some(blood.Ordinal.index(op)) } else { .None } } for c in x.calls],
+        returns: [ContractReturnSite { expr: r.expr, explicit: r.explicit, block: blood.Ordinal.index(r.block),
+            value: blood.Ordinal.index(r.value) } for r in x.returns],
+        failures: [contract_failure(failure) for failure in x.failures],
+        cleanups: [ContractCleanupSite { expr: c.expr, block: blood.Ordinal.index(c.block),
+            begin: blood.Ordinal.index(c.begin), end: blood.Ordinal.index(c.end) } for c in x.cleanups],
+        trapping: [ContractTrapSite { expr: t.expr, op: blood.Ordinal.index(t.op) } for t in x.trapping],
+    }
+}
+
+priv fn contract_sources(
+    mut cs: blood.query.QuerySession, units: Vec<ContractUnit>, bodies: ContractBodies, mut rep: ContractReport,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    for at in 0..units.len() {
+        let u = units[at]
+        let m = rep.scope[u.member]
+        if m.kind == "closure" || m.reason != "" { continue }
+        let f = bodies.program.procs[at].f
+        let projected = cs.contract_origins(u.def)?
+        match projected {
+            .Ok(declaration) => {
+                let source = contract_source(m, rep.target, u.def, declaration, f)
+                rep.scope[u.member].source = .Some(move source)
+            }
+            .Err(gap) => {
+                let why = match gap {
+                    .Missing => "missing typed declaration"
+                    .Incompatible => "incompatible typed declaration"
+                    .Projection => "unresolved typed control flow"
+                }
+                rep.scope[u.member].limitation = why
+            }
+        }
+    }
+}
+
+/// A call can have several lowered occurrences when a cleanup is copied.
+/// The ordinal names the written call and the copy is local to that site.
+priv fn contract_origin(key: str, role: str, callee: str = "", ordinal: Option<u64> = .None,
+                        call: Option<u64> = .None, occurrence: u64 = 0) -> str {
+    let raw = blood_core.packed(key)
+    bind.Pack.pack(role, mut raw.items)
+    bind.Pack.pack(callee, mut raw.items)
+    bind.Pack.pack(ordinal, mut raw.items)
+    bind.Pack.pack(call, mut raw.items)
+    bind.Pack.pack(occurrence, mut raw.items)
+    blood.digest("blood.proof.origin.v1", raw).hex()
+}
+
+priv fn contract_ordinal(sites: Vec<ContractClauseSite>, expr: Option<u32>) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..sites.len() {
+        if expr != .Some(sites[i].expr) { continue }
+        if at is .Some { return .None }
+        at = .Some(i)
+    }
+    at
+}
+
+/// Require a one-to-one correspondence with the checked declaration. Counting
+/// lowered traps alone would accept a duplicate in place of a missing clause.
+priv fn contract_corresponds(source: ContractSource, f: compiler.BirFunction) -> bool {
+    if source.params.len() != f.params.len() { return false }
+    let pre: Set<u64> = []
+    let post: Set<u64> = []
+    for b in f.blocks {
+        match b.term {
+            .Trap { kind: .RequiresViolation, origin } => {
+                let .Some(i) = contract_ordinal(source.pre, origin) else { return false }
+                if !pre.insert(i) { return false }
+            }
+            .Trap { kind: .EnsuresViolation, origin } => {
+                let .Some(i) = contract_ordinal(source.post, origin) else { return false }
+                if !post.insert(i) { return false }
+            }
+            _ => ()
+        }
+    }
+    pre.len() == source.pre.len() && post.len() == source.post.len()
+}

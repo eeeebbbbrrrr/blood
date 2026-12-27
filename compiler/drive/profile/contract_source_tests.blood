@@ -1,0 +1,110 @@
+/// Compare durable identities across a path change, a local edit and a target change.
+namespace blood.drive;
+
+priv fn source_clause_keys(rep: ContractReport) -> Set<str> {
+    let keys: Set<str> = []
+    let calls: Set<u64> = []
+    let instances: Set<str> = []
+    let owners: Set<str> = []
+    for m in rep.scope {
+        let .Some(src) = m.source else { let _ = dbg(m.limitation.clone()); assert false; continue }
+        if m.kind == "specialization" {
+            assert instances.insert(src.key.clone())
+            let _ = owners.insert(src.owner.clone())
+            assert src.params.len() == 2 && src.result is .Some
+            assert src.pre.len() == 2 && src.post.len() == 2
+            assert src.returns.len() == 2 && src.returns.any(|r| r.explicit) && src.returns.any(|r| !r.explicit)
+        }
+    }
+    for g in contract_test_clauses(rep) {
+        assert g.origin != "" && keys.insert(g.origin.clone())
+        assert g.ordinal == .Some(0) || g.ordinal == .Some(1)
+        if g.clause == "requires" {
+            let .Some(call) = g.call else { assert false; continue }
+            let _ = calls.insert(call)
+            assert g.declared != ""
+        } else { assert g.call is .None }
+    }
+    assert instances.len() == 2 && owners.len() == 1 && calls.len() == 3 && keys.len() == 10
+    keys
+}
+
+test "matching clause totals cannot hide a repeated, missing or foreign typed clause" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let .Some(source) = rep.scope[0].source else { assert false; return }
+    let f = contract_missing_body()
+    assert !contract_corresponds(source, f)
+    let trap = compiler.BirBlock { id: 0, label: "check", insts: [], loop_origin: .None,
+        term: .Trap { kind: .EnsuresViolation, origin: .Some(1) } }
+    f.blocks = [trap.clone()]
+    assert contract_corresponds(source, f)
+    source.post.push(ContractClauseSite { expr: 2, branch: 3, trap: 4 })
+    f.blocks.push(compiler.BirBlock { id: 1, ..trap })
+    assert !contract_corresponds(source, f)
+    f.blocks[1].term = .Trap { kind: .EnsuresViolation, origin: .Some(99) }
+    assert !contract_corresponds(source, f)
+    f.blocks[1].term = .Trap { kind: .EnsuresViolation, origin: .Some(2) }
+    assert contract_corresponds(source, f)
+    f.blocks[1].term = .Trap { kind: .RequiresViolation, origin: .Some(2) }
+    assert !contract_corresponds(source, f)
+}
+
+test "typed clauses remap and separate calls, instances and targets without relying on instruction numbers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-source")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 109)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let src = """
+            namespace app;
+            pub fn choose<T>(x: u8, tag: T) -> u8
+                requires x > 0
+                requires x < 9
+                ensures { first => first >= x }
+                ensures { second => second < 11 }
+            {
+                if x == 1 { return x }
+                x + 1
+            }
+            pub fn main() -> u8 {
+                let a = choose(1, true)
+                let b = choose(4, 7u16)
+                let c = choose(2, false)
+                a + b + c
+            }
+            """
+        b2b_put("$dir/ws", "src/lib.blood", src)
+        let args: Vec<str> = ["proof", "--list", "app.main"]
+        let first = contract_inventory_run(dir, id, args)?
+        if first.code != 0 { let _ = dbg(first.text.clone()); assert false; return }
+        let base = std.json.decode<ContractReport>(first.text.trim())?
+        let keys = source_clause_keys(base)
+        std.sys.Fs.remove("$dir/ws/src/lib.blood")?
+        b2b_put("$dir/ws", "src/moved.blood", "\n\n$src")
+        let second = contract_inventory_run(dir, id, args)?
+        let moved = std.json.decode<ContractReport>(second.text.trim())?
+        let clauses = contract_test_clauses(moved)
+        for old in contract_test_clauses(base) {
+            assert clauses.any(|g| g.origin == old.origin && g.file.ends_with("moved.blood") &&
+                g.line == old.line + 2 && g.col == old.col && g.located)
+        }
+        let local = src.replace("let a = choose(1,", "let initial = 1u8\n    let a = choose(initial,")
+        b2b_put("$dir/ws", "src/moved.blood", local)
+        let edited = contract_inventory_run(dir, id, args)?
+        let changed = std.json.decode<ContractReport>(edited.text.trim())?
+        for g in contract_test_clauses(changed) { assert keys.contains(g.origin) }
+        assert contract_test_clauses(changed).any(|g| clauses.any(|c| c.origin == g.origin && c.id != g.id))
+        let wasm = contract_inventory_run(dir, id, ["proof", "--list", "--target", "wasm32", "app.main"])?
+        let other = std.json.decode<ContractReport>(wasm.text.trim())?
+        let other_keys = source_clause_keys(other)
+        for g in clauses { assert !other_keys.contains(g.origin) }
+        let bad = base.clone()
+        bad.defs[0].goals[0].origin = "replaced"
+        assert !contract_reconciled(bad)
+        bad = base.clone()
+        bad.defs[0].goals[0].ordinal = .Some(99)
+        assert !contract_reconciled(bad)
+    }
+}

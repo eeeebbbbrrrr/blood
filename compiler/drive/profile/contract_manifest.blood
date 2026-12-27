@@ -164,6 +164,7 @@ priv fn contract_call_checks(
         if target.f.blocks[t].term is .Trap { kind: .RequiresViolation, origin } {
             let at = d.goals.len()
             contract_expect(mut d, point, blood.smt.requires_key(b, i, t), .Requires, "precondition")
+            if member.source is .Some(source) { d.goals[at].ordinal = contract_ordinal(source.pre, origin) }
             let declared = contract_point(member.file, origin, ctx)
             if declared.located { d.goals[at].declared = "${declared.file}:${declared.line}:${declared.col}" }
         }
@@ -227,6 +228,16 @@ priv fn contract_discover(
     if f.overflow is .Some(mode) {
         assumptions.push(if mode is .Wrap { "Wrapping arithmetic in the body" } else { "Trapping arithmetic in the body" })
     }
+    let call_ordinals = Map.new<u32, u64>()
+    let copies = Map.new<u32, u64>()
+    let emitted = Map.new<u32, u64>()
+    if member.source is .Some(source) {
+        if !contract_corresponds(source, f) { limitation = "typed clauses do not match the linked body" }
+        for c in source.calls {
+            call_ordinals.insert(c.expr, c.ordinal)
+            copies.insert(c.expr, c.occurrence + 1)
+        }
+    }
     let ownership = false
     let domain = false
     if member.kind == "closure" {
@@ -270,7 +281,25 @@ priv fn contract_discover(
                     let n = callee.to_u64()
                     if n < pr.callees.len() && pr.callees[n] is .Some(t) && t < units.len() {
                         if calls.comp[at] == calls.comp[t] { contract_expect(mut d, p, "$key/recursive", .Unsupported, "recursive call") }
-                        contract_call_checks(mut d, p, b, i, bodies.program.procs[t], rep.scope[units[t].member], sites.context(units[t].def))
+                        let called = rep.scope[units[t].member]
+                        let first = d.goals.len()
+                        contract_call_checks(mut d, p, b, i, bodies.program.procs[t], called, sites.context(units[t].def))
+                        if inst.origin is .Some(expr) {
+                            let occurrence = emitted.lookup(expr) ?? 0u64
+                            emitted.insert(expr, occurrence + 1)
+                            if occurrence >= (copies.lookup(expr) ?? 0u64) { limitation = "extra linked call occurrence" }
+                            if member.source is .Some(source) && called.source is .Some(decl) &&
+                                call_ordinals.lookup(expr) is .Some(call) && occurrence < (copies.lookup(expr) ?? 0u64) {
+                                for j in first..d.goals.len() {
+                                    let g = d.goals[j]
+                                    if g.clause != "requires-safety" && !(g.clause == "requires" && g.ordinal is .Some) { continue }
+                                    let key = contract_origin(source.key, g.clause, decl.key, g.ordinal, .Some(call), occurrence)
+                                    d.goals[j].origin = move key
+                                    d.goals[j].call = .Some(call)
+                                    d.goals[j].occurrence = occurrence
+                                }
+                            }
+                        } else { limitation = "linked call has no source expression" }
                     } else { contract_expect(mut d, p, key, .Unsupported, "unresolved call") }
                 }
                 .LoadConstDef { def_hash, .. } => {
@@ -288,7 +317,14 @@ priv fn contract_discover(
                         domain = true
                         assumptions.push("Entry requires clause in block $b at ${p.file}:${p.line}:${p.col}")
                     }
-                    .EnsuresViolation => contract_expect(mut d, p, blood.smt.ensures_key(b), .Ensures, "postcondition")
+                    .EnsuresViolation => {
+                        let j = d.goals.len()
+                        contract_expect(mut d, p, blood.smt.ensures_key(b), .Ensures, "postcondition")
+                        if member.source is .Some(source) && contract_ordinal(source.post, origin) is .Some(rank) {
+                            d.goals[j].ordinal = .Some(rank)
+                            d.goals[j].origin = contract_origin(source.key, "ensures", "", .Some(rank))
+                        }
+                    }
                     _ => contract_expect(mut d, p, "trap/$b", .Safety, compiler.trap_name(kind), "explicit")
                 }
             }
@@ -299,6 +335,17 @@ priv fn contract_discover(
     if domain { contract_expect(mut d, body, "domain", .Domain, "inhabited input domain") }
     if domain || d.goals.any(|g| g.clause == "ensures" || g.clause == "requires") {
         contract_expect(mut d, body, "exit", .Exit, "possible successful return")
+    }
+    if member.source is .Some(source) {
+        for expr in copies.keys_view() {
+            if emitted.lookup(expr) != copies.lookup(expr) { limitation = "typed call multiplicity changed during lowering" }
+        }
+        let origins: Set<str> = []
+        for g in mut d.goals {
+            if g.clause == "domain" || g.clause == "exit" { g.origin = contract_origin(source.key, g.clause) }
+            if g.clause == "safety" || g.clause == "unsupported" { continue }
+            if g.origin == "" || !origins.insert(g.origin.clone()) { limitation = "unresolved source obligation" }
+        }
     }
     contract_control_flow(mut d, f, body)
     if ownership { assumptions.push("Instruction ownership and cleanup annotations are trusted") }
@@ -336,6 +383,10 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
         bind.Pack.pack(d.goals.len(), mut raw.items)
         for g in d.goals {
             bind.Pack.pack(g.id, mut raw.items)
+            bind.Pack.pack(g.origin, mut raw.items)
+            bind.Pack.pack(g.ordinal, mut raw.items)
+            bind.Pack.pack(g.call, mut raw.items)
+            bind.Pack.pack(g.occurrence, mut raw.items)
             bind.Pack.pack(g.file, mut raw.items)
             bind.Pack.pack(g.line, mut raw.items)
             bind.Pack.pack(g.col, mut raw.items)
@@ -348,7 +399,7 @@ priv fn contract_fingerprint(rep: ContractReport) -> str {
             bind.Pack.pack(g.declared, mut raw.items)
         }
     }
-    blood.digest("blood.proof.manifest.v1", raw).hex()
+    blood.digest("blood.proof.manifest.v2", raw).hex()
 }
 
 priv fn contract_manifest(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) {

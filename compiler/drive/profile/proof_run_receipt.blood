@@ -110,8 +110,12 @@ priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest
 priv fn proof_failure_status(move out: blood.diag.Rendered) -> blood.diag.Rendered {
     let doc = std.json.decode<std.json.Value>(out.text.trim()) ?? return out
     let .Object { keys, values } = doc else { return out }
-    if keys.contains("status") { return out }
-    let status = if out.code == 2 || keys.contains("error") { "infrastructure-error" } else { "semantic-error" }
+    let infrastructure = out.code == 2
+    for i in 0..keys.len() {
+        if keys[i] == "status" { return out }
+        if keys[i] == "error" { infrastructure = true }
+    }
+    let status = if infrastructure { "infrastructure-error" } else { "semantic-error" }
     let obj = std.json.ObjectBuilder { keys, values }
     obj.push("status", .Str { value: status })
     blood.diag.Rendered.json(obj.finish(), out.code)

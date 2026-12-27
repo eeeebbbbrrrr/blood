@@ -1,0 +1,53 @@
+namespace blood.drive;
+
+test "proof references follow resolved lexical slots including shadowed parameters and named snapshots" {
+    let text = "namespace app;\n/// Is positive.\nspec fn positive(x: u8) -> bool { x > 0 }\nlemma fn ok() @proof { ensures true; } {}\nfn keep(n: u8) -> u8 @proof { requires positive(n); ensures { r => forall (n: u8) { n == r } }; } { let x = n; @proof { ghost y = x; snapshot here; }; @proof { set y = n; assert old[here](y) == y; apply ok(); }; x }"
+    let nav = lsp_build_doc_nav(LspNavOrigin { rel: "src/main.blood", pkg: "app" }, text, LspTypeResolver {})
+    assert nav.proofs.len() == 2 && nav.proofs[0].docs == "Is positive."
+    for (from, to) in [
+        ("positive(n)", "positive(x"), ("n); ensures", "n: u8) ->"), ("n == r", "n: u8) { n"),
+        ("r } };", "r =>"), ("x; snapshot", "x = n"), ("y = n;", "y = x;"), ("here]", "here;"), ("ok();", "ok() @proof")
+    ] {
+        let .Some(hit) = lsp_doc_nav_lookup(nav, lt_find_byte(text, from)) else { assert false; return }
+        assert hit.target is .Local { span } && span.lo == lt_find_byte(text, to)
+    }
+}
+
+test "an open proof document exposes signatures and reports a missing binder at its compiler span" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "proof-lsp")?
+        defer { std.os.remove_all(root) ?? () }
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let text = "namespace app;\n/// Is positive.\nspec fn positive(x: u8) -> bool { x > 0 }\nfn keep(n: u8) -> u8 @proof { requires positive(n); } { n }\n"
+        let file = "$root/src/main.blood"
+        lt_put(file, text)?
+        let uri = blood.lsp.path_to_uri(file)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(blood.lsp.path_to_uri(root)?), root_path: .None, encoding: .Utf16 })
+        let doc = lt_doc(uri.clone(), 1, text.clone())
+        let opened = lsp_backend_handle(mut be, .DidOpen { doc: doc.clone() })
+        assert lt_diags_for(opened, uri) is .Some((_, messages)) && messages.len() == 0
+        assert lt_hover_has(mut be, uri, text, lt_find_byte(text, "positive(n)"), "spec fn", "Is positive.")
+        let syms = lsp_backend_handle(mut be, .DocumentSymbols { id: .Int { value: 1 }, doc, token: 2 })
+        assert syms is .DocumentSymbols { result, .. } && lt_sym_has(result, "positive") && lt_sym_has(result, "keep")
+        let broken = text.replace("positive(n)", "missing")
+        let bad = lt_doc(uri.clone(), 2, broken.clone())
+        let expected = try {
+            let _ = blood.resolve.parse_for_path("src/main.blood", broken)?
+            assert false
+            blood.lsp.Range { start: .{ line: 0, character: 0 }, end: .{ line: 0, character: 0 } }
+        } catch {
+            blood.Rejected { diags } => {
+                let .Text { lo, hi } = diags[0].site else { assert false; return }
+                assert broken[lo.to_u64()..hi.to_u64()] == "missing"
+                bad.index.span_to_range(broken, lo.to_u64(), hi.to_u64(), .Utf16)
+            }
+        }
+        let changed = lsp_backend_handle(mut be, .DidChange { doc: bad })
+        assert lt_diags_for(changed, uri) is .Some((version, issues)) && version == .Some(2i64) &&
+            issues.any(|d| d.range == expected)
+    }
+}

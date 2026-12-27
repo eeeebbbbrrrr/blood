@@ -1,0 +1,208 @@
+namespace blood;
+
+/// Parser sections are emitted when their owners close. This index permits
+/// lexical traversal without sorting by source offsets or guessing an owner
+/// from an overlapping span.
+priv struct ProofLocations {
+    priv rows: Vec<Vec<u32>>
+    priv suffix: Set<u64> = Set.new()
+    priv scalar: Set<Hash> = proof_scalar_keys()
+}
+
+priv struct ProofScopeGap { priv message: str }
+
+priv fn proof_scope_gap(message: str) -> ProofScopeGap { ProofScopeGap { message: message.clone() } }
+
+priv fn proof_scalar_keys() -> Set<Hash> {
+    let keys = Set.new<Hash>()
+    for name in ["bool", "()", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        let _ = keys.insert(proof_builtin_type(name))
+    }
+    keys
+}
+
+priv fn proof_locations(s: Surface) -> ProofLocations fails { ProofScopeGap } {
+    let x = ProofLocations { rows: Vec.filled(s.exprs.len(), Vec.new<u32>()) }
+    for i in 0..s.proofs.sections.len() {
+        let id = match s.proofs.sections[i] {
+            .Header { body, .. } => body
+            .Local { block, .. } => block
+            .Loop { owner, .. } => owner
+            .Arguments { call, .. } => call
+        }
+        if id.index() >= x.rows.len() { fail proof_scope_gap("invalid proof attachment") }
+        x.rows[id.index()].push(i.to_u32())
+    }
+    for id in s.proofs.continuations {
+        if id.index() >= x.rows.len() || x.rows[id.index()].len() != 0 || !(s.exprs[id.index()].kind is .Block) ||
+            !x.suffix.insert(id.index()) { fail proof_scope_gap("invalid executable block continuation") }
+    }
+    x
+}
+
+/// Only values with a known readable representation are offered to the
+/// checker. A missing binding remains a barrier to resolving an outer name.
+priv struct ProofLexical {
+    priv seat: ProofSeat
+    priv result: Hash
+    priv parents: Vec<Option<u32>> = [Option<u32>.None]
+    priv scope: u32 = 0
+    priv ordinal: u32 = 0
+    priv header: Option<u32> = .None
+    priv prior: Vec<u32> = []
+    priv loops: Vec<SurfaceExprId> = []
+    priv values: Vec<ProofVisible> = []
+    priv locals: Map<u64, Hash> = Map.new()
+    priv used: u64 = 0
+    priv patterns: u64 = 0
+}
+
+priv struct ProofSeats {
+    priv out: ProofInventory = ProofInventory {}
+    priv seen: Set<u64> = Set.new()
+    priv order: Vec<u32> = []
+}
+
+priv fn proof_scope_enter(mut env: ProofLexical) {
+    env.parents.push(.Some(env.scope))
+    env.scope = (env.parents.len() - 1).to_u32()
+}
+
+priv fn proof_local_key(host: SurfaceExprId, index: u32) -> u64 { (host.index() << 32u64) | index.to_u64() }
+
+priv fn proof_lexical_local(loc: ProofLocations, mut env: ProofLexical, host: SurfaceExprId, index: u32, name: str, mode: Binder) {
+    let ty = if env.locals.get_cloned(proof_local_key(host, index)) is .Some(key) {
+        env.used += 1
+        key
+    } else { zero_hash() }
+    let binding = ProofUse { ty, referent: .Binding { role: .Local, scope: env.scope, index } }
+    env.values.push(ProofVisible { source: .Some(host), name: name.clone(), binding, mode, entry: false, available: loc.scalar.contains(ty) })
+}
+
+priv fn proof_visible(values: Vec<ProofVisible>) -> Vec<ProofVisible> fails { ProofScopeGap } {
+    let seen = Set.new<str>()
+    let out: Vec<ProofVisible> = []
+    for i in 0..values.len() {
+        let v = values[values.len() - 1 - i]
+        if v.name == "" || !seen.insert(v.name.clone()) { continue }
+        if v.binding.ty == zero_hash() { fail proof_scope_gap("missing checked type for a visible executable local") }
+        out.push(v.clone())
+    }
+    out.reverse()
+    out
+}
+
+priv fn proof_place_seat(mut seats: ProofSeats, env: ProofLexical, id: SurfaceExprId,
+                         site: u32, at: u32, header: bool) fails { ProofScopeGap } {
+    let k = at.to_u64()
+    if seats.out.bindings.sections[k].surface is .Some { fail proof_scope_gap("duplicate proof attachment") }
+    let seat = env.seat
+    seat.site = site
+    seat.scope = env.scope
+    seat.surface = .Some(id)
+    seats.out.bindings.sections[k] = seat
+    seats.out.hosts[k] = ProofHost {
+        visible: proof_visible(env.values)?,
+        result: if header { env.result } else { zero_hash() },
+        loops: env.loops.clone(), prior: env.prior.clone(),
+        header: if header { .None } else { env.header },
+    }
+    seats.order.push(at)
+}
+
+priv fn proof_seat_valid(seat: ProofSeat, executable: bool) -> bool {
+    seat.module != zero_hash() && seat.owner != zero_hash() && seat.signature != zero_hash() &&
+        (seat.body != zero_hash()) == executable && seat.scope == 0 && seat.site == 0
+}
+
+priv fn proof_parameters_at(s: Surface, body: SurfaceExprId, function: Option<str> = .None) -> Vec<SurfaceParam> fails { ProofScopeGap } {
+    let found: Option<Vec<SurfaceParam>> = .None
+    for item in s.items {
+        if item.kind is .Fn { body: b, params, .. } && b == body {
+            if found is .Some { fail proof_scope_gap("ambiguous function body") }
+            if function is .Some(name) && item.name != name { fail proof_scope_gap("wrong checked function") }
+            found = .Some(params.clone())
+        }
+        if item.kind is .Impl { members, .. } {
+            for member in members {
+                if member.index() >= s.members.len() { fail proof_scope_gap("missing method declaration") }
+                if s.members[member.index()].kind is .Fn { body: b, params, .. } && b == body {
+                    if found is .Some { fail proof_scope_gap("ambiguous method body") }
+                    if function is .Some { fail proof_scope_gap("expected a standalone checked function") }
+                    found = .Some(params.clone())
+                }
+            }
+        }
+    }
+    found ?? fail proof_scope_gap("missing executable proof owner")
+}
+
+priv fn proof_owner_scopes(s: Surface, loc: ProofLocations, row: ProofHostOwner, mut seats: ProofSeats) -> ProofOwnerScopes fails { ProofScopeGap } {
+    let seat = row.seat
+    if !proof_seat_valid(seat, true) || row.result == zero_hash() || row.body.index() >= s.exprs.len() ||
+        !(s.exprs[row.body.index()].kind is .Block) || (seat.surface is .Some(id) && id != row.body) {
+        fail proof_scope_gap("invalid checked proof owner")
+    }
+    let env = ProofLexical { seat, result: row.result }
+    let params = proof_parameters_at(s, row.body)?
+    if params.len() != row.params.len() { fail proof_scope_gap("checked parameter count differs from declaration") }
+    for i in 0..params.len() {
+        let p = params[i]
+        let ty = row.params[i]
+        if ty == zero_hash() { fail proof_scope_gap("unresolved executable parameter type") }
+        let binding = ProofUse { ty, referent: .Binding { role: .Parameter, scope: 0, index: i.to_u32() } }
+        env.values.push(ProofVisible { source: .Some(row.body), name: p.name.clone(), binding, mode: p.binder, entry: true,
+            available: p.binder is .View || loc.scalar.contains(ty) })
+    }
+    for item in row.locals {
+        let key = proof_local_key(item.host, item.index)
+        if item.ty == zero_hash() || env.locals.contains(key) { fail proof_scope_gap("invalid or duplicate checked local type") }
+        env.locals.insert(key, item.ty)
+    }
+    for at in loc.rows[row.body.index()] {
+        if s.proofs.sections[at.to_u64()] is .Header {
+            if env.header is .Some { fail proof_scope_gap("duplicate executable proof header") }
+            env.header = .Some(at)
+        }
+    }
+    let start = seats.order.len()
+    proof_walk_host(s, loc, mut env, mut seats, row.body, 0)?
+    // Guarantees can only read actual exit values. Entry clauses and old()
+    // use the parameter identity even when that value has since been moved.
+    if env.header is .Some(at) { proof_place_seat(mut seats, env, row.body, 0, at, true)? }
+    if seats.order.len() == start || env.used != row.locals.len() { fail proof_scope_gap("unused proof owner or local type") }
+    ProofOwnerScopes { module: seat.module, owner: seat.owner, parents: move env.parents }
+}
+
+priv fn proof_inventory_checked(s: Surface, owners: Vec<ProofHostOwner>, declarations: Vec<ProofSeat>) -> ProofInventory fails { ProofScopeGap } {
+    if declarations.len() != s.proofs.items.len() { fail proof_scope_gap("incomplete proof declaration inventory") }
+    let loc = proof_locations(s)?
+    let seats = ProofSeats {}
+    let blank = ProofSeat { module: zero_hash(), owner: zero_hash(), signature: zero_hash() }
+    seats.out.bindings.sections = Vec.filled(s.proofs.sections.len(), blank)
+    seats.out.hosts = Vec.filled(s.proofs.sections.len(), ProofHost {})
+    let names = Set.new<Hash>()
+    for row in owners {
+        if !names.insert(row.seat.owner) { fail proof_scope_gap("duplicate executable proof owner") }
+        let scopes = proof_owner_scopes(s, loc, row, mut seats)?
+        seats.out.bindings.scopes.push(move scopes)
+    }
+    if seats.order.len() != s.proofs.sections.len() { fail proof_scope_gap("unassigned or unsupported proof attachment") }
+    for seat in declarations {
+        if !proof_seat_valid(seat, false) || seat.surface is .Some || !names.insert(seat.owner) {
+            fail proof_scope_gap("invalid proof declaration identity")
+        }
+        seats.out.bindings.declarations.push(seat)
+        seats.out.bindings.scopes.push(ProofOwnerScopes { module: seat.module, owner: seat.owner, parents: [Option<u32>.None] })
+    }
+    move seats.out
+}
+
+/// Resolve structural attachment points before binding logical terms. Every
+/// section and declaration must be accounted for exactly once. Inputs name
+/// only functions with proof sections and use the same checked source revision.
+pub fn proof_inventory(tree: Surface, owners: Vec<ProofHostOwner>, declarations: Vec<ProofSeat>) -> Result<ProofInventory, str> {
+    try { .Ok(proof_inventory_checked(tree, owners, declarations)?) } catch {
+        ProofScopeGap { message } => .Err(move message)
+    }
+}

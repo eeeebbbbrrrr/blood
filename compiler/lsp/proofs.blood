@@ -1,0 +1,98 @@
+/// Completion and layout use only the live editor buffer. No disk,
+/// executable name lookup or solver is needed for either request.
+namespace blood.lsp;
+
+@derive(std.Json, std.Eq)
+pub struct ProofCompletionOptions {
+    @std.Json(rename: "resolveProvider") pub resolve_provider: bool = false
+}
+
+@derive(std.Json)
+priv struct ProofCompletion {
+    priv label: str
+    priv kind: u32 = 14
+    priv detail: str = "Blood proof syntax"
+}
+
+@derive(std.Json)
+priv struct ProofEdit {
+    priv range: Range
+    @std.Json(rename: "newText") priv new_text: str
+}
+
+priv fn proof_edits(doc: OpenDoc, enc: PositionEncoding) -> Vec<ProofEdit> {
+    if !doc.text.contains("@proof") { return [] }
+    let next = blood.print.format_proof_source(doc.text) ?? return []
+    if next == doc.text { return [] }
+    [ProofEdit { range: doc.index.span_to_range(doc.text, 0, doc.text.len(), enc), new_text: move next }]
+}
+
+@derive(Copy, Eq)
+priv enum ProofMenu { Ordinary, Header, Loop, Spec, Lemma, Step, Term }
+
+/// Retain delimiter context even before the first complete clause exists.
+/// The lexer keeps comments and strings from opening false proof scopes.
+priv fn proof_completions(text: str, offset: u64) -> Vec<ProofCompletion> {
+    if offset > text.len() || !std.text.is_char_boundary(text, offset) { return [] }
+    let prefix = text[0..offset]
+    let tokens = blood.parse_lex(prefix) ?? return []
+    let stack: Vec<ProofMenu> = [.Ordinary]
+    let owner = ProofMenu.Ordinary
+    let end = tokens.len() - 1
+    let last = if end == 0 { 0u64 } else { tokens[end - 1].span.hi.to_u64() }
+    if prefix[last..offset].contains("//") {
+        let line = (std.text.rfind(prefix, "\n") ?? 0u64)
+        if prefix[line..offset].contains("//") { return [] }
+    }
+    if end > 0 && tokens[end - 1].kind is .Doc && last == offset { return [] }
+    let stem = ""
+    if end > 0 && last == offset && tokens[end - 1].kind is .Word {
+        stem = tokens[end - 1].text.clone()
+        end -= 1
+    }
+    if end > 0 && tokens[end - 1].text == "@" && "proof".starts_with(stem) {
+        return [ProofCompletion { label: "proof" }]
+    }
+    for i in 0..end {
+        let w = tokens[i].text
+        let here = stack[stack.len() - 1]
+        if w == "(" || w == "[" || w == "{" {
+            let marker = i >= 2 && tokens[i - 2].text == "@" && tokens[i - 1].text == "proof" &&
+                tokens[i - 2].span.hi == tokens[i - 1].span.lo
+            let child: ProofMenu = if marker {
+                if w == "(" { .Term } else if owner is .Ordinary { .Step } else { owner }
+            } else if !(here is .Ordinary) { .Term }
+            else if w == "{" && owner is .Lemma { .Step }
+            else if w == "{" && owner is .Spec { .Term }
+            else { .Ordinary }
+            stack.push(child)
+            if w == "{" && !marker && here is .Ordinary { owner = .Ordinary }
+        } else if w == ")" || w == "]" || w == "}" {
+            if stack.len() == 1 { return [] }
+            let _ = stack.pop() ?? return []
+        } else if here is .Ordinary {
+            if w == "fn" {
+                owner = if i > 0 && tokens[i - 1].text == "spec" { .Spec }
+                    else if i > 0 && tokens[i - 1].text == "lemma" { .Lemma }
+                    else { .Header }
+            } else if w == "while" || w == "loop" || w == "for" { owner = .Loop }
+            else if w == ";" { owner = .Ordinary }
+        }
+    }
+    let context = stack[stack.len() - 1]
+    let words: Vec<str> = if context is .Ordinary {
+        if stack.len() != 1 || stem.len() < 2 { return [] }
+        ["spec", "lemma"]
+    } else if end >= 2 && tokens[end - 2].text == "math" && tokens[end - 1].text == "." {
+        ["int", "nat", "len", "size", "narrow"]
+    } else if end > 0 && (tokens[end - 1].text == "{" || tokens[end - 1].text == ";") && !(context is .Term) {
+        match context {
+            .Header => ["ghost", "requires", "ensures", "modifies", "succeeds", "only_errors", "fails", "decreases"]
+            .Spec | .Lemma => ["requires", "ensures", "decreases"]
+            .Loop => ["invariant", "decreases", "modifies"]
+            .Step => ["assert", "ghost", "set", "snapshot", "apply"]
+            _ => []
+        }
+    } else { ["forall", "exists", "old", "math"] }
+    [ProofCompletion { label: word.clone() } for word in words if word.starts_with(stem)]
+}

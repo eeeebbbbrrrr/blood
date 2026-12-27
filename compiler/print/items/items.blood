@@ -528,6 +528,9 @@ priv fn put_test_meta(meta: Option<blood.TestMeta>, mut o: Out) fails { blood.Un
 }
 
 priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, param_base: u64, level_base: u64, tp_base: u64, mut o: Out) fails { blood.Unsupported } {
+    // Canonical proof bytes erase names and source placement. Only the
+    // captured source can preserve the annotations and local declarations.
+    if f.logical.len() != 0 { fail print_gap(.PrintBinder, .Whole) }
     if f.todo is Option.Some(value) { put_str_attr("todo", value, mut o) }
     put_budget(f.budget, mut o)
     item_overflow(overflow_text(f.overflow), mut o)

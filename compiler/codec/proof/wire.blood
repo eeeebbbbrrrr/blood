@@ -1,0 +1,180 @@
+namespace blood.codec;
+
+/// Separate domain and format from executable Def streams. A definition is
+/// replayed against its independently recorded key, never a digest carried
+/// inside the untrusted data. This is a syntax artifact, not proof evidence.
+pub const PROOF_SIDECAR_VERSION: u8 = 1
+priv const PROOF_SIDECAR_DOMAIN: str = "blood.proof.definition.v1"
+
+priv fn proof_put_use(mut bytes: Vec<u8>, v: blood.ProofUse) {
+    put_hash(mut bytes, v.ty)
+    match v.referent {
+        .Plain => bytes.push(0)
+        .Binding { role, scope, index } => {
+            bytes.push(1)
+            bytes.push(proof_role_tag(role))
+            put_le(mut bytes, scope.to_u64(), 4)
+            put_le(mut bytes, index.to_u64(), 4)
+        }
+        .Constant { id } => { bytes.push(2); put_hash(mut bytes, id) }
+        .Field { owner, index } => { bytes.push(3); put_hash(mut bytes, owner); put_le(mut bytes, index.to_u64(), 4) }
+        .Spec { id } => { bytes.push(4); put_hash(mut bytes, id) }
+        .Lemma { id } => { bytes.push(5); put_hash(mut bytes, id) }
+    }
+}
+
+priv fn proof_read_hash(bs: [u8], mut r: Reader) -> blood.Hash fails { Malformed } {
+    let key = slice_hash_at_checked(bs, r.at)?
+    r.at += 32
+    key
+}
+
+priv fn proof_read_use(bs: [u8], mut r: Reader) -> blood.ProofUse fails { Malformed } {
+    let ty = proof_read_hash(bs, mut r)?
+    let referent: blood.ProofRef = match read_le(bs, mut r, 1)? {
+        0 => .Plain
+        1 => {
+            let tag = read_le(bs, mut r, 1)?
+            if tag >= PROOF_ROLES.len() { fail Malformed { at: r.at } }
+            let scope = read_le(bs, mut r, 4)?.to_u32()
+            let index = read_le(bs, mut r, 4)?.to_u32()
+            .Binding { role: PROOF_ROLES[tag], scope, index }
+        }
+        2 => .Constant { id: proof_read_hash(bs, mut r)? }
+        3 => {
+            let owner = proof_read_hash(bs, mut r)?
+            .Field { owner, index: read_le(bs, mut r, 4)?.to_u32() }
+        }
+        4 => .Spec { id: proof_read_hash(bs, mut r)? }
+        5 => .Lemma { id: proof_read_hash(bs, mut r)? }
+        _ => fail Malformed { at: r.at }
+    }
+    blood.ProofUse { ty, referent }
+}
+
+/// Fixed-width little-endian integers and length-delimited UTF-8. Always
+/// validate before writing so no invalid in-memory field can be discarded.
+pub fn encode_proofs(d: ProofDefinition) -> Vec<u8> fails { Malformed } {
+    proof_validate(d)?
+    let bytes: Vec<u8> = [PROOF_SIDECAR_VERSION]
+    put_le(mut bytes, d.scopes.len(), 4)
+    for row in d.scopes {
+        put_hash(mut bytes, row.module)
+        put_hash(mut bytes, row.owner)
+        put_le(mut bytes, row.parents.len(), 4)
+        for p in row.parents { put_le(mut bytes, (p ?? std.u32.MAX).to_u64(), 4) }
+    }
+    put_le(mut bytes, d.attachments.len(), 4)
+    for a in d.attachments {
+        put_hash(mut bytes, a.seat.module)
+        put_hash(mut bytes, a.seat.owner)
+        put_hash(mut bytes, a.seat.signature)
+        put_hash(mut bytes, a.seat.body)
+        put_le(mut bytes, a.seat.site.to_u64(), 4)
+        put_le(mut bytes, a.seat.scope.to_u64(), 4)
+        put_le(mut bytes, a.before, 8)
+        put_le(mut bytes, a.occurrence.to_u64(), 4)
+        bytes.push(a.visibility)
+        put_le(mut bytes, a.nodes.len(), 4)
+        for node in a.nodes {
+            bytes.push(proof_tag(node.code))
+            put_le(mut bytes, node.arity, 4)
+            proof_put_use(mut bytes, node.resolved)
+            if node.code is .Call { put_hash(mut bytes, node.evidence) }
+            bytes.push(node.op)
+            if bytes.len() > PROOF_BYTES || node.literal.len() > PROOF_BYTES - bytes.len() { fail Malformed { at: bytes.len() } }
+            put_str(mut bytes, node.literal)
+        }
+    }
+    if bytes.len() > PROOF_BYTES { fail Malformed { at: bytes.len() } }
+    bytes
+}
+
+pub fn proof_definition_key(d: ProofDefinition) -> blood.Hash fails { Malformed } {
+    let bytes = encode_proofs(d)?
+    blood.digest(PROOF_SIDECAR_DOMAIN, bytes.view_of())
+}
+
+priv fn proof_count(bs: [u8], mut r: Reader, limit: u64) -> u64 fails { Malformed } {
+    let n = read_le(bs, mut r, 4)?
+    if n > limit || n > bs.len() - r.at { fail Malformed { at: r.at } }
+    n
+}
+
+priv fn proof_read_attachment(bs: [u8], mut r: Reader, remaining: u64) -> ProofAttachment fails { Malformed } {
+    let module = proof_read_hash(bs, mut r)?
+    let owner = proof_read_hash(bs, mut r)?
+    let signature = proof_read_hash(bs, mut r)?
+    let body = proof_read_hash(bs, mut r)?
+    let site = read_le(bs, mut r, 4)?.to_u32()
+    let scope = read_le(bs, mut r, 4)?.to_u32()
+    let seat = blood.ProofSeat { module, owner, signature, body, site, scope }
+    let before = read_le(bs, mut r, 8)?
+    let occurrence = read_le(bs, mut r, 4)?.to_u32()
+    let visibility = read_le(bs, mut r, 1)?.to_u8()
+    let a = ProofAttachment { seat, before, occurrence, visibility }
+    let count = proof_count(bs, mut r, remaining)?
+    if count == 0 { fail Malformed { at: r.at } }
+    for _ in 0..count {
+        let tag = read_le(bs, mut r, 1)?
+        if tag >= PROOF_CODES.len() { fail Malformed { at: r.at } }
+        let arity = read_le(bs, mut r, 4)?
+        let resolved = proof_read_use(bs, mut r)?
+        let evidence = if PROOF_CODES[tag] is .Call { proof_read_hash(bs, mut r)? } else { blood.zero_hash() }
+        let op = read_le(bs, mut r, 1)?.to_u8()
+        let literal = item_text(bs, mut r)?
+        a.nodes.push(ProofNode { code: PROOF_CODES[tag], arity, resolved, op, literal, evidence })
+    }
+    a
+}
+
+priv fn proof_read(bs: [u8]) -> ProofDefinition fails { Malformed } {
+    let r = Reader.new()
+    if bs.len() > PROOF_BYTES || read_le(bs, mut r, 1)? != PROOF_SIDECAR_VERSION.to_u64() { fail Malformed { at: 0 } }
+    let d = ProofDefinition { scopes: [] }
+    let count = proof_count(bs, mut r, PROOF_NODES)?
+    let remaining = PROOF_NODES
+    for _ in 0..count {
+        let module = proof_read_hash(bs, mut r)?
+        let owner = proof_read_hash(bs, mut r)?
+        let n = proof_count(bs, mut r, remaining)?
+        if n == 0 { fail Malformed { at: r.at } }
+        remaining -= n
+        let parents: Vec<Option<u32>> = []
+        for _ in 0..n {
+            let p = read_le(bs, mut r, 4)?.to_u32()
+            parents.push(if p == std.u32.MAX { .None } else { .Some(p) })
+        }
+        d.scopes.push(blood.ProofOwnerScopes { module, owner, parents })
+    }
+    let total = proof_count(bs, mut r, PROOF_NODES)?
+    remaining = PROOF_NODES
+    for _ in 0..total {
+        let a = proof_read_attachment(bs, mut r, remaining)?
+        remaining -= a.nodes.len()
+        d.attachments.push(move a)
+    }
+    if r.at != bs.len() { fail Malformed { at: r.at } }
+    proof_validate(d)?
+    d
+}
+
+/// Require the verified inventory key from the selected source snapshot.
+/// The bytes alone cannot establish which owner or hosts should be present.
+pub fn decode_proofs(bytes: [u8], expected: blood.Hash) -> Option<ProofDefinition> {
+    if bytes.len() > PROOF_BYTES || expected == blood.zero_hash() || blood.digest(PROOF_SIDECAR_DOMAIN, bytes) != expected {
+        return .None
+    }
+    (try proof_read(bytes)).ok()
+}
+
+/// Reattach a stored proof to a freshly checked source tree. Match the entire
+/// typed inventory before using any origin. This covers even valid records
+/// from a different revision, including a missing or reordered attachment.
+pub fn restore_proofs(bytes: [u8], tree: blood.Surface, bindings: blood.ProofBindings) -> Option<LocatedProof> {
+    let current = lower_proofs(tree, bindings) ?? return .None
+    let expected = proof_definition_key(current.definition) ?? return .None
+    let stored = decode_proofs(bytes, expected)?
+    if current.definition != stored { return .None }
+    .Some(move current)
+}

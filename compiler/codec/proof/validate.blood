@@ -1,0 +1,161 @@
+namespace blood.codec;
+
+/// A map entry survives the end of a temporary binder's lexical extent so that
+/// reintroducing its identity is rejected. A live entry must also dominate the
+/// current host. The first key component combines owner row and role.
+priv struct ProofWalk {
+    priv owner: u64 = 0
+    priv at: u64 = 0
+    priv live: Map<(u64, u32, u32), (blood.Hash, bool)> = Map.new()
+    priv temporary: Vec<(u64, u32, u32)> = []
+}
+
+@derive(Copy)
+priv struct ProofPosition {
+    priv code: ProofCode
+    priv before: u64
+    priv occurrence: u32
+    priv scope: u32
+}
+
+priv fn proof_dominates(scopes: blood.ProofOwnerScopes, from: u32, target: u32) -> bool {
+    let here = target
+    for _ in 0..PROOF_DEPTH {
+        if from == here { return true }
+        if here < from { return false }
+        here = scopes.parents[here.to_u64()] ?? return false
+    }
+    false
+}
+
+priv fn proof_lexical(a: ProofAttachment, scopes: blood.ProofOwnerScopes, mut w: ProofWalk, n: ProofNode) fails { Malformed } {
+    let .Binding { role, scope, index } = n.resolved.referent else { return }
+    let root = a.nodes[0].code
+    let key = (w.owner * 256 + proof_role_tag(role).to_u64(), scope, index)
+    let ty = n.resolved.ty
+    if !proof_dominates(scopes, scope, a.seat.scope) { fail Malformed { at: w.at } }
+    if role is .Parameter | .Local {
+        if root is .Spec | .Lemma || (role is .Local && root is .Header) ||
+            (role is .Parameter && scope != 0) { fail Malformed { at: w.at } }
+        if w.live.get_cloned(key) is .Some(previous) && previous.0 != ty { fail Malformed { at: w.at } }
+    } else if n.code is .Name | .Label | .Set {
+        let (known, active) = w.live.get_cloned(key) ?? fail Malformed { at: w.at }
+        if known != ty || !active { fail Malformed { at: w.at } }
+        return
+    } else {
+        if w.live.contains(key) || scope != a.seat.scope { fail Malformed { at: w.at } }
+        if role is .Quantified | .Error | .Result { w.temporary.push(key) }
+    }
+    w.live.insert(key, (ty, true))
+}
+
+priv fn proof_walk(a: ProofAttachment, scopes: blood.ProofOwnerScopes, mut w: ProofWalk, parent: ProofCode, depth: u64, place: bool, old: bool) fails { Malformed } {
+    let at = w.at
+    if at >= a.nodes.len() || depth >= PROOF_DEPTH { fail Malformed { at } }
+    let n = a.nodes[at]
+    let root = a.nodes[0].code
+    if n.arity >= a.nodes.len() - at || !proof_arity(n.code, n.arity) || !proof_payload(n, parent, root) ||
+        (place && !(n.code is .Name | .Index | .Field)) || (old && n.code is .Old) { fail Malformed { at } }
+    let mark = w.temporary.len()
+    if !(n.code is .Ghost) { proof_lexical(a, scopes, mut w, n)? }
+    w.at += 1
+    let prior = n.code
+    let unique: u64 = 0
+    let guarantee = false
+    let errors = false
+    let only = false
+    let succeeds = false
+    for i in 0..n.arity {
+        if w.at >= a.nodes.len() { fail Malformed { at } }
+        let child = a.nodes[w.at].code
+        if !proof_child(n, child, root, i, prior) || !proof_child_type(n, a.nodes[w.at], i) { fail Malformed { at } }
+        if n.code is .Header | .Loop {
+            if !(child is .Requires | .Ensures | .Invariant) {
+                let bit = 1u64 << proof_tag(child).to_u64()
+                if (unique & bit) != 0 { fail Malformed { at } }
+                unique = unique | bit
+            }
+            match child {
+                .Fails => errors = a.nodes[w.at].arity != 0
+                .Ensures => guarantee = true
+                .OnlyErrors => only = true
+                .Succeeds => succeeds = true
+                _ => ()
+            }
+        }
+        let child_place = n.code is .Frame || (n.code is .Old && !(child is .Label)) || (place && i == 0)
+        proof_walk(a, scopes, mut w, n.code, depth + 1, child_place, old || n.code is .Old)?
+        prior = child
+    }
+    if (n.code is .Header && root is .Lemma && !guarantee) || (only && (succeeds || !errors)) { fail Malformed { at } }
+    // The new ghost is invisible in its own initializer.
+    if n.code is .Ghost { proof_lexical(a, scopes, mut w, n)? }
+    if n.code is .Forall | .Exists | .Ensures | .ErrorPost {
+        while w.temporary.len() > mark {
+            let key = w.temporary.pop() ?? fail Malformed { at }
+            w.live.insert(key, (blood.zero_hash(), false))
+        }
+    }
+}
+
+priv fn proof_scope_order(a: blood.ProofOwnerScopes, b: blood.ProofOwnerScopes) -> std.Ordering {
+    if a.module != b.module { return if blood.hash_before(a.module, b.module) { .Less } else { .Greater } }
+    if a.owner == b.owner { .Equal } else if blood.hash_before(a.owner, b.owner) { .Less } else { .Greater }
+}
+
+priv fn proof_validate(d: ProofDefinition) fails { Malformed } {
+    if d.scopes.len() > d.attachments.len() || d.attachments.len() > PROOF_NODES { fail Malformed { at: 0 } }
+    let owners: Map<(blood.Hash, blood.Hash), u64> = Map.new()
+    let total: u64 = 0
+    let zero = blood.zero_hash()
+    for i in 0..d.scopes.len() {
+        let row = d.scopes[i]
+        let key = (row.module, row.owner)
+        if i > 0 && !(proof_scope_order(d.scopes[i - 1], row) is .Less) { fail Malformed { at: i } }
+        if row.owner == zero || row.module == zero || row.parents.len() == 0 ||
+            row.parents.len() > PROOF_NODES - total || row.parents[0] is .Some { fail Malformed { at: i } }
+        total += row.parents.len()
+        for j in 1..row.parents.len() {
+            let p = row.parents[j] ?? fail Malformed { at: i }
+            if p.to_u64() >= j { fail Malformed { at: i } }
+        }
+        owners.insert(key, i)
+    }
+    let checked: Map<u64, (blood.Hash, blood.Hash)> = Map.new()
+    let sites: Map<(u64, u32), ProofPosition> = Map.new()
+    let w = ProofWalk {}
+    total = 0
+    for i in 0..d.attachments.len() {
+        let a = d.attachments[i]
+        let s = a.seat
+        if a.nodes.len() == 0 || a.nodes.len() > PROOF_NODES - total ||
+            s.signature == zero || s.surface is .Some { fail Malformed { at: i } }
+        total += a.nodes.len()
+        let owner = owners.get_cloned((s.module, s.owner)) ?? fail Malformed { at: i }
+        if s.scope.to_u64() >= d.scopes[owner].parents.len() { fail Malformed { at: i } }
+        if checked.get_cloned(owner) is .Some(prior) && (prior.0 != s.signature || prior.1 != s.body) { fail Malformed { at: i } }
+        checked.insert(owner, (s.signature, s.body))
+        let code = a.nodes[0].code
+        let logical = code is .Spec | .Lemma
+        if !(code is .Spec | .Lemma | .Header | .Loop | .Local | .Arguments) ||
+            logical != (s.body == zero) || (logical || code is .Header) != (s.site == 0) ||
+            (s.site == 0 && s.scope != 0) || a.visibility > 2 || (!logical && a.visibility != 0) ||
+            a.before > std.u32.MAX.to_u64() || (!(code is .Local) && a.before != 0) { fail Malformed { at: i } }
+        let key = (owner, s.site)
+        let next: u32 = 0
+        if sites.get_cloned(key) is .Some(previous) {
+            if !(code is .Local && previous.code is .Local) || a.before < previous.before { fail Malformed { at: i } }
+            if a.before == previous.before {
+                if s.scope != previous.scope { fail Malformed { at: i } }
+                next = previous.occurrence + 1
+            }
+        }
+        if next != a.occurrence { fail Malformed { at: i } }
+        sites.insert(key, ProofPosition { code, before: a.before, occurrence: next, scope: s.scope })
+        w.owner = owner
+        w.at = 0
+        proof_walk(a, d.scopes[owner], mut w, code, 0, false, false)?
+        if w.at != a.nodes.len() || w.temporary.len() != 0 { fail Malformed { at: i } }
+    }
+    if checked.len() != d.scopes.len() { fail Malformed { at: 0 } }
+}

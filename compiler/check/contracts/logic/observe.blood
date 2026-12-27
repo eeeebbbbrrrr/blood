@@ -1,0 +1,112 @@
+namespace blood.check;
+
+priv fn logic_root(tree: blood.Surface, id: blood.ProofTermId) -> blood.ProofWord fails { LogicFault } {
+    let current = id
+    for _ in 0..96 {
+        let e = logic_node(tree, current)?
+        match e.kind {
+            .Name { word } => return word.clone()
+            .Index { base, .. } | .Field { base, .. } => current = base
+            _ => fail logic_fault(e.span, "expected a logical place")
+        }
+    }
+    fail logic_fault(logic_node(tree, id)?.span, "logical place too deep")
+}
+
+priv fn logic_saved(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                    place: blood.ProofTermId, label: Option<blood.ProofWord>, depth: u64) -> LogicType fails { LogicFault } {
+    let root = logic_root(tree, place)?
+    if frame.entry || frame.capture is .Some { fail logic_fault(root.span, "nested logical snapshot") }
+    defer { frame.entry = false; frame.capture = .None }
+    if label is .Some(word) {
+        let i = for n in 0..frame.snapshots.len() {
+            if frame.snapshots[n].word == word.name { break n }
+        } else { fail logic_fault(word.span, "snapshot label does not dominate this use") }
+        frame.capture = .Some(i)
+        out.binders.insert(word.span.lo, frame.snapshots[i].label)
+    } else { frame.entry = true }
+    let binding = logic_name(frame, root.name) ?? fail logic_fault(root.span, "value unavailable at the snapshot")
+    if !(binding.referent is .Binding { role: .Parameter | .Formal | .GhostParam | .Local | .Ghost, .. }) {
+        fail logic_fault(root.span, "invalid snapshot root")
+    }
+    logic_term(tree, env, mut out, mut frame, place, .None, depth + 1)?
+}
+
+priv fn logic_observe(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                      id: blood.ProofTermId, mut referent: blood.ProofRef, depth: u64) -> LogicType fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    match e.kind {
+        .Old { label, place } => logic_saved(tree, env, mut out, mut frame, place, label, depth)?
+        .Field { base, field } => {
+            let ty = logic_term(tree, env, mut out, mut frame, base, .None, depth + 1)?
+            let selected: Option<LogicType> = .None
+            for f in env.fields {
+                if f.owner != ty.key || f.word != field.name { continue }
+                if !f.accessible || selected is .Some { fail logic_fault(field.span, "inaccessible or ambiguous field") }
+                referent = .Field { owner: f.owner, index: f.index }
+                selected = .Some(f.ty)
+            }
+            selected ?? fail logic_fault(field.span, "field has no checked projection")
+        }
+        .Index { base, index } => {
+            let ty = logic_term(tree, env, mut out, mut frame, base, .None, depth + 1)?
+            let .Sequence { element } = ty.sort else { fail logic_fault(e.span, "only a built-in sequence can be indexed") }
+            let i = logic_term(tree, env, mut out, mut frame, index, .None, depth + 1)?
+            if !(i.sort is .Natural | .Machine { signed: false, .. }) {
+                fail logic_fault(e.span, "expected an unsigned index or a mathematical natural")
+            }
+            logic_demand(mut frame, id, .Index)
+            logic_get(env, element, e.span)?
+        }
+        _ => fail logic_fault(e.span, "invalid logical observation")
+    }
+}
+
+priv fn logic_path(tree: blood.Surface, id: blood.ProofTermId, depth: u64) -> str fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    if depth >= 64 { fail logic_fault(e.span, "proof path too deep") }
+    match e.kind {
+        .Name { word } => word.name.clone()
+        .Field { base, field } => {
+            let prefix = logic_path(tree, base, depth + 1)?
+            "$prefix.${field.name}"
+        }
+        _ => fail logic_fault(e.span, "proof calls require a declaration path")
+    }
+}
+
+priv fn logic_invoke(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                     id: blood.ProofTermId, mut referent: blood.ProofRef, lemma: bool, depth: u64) -> LogicType fails { LogicFault } {
+    let e = logic_node(tree, id)?
+    let .Call { path, types, args } = e.kind else { fail logic_fault(e.span, "expected a proof call") }
+    let name = logic_path(tree, path, 0)?
+    let root = logic_root(tree, path)?
+    if frame.names.any(|n| n.word == root.name) { fail logic_fault(root.span, "a value shadows this proof path") }
+    let keys: Vec<blood.Hash> = []
+    for t in types { keys.push(logic_annotation(tree, env, mut out, t, e.span)?.key) }
+    let target: Option<u64> = .None
+    for i in 0..env.calls.len() {
+        let c = env.calls[i]
+        if !logic_named(c, frame, name) || (keys.len() != 0 && keys != c.type_args) { continue }
+        if target is .Some { fail logic_fault(e.span, "ambiguous logical call") }
+        target = .Some(i)
+    }
+    let i = target ?? fail logic_fault(e.span, "only a resolved proof declaration may be called")
+    let callee = env.calls[i]
+    if !callee.accessible || !callee.pure || callee.lemma != lemma || callee.id == blood.zero_hash() {
+        fail logic_fault(e.span, "inaccessible or effectful declaration, or wrong proof call role")
+    }
+    if args.len() != callee.params.len() { fail logic_fault(e.span, "proof call arity mismatch") }
+    for n in 0..args.len() {
+        let _ = logic_term(tree, env, mut out, mut frame, args[n], .Some(callee.params[n]), depth + 1)?
+    }
+    if callee.evidence == blood.zero_hash() || callee.type_args.any(|t| t == blood.zero_hash()) {
+        fail logic_fault(e.span, "proof call has no checked specialization")
+    }
+    let key = blood.Ordinal.index(id).to_u32()
+    if out.calls.contains(key) { fail logic_fault(e.span, "duplicate proof call") }
+    out.calls.insert(key, blood.ProofInvocation { target: callee.id, types: callee.type_args.clone(), evidence: callee.evidence })
+    referent = if lemma { .Lemma { id: callee.id } } else { .Spec { id: callee.id } }
+    logic_demand(mut frame, id, if lemma { .Lemma } else { .Spec })
+    callee.result
+}

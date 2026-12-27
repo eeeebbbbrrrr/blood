@@ -1,0 +1,269 @@
+namespace blood;
+
+priv fn proof_word(mut c: ParseCursor, pos: WordPosition = .Name) -> ProofWord fails { Rejected } {
+    let span = peek_span(c)
+    let name = parse_word_name(mut c, pos)?
+    ProofWord { span, name }
+}
+
+/// Recognize built-ins on raw tokens. An escaped first component or a longer
+/// dotted path takes the ordinary name lookup route.
+priv fn proof_math_name(c: ParseCursor) -> str {
+    if peek_token(c).text != "math" || !(next_kind(c) is .Punct { p: .Dot }) || c.pos + 2 >= c.tokens.len() { return "" }
+    c.tokens[c.pos + 2].text.clone()
+}
+
+priv fn proof_logic_type(mut c: ParseCursor, mut tree: Surface) -> ProofLogicType fails { Rejected } {
+    let word = proof_math_name(c)
+    if (word == "int" || word == "nat") && (c.pos + 3 >= c.tokens.len() || !(c.tokens[c.pos + 3].kind is .Punct { p: .Dot })) {
+        let lo = peek_lo(c)
+        skip_token(mut c)
+        skip_token(mut c)
+        skip_token(mut c)
+        let span = parsed_span(c, lo)
+        return if word == "int" { .Integer { span } } else { .Natural { span } }
+    }
+    .Blood { id: parse_type(mut c, mut tree)? }
+}
+
+priv fn proof_binders(mut c: ParseCursor, mut tree: Surface, empty: bool) -> Vec<ProofBinder> fails { Rejected } {
+    expect_punct(mut c, .LParen)?
+    let out: Vec<ProofBinder> = []
+    if empty && eat_punct(mut c, .RParen) { return out }
+    let seen = name_seen_new()
+    loop {
+        let word = proof_word(mut c)?
+        if name_seen_take(mut seen, word.name, word.span.lo) is .Some {
+            fail parse_gap(word.span.lo, "duplicate proof parameter")
+        }
+        expect_punct(mut c, .Colon)?
+        let ty = proof_logic_type(mut c, mut tree)?
+        out.push(ProofBinder { word, ty })
+        if !eat_punct(mut c, .Comma) { break }
+    }
+    expect_punct(mut c, .RParen)?
+    out
+}
+
+priv fn proof_emit(mut tree: Surface, span: TextSpan, move kind: ProofTermKind) -> ProofTermId {
+    let id: ProofTermId = Ordinal.of(tree.proofs.terms.len())
+    tree.proofs.terms.push(ProofTerm { span, kind })
+    id
+}
+
+/// Lists of logical expressions require commas and never accept a trailing one.
+priv fn proof_arguments(mut c: ParseCursor, mut tree: Surface, empty: bool) -> Vec<ProofTermId> fails { Rejected } {
+    expect_punct(mut c, .LParen)?
+    let args: Vec<ProofTermId> = []
+    if empty && eat_punct(mut c, .RParen) { return args }
+    loop {
+        args.push(proof_expr(mut c, mut tree)?)
+        if !eat_punct(mut c, .Comma) { break }
+    }
+    expect_punct(mut c, .RParen)?
+    args
+}
+
+priv fn proof_parenthesized(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    expect_punct(mut c, .LParen)?
+    let arg = proof_expr(mut c, mut tree)?
+    expect_punct(mut c, .RParen)?
+    arg
+}
+
+priv fn proof_braced(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    expect_punct(mut c, .LBrace)?
+    let arg = proof_expr(mut c, mut tree)?
+    expect_punct(mut c, .RBrace)?
+    arg
+}
+
+priv fn proof_name(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    let span = peek_span(c)
+    let word = if peek_kind(c) is .Keyword { k: .SelfValue | .SelfType } {
+        let name = tok_kind_text(peek_kind(c))
+        skip_token(mut c)
+        ProofWord { name, span }
+    } else { proof_word(mut c)? }
+    proof_emit(mut tree, span, move ProofTermKind.Name { word })
+}
+
+priv fn proof_project(mut c: ParseCursor, mut tree: Surface, start: ProofTermId, fields_only: bool) -> ProofTermId fails { Rejected } {
+    let lo = tree.proofs.terms[start.index()].span.lo
+    let base = start
+    loop {
+        if eat_punct(mut c, .Dot) {
+            let field = proof_word(mut c, .Member)?
+            base = proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Field { base, field })
+        } else if !fields_only && eat_punct(mut c, .LBracket) {
+            let index = proof_expr(mut c, mut tree)?
+            expect_punct(mut c, .RBracket)?
+            base = proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Index { base, index })
+        } else { break }
+    }
+    base
+}
+
+priv fn proof_place(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    let root = proof_name(mut c, mut tree)?
+    proof_project(mut c, mut tree, root, false)?
+}
+
+/// Keep the ordinary angle lookahead, generic depth and split closing angles.
+/// Explicit arguments can additionally name the two logical integer domains.
+priv fn proof_type_args(mut c: ParseCursor, mut tree: Surface) -> Vec<ProofLogicType> fails { Rejected } {
+    let args: Vec<ProofLogicType> = []
+    if !expr_type_args_follow(c) { return args }
+    expect_punct(mut c, .Lt)?
+    let outer = c.generic_depth
+    open_generics(mut c)
+    defer { c.generic_depth = outer }
+    loop {
+        args.push(proof_logic_type(mut c, mut tree)?)
+        let comma = eat_punct(mut c, .Comma)
+        if type_close_follows(c) { type_gt(mut c)?; break }
+        if !comma && !peek_newline(c) { fail parse_gap(peek_lo(c), "expected type argument separator or >") }
+    }
+    args
+}
+
+priv fn proof_path_term(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    let lo = peek_lo(c)
+    let root = proof_name(mut c, mut tree)?
+    let path = proof_project(mut c, mut tree, root, true)?
+    let types = proof_type_args(mut c, mut tree)?
+    if types.len() == 0 && !at_punct(c, .LParen) { return path }
+    let args = proof_arguments(mut c, mut tree, true)?
+    proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Call { path, types, args })
+}
+
+priv fn proof_old(mut c: ParseCursor, mut tree: Surface) -> ProofTermKind fails { Rejected } {
+    skip_token(mut c)
+    let label: Option<ProofWord> = if eat_punct(mut c, .LBracket) {
+        let word = proof_word(mut c)?
+        expect_punct(mut c, .RBracket)?
+        .Some(move word)
+    } else { .None }
+    expect_punct(mut c, .LParen)?
+    let first = tree.proofs.terms.len()
+    let place = proof_place(mut c, mut tree)?
+    expect_punct(mut c, .RParen)?
+    for i in first..tree.proofs.terms.len() {
+        if tree.proofs.terms[i].kind is .Old { fail parse_gap(tree.proofs.terms[i].span.lo, "nested snapshots are unavailable") }
+    }
+    .Old { label, place }
+}
+
+priv fn proof_math(mut c: ParseCursor, mut tree: Surface, name: str) -> ProofTermKind fails { Rejected } {
+    skip_token(mut c)
+    skip_token(mut c)
+    skip_token(mut c)
+    if name == "narrow" {
+        expect_punct(mut c, .Lt)?
+        let token = peek_token(c)
+        if token.text == "" || integer_magnitude_limit(token.text, false) is .None || !(next_kind(c) is .Punct { p: .Gt }) {
+            fail parse_gap(token.span.lo, "narrowing needs a machine integer type")
+        }
+        let ty = parse_type(mut c, mut tree)?
+        expect_punct(mut c, .Gt)?
+        let arg = proof_parenthesized(mut c, mut tree)?
+        .Narrow { ty, arg }
+    } else {
+        let arg = proof_parenthesized(mut c, mut tree)?
+        let op: ProofMath = match name {
+            "int" => .Int
+            "nat" => .Nat
+            "len" => .Len
+            "size" => .Size
+            _ => fail parse_gap(peek_lo(c), "unknown mathematical operation")
+        }
+        .Math { op, arg }
+    }
+}
+
+priv fn proof_primary(mut c: ParseCursor, mut tree: Surface) -> ProofTermId fails { Rejected } {
+    let t = peek_token(c)
+    let lo = t.span.lo
+    let paren = next_kind(c) is .Punct { p: .LParen }
+    let math = proof_math_name(c)
+    let kind: ProofTermKind = if t.kind is .Keyword { k: .True | .False } | .Number | .Char | .Quoted | .Bytes | .CStr {
+        if t.kind is .Quoted {
+            let frame = string_token_frame(t)?
+            if frame.pieces.any(|p| p is .Name | .Expr) { fail parse_gap(lo, "a proof literal cannot contain interpolation") }
+        }
+        skip_token(mut c)
+        .Literal { spelling: if t.kind is .Keyword { tok_kind_text(t.kind) } else { t.text.clone() } }
+    } else if at_punct(c, .LParen) && next_kind(c) is .Punct { p: .RParen } {
+        skip_token(mut c)
+        skip_token(mut c)
+        .Literal { spelling: "()" }
+    } else if at_punct(c, .LParen) {
+        .Group { term: proof_parenthesized(mut c, mut tree)? }
+    } else if eat_kw(mut c, .If) {
+        let cond = proof_expr(mut c, mut tree)?
+        let yes = proof_braced(mut c, mut tree)?
+        expect_kw(mut c, .Else)?
+        .If { cond, yes, no: proof_braced(mut c, mut tree)? }
+    } else if (t.text == "forall" || t.text == "exists") && paren {
+        skip_token(mut c)
+        let binders = proof_binders(mut c, mut tree, false)?
+        let body = proof_braced(mut c, mut tree)?
+        .Quantified { universal: t.text == "forall", binders, body }
+    } else if t.text == "old" && (paren || (next_kind(c) is .Punct { p: .LBracket } &&
+        c.pos + 4 < c.tokens.len() && c.tokens[c.pos + 3].kind is .Punct { p: .RBracket } &&
+        c.tokens[c.pos + 4].kind is .Punct { p: .LParen })) {
+        proof_old(mut c, mut tree)?
+    } else if c.pos + 3 < c.tokens.len() &&
+        (((math == "int" || math == "nat" || math == "len" || math == "size") && c.tokens[c.pos + 3].kind is .Punct { p: .LParen }) ||
+        (math == "narrow" && c.tokens[c.pos + 3].kind is .Punct { p: .Lt })) {
+        proof_math(mut c, mut tree, math)?
+    } else {
+        return proof_path_term(mut c, mut tree)?
+    }
+    proof_emit(mut tree, parsed_span(c, lo), move kind)
+}
+
+priv fn proof_comparison(tree: Surface, term: ProofTermId) -> Option<TextSpan> {
+    if tree.proofs.terms[term.index()].kind is .Binary { op, operator, .. } {
+        let level = pratt_level(op)
+        if level == 4 || level == 5 { return .Some(operator) }
+    }
+    .None
+}
+
+/// Group nodes preserve the distinction between explicit grouping and an
+/// accidental comparison chain. Only the ordinary pure operators participate.
+priv fn proof_expr(mut c: ParseCursor, mut tree: Surface, min_level: u64 = 1) -> ProofTermId fails { Rejected } {
+    if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "logical expression nesting exceeds maximum parser depth") }
+    c.depth += 1
+    defer { c.depth -= 1 }
+    let lo = peek_lo(c)
+    let lhs = if at_punct(c, .Minus) && next_kind(c) is .Number {
+        // Preserve the signed minimum as a single literal for range checking.
+        skip_token(mut c)
+        let number = take_token(mut c)
+        let spelling = "-${number.text}"
+        proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Literal { spelling })
+    } else if pratt_prefix(peek_kind(c)) is .Some(op) {
+        if op is .BitNot { fail parse_gap(lo, "expected logical negation or minus") }
+        skip_token(mut c)
+        let arg = proof_expr(mut c, mut tree, 12)?
+        proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Unary { op, arg })
+    } else {
+        let value = proof_primary(mut c, mut tree)?
+        proof_project(mut c, mut tree, value, false)?
+    }
+    while pratt_infix(peek_kind(c)) is .Some(op) {
+        let level = pratt_level(op)
+        if level < min_level { break }
+        let operator = peek_span(c)
+        skip_token(mut c)
+        let rhs = proof_expr(mut c, mut tree, level + 1)?
+        if level == 4 || level == 5 {
+            if proof_comparison(tree, lhs) is .Some { fail parse_gap(operator.lo, "parenthesize comparisons instead of chaining them") }
+            if proof_comparison(tree, rhs) is .Some(second) { fail parse_gap(second.lo, "parenthesize comparisons instead of chaining them") }
+        }
+        lhs = proof_emit(mut tree, parsed_span(c, lo), move ProofTermKind.Binary { op, operator, lhs, rhs })
+    }
+    lhs
+}

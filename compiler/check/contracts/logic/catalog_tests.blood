@@ -1,0 +1,32 @@
+namespace blood.check;
+
+test "checked error alternatives and the writable frame survive the proof wire format" {
+    let src = "fn f(mut x: u8) -> u8 fails { u8 } @proof { succeeds x == 0; modifies(x); ensures { r => r == old(x) }; fails { u8 as e when (x > 0) => e == x modifies(x) }; } { x }"
+    let tree = blood.parse_proof_source(src)?
+    let host = logical_fixture(tree)
+    let env = LogicCatalog {}
+    env.failures.insert(host.seat.owner, [blood.proof_builtin_type("u8")])
+    let unit = check_logical_module(tree, host.seat.module, [host.clone()], env.clone())?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let warm = check_logical_module(tree, host.seat.module, [host.clone()], env.clone(), .Some(bytes.clone()))?
+    assert unit.proof.definition == warm.proof.definition
+    env.failures.insert(host.seat.owner, [blood.proof_builtin_type("bool")])
+    assert (try check_logical_module(tree, host.seat.module, [host.clone()], env, .Some(bytes))) is .Err
+}
+
+test "a call retains the ghost argument and needs a current matching signature" {
+    let src = "fn f(x: u8) -> u8 { g(x) @proof(math.nat(x)) }"
+    let tree = blood.parse_proof_source(src)?
+    let host = logical_fixture(tree)
+    let .Arguments { call, .. } = tree.proofs.sections[0] else { assert false; return }
+    let key = blood.Ordinal.index(call).to_u32()
+    let env = LogicCatalog {}
+    assert (try check_logical_module(tree, host.seat.module, [host.clone()], env.clone())) is .Err
+    env.ghost_args.insert(key, [logic_math(true)])
+    let unit = check_logical_module(tree, host.seat.module, [host.clone()], env.clone())?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let warm = check_logical_module(tree, host.seat.module, [host.clone()], env.clone(), .Some(bytes.clone()))?
+    assert unit.proof.definition == warm.proof.definition && unit.obligations == warm.obligations
+    env.ghost_args.insert(key, [logic_math(false)])
+    assert (try check_logical_module(tree, host.seat.module, [host.clone()], env, .Some(bytes))) is .Err
+}

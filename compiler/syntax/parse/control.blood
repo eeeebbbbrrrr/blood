@@ -5,13 +5,14 @@ pub fn parse_control(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
     let sk = peek_kind(c); let slo = peek_lo(c)
     if at_punct(c, Punct.LBrace) { parse_braces(mut c,mut tree)? } else {
         skip_token(mut c);
+        let header: Option<ProofHeader> = .None
         let k: SurfaceExprKind = match sk {
             Tok.Keyword { k: Keyword.If } => return parse_if_chain(mut c, mut tree, slo)?,
             Tok.Keyword { k: Keyword.Match } => parse_match_kind(mut c,mut tree)?,
             Tok.ExprHead { k: ExprHead.Try } => parse_try_kind(mut c, mut tree, constructors)?,
-            Tok.Keyword { k: Keyword.For } => parse_for_kind(mut c,mut tree)?,
-            Tok.Keyword { k: Keyword.Loop } => parse_loop_kind(mut c,mut tree)?,
-            Tok.Keyword { k: Keyword.While } => parse_while_kind(mut c, mut tree)?,
+            Tok.Keyword { k: Keyword.For } => parse_for_kind(mut c, mut tree, mut header)?,
+            Tok.Keyword { k: Keyword.Loop } => parse_loop_kind(mut c, mut tree, mut header)?,
+            Tok.Keyword { k: Keyword.While } => parse_while_kind(mut c, mut tree, mut header)?,
             Tok.Keyword { k: Keyword.Continue } => {
                 let args: Vec<SurfaceExprId> = Vec.new()
                 if eat_punct(mut c, Punct.LParen) {
@@ -29,7 +30,9 @@ pub fn parse_control(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
             Tok.ExprHead { k: ExprHead.Assert } => SurfaceExprKind.Assert { cond: parse_expr_range_in_cond(mut c, mut tree, constructors, RangeAllow.Allow)? },
             _ => fail parse_gap(slo,"control form"),
         };
-        emit_expr(mut tree, parsed_span(c,slo), move k)
+        let owner = emit_expr(mut tree, parsed_span(c,slo), move k)
+        if move header is .Some(h) { tree.proofs.sections.push(.Loop { owner, header: move h }) }
+        owner
     }
 }
 
@@ -200,13 +203,14 @@ priv fn parse_try_kind(mut c: ParseCursor, mut tree: Surface, constructors: bool
     }
 }
 
-priv fn parse_for_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKind fails { Rejected } {
+priv fn parse_for_kind(mut c: ParseCursor, mut tree: Surface, mut header: Option<ProofHeader>) -> SurfaceExprKind fails { Rejected } {
     let pat = parse_pat(mut c,mut tree)?
     let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type(mut c,mut tree)?) } else { Option.None }
     expect_ctx(mut c, ContextWord.In)?;
     let access = if eat_kw(mut c, Keyword.Move) { Binder.Move } else if eat_mut(mut c) { Binder.Mut } else { Binder.View }
     let start = parse_expr_range(mut c, mut tree, false, RangeAllow.Stop)?
     let end = parse_optional_range_end(mut c, mut tree, false)?
+    header = optional_proof_header(mut c, mut tree, .Loop)?
     let body = parse_braces(mut c, mut tree)?
     let otherwise: Option<SurfaceExprId> = if eat_kw(mut c, Keyword.Else) { Option.Some(parse_braces(mut c,mut tree)?) } else { Option.None }
     SurfaceExprKind.For { pat, ty, access, start, end, body, otherwise }
@@ -269,7 +273,7 @@ priv fn control_value(mut c: ParseCursor, mut tree: Surface, constructors: bool)
 }
 
 /// Each state binder mixes a name, type and expression from different arenas.
-priv fn parse_loop_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKind fails { Rejected } {
+priv fn parse_loop_kind(mut c: ParseCursor, mut tree: Surface, mut header: Option<ProofHeader>) -> SurfaceExprKind fails { Rejected } {
     let init: Vec<SurfaceInit> = Vec.new()
     if eat_punct(mut c, Punct.LParen) {
         loop {
@@ -283,6 +287,7 @@ priv fn parse_loop_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKin
             continue
         };
     }
+    header = optional_proof_header(mut c, mut tree, .Loop)?
     SurfaceExprKind.TailLoop { init, body: parse_braces(mut c, mut tree)? }
 }
 
@@ -314,8 +319,9 @@ priv fn defer_follows(c: ParseCursor) -> Option<DeferKind> {
 }
 
 /// `while c { body }`: preserved in the surface tree with honest spans and lowered in resolve.
-priv fn parse_while_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKind fails { Rejected } {
+priv fn parse_while_kind(mut c: ParseCursor, mut tree: Surface, mut header: Option<ProofHeader>) -> SurfaceExprKind fails { Rejected } {
     let cond = parse_expr_mode(mut c, mut tree, false)?
+    header = optional_proof_header(mut c, mut tree, .Loop)?
     let body = parse_braces(mut c, mut tree)?
     SurfaceExprKind.While { cond, body }
 }
@@ -382,9 +388,20 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
     let stmts: Vec<SurfaceExprId> = Vec.new()
     let tail: Option<SurfaceExprId> = Option.None
     let prev_stmt = BlockPrevStmt.None
+    let locals: Vec<PendingProof> = []
+    let count: u64 = 0
     loop {
         if peek_kind(c) is Tok.Punct { p: Punct.RBrace } { break }
         let at = peek_lo(c)
+        if proof_marker(c, .LBrace) {
+            locals.push(proof_local(mut c, mut tree, count)?)
+            if !eat_punct(mut c, .Semi) && !peek_newline(c) && !at_punct(c, .RBrace) {
+                fail parse_gap(peek_lo(c), STMT_SEP_MSG)
+            }
+            prev_stmt = .None
+            continue
+        }
+        count += 1
         if quote_list_splice_follows(c) {
             let id = parse_quote_list_splice(mut c, mut tree)?
             if !eat_punct(mut c, Punct.Semi) && !peek_newline(c) { fail parse_gap(peek_lo(c), STMT_SEP_MSG) };
@@ -479,6 +496,11 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
         continue
     };
     let end = peek_span(c); skip_token(mut c)
+    // When the last statement is logical, the preceding ordinary expression
+    // is still the tail. A binding prefix has already emptied this vector.
+    if locals.len() != 0 && locals[locals.len() - 1].before == count && tail is .None {
+        tail = stmts.try_pop()
+    }
     if c.binds.len() == bind_base && stmts.len() == 0 && tail is Option.None {
         tail = Option.Some { value: emit_expr(mut tree, TextSpan { lo: end.lo, hi: end.lo }, move SurfaceExprKind.Lit { spelling: "()" }) }
     }
@@ -488,7 +510,9 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
             Option.Some(value) if stmts.len() == 0 => value,
             _ => {
                 let start: u32 = if stmts.len() != 0 { tree.exprs[stmts[0].index()].span.lo } else { end.lo }
-                emit_expr(mut tree, TextSpan { lo: start, hi: end.lo }, move SurfaceExprKind.Block { stmts, tail })
+                let rest = emit_expr(mut tree, TextSpan { lo: start, hi: end.lo }, move SurfaceExprKind.Block { stmts, tail })
+                if c.allow_proofs { tree.proofs.continuations.push(rest) }
+                rest
             },
         };
         let kind: SurfaceExprKind = match b.head {
@@ -501,7 +525,12 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
         stmts = b.stmts;
         continue
     }
-    emit_expr(mut tree, TextSpan { lo, hi: end.hi }, move SurfaceExprKind.Block { stmts, tail })
+    let block = emit_expr(mut tree, TextSpan { lo, hi: end.hi }, move SurfaceExprKind.Block { stmts, tail })
+    for local in move locals {
+        tree.proofs.sections.push(.Local { block, before: local.before, marker: local.marker,
+            span: local.span, steps: move local.steps })
+    }
+    block
 }
 
 /// Index immediately after the `}` matching `c.tokens[open]` (`{`), or `None` if unclosed.

@@ -16,12 +16,12 @@ refusal means a miss. For an explicit user input report the error and stop.
 | Change | Required decision |
 |---|---|
 | Syntax, binding, types or evaluation order | Pin the language by compiler revision. Update the [grammar](proof-grammar.md) and [binding cases](proof-grammar-cases.md). Track changes through parsing, resolution, checking, lowering, exported interfaces and claims. Unimplemented forms must fail closed. |
-| Rule, axiom, theory, machine model or target | In [ProofPolicy](../compiler/drive/profile/proof_keys.blood), advance the relevant verifier, theory or model revision for a changed interpretation. Record new trusted assumptions explicitly. Check target width, overflow mode, failure paths, caller premises and both universal and feasible-path questions. |
+| Rule, axiom, theory, machine model or target | In [ProofPolicy](../compiler/drive/profile/proof/keys.blood), advance the relevant verifier, theory or model revision for a changed interpretation. Record new trusted assumptions explicitly. Check target width, overflow mode, failure paths, caller premises and both universal and feasible-path questions. |
 | Solver or protocol | Pin executable bytes, order and flags. Keep the script header and limits in `ProofResources` current. Advance its protocol revision for changed reply semantics. Requalify before reuse. |
 | Published interface or query result | In [the query schema](../compiler/query/schema.blood), advance `PROOF_WIRE` for incompatible interface bytes or meaning and `PROOF_RESULT_WIRE` for incompatible observations or dependencies. The result domain includes both. Recompute dependent products from checked input. |
-| Local answer, report or embedded query receipt | Check both [cache envelopes](../compiler/drive/profile/proof_cache.blood). Advance `PROOF_CACHE_TAG` or `PROOF_REPORT_TAG` when its records could be misread. Include embedded records in this decision. A changed semantic key alone can force a miss with unchanged bytes. |
+| Local answer, report or embedded query receipt | Check both [cache envelopes](../compiler/drive/profile/proof/cache.blood). Advance `PROOF_CACHE_TAG` or `PROOF_REPORT_TAG` when its records could be misread. Include embedded records in this decision. A changed semantic key alone can force a miss with unchanged bytes. |
 | Reports, explanations or replay | Keep `schema_version` at 1. Coordinate incompatible changes through the diagnostics, explanation, replay or witness version and its consumers. Validate the report inventory and guarantee. A replay script is private diagnostic output. Reproduce a minimized case only against matching checked inputs. |
-| Reviewed policy or run receipt | Update the version and checksum domain for an incompatible change to [policy facts](../compiler/drive/profile/proof_review.blood) or [run evidence](../compiler/drive/profile/proof_run_receipt.blood). Require fresh review or a fresh run respectively. Never import a run receipt into a cached report. |
+| Reviewed policy or run receipt | Update the version and checksum domain for an incompatible change to [policy facts](../compiler/drive/profile/proof/review.blood) or [run evidence](../compiler/drive/profile/proof/run_receipt.blood). Require fresh review or a fresh run respectively. Never import a run receipt into a cached report. |
 
 A checksum detects changed bytes. It gives no authority to the producer. Protect approved
 policies and tool pins separately from code under review. Never repair a rejected artifact
@@ -57,9 +57,9 @@ A run receipt describes the current invocation.
    fixture. Run it on a POSIX host. It needs no installed solver.
 
 ```sh
-blood test compiler/query/session/proof_shape_tests.blood compiler/query/session/proof_results_tests.blood
-blood test compiler/drive/profile/proof_compatibility_tests.blood compiler/drive/profile/proof_receipts_tests.blood
-blood test compiler/drive/profile/proof_cache_tests.blood compiler/drive/profile/proof_publication_tests.blood
+blood test compiler/query/session/proof/shape_tests.blood compiler/query/session/proof/results_tests.blood
+blood test compiler/drive/profile/proof/compatibility_tests.blood compiler/drive/profile/proof/receipts_tests.blood
+blood test compiler/drive/profile/proof/cache_tests.blood compiler/drive/profile/proof/publication_tests.blood
 ```
 
 Check both directions across the version boundary with separate stores. Keep archived

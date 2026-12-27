@@ -1,0 +1,154 @@
+namespace blood;
+
+priv fn proof_refused(src: str) -> bool {
+    try { let _ = parse_proof_source(src)?; false } catch { Rejected { diags } => diags.len() != 0 }
+}
+
+priv fn proof_text(src: str, span: TextSpan) -> str { src[span.lo.to_u64()..span.hi.to_u64()].clone() }
+
+test "production source, scratch and expression parsing cannot erase proof attachments" {
+    let scratch = parse_scratch_new()
+    for src in [
+        "pub fn f(x: u8) @proof { requires x > 1; } {}",
+        "fn f() { @proof { assert false; } }",
+        "fn f() { loop @proof { invariant true; } { break } }",
+        "fn f() { g() @proof(1) }",
+        "pub spec fn truth() -> bool { true }",
+        "lemma fn ok() @proof { ensures true; } {}"
+    ] {
+        let full = parse_proof_source(src)?
+        assert full.proofs.items.len() + full.proofs.sections.len() == 1
+        assert (try parse(src)).ok() is .None
+        assert (try parse_scoped_with_scratch(src, "ns", mut scratch)).ok() is .None
+        let plain = parse_scoped_with_scratch("pub fn ok() {}", "ns", mut scratch)?
+        assert plain.items.len() == 1 && plain.proofs.sections.len() == 0 && plain.proofs.items.len() == 0
+        parse_scratch_recycle(mut scratch, move plain)
+    }
+    assert (try parse_data_expr("f() @proof(1)")).ok() is .None
+    assert (try parse_data_expr("{ @proof { assert true; } }")).ok() is .None
+    scratch.surface = parse_proof_source("spec fn p() -> bool { true }")?
+    let ordinary = parse_scoped_with_scratch("fn f() {}", "", mut scratch)?
+    assert ordinary.proofs.items.len() == 0 && ordinary.proofs.terms.len() == 0
+    let text = "fn f() @proof { requires true; } {}"
+    assert try { let _ = parse(text)?; false } catch {
+        Rejected { diags } => diags.len() == 1 && diags[0].site is .Text { lo, hi } &&
+            text[lo.to_u64()..hi.to_u64()] == "@proof"
+    }
+}
+
+test "proof words outside markers preserve ordinary contracts, closures, records and names" {
+    let src = "fn old(proof: bool) -> bool requires proof ensures { r => r } { while proof { break }; proof }\nfn f(spec: int, lemma: nat) { proof { x => x }; proof { x: 1 }; proof { x }; old(x); obj.old(x); r#proof(x); ghost(invariant, decreases, exists, forall, modifies) }"
+    let ordinary = parse(src)?
+    let full = parse_proof_source(src)?
+    assert ordinary.exprs.len() == full.exprs.len() && ordinary.types.len() == full.types.len()
+    assert full.proofs.items.len() == 0 && full.proofs.terms.len() == 0 && full.proofs.sections.len() == 0
+    assert full.items[0].contracts.len() == 2 && !full.items[0].contracts[0].promise && full.items[0].contracts[1].promise
+    assert full.exprs.any(|e| e.kind is .While) && full.exprs.any(|e| e.kind is .Closure)
+    assert full.exprs.any(|e| e.kind is .Construct)
+    for i in 0..ordinary.exprs.len() {
+        assert ordinary.exprs[i].span.lo == full.exprs[i].span.lo && ordinary.exprs[i].span.hi == full.exprs[i].span.hi
+    }
+}
+
+test "proof headers keep executable clauses and precise logical source locations" {
+    let src = "pub fn keep(x: u8) -> u8 requires x > 0 ensures { v => v == x }\n@proof // annotation\n{ requires x > 0; ensures { r => r == old(x) }; ensures { r => forall (x: u8) { exists (y: u8) { y == x && r > 0 } } }; modifies(); }\n{ x }"
+    let t = parse_proof_source(src)?
+    assert t.items[0].contracts.len() == 2
+    let .Header { body, header } = t.proofs.sections[0] else { assert false; return }
+    assert t.items[0].kind is .Fn { body: owner, .. } && owner == body
+    assert proof_text(src, header.marker) == "@proof"
+    assert proof_text(src, header.span).ends_with("modifies(); }")
+    assert header.clauses.len() == 4
+    assert proof_text(src, header.clauses[1].span) == "ensures { r => r == old(x) };"
+    assert header.clauses[1].kind is .Ensures { result: .Some(r), .. } && proof_text(src, r.span) == "r"
+    let .Ensures { predicate, .. } = header.clauses[2].kind else { assert false; return }
+    let .Quantified { universal, binders, body: inner } = t.proofs.terms[predicate.index()].kind else { assert false; return }
+    assert universal && binders.len() == 1 && binders[0].word.name == "x" && proof_text(src, binders[0].word.span) == "x"
+    assert t.proofs.terms[inner.index()].kind is .Quantified { universal: false, binders: ys, .. } && ys[0].word.name == "y"
+    assert header.clauses[3].kind is .Modifies { frame } && frame.places.len() == 0
+}
+
+test "a pipe postcondition, a header and a local block keep distinct hosts" {
+    let t = parse_proof_source("fn f(x: u8) -> u8 ensures |r| r == x\n@proof { requires true; } { g(x)\n@proof { assert true; } }")?
+    let item = t.items[0]
+    assert item.contracts.len() == 1 && item.contracts[0].promise
+    assert t.exprs[item.contracts[0].cond.index()].kind is .Closure
+    let .Fn { body, .. } = item.kind else { assert false; return }
+    let .Block { stmts, tail: .Some(expr) } = t.exprs[body.index()].kind else { assert false; return }
+    assert stmts.len() == 0 && t.exprs[expr.index()].kind is .Call
+    assert t.proofs.sections.len() == 2
+    assert t.proofs.sections.any(|s| s is .Local { block, before: 1, .. } && block == body)
+    assert t.proofs.sections.any(|s| s is .Header { body: host, .. } && host == body)
+}
+
+test "proof local steps keep their lexical position and do not displace an executable tail" {
+    let src = "fn f(x: u8) -> u8 { @proof { ghost n = x; }; let a = x; defer cleanup(); @proof { ghost saved: math.nat = math.nat(a); snapshot before; assert old[before](a) == x; set saved = saved + 1; }; a; @proof { assert a == x; } }"
+    let t = parse_proof_source(src)?
+    assert t.proofs.sections.len() == 3
+    let .Fn { body, .. } = t.items[0].kind else { assert false; return }
+    let .Block { tail: .Some(prefix), .. } = t.exprs[body.index()].kind else { assert false; return }
+    let .Let { body: cleanup, .. } = t.exprs[prefix.index()].kind else { assert false; return }
+    let .Defer { body: value, .. } = t.exprs[cleanup.index()].kind else { assert false; return }
+    assert t.exprs[value.index()].kind is .Path { name } && name == "a"
+    assert t.proofs.sections[0] is .Local { before: 0, block, .. } && block == body
+    let .Local { before, steps, marker, .. } = t.proofs.sections[1] else { assert false; return }
+    assert before == 2 && proof_text(src, marker) == "@proof" && steps.len() == 4
+    assert steps[0].kind is .Ghost { ty: .Some(.Natural), .. }
+    assert steps[1].kind is .Snapshot { word } && word.name == "before"
+    assert steps[2].kind is .Assert && steps[3].kind is .Set
+    assert t.proofs.sections[2] is .Local { before: 3, .. }
+    assert t.proofs.terms.any(|term| term.kind is .Old { label: .Some(w), .. } && w.name == "before")
+    let unit = parse_proof_source("fn f() { @proof { assert true; } }")?
+    assert unit.exprs.len() == 2 && unit.exprs[0].kind is .Lit { spelling } && spelling == "()"
+    assert unit.proofs.terms[0].kind is .Literal { spelling } && spelling == "true"
+}
+
+test "proof grammar distinguishes a call actual from the following while header" {
+    let src = "fn f(n: u8) { while ready() @proof(n) @proof { invariant true; } { break }; loop (i: u8 = 0) @proof { invariant i <= n; invariant true; decreases(math.nat(n) - math.nat(i), math.nat(i)); modifies(); } { break }; for k in 0..n @proof { invariant true; } { break k } else { n }; for item in mut xs @proof { invariant true; } { visit(mut item) } }"
+    let t = parse_proof_source(src)?
+    assert t.proofs.sections.len() == 5
+    let .Arguments { call, marker, args, .. } = t.proofs.sections[0] else { assert false; return }
+    assert args.len() == 1 && proof_text(src, marker) == "@proof"
+    assert proof_text(src, t.exprs[call.index()].span) == "ready()"
+    let .Loop { owner, header } = t.proofs.sections[1] else { assert false; return }
+    assert t.exprs[owner.index()].kind is .While { cond, .. } && cond == call
+    assert header.clauses[0].kind is .Invariant
+    let .Loop { owner: state, header: facts } = t.proofs.sections[2] else { assert false; return }
+    assert t.exprs[state.index()].kind is .TailLoop && facts.clauses.len() == 4
+    assert facts.clauses[2].kind is .Decreases { terms } && terms.len() == 2
+    assert t.proofs.sections[3] is .Loop { owner: range, .. } && t.exprs[range.index()].kind is .For { otherwise: .Some, .. }
+    assert t.proofs.sections[4] is .Loop { owner: each, .. } && t.exprs[each.index()].kind is .For { access: .Mut, .. }
+}
+
+test "proof definitions have typed parameters, ordered claims and isolated namespaces" {
+    let src = "/// Doubles n.\npub spec fn twice(n: math.nat) -> math.nat @proof { ensures { r => r == n + n }; } { n + n }\nnamespace app;\n/// A bound.\npriv lemma fn bound(n: math.nat) @proof { requires n >= 0; ensures twice(n) >= n; } { assert n + n >= n; }\npub fn echo(x: u8) -> u8 @proof { ghost(limit: math.nat); requires math.nat(x) <= limit; ensures { r => math.nat(r) <= limit }; } { @proof { apply bound(limit); }; x }\npub fn client(x: u8) -> u8 { echo(x) @proof(math.nat(x)) }\nspec fn copy<T>(v: T) -> T { v }"
+    let t = parse_proof_source(src, "root")?
+    assert t.items.len() == 2 && t.proofs.items.len() == 3
+    let spec = t.proofs.items[0]
+    assert spec.ns == "root" && spec.vis is .Public && spec.params[0].ty is .Natural
+    assert spec.kind is .Spec { ret: .Natural, header: .Some(h), .. } && h.clauses.len() == 1
+    let lemma = t.proofs.items[1]
+    assert lemma.ns == "app" && lemma.vis is .Private && proof_text(src, lemma.marker) == "lemma"
+    assert lemma.kind is .Lemma { header, body } && header.clauses.len() == 2 && body[0].kind is .Assert
+    assert t.proofs.items[2].generics.len() == 1 && t.proofs.items[2].params[0].ty is .Blood
+    assert t.proofs.sections.any(|s| s is .Local { steps, .. } && steps[0].kind is .Apply)
+    assert t.proofs.sections.any(|s| s is .Header { header, .. } && header.clauses[0].kind is .Ghost)
+    assert t.proofs.sections.any(|s| s is .Arguments { args, .. } && args.len() == 1)
+}
+
+test "proof failure rows distinguish empty lists, error guards and projected write frames" {
+    let src = "fn update(mode: u64, mut log: u64) -> u64 fails { Bad } @proof { succeeds mode != 0; modifies(log); ensures { r => r == mode && log == old(log) }; fails { Bad as e when (mode == 0) => e.code == 9 && log == 7 modifies(log.a[i]), Other as other => true }; } { mode }"
+    let t = parse_proof_source(src)?
+    let .Header { header, .. } = t.proofs.sections[0] else { assert false; return }
+    assert header.clauses[0].kind is .Succeeds && header.clauses[1].kind is .Modifies
+    let .Fails { rows } = header.clauses[3].kind else { assert false; return }
+    assert rows.len() == 2 && rows[0].binder.name == "e" && rows[0].guard is .Some
+    assert rows[1].frame is .None && rows[1].guard is .None
+    let .Some(frame) = rows[0].frame else { assert false; return }
+    assert proof_text(src, frame.span) == "modifies(log.a[i])"
+    assert t.proofs.terms[frame.places[0].index()].kind is .Index
+    let empty = parse_proof_source("fn f() @proof { fails {}; } {}")?
+    assert empty.proofs.sections[0] is .Header { header: h, .. } && h.clauses[0].kind is .Fails { rows: none } && none.len() == 0
+    let errors = parse_proof_source("fn f() @proof { only_errors; fails { Bad as e => true }; } {}")?
+    assert errors.proofs.sections[0] is .Header { header: h, .. } && h.clauses[0].kind is .OnlyErrors
+}

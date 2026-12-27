@@ -1,0 +1,119 @@
+/// Check a self-contained proof module against the same executable definitions
+/// that supplied its binders. This is a front-end operation, never a verdict.
+/// An open module requires check_logical_module with the checked import catalog.
+namespace blood.check;
+
+priv fn logic_closed_host(tree: blood.Surface, index: u64, module: blood.Hash, names: blood.Names)
+    -> blood.ProofHostOwner fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    let item = tree.items[index]
+    let .Fn { body, generics, .. } = item.kind else { fail logic_fault(item.span, "expected a proof host function") }
+    for generic in generics {
+        if generic.bounds.len() != 0 || generic.relaxed.len() != 0 || generic.default is .Some {
+            fail logic_fault(generic.span, "open proof host requires a checked type catalog")
+        }
+    }
+    let home = logic_path_name(item.ns, item.name)
+    // A standalone source has no workspace authority, even when it writes a
+    // privileged namespace. The empty signature table admits no imported fact.
+    let p = blood.resolve.resolve_presented_at(tree, index.to_u32(), names, "")?
+    let env = blood.Sigs.empty()
+    let sig = sig_of(p.draft.def, env)?
+    let (checked, _) = check_subject_with_sig(move p.draft.clone(), move env, .None, sig, home, "", .None,
+        .None, .None, [], [], .Some(item.ns.clone()), [], item.vis)?
+    if checked.cfg.header.fails.len() != 0 || checked.cfg.header.needs.len() != 0 {
+        fail logic_fault(item.span, "open proof host requires a checked effect catalog")
+    }
+    let material: Vec<u8> = []
+    bind.Pack.pack(module, mut material.items)
+    bind.Pack.pack(home, mut material.items)
+    let seat = blood.ProofSeat { module, owner: blood.digest("blood.proof.host.v1", material.view_of()),
+        signature: sig.hash, body: checked.cfg.header.hash }
+    match blood.proof_checked_owner(tree, body, seat, checked, p) {
+        .Ok(host) => move host
+        .Err(why) => fail logic_fault(item.span, why)
+    }
+}
+
+/// The input consists of annotated scalar functions and logical declarations.
+/// There is no fixture resolver or synthetic checked host on this path.
+/// Reject every unsupported attachment, including on a second definition.
+pub fn check_closed_logic(text: str, module: blood.Hash, inherited: str = "", stored: Option<Vec<u8>> = .None)
+    -> LogicalUnit fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    let tree = blood.parse_proof_source(text, inherited)?
+    logic_closed_tree(tree, module, stored)?
+}
+
+priv fn logic_annotated(tree: blood.Surface, span: blood.TextSpan) -> bool {
+    for section in tree.proofs.sections {
+        let at = logic_site(section)
+        if span.lo <= at.lo && at.hi <= span.hi { return true }
+    }
+    false
+}
+
+priv fn logic_closed_tree(tree: blood.Surface, module: blood.Hash, stored: Option<Vec<u8>>)
+    -> LogicalUnit fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    if tree.proofs.items.len() == 0 && tree.proofs.sections.len() == 0 {
+        fail logic_fault(blood.TextSpan { lo: 0, hi: 0 }, "no logical declarations or proof sections")
+    }
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let rows: Vec<blood.ProofHostOwner> = []
+    for i in 0..tree.items.len() {
+        if logic_annotated(tree, tree.items[i].span) { rows.push(logic_closed_host(tree, i, module, names)?) }
+    }
+    check_logical_module(tree, module, rows, LogicCatalog {}, stored)?
+}
+
+/// Same checked bindings for ingestion and source tools. A second pass over
+/// an already bound tree removes the proof bytes from the body identity.
+pub fn logical_for_path(tree: blood.Surface, path: str) -> LogicalUnit fails { blood.Rejected } {
+    let module = blood.digest("blood.proof.module.v1", std.bytes.of_str(path))
+    if tree.items.any(|item| item.logical.len() != 0) {
+        let fresh = tree.clone()
+        for i in 0..fresh.items.len() { fresh.items[i].logical = [] }
+        return logical_for_path(fresh, path)?
+    }
+    try { logic_closed_tree(tree, module, .None)? } catch {
+        blood.Rejected { diags } => fail blood.Rejected { diags: move diags }
+        LogicFault { span, reason } => fail blood.parse_gap_span(span, .Syntax, reason)
+        blood.Unsupported { .. } => fail blood.parse_gap_span(tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 },
+            .Syntax, "this proof requires an unsupported host or dependency")
+    }
+}
+
+/// Keep the checked definitions of local specifications and lemmas with
+/// every host that can name them. A declaration without an executable
+/// anchor cannot be persisted by the ordinary function writer.
+pub fn attach_logical_unit(mut tree: blood.Surface, path: str) fails { blood.Rejected } {
+    if tree.proofs.sections.len() == 0 {
+        fail blood.parse_gap_span(tree.proofs.items[0].name.span, .Syntax, "logical declarations require a proof host in this file")
+    }
+    let unit = logical_for_path(tree, path)?
+    let d = unit.proof.definition
+    let count: u64 = 0
+    let total: u64 = 0
+    for i in 0..tree.items.len() {
+        let span = tree.items[i].span
+        if !logic_annotated(tree, span) { continue }
+        let local = blood.codec.ProofDefinition { scopes: [] }
+        let owners = Set.new<blood.Hash>()
+        for j in 0..d.attachments.len() {
+            let a = d.attachments[j]
+            if a.seat.body != blood.zero_hash() {
+                let at = unit.proof.origins[j][0].span
+                if at.lo < span.lo || at.hi > span.hi { continue }
+                count += 1
+            }
+            let _ = owners.insert(a.seat.owner)
+            local.attachments.push(a.clone())
+        }
+        for row in d.scopes { if owners.contains(row.owner) { local.scopes.push(row.clone()) } }
+        let raw = (try blood.codec.encode_proofs(local)).ok() ?? fail blood.parse_gap_span(span, .Syntax, "cannot encode the checked proof inventory")
+        total += raw.len()
+        if total > 8388608 { fail blood.parse_gap_span(span, .Syntax, "proof definitions exceed the per-file size limit") }
+        tree.items[i].logical = move raw
+    }
+    if count != tree.proofs.sections.len() {
+        fail blood.parse_gap_span(logic_site(tree.proofs.sections[0]), .Syntax, "incomplete proof host inventory")
+    }
+}

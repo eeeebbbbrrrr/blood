@@ -1,0 +1,63 @@
+namespace blood.check;
+
+priv fn logical_owner(name: str) -> blood.ProofSeat {
+    blood.ProofSeat { module: blood.digest("module", [1u8]), owner: blood.digest("owner", std.bytes.of_str(name)),
+        signature: blood.digest("signature", [1u8]) }
+}
+
+priv fn logical_declarations(src: str) -> bool fails { blood.Rejected } {
+    let tree = blood.parse_proof_source(src)?
+    let inventory = blood.ProofInventory {}
+    for item in tree.proofs.items { inventory.bindings.declarations.push(logical_owner(item.name.name)) }
+    (try bind_logic(tree, LogicCatalog {}, move inventory)) is .Ok
+}
+
+test "logical declarations check their own body, parameters and scoped predicates" {
+    assert logical_declarations("spec fn id(x: u8) -> u8 @proof { ensures { y => y == x }; } { x }")?
+    assert logical_declarations("lemma fn id(n: math.nat) @proof { ensures n >= 0; } { assert n >= 0; }")?
+    assert !logical_declarations("spec fn id(x: u8) -> bool { x }")?
+    assert !logical_declarations("spec fn id(x: u8) -> u8 @proof { ensures { y => y == x }; } { y }")?
+    assert !logical_declarations("lemma fn id(n: math.nat) @proof { ensures n >= 0; } { assert n; }")?
+    assert !logical_declarations("spec fn f() -> u8 { read_device() }")?
+}
+
+priv fn logical_sections(src: str, writable: bool, inherit: bool) -> bool fails { blood.Rejected } {
+    let tree = blood.parse_proof_source(src)?
+    let inventory = blood.ProofInventory {}
+    let seat = logical_owner("f")
+    seat.body = blood.digest("body", [1u8])
+    let x = proof_param("x", "u8")
+    let before: Vec<u32> = []
+    let header: Option<u32> = .None
+    for i in 0..tree.proofs.sections.len() {
+        let site = tree.proofs.sections[i]
+        let host = blood.ProofHost { result: x.binding.ty, visible: [blood.ProofVisible { name: "x", binding: x.binding,
+            available: true, entry: true, mode: if writable { .Mut } else { .View } }] }
+        if site is .Header { header = .Some(i.to_u32()) }
+        else if inherit { host.prior = before.clone(); before.push(i.to_u32()) }
+        inventory.hosts.push(move host)
+        inventory.bindings.sections.push(seat)
+    }
+    for i in 0..tree.proofs.sections.len() {
+        if !(tree.proofs.sections[i] is .Header) { inventory.hosts[i].header = header }
+    }
+    let env = LogicCatalog {}
+    env.failures.insert(seat.owner, [x.binding.ty])
+    (try bind_logic(tree, env, move inventory)) is .Ok
+}
+
+test "frames need exclusive roots and an error binder is visible only to its own promise" {
+    let src = "fn f(mut x: u8) -> u8 fails { u8 } @proof { modifies(x); ensures { r => r == old(x) }; fails { u8 as e when (x > 0) => e == x modifies(x) }; } { x }"
+    assert logical_sections(src, true, true)?
+    assert !logical_sections(src, false, true)?
+    assert !logical_sections("fn f(x: u8) fails { u8 } @proof { fails { bool as e => e }; } {}", false, true)?
+    assert !logical_sections("fn f(x: u8) fails { u8 } @proof { fails { u8 as e when (e > 0) => e == x }; } {}", false, true)?
+}
+
+test "a prior proof block exports only lexical ghost names and snapshot captures" {
+    let src = "fn f(x: u8) @proof { ghost(a: u8); requires x >= a; } { @proof { ghost v = a; snapshot s; }; @proof { set v = x; assert old[s](v) == a; } }"
+    assert logical_sections(src, false, true)?
+    assert !logical_sections(src, false, false)?
+    assert !logical_sections("fn f(x: u8) { @proof { snapshot s; ghost v = x; assert old[s](v) == x; } }", false, true)?
+    assert !logical_sections("fn f(x: u8) { @proof { set x = 0; } }", true, true)?
+}

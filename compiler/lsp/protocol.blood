@@ -239,6 +239,8 @@ pub struct ServerCapabilities {
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,
+    pub completion_provider: ProofCompletionOptions = ProofCompletionOptions {},
+    pub document_formatting_provider: bool = true,
 }
 
 /// Result returned by `initialize`.
@@ -303,7 +305,7 @@ pub struct DidSaveTextDocumentParams {
     @std.Json(omit_empty: true) text: Option<str> = .None,
 }
 
-/// Parameters shared by `textDocument/hover` and `textDocument/definition`.
+/// Parameters shared by hover, definition and completion.
 @derive(std.Json, std.Eq)
 pub struct TextDocumentPositionParams {
     @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,

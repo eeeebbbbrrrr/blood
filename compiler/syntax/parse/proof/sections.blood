@@ -1,0 +1,120 @@
+namespace blood;
+
+priv fn proof_steps(mut c: ParseCursor, mut tree: Surface, empty: bool) -> Vec<ProofStep> fails { Rejected } {
+    expect_punct(mut c, .LBrace)?
+    let steps: Vec<ProofStep> = []
+    while !at_punct(c, .RBrace) {
+        let head = peek_token(c)
+        let kind: ProofStepKind = match word_token_text(head) {
+            "ghost" => {
+                skip_token(mut c)
+                let word = proof_word(mut c)?
+                let ty: Option<ProofLogicType> = if eat_punct(mut c, .Colon) {
+                    .Some(proof_logic_type(mut c, mut tree)?)
+                } else { .None }
+                expect_punct(mut c, .Assign)?
+                let value = proof_expr(mut c, mut tree)?
+                .Ghost { word, ty, value }
+            }
+            "set" => {
+                skip_token(mut c)
+                let word = proof_word(mut c)?
+                expect_punct(mut c, .Assign)?
+                let value = proof_expr(mut c, mut tree)?
+                .Set { word, value }
+            }
+            "snapshot" => {
+                skip_token(mut c)
+                .Snapshot { word: proof_word(mut c)? }
+            }
+            "assert" => {
+                skip_token(mut c)
+                .Assert { predicate: proof_expr(mut c, mut tree)? }
+            }
+            "apply" => {
+                skip_token(mut c)
+                let at = peek_lo(c)
+                let call = proof_path_term(mut c, mut tree)?
+                if !(tree.proofs.terms[call.index()].kind is .Call) { fail parse_gap(at, "expected a lemma call") }
+                .Apply { call }
+            }
+            _ => fail parse_gap(head.span.lo, "expected a proof step")
+        }
+        expect_punct(mut c, .Semi)?
+        steps.push(ProofStep { span: parsed_span(c, head.span.lo), kind })
+    }
+    if !empty && steps.len() == 0 { fail parse_gap(peek_lo(c), "expected a proof step") }
+    skip_token(mut c)
+    steps
+}
+
+@inline
+priv fn proof_decl_head(c: ParseCursor) -> bool {
+    if !(next_kind(c) is .Keyword { k: .Fn }) || !(peek_kind(c) is .Word) { return false }
+    c.tokens[c.pos].text == "spec" || c.tokens[c.pos].text == "lemma"
+}
+
+priv fn parse_proof_decl(mut c: ParseCursor, mut tree: Surface, ns: str, vis: Vis, vis_span: TextSpan, lo: u32) -> ProofDecl fails { Rejected } {
+    let marker = peek_span(c)
+    proof_admit(c, marker)?
+    let spec = take_token(mut c).text == "spec"
+    expect_kw(mut c, .Fn)?
+    let name = proof_word(mut c)?
+    let generics = parse_generics(mut c, mut tree)?
+    let params = proof_binders(mut c, mut tree, true)?
+    let kind: ProofDeclKind = if spec {
+        expect_punct(mut c, .Arrow)?
+        let ret = proof_logic_type(mut c, mut tree)?
+        let header = optional_proof_header(mut c, mut tree, .Spec)?
+        let body = proof_braced(mut c, mut tree)?
+        .Spec { ret, header, body }
+    } else {
+        let header = proof_header(mut c, mut tree, .Lemma)?
+        let body = proof_steps(mut c, mut tree, true)?
+        .Lemma { header, body }
+    }
+    ProofDecl { span: parsed_span(c, lo), marker, ns: ns.clone(), vis, vis_span, name, generics, params, kind }
+}
+
+/// Named paths are syntactic here. Whether the name denotes a direct
+/// function or a local closure is a separate resolution question.
+priv fn proof_named_call(tree: Surface, call: SurfaceExprId) -> bool {
+    let id = match tree.exprs[call.index()].kind {
+        .Call { callee, .. } => callee
+        .DotCall { recv, .. } => recv
+        _ => return false
+    }
+    loop {
+        match tree.exprs[id.index()].kind {
+            .Path | .Pinned => return true
+            .Field { base, .. } | .Applied { base, .. } => id = base
+            _ => return false
+        }
+    }
+}
+
+priv fn proof_actuals(mut c: ParseCursor, mut tree: Surface, call: SurfaceExprId, parenthesized: bool) fails { Rejected } {
+    if parenthesized || c.pos == 0 || !(c.tokens[c.pos - 1].kind is .Punct { p: .RParen }) ||
+        tree.exprs[call.index()].span.hi != c.last_hi || !proof_named_call(tree, call) {
+        fail parse_gap(peek_lo(c), "ghost arguments must immediately follow a direct named call")
+    }
+    let marker = proof_take_marker(mut c, .LParen)?
+    let args = proof_arguments(mut c, mut tree, false)?
+    let span = parsed_span(c, marker.lo)
+    tree.proofs.sections.push(.Arguments { call, marker, span, args })
+}
+
+/// A local section is attached once the enclosing block has an arena id.
+/// Its position is measured before the block's let and defer prefixes fold.
+priv struct PendingProof {
+    priv before: u64
+    priv marker: TextSpan
+    priv span: TextSpan
+    priv steps: Vec<ProofStep>
+}
+
+priv fn proof_local(mut c: ParseCursor, mut tree: Surface, before: u64) -> PendingProof fails { Rejected } {
+    let marker = proof_take_marker(mut c, .LBrace)?
+    let steps = proof_steps(mut c, mut tree, false)?
+    PendingProof { before, marker, span: parsed_span(c, marker.lo), steps }
+}

@@ -1,0 +1,64 @@
+/// Scope data for proof binding. Surface ids identify occurrences only within
+/// this parsed file. The checked owner and its signature supply identity.
+namespace blood;
+
+/// Canonical primitive domains shared by typed hosts and logical expressions.
+/// Named, refined and composite types require a resolved key from the caller.
+pub fn proof_builtin_type(name: str) -> Hash {
+    match name {
+        "bool" | "()" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" =>
+            digest("blood.proof.builtin.v1", std.bytes.of_str(name))
+        _ => zero_hash()
+    }
+}
+
+/// A let, state loop or simple for binder, identified by its own executable
+/// expression and its position at that expression. Sibling scopes may reuse names.
+@derive(Copy)
+pub struct ProofLocalType {
+    pub host: SurfaceExprId
+    pub index: u32 = 0
+    pub ty: Hash
+}
+
+/// One checked executable function or concrete method. The base seat has
+/// site and scope zero. Its body hash belongs to this checked implementation.
+pub struct ProofHostOwner {
+    pub body: SurfaceExprId
+    pub seat: ProofSeat
+    pub params: Vec<Hash>
+    pub result: Hash
+    pub locals: Vec<ProofLocalType> = []
+}
+
+/// The current spelling resolves to this exact binding. A shadowing local
+/// hides an entry formal even inside old(). An unavailable value still
+/// shadows outer bindings and cannot authorize an observation.
+pub struct ProofVisible {
+    /// Transient written host for editor navigation. A parameter uses its
+    /// function body. A local uses its own let, state loop or for expression.
+    pub source: Option<SurfaceExprId> = .None
+    pub name: str
+    pub binding: ProofUse
+    pub mode: Binder
+    pub entry: bool
+    pub available: bool
+}
+
+/// The ordered host environment for one section. A header's result type
+/// applies only inside a logical result clause. The lexical predecessors
+/// identify sections introducing ghost variables and snapshot labels.
+pub struct ProofHost {
+    pub visible: Vec<ProofVisible> = []
+    pub result: Hash = zero_hash()
+    pub loops: Vec<SurfaceExprId> = []
+    pub prior: Vec<u32> = []
+    pub header: Option<u32> = .None
+}
+
+/// Hosts and bindings.sections both use Surface.proofs.sections order.
+/// The term checker finishes bindings after validating each observation.
+pub struct ProofInventory {
+    pub bindings: ProofBindings = ProofBindings {}
+    pub hosts: Vec<ProofHost> = []
+}

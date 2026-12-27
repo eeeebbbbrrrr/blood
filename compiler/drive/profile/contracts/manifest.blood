@@ -197,6 +197,7 @@ priv fn contract_discover(
     let d = ContractDef { id: member.id.clone(), name: member.name.clone(), file: member.file.clone(), goals: [] }
     let ctx = contract_context(sites, u.def, member)
     let body = contract_point(d.file, .None, ctx)
+    contract_logical_goals(mut d, member, ctx, body)
     let failure_types = contract_failure_locals(prog, bodies, at, prog.units[u.ui].unit.unit)
     let needs_exit = failure_types.len() != 0 || f.fails is .Some
     let assumptions: Vec<str> = []

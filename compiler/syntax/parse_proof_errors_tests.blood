@@ -1,0 +1,154 @@
+namespace blood;
+
+test "proof terms share operator precedence and distinguish escaped names from built-ins" {
+    let src = "spec fn test_math(x: u32, y: u32) -> bool { x + y * 2 < 9 && x == 0 || !(x >= y) }\nfn f() { @proof { assert old(x) == r#old(x); assert m.old(x) == old(a[i]); assert r#forall(x) == exists (v: u32) { v == x }; assert if p { math.len(xs) == math.size(tree) } else { false }; assert math.narrow<u8>(math.int(x) / -2) == copy<u8>(x); assert r#math.int(x) == math.int(x); } }"
+    let t = parse_proof_source(src)?
+    let .Spec { body, .. } = t.proofs.items[0].kind else { assert false; return }
+    let .Binary { op: .Or, lhs, rhs, operator } = t.proofs.terms[body.index()].kind else { assert false; return }
+    assert proof_text(src, operator) == "||"
+    assert t.proofs.terms[rhs.index()].kind is .Unary { op: .Not, .. }
+    let .Binary { op: .And, lhs: cmp, .. } = t.proofs.terms[lhs.index()].kind else { assert false; return }
+    let .Binary { op: .Lt, lhs: sum, .. } = t.proofs.terms[cmp.index()].kind else { assert false; return }
+    let .Binary { op: .Add, rhs: product, .. } = t.proofs.terms[sum.index()].kind else { assert false; return }
+    assert t.proofs.terms[product.index()].kind is .Binary { op: .Mul, .. }
+    let snapshots: u64 = 0
+    let calls: u64 = 0
+    for term in t.proofs.terms {
+        if term.kind is .Old { snapshots += 1 }
+        if term.kind is .Call { calls += 1 }
+    }
+    assert snapshots == 2 && calls == 5
+    assert t.proofs.terms.any(|e| e.kind is .Narrow)
+    assert t.proofs.terms.any(|e| e.kind is .Literal { spelling } && spelling == "-2")
+    assert t.proofs.terms.any(|e| e.kind is .Math { op: .Len, .. })
+    assert t.proofs.terms.any(|e| e.kind is .Math { op: .Size, .. })
+    assert t.proofs.terms.any(|e| e.kind is .If)
+    assert t.proofs.terms.any(|e| e.kind is .Call { types, .. } && types.len() == 1)
+}
+
+test "proof declarations reject misplaced headers, invalid owners and out of order clauses" {
+    for src in [
+        "fn f() @ proof { requires true; } {}",
+        "fn f() @proof /* note */ { requires true; } {}",
+        "fn f() @r#proof { requires true; } {}",
+        "fn f() @proof { requires true; } @proof { requires true; } {}",
+        "fn f() @proof { requires true; } requires true {}",
+        "fn f() @proof { requires true; } pub fn next() -> u8 { 1 }",
+        "fn f() @proof { requires true; } = @intrinsic(\"test\");",
+        "fn f() requires @proof { requires true; } {}",
+        "trait T { fn f() @proof { ensures { r => true }; }; }",
+        "service S { fn f() @proof { modifies(); }; }",
+        "extern service S { fn f() @proof { modifies(); } = \"f\"; }",
+        "layer L(): S { fn f() @proof { modifies(); } {} }",
+        "fn f() { let k = |x: u8| @proof { requires true; } { x } }",
+        "fn f() @proof {} {}",
+        "fn f() @proof { ensures true; } {}",
+        "fn f() @proof { requires true; ghost(x: u8); } {}",
+        "fn f(x: u8) @proof { ghost(x: u8); } {}",
+        "fn f() @proof { ghost(x: u8, x: bool); } {}",
+        "fn f() @proof { ghost(); } {}",
+        "fn f() @proof { modifies(); modifies(x); } {}",
+        "fn f() @proof { fails { Bad as e => true, }; } {}",
+        "fn f() @proof { fails { Bad e => true }; } {}",
+        "fn f() @proof { fails { Bad as e when true => true }; } {}",
+        "fn f() @proof { only_errors; fails {}; } {}",
+        "fn f() @proof { succeeds true; only_errors; fails { Bad as e => true }; } {}",
+        "fn f() @proof { modifies(f(x)); } {}",
+        "spec fn f(x: u8) -> u8 @proof { modifies(); } { x }",
+        "spec fn f(mut x: u8) -> u8 { x }",
+        "spec fn f(x: u8) -> u8 needs { S } { x }",
+        "spec fn f(x: u8) -> u8;",
+        "lemma fn f() {}",
+        "lemma fn f() @proof { requires true; } {}",
+        "lemma fn f() @proof { ensures { r => true }; } {}",
+        "lemma fn f() @proof { ensures true; };"
+    ] {
+        assert proof_refused(src)
+    }
+}
+
+test "proof statements, call arguments and loop annotations have distinct placements" {
+    let t = parse_proof_source("impl T for U { fn f() @proof { modifies(); } { pkg.f<u8>(1) @proof(2) } }")?
+    assert t.members.len() == 1 && t.proofs.sections.len() == 2
+    assert t.proofs.sections[0] is .Arguments { call, .. } && t.exprs[call.index()].kind is .DotCall
+    for body in [
+        "while @proof { invariant true; } {}",
+        "while ready() @proof { assert true; } {}",
+        "loop @proof { invariant true; decreases(); } {}",
+        "loop @proof { decreases(1); decreases(2); } {}",
+        "loop {} ; @proof { invariant true; }",
+        "for k in 0..n @proof { requires true; } {}",
+        "@proof { assert true; } x",
+        "@proof { x => x }",
+        "@proof { x: 1 }",
+        "@proof { assert ; }",
+        "@proof { assert true }",
+        "@proof { assert true\nassert true; }",
+        "@proof { set x.a = 1; }",
+        "@proof { apply f; }",
+        "@proof { snapshot; }",
+        "@proof {}",
+        "f(@proof { assert true; })",
+        "let x = @proof { assert true; }",
+        "f() @proof()",
+        "f() @proof(1,)",
+        "f() @proof(x) @proof(y)",
+        "f()\n@proof(x)",
+        "f @proof(x)",
+        "(f)(x) @proof(1)",
+        "factory()(x) @proof(1)",
+        "f { x => x } @proof(1)"
+    ] {
+        assert proof_refused("fn f() { $body }")
+    }
+}
+
+test "logical grammar rejects nonplaces, malformed binders, comparison chains and executable effects" {
+    for predicate in [
+        "exists (y) { y }",
+        "forall () { true }",
+        "forall (x: u8, x: u8) { true }",
+        "forall (x: u8,) { true }",
+        "0 <= j < 2",
+        "i == j < k",
+        "old(1)",
+        "old(a[old(i)])",
+        "old(a[1..2])",
+        "old[here]()",
+        "math.narrow<bool>(n)",
+        "math.narrow<u32.Bad>(n)",
+        "math.int(x, y)",
+        "if x { y }",
+        "x = 1",
+        "f(mut x)",
+        "x..y",
+        "|x| x",
+        "fail Bad",
+        "a()()"
+    ] {
+        assert proof_refused("fn f() { @proof { assert $predicate; } }")
+    }
+    let _ = parse_proof_source("spec fn f() -> bool { (a < b) == (b < c) }")?
+}
+
+test "proof errors retain the offending source byte and reject excessive recursion" {
+    for (prefix, suffix) in [
+        ("fn f() @proof { requires true", " } {}"),
+        ("fn f() @proof { modifies(); ", "modifies(); } {}"),
+        ("fn f() @proof { modifies(); } ", "pub fn next() -> u8 { 1 }"),
+        ("fn f() { @proof { assert ", "; } }"),
+        ("fn f() { @proof { assert 0 <= i ", "< 4; } }"),
+        ("fn f() { @proof { assert j == i ", "< 4; } }"),
+        ("fn f() { @proof { assert forall (i: u8, ", "i: u8) { true }; } }")
+    ] {
+        let src = "$prefix$suffix"
+        let at = prefix.len() + (if suffix.starts_with(" ") { 1u64 } else { 0u64 })
+        assert try { let _ = parse_proof_source(src)?; false } catch {
+            Rejected { diags } => diags.len() != 0 && parse_offset(diags[0]).to_u64() == at
+        }
+    }
+    let deep = "fn f() { @proof { assert "
+    for _ in 0..MAX_PARSE_DEPTH.to_u64() { deep.push("!") }
+    deep.push("true; } }")
+    assert proof_refused(deep)
+}

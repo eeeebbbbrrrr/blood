@@ -24,7 +24,9 @@ pub const MAX_PARSE_DEPTH: u32 = 128
 /// continuations without `is`, `expr_head_before_is`, and typed trailing pipe closures in
 /// prefer-fields `if` conditions. `match_header` is true while parsing a `match` scrutinee, where a
 /// nested `match` may be followed by the outer arm list.
-pub struct ParseCursor { pub tokens: Vec<LexToken>, pub pos: u64, pub quote_depth: u32 = 0, pub pattern: bool = false, pub generic_depth: u32 = 0, pub depth: u32 = 0, pub angle_tail: Option<AngleTail> = .None, pub last_hi: u32 = 0, pub binds: Vec<BlockPrefix> = [], pub if_cond_depth: u32 = 0, pub if_cond_prefer_fields: bool = false, pub match_header: bool = false }
+/// Only a proof-aware consumer may request proof nodes. Every independent
+/// data, expression, quote or pattern parser starts with this switched off.
+pub struct ParseCursor { pub tokens: Vec<LexToken>, pub pos: u64, pub quote_depth: u32 = 0, pub pattern: bool = false, pub generic_depth: u32 = 0, pub depth: u32 = 0, pub angle_tail: Option<AngleTail> = .None, pub last_hi: u32 = 0, pub binds: Vec<BlockPrefix> = [], pub if_cond_depth: u32 = 0, pub if_cond_prefer_fields: bool = false, pub match_header: bool = false, pub allow_proofs: bool = false }
 pub fn peek_token(c: ParseCursor) -> LexToken {
     match c.angle_tail {
         Option.Some(t) => LexToken { text: Tokens.spelling(t.p), kind: Tok.Punct { p: t.p }, span: t.span, newline: false },
@@ -194,7 +196,7 @@ priv fn parse_scratch_keep_vec<T>(mut dst: Vec<T>, move src: Vec<T>, max_cap: u6
 
 /// Return `s`'s cleared arena vectors to `scratch` for reuse by a later `parse_scoped_with_scratch`.
 pub fn parse_scratch_recycle(mut scratch: ParseScratch, move s: Surface) {
-    let Surface { ns: _, ns_span: _, docs, items, members, scopes, exprs, types, pats } = move s
+    let Surface { ns: _, ns_span: _, docs, items, members, scopes, exprs, types, pats, proofs: _ } = move s
     parse_scratch_keep_vec(mut scratch.surface.docs, move docs, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.items, move items, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.members, move members, PARSE_SCRATCH_MAX_OTHER)
@@ -220,6 +222,7 @@ priv fn parse_scratch_take_surface(mut scratch: ParseScratch, src_len: u64) -> S
     tree.docs.clear()
     tree.members.clear()
     tree.scopes.clear()
+    tree.proofs = SurfaceProofs {}
     if src_len >= 256u64 {
         parse_scratch_prep_vec(mut tree.items, src_len / 512u64 + 2u64)
         parse_scratch_prep_vec(mut tree.exprs, src_len / 32u64)
@@ -404,7 +407,18 @@ pub fn parse_scoped(src: str, inherited: str) -> Surface fails { Rejected } {
 /// refusal) and `scratch.surface` (when recycled via [[parse_scratch_recycle]] or on refusal),
 /// and honoring `scratch.keep_doc_text`.
 pub fn parse_scoped_with_scratch(src: str, inherited: str, mut scratch: ParseScratch) -> Surface fails { Rejected } {
-    try { parse_scoped_body_with(src, inherited, mut scratch)? } catch { Rejected { diags } => fail parse_widen_sites(src, diags) }
+    try { parse_scoped_body_with(src, inherited, mut scratch, false)? } catch { Rejected { diags } => fail parse_widen_sites(src, diags) }
+}
+
+/// Parse a complete file for tools that preserve and inspect `Surface.proofs`.
+pub fn parse_proof_source(src: str, inherited: str = "") -> Surface fails { Rejected } {
+    let scratch = parse_scratch_new()
+    parse_proof_source_with_scratch(src, inherited, mut scratch)?
+}
+
+/// Callers must bind all sections before consuming executable items.
+pub fn parse_proof_source_with_scratch(src: str, inherited: str, mut scratch: ParseScratch) -> Surface fails { Rejected } {
+    try { parse_scoped_body_with(src, inherited, mut scratch, true)? } catch { Rejected { diags } => fail parse_widen_sites(src, diags) }
 }
 
 /// A refusal names a byte; at a token's start that byte is the token's, so the snippet underlines
@@ -500,7 +514,7 @@ priv fn parse_check_src_len(len: u64) fails { Rejected } {
 }
 
 /// A body parsed on its own, so `parse_scoped_with_scratch` widens every refusal it raises.
-priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScratch) -> Surface fails { Rejected } {
+priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScratch, allow_proofs: bool) -> Surface fails { Rejected } {
     parse_check_src_len(src.len)?
     let tree = parse_scratch_take_surface(mut scratch, src.len)
     let tokens = std.mem.take(mut scratch.tokens)
@@ -515,7 +529,7 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
     }
     let binds = std.mem.take(mut scratch.binds)
     binds.clear()
-    let c = ParseCursor { tokens: move tokens, pos: 0, binds: move binds }
+    let c = ParseCursor { tokens: move tokens, pos: 0, binds: move binds, allow_proofs }
     let err: Option<Vec<Diag>> = try {
         if tree.docs.len() != 0 { docs_attached(src, tree.docs)? }
         let namespace_offset: Option<u32> = if at_kw(c, Keyword.Namespace) { Option.Some(peek_lo(c)) } else { Option.None }
@@ -540,6 +554,12 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
                 let attrs = parse_attrs(mut c, mut tree)?
                 let head = peek_lo(c)
                 let (vis, vis_span) = parse_vis(mut c)?
+                if proof_decl_head(c) {
+                    if attrs.len() != 0 { fail parse_gap(lo, "proof declarations take no attributes") }
+                    let decl = parse_proof_decl(mut c, mut tree, current, vis, vis_span, lo)?
+                    tree.proofs.items.push(move decl)
+                    continue
+                }
                 let ownership = parse_decl_ownership(mut c)?
                 parse_item(mut c, mut tree)?
                 let i = tree.items.len() - 1

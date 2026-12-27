@@ -13,6 +13,23 @@ test "single origin callback resolution rejects cycles and more than one reachin
     assert callback_creation(defs, 2) is .None
 }
 
+test "a spare closure register does not introduce another target but a returned or defined handle does" {
+    let f = contract_missing_body()
+    let handles: Vec<bool> = [false, true, true]
+    let make = compiler.BirInst { origin: .None, body_start: 0, body_len: 0,
+        op: .MakeStackFn { dst: 1, code: 0, captures: [] } }
+    f.reg_types = [0, 1, 1]
+    f.blocks.push(compiler.BirBlock { id: 0, label: "entry", insts: [make.clone()],
+        term: .Return { value: 0, origin: .None }, loop_origin: .None })
+    assert relay_register(f, handles) == .Some(1u32)
+    f.blocks[0].term = .Return { value: 2, origin: .None }
+    assert relay_register(f, handles) is .None
+    f.blocks[0].term = .Return { value: 0, origin: .None }
+    make.op = .MakeStackFn { dst: 2, code: 0, captures: [] }
+    f.blocks[0].insts.push(move make)
+    assert relay_register(f, handles) is .None
+}
+
 test "known fn values preserve lifted goals and mutable actuals without assuming external callback behavior" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "callback-proof")?)?

@@ -17,6 +17,7 @@ priv struct RelayPlan {
     priv child: u64
     priv parameter: u64
     priv handle: u32
+    priv handles: Vec<bool>
     priv stage: Option<u32>
     priv captured: compiler.BirTypeNode
     priv mode: compiler.ParamConvention
@@ -101,18 +102,32 @@ priv fn relay_edges(pr: blood.smt.Proc, parameter: u64, mode: compiler.ParamConv
     .Some(move edges)
 }
 
+/// The writer reserves register types for staged arguments, including
+/// registers it never emits. Only an actual stack closure can supply the
+/// relay. Reject uses in control flow or ownership independently of calls.
+priv fn relay_register(f: compiler.BirFunction, handles: Vec<bool>) -> Option<u32> {
+    let handle: Option<u32> = .None
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        reads.clear()
+        compiler.BirIds.push_reads(block.term, mut reads)
+        for inst in block.insts {
+            compiler.BirIds.push_reads(inst.ownership, mut reads)
+            let .MakeStackFn { dst, .. } = inst.op else { continue }
+            if handle is .Some || !handles[dst.to_u64()] { return .None }
+            handle = .Some(dst)
+        }
+        if reads.any(|r| handles[r.to_u64()]) { return .None }
+    }
+    handle
+}
+
 priv fn relay_plan(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, p: blood.smt.Program,
     rep: ContractReport, parent: u64, incoming: Vec<u64>) -> Option<RelayPlan> {
     let caller = p.procs[parent]
     let f = caller.f
-    let handle: Option<u32> = .None
-    for i in 0..f.reg_types.len() {
-        if callback_handle(caller, f.reg_types[i]) {
-            if handle is .Some { return .None }
-            handle = .Some(i.to_u32())
-        }
-    }
-    let reg = handle?
+    let handles = [callback_handle(caller, ty) for ty in f.reg_types]
+    let reg = relay_register(f, handles)?
     if callback_handle(caller, f.return_type) { return .None }
     // A borrowed closure currently crosses the call ABI by place. Allow
     // only the compiler's temporary with one write and one direct use.
@@ -130,6 +145,8 @@ priv fn relay_plan(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, p: 
         for i in 0..f.blocks[b].insts.len() {
             let op = f.blocks[b].insts[i].op
             let ids = compiler.local_operands(op)
+            if ids.defs.any(|r| r != reg && handles[r.to_u64()]) ||
+                ids.reads.any(|r| r != reg && handles[r.to_u64()]) { return .None }
             if ids.defs.contains(reg) {
                 if made is .Some || !(op is .MakeStackFn) { return .None }
                 made = .Some((b, i))
@@ -191,7 +208,7 @@ priv fn relay_plan(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, p: 
     let edges = relay_edges(relay, parameter, mode)?
     let site = CallbackSite { block, inst, creation_block, creation_inst, arguments: args.len(),
         captures: [place.root], mutable: if mode is .Inout { [place.root] } else { [] } }
-    .Some(RelayPlan { at, child, parameter, handle: reg, stage, captured: caller.types[slot.ty.to_u64()].clone(), mode,
+    .Some(RelayPlan { at, child, parameter, handle: reg, handles: move handles, stage, captured: caller.types[slot.ty.to_u64()].clone(), mode,
         site, call: .Call { dst, callee, args: move actual }, edges })
 }
 
@@ -231,7 +248,9 @@ priv fn callback_relays(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>
         let maker = plan.site
         let unit = bodies.program.procs[i].types.len().to_u32()
         bodies.program.procs[i].types.push(.Unit)
-        bodies.program.procs[i].f.reg_types[plan.handle.to_u64()] = unit
+        for j in 0..plan.handles.len() {
+            if plan.handles[j] { bodies.program.procs[i].f.reg_types[j] = unit }
+        }
         if plan.stage is .Some(s) { bodies.program.procs[i].f.slots[s.to_u64()].ty = unit }
         bodies.program.procs[i].f.blocks[maker.creation_block].insts[maker.creation_inst].op = .Const { dst: plan.handle, value: .Unit }
         bodies.program.procs[i].f.blocks[maker.block].insts[maker.inst].op = move plan.call

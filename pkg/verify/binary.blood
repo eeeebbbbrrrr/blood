@@ -15,6 +15,7 @@ pub trait BitInvariant {
 /// Both actions are offered at every state, including actions the abstract
 /// machine refuses everywhere. This gives the concrete refinement check a
 /// complete action alphabet without trusting a caller-supplied list.
+@derive(Copy)
 pub struct BitSpec<M, O> { pub machine: M }
 
 impl<M: BitMachine<O> + BitInvariant, O> Model<u64, bool> for BitSpec<M, O> {
@@ -33,6 +34,7 @@ impl<M, O> Named<bool> for BitSpec<M, O> {
     fn action_name(_m: Self, input: bool) -> str { if input { "one" } else { "zero" } }
 }
 
+@derive(Copy)
 priv struct BitRun<T, O> {
     priv machine: T
     priv state: u64

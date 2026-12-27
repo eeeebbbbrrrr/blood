@@ -34,20 +34,20 @@ priv fn logic_words(storage: blood.Hash, ty: LogicType, words: [u64], initialize
     .Some(LogicView { storage, initialized: move full, start: 0, length: initialized })
 }
 
-priv fn LogicView.length(x: LogicView) -> u64 { x.length }
+pub fn LogicView.length(x: LogicView) -> u64 { x.length }
 
-priv fn LogicView.slice(x: LogicView, lo: u64, hi: u64) -> Option<LogicView> {
+pub fn LogicView.slice(x: LogicView, lo: u64, hi: u64) -> Option<LogicView> {
     if lo > hi || hi > x.length { return .None }
     logic_view(x.storage, x.initialized, x.start + lo, hi - lo)
 }
 
-priv fn LogicView.contents(x: LogicView) -> Option<LogicModel> {
+pub fn LogicView.contents(x: LogicView) -> Option<LogicModel> {
     x.initialized.slice(x.start, x.start + x.length)
 }
 
 /// The executable index must equal the absolute address of the logical
 /// element and the observed value must match that initialized element.
-priv fn LogicView.read_agrees(x: LogicView, storage: blood.Hash, index: u64, physical: u64, read: LogicModel) -> bool {
+pub fn LogicView.read_agrees(x: LogicView, storage: blood.Hash, index: u64, physical: u64, read: LogicModel) -> bool {
     if storage != x.storage || index >= x.length || physical != x.start + index { return false }
     let .Some(v) = x.initialized.at(physical) else { return false }
     v == read
@@ -55,7 +55,7 @@ priv fn LogicView.read_agrees(x: LogicView, storage: blood.Hash, index: u64, phy
 
 /// Check an in-place store. Compare the whole initialized prefix so changes
 /// outside this view, a resize or a reallocation cannot escape the frame.
-priv fn LogicView.write_agrees(x: LogicView, index: u64, physical: u64, value: LogicModel, after: LogicView) -> bool {
+pub fn LogicView.write_agrees(x: LogicView, index: u64, physical: u64, value: LogicModel, after: LogicView) -> bool {
     if x.storage != after.storage || x.start != after.start || x.length != after.length ||
         index >= x.length || physical != x.start + index { return false }
     let .Some(expected) = x.initialized.store(physical, value) else { return false }

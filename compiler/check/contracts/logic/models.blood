@@ -85,7 +85,7 @@ pub fn LogicModel.integer(x: LogicModel) -> Option<std.bigint.BigInt> {
     if x.data is .Number { value } { .Some(value.clone()) } else { .None }
 }
 
-priv fn LogicModel.sequence(element: blood.Hash, items: Vec<LogicModel>) -> Option<LogicModel> {
+pub fn LogicModel.sequence(element: blood.Hash, items: Vec<LogicModel>) -> Option<LogicModel> {
     let ty = logic_collection(.Sequence { element })?
     if items.any(|x| x.ty.key != element) { return .None }
     .Some(LogicModel { ty, data: .Ordered { tag: .None, fields: items.clone() } })
@@ -122,7 +122,7 @@ pub fn LogicModel.store(x: LogicModel, i: u64, value: LogicModel) -> Option<Logi
     model_replace(x, .None, i, value)
 }
 
-priv fn LogicModel.empty(sort: LogicSort) -> Option<LogicModel> {
+pub fn LogicModel.empty(sort: LogicSort) -> Option<LogicModel> {
     if !(sort is .FiniteSet | .Multiset | .FiniteMap) { return .None }
     .Some(LogicModel { ty: logic_collection(sort)?, data: .Keyed { rows: [] } })
 }

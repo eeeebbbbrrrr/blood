@@ -9,7 +9,7 @@ pub struct ProductInit {
     priv fields: Vec<Option<LogicModel>>
 }
 
-priv fn ModelLayout.begin(layout: ModelLayout, tag: Option<u64>) -> Option<ProductInit> {
+pub fn ModelLayout.begin(layout: ModelLayout, tag: Option<u64>) -> Option<ProductInit> {
     for i in 0..layout.cases.len() {
         if layout.cases[i].tag == tag {
             return .Some(ProductInit { layout: layout.clone(), row: i,
@@ -19,21 +19,21 @@ priv fn ModelLayout.begin(layout: ModelLayout, tag: Option<u64>) -> Option<Produ
     .None
 }
 
-priv fn ProductInit.put(mut state: ProductInit, tag: Option<u64>, field: u64, value: LogicModel) -> bool {
+pub fn ProductInit.put(mut state: ProductInit, tag: Option<u64>, field: u64, value: LogicModel) -> bool {
     let row = state.layout.cases[state.row]
     if row.tag != tag || field >= row.fields.len() || row.fields[field] != value.ty.key { return false }
     state.fields[field] = .Some(value.clone())
     true
 }
 
-priv fn ProductInit.take(mut state: ProductInit, tag: Option<u64>, field: u64) -> Option<LogicModel> {
+pub fn ProductInit.take(mut state: ProductInit, tag: Option<u64>, field: u64) -> Option<LogicModel> {
     if state.layout.cases[state.row].tag != tag || field >= state.fields.len() { return .None }
     let value = state.fields[field].clone()
     state.fields[field] = .None
     value
 }
 
-priv fn ProductInit.bind_fields(state: ProductInit, tag: Option<u64>, indices: Vec<u64>) -> Option<Vec<LogicModel>> {
+pub fn ProductInit.bind_fields(state: ProductInit, tag: Option<u64>, indices: Vec<u64>) -> Option<Vec<LogicModel>> {
     if state.layout.cases[state.row].tag != tag { return .None }
     let values: Vec<LogicModel> = []
     for index in indices {
@@ -43,7 +43,7 @@ priv fn ProductInit.bind_fields(state: ProductInit, tag: Option<u64>, indices: V
     .Some(move values)
 }
 
-priv fn ProductInit.finish(state: ProductInit) -> Option<LogicModel> {
+pub fn ProductInit.finish(state: ProductInit) -> Option<LogicModel> {
     let fields: Vec<LogicModel> = []
     for field in state.fields { fields.push(field.clone()?) }
     LogicModel.product(state.layout, state.layout.cases[state.row].tag, fields)

@@ -156,6 +156,7 @@ priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, coun
 
 /// One procedure and parameter rule set per ready unit, in inventory order.
 priv struct ContractBodies {
+    ptr_width: compiler.PtrWidth
     program: blood.smt.Program = blood.smt.Program { procs: [] }
     rules: Vec<Vec<blood.smt.ParamRule>> = []
 }
@@ -198,7 +199,8 @@ priv fn contract_bodies(
         if index.contains(hash) { return .Err("duplicate proof body ${hash.hex()}") }
         index.insert(hash, at)
     }
-    let bodies = ContractBodies {}
+    let target = compiler.target_from_triple(prog.target) ?? return .Err("unrecognized proof target ${prog.target}")
+    let bodies = ContractBodies { ptr_width: compiler.target_ptr_width(target) }
     for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
     for f in move verified {
         let u = units[bodies.program.procs.len()]
@@ -273,9 +275,10 @@ priv fn contract_jobs(units: Vec<ContractUnit>, bodies: ContractBodies, sites: I
     }
     // Every body is decoded by now, and encoding one function only reads them.
     let program = bodies.program
+    let ptr_width = bodies.ptr_width
     let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding {
-            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true })
+            blood.smt.encode(program, p.at, p.params, blood.smt.Feasibility { domain: p.domain, normal_exit: true, safety: true, ptr_width })
         })
     }
     let out: Vec<ContractJob> = []

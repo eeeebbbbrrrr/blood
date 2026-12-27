@@ -1,0 +1,158 @@
+namespace blood.check;
+
+/// Every formal has a complete domain. Use the same mapping as quantifier
+/// instantiation, including the unsigned representation of signed bytes.
+priv fn lemma_radix(ty: LogicType, node: u64) -> u64 fails { LemmaStop } {
+    match ty.sort {
+        .Unit => 1
+        .Bool => 2
+        .Machine { bits, .. } if bits > 0 && bits <= 8 => 1u64 << bits.to_u64()
+        _ => fail lemma_open(node, "unsupported or unbounded lemma formal")
+    }
+}
+
+priv fn lemma_domain(mut formals: Vec<LogicType>, nodes: Vec<blood.codec.ProofNode>, state: QuantState)
+    -> u64 fails { LemmaStop }
+{
+    if nodes[1].arity > 8 { fail lemma_open(1, "too many lemma formals") }
+    let total = 1u64
+    for j in 0..nodes[1].arity {
+        let i = 2 + j
+        let ty = state.types.lookup(nodes[i].resolved.ty) ?? fail lemma_open(i, "unsupported formal type")
+        let radix = lemma_radix(ty, i)?
+        if total > 65536 / radix { fail lemma_open(i, "excessive lemma domain") }
+        total *= radix
+        formals.push(ty)
+    }
+    total
+}
+
+priv fn lemma_bind(nodes: Vec<blood.codec.ProofNode>, formals: Vec<LogicType>, mut state: QuantState, rank: u64)
+    fails { LemmaStop }
+{
+    state.bindings.clear()
+    let remaining = rank
+    for j in 0..formals.len() {
+        let ty = formals[j]
+        let count = lemma_radix(ty, j + 2)?
+        let item = quant_member(QuantRange { count }, ty, remaining % count, j + 2) ?? fail lemma_open(j + 2, "invalid lemma formal")
+        remaining = remaining / count
+        state.bindings.push(QuantBinding { binding: nodes[j + 2].resolved, value: move item })
+    }
+}
+
+priv fn lemma_member(x: LogicModel, ty: LogicType, i: u64) -> u64 fails { LemmaStop } {
+    if ty != x.ty { fail lemma_open(i, "wrong lemma argument type") }
+    match ty.sort {
+        .Bool => {
+            let b = quant_truth(x, i) ?? fail lemma_open(i, "expected a Boolean argument")
+            if b { 1 } else { 0 }
+        }
+        .Unit => 0
+        .Machine { bits, signed } => {
+            let k = x.integer() ?? fail lemma_open(i, "expected a machine argument")
+            logic_narrow_bits(k, bits, signed) ?? fail lemma_open(i, "invalid machine argument")
+        }
+        _ => fail lemma_open(i, "unsupported argument")
+    }
+}
+
+priv fn lemma_term(unit: LogicalUnit, a: u64, run: GhostReplay, mut state: QuantState, i: u64)
+    -> LogicModel fails { LemmaStop }
+{
+    ghost_expr(run, unit, a, i, mut state) ?? fail lemma_open(i, "undefined or unsupported lemma expression")
+}
+
+/// An apply step must establish every precondition for the actual tuple.
+/// The target table was computed once from the proved declaration. No
+/// call result or assumed assertion can introduce a new logical premise.
+priv fn lemma_apply(graph: LemmaGraph, unit: LogicalUnit, a: u64, run: GhostReplay, mut state: QuantState, i: u64)
+    fails { LemmaStop }
+{
+    let nodes = unit.proof.definition.attachments[a].nodes
+    let .Lemma { id } = nodes[i].resolved.referent else { fail lemma_open(i, "missing lemma call") }
+    let row = graph.by_owner.lookup(id) ?? fail lemma_open(i, "missing lemma target")
+    let target = graph.rows[row]
+    if !(target.report.status is .Established) { fail lemma_open(i, "unproved lemma application") }
+    let cursor = i + 1
+    let rank = 0u64
+    let weight = 1u64
+    for ty in target.formals {
+        let x = lemma_term(unit, a, run, mut state, cursor)?
+        rank += weight * lemma_member(x, ty, cursor)?
+        weight *= lemma_radix(ty, cursor)?
+        cursor = state.ends[cursor]
+    }
+    if cursor != state.ends[i] || rank >= target.admitted.len() { fail lemma_open(i, "invalid lemma application") }
+    if !target.admitted[rank] { fail lemma_false(i, "lemma precondition is false for the supplied argument") }
+}
+
+priv fn lemma_witness(unit: LogicalUnit, a: u64, mut state: QuantState, i: u64, hint: LemmaWitness) fails { LemmaStop } {
+    let nodes = unit.proof.definition.attachments[a].nodes
+    let group = state.groups.lookup(i) ?? fail lemma_open(i, "missing existential group")
+    let depth = state.bindings.len()
+    defer { state.bindings.truncate(depth) }
+    for j in 0..hint.values.len() {
+        let binder = nodes[i + 1 + j].resolved
+        let ty = state.types.lookup(binder.ty) ?? fail lemma_open(i, "unsupported witness type")
+        if hint.values[j].ty != ty { fail lemma_open(i, "incorrect witness type") }
+        state.bindings.push(QuantBinding { binding: binder, value: hint.values[j].clone() })
+    }
+    // Keep observations from the whole existential, including all saved
+    // ghost values, and substitute only its own lexical binders.
+    let value = quant_term(nodes, LogicCatalog {}, mut state, group.body) ?? fail lemma_open(i, "undefined witness")
+    if !(value.data is .Truth { value: true }) { fail lemma_false(i, "the supplied witness fails its predicate") }
+}
+
+priv fn lemma_goal(graph: LemmaGraph, unit: LogicalUnit, witnesses: Vec<LemmaWitness>, row: u64,
+                   run: GhostReplay, mut state: QuantState, i: u64) fails { LemmaStop } {
+    let a = graph.rows[row].parts.attachment
+    let x = lemma_term(unit, a, run, mut state, i)?
+    if !(x.data is .Truth { value: true }) { fail lemma_false(i, "lemma claim fails on an admitted assignment") }
+    if graph.rows[row].source == 0 && graph.witnesses.lookup((a, i)) is .Some(k) {
+        lemma_witness(unit, a, mut state, i, witnesses[k])?
+    }
+}
+
+/// Each assignment starts with fresh lexical slots. Requirements restrict
+/// admission in order. Check the body before checking every guarantee.
+priv fn lemma_case(graph: LemmaGraph, unit: LogicalUnit, witnesses: Vec<LemmaWitness>, row: u64, mut state: QuantState, rank: u64)
+    -> bool fails { LemmaStop }
+{
+    let part = graph.rows[row].parts
+    let a = part.attachment
+    let nodes = unit.proof.definition.attachments[a].nodes
+    lemma_bind(nodes, graph.rows[row].formals, mut state, rank)?
+    let run = GhostReplay {}
+    let header = state.ends[1]
+    let i = header + 1
+    while i < part.body {
+        if nodes[i].code is .Requires {
+            let value = lemma_term(unit, a, run, mut state, i + 1)?
+            let .Truth { value: allowed } = value.data else { fail lemma_open(i, "invalid lemma requirement") }
+            if !allowed { return false }
+        } else if !(nodes[i].code is .Ensures) {
+            fail lemma_open(i, "unsupported lemma clause")
+        }
+        i = state.ends[i]
+    }
+    let unused: Vec<GhostSample> = []
+    i = part.body + 1
+    while i < nodes.len() {
+        match nodes[i].code {
+            .Assert => lemma_goal(graph, unit, witnesses, row, run, mut state, i + 1)?
+            .Apply => lemma_apply(graph, unit, a, run, mut state, i + 1)?
+            .Ghost | .Set | .Snapshot => {
+                ghost_step(mut run, unit, a, i, mut state, mut unused) ?? fail lemma_open(i, "invalid lemma ghost step")
+            }
+            _ => fail lemma_open(i, "unsupported local lemma step")
+        }
+        i = state.ends[i]
+    }
+    i = header + 1
+    while i < part.body {
+        if nodes[i].code is .Ensures { lemma_goal(graph, unit, witnesses, row, run, mut state, i + 1)? }
+        i = state.ends[i]
+    }
+    true
+}

@@ -4,9 +4,12 @@ namespace blood.drive;
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractLogic {
+    pub width: u64 = 0
     pub section: Option<u64> = .None
     pub ordinal: u64 = 0
     pub role: str
+    pub lemma: Option<ContractLemmaSite> = .None
+    pub apply_owner: str = ""
 }
 
 priv fn contract_logic_role(code: blood.codec.ProofCode) -> str {
@@ -32,15 +35,23 @@ priv fn contract_logic_role(code: blood.codec.ProofCode) -> str {
     }
 }
 
+/// Bind review to the checked clauses independently of the implementation.
+priv fn logical_interface(raw: Vec<u8>) -> str {
+    let header = blood.codec.ProofHeaderProjection.checked(raw.view_of()) ?? return "invalid"
+    header.key()
+}
+
 priv fn contract_logic(raw: Vec<u8>) -> Vec<ContractLogic> {
     if raw.len() == 0 { return [] }
     let definition = (try blood.codec.function_proofs(raw.view_of())).ok() ?? return [ContractLogic { role: "invalid inventory" }]
+    let lemmas = contract_lemma_sites(definition)
     let out: Vec<ContractLogic> = []
     let section: u64 = 0
-    for a in definition.attachments {
+    for j in 0..definition.attachments.len() {
+        let a = definition.attachments[j]
         let root = a.nodes[0]
         if root.code is .Spec | .Lemma {
-            out.push(ContractLogic { role: contract_logic_role(root.code) })
+            out.push(ContractLogic { role: contract_logic_role(root.code), lemma: lemmas.get_cloned(j) })
             continue
         }
         if root.code is .Arguments || root.arity == 0 {
@@ -50,7 +61,10 @@ priv fn contract_logic(raw: Vec<u8>) -> Vec<ContractLogic> {
             // binders. The wire reader has already validated every arity.
             let at: u64 = 1
             for i in 0..root.arity {
-                out.push(ContractLogic { section: .Some(section), ordinal: i, role: contract_logic_role(a.nodes[at].code) })
+                let width = if a.nodes[at].code is .Decreases { a.nodes[at].arity } else { 0u64 }
+                let apply_owner = if a.nodes[at].code is .Apply && a.nodes[at].arity == 1 &&
+                    a.nodes[at + 1].resolved.referent is .Lemma { id } { id.hex() } else { "" }
+                out.push(ContractLogic { section: .Some(section), ordinal: i, role: contract_logic_role(a.nodes[at].code), width, apply_owner })
                 let pending: u64 = 1
                 while pending > 0 {
                     pending = pending - 1 + a.nodes[at].arity
@@ -90,7 +104,8 @@ priv fn contract_logic_point(ctx: Option<blood.diag.StoreSpanContext>, span: blo
     .Some(ContractPoint { file: s.file.clone(), line: s.line, col: s.col, located: s.anchored, span: .Some(s) })
 }
 
-priv fn contract_logical_goals(mut d: ContractDef, m: ContractMember, ctx: Option<blood.diag.StoreSpanContext>, body: ContractPoint) {
+priv fn contract_logical_goals(mut d: ContractDef, m: ContractMember, ctx: Option<blood.diag.StoreSpanContext>,
+                              body: ContractPoint, pr: blood.smt.Proc) {
     let .Some(source) = m.source else { return }
     if source.logical.len() == 0 && !(ctx is .Some(c) && c.item_text.contains("proof")) { return }
     let rows = contract_logic_spans(ctx)
@@ -104,12 +119,60 @@ priv fn contract_logical_goals(mut d: ContractDef, m: ContractMember, ctx: Optio
                 point = contract_logic_point(ctx, rows[n].1[step.ordinal]) ?? body.clone()
             }
         }
-        contract_expect(mut d, point, "logical/$i", .Unsupported, "proof-only ${step.role}")
+        if pr.induction is .Some(plan) && contract_loop_goals(mut d, point, source.key, plan, i) { continue }
+        if i == 0 && step.role == "decreases" && blood.smt.recurrence_group(pr) is .Some(group) {
+            let path = "logical/0/recursive"
+            contract_expect(mut d, point, path, .Ensures, "recursive measure defined and bounded at entry")
+            d.goals[d.goals.len() - 1].origin = recursive_origin(source, group, path)
+            continue
+        }
+        if step.role == "specification" && blood.smt.modeled_spec(pr.specs, i) { continue }
+        if step.lemma is .Some(site) {
+            contract_expect(mut d, point, "logical/$i", .Lemma, "finite lemma ${site.owner}")
+        } else if pr.ghosts.len() > 0 && step.role == "apply" && step.apply_owner != "" {
+            contract_expect(mut d, point, "logical/$i", .Ensures, APPLY_LEMMA, step.apply_owner)
+        } else if pr.logical.len() > 0 && (step.role == "requires" || step.role == "ensures") {
+            let op = if step.role == "requires" { "logical entry definedness" } else { "logical result and definedness" }
+            contract_expect(mut d, point, "logical/$i", .Ensures, op)
+        } else if pr.ghosts.len() > 0 && (step.role == "ghost" || step.role == "set" || step.role == "assert" || step.role == "snapshot") {
+            let op = if step.role == "assert" { "logical assertion and definedness" } else { "proof-only ${step.role} definedness" }
+            contract_expect(mut d, point, "logical/$i", .Ensures, op)
+        } else {
+            let why = pr.logical_gap ?? "proof-only ${step.role}"
+            contract_expect(mut d, point, "logical/$i", .Unsupported, why)
+        }
         d.goals[d.goals.len() - 1].origin = contract_origin(source.key, "logical", "", .Some(i))
     }
     let seen: u64 = 0
     for row in rows { seen += row.1.len() }
     if ctx is .Some && seen != expected {
         contract_expect(mut d, body, "logical/coverage", .Unsupported, "proof inventory does not match the source")
+    }
+}
+
+/// Read the source inventory independently of the scalar encoder. If the
+/// callee has a logical precondition, loss of its model cannot hide the
+/// corresponding question at the caller.
+priv fn contract_logical_calls(mut d: ContractDef, point: ContractPoint, b: u64, i: u64, target: blood.smt.Proc,
+                               member: ContractMember, ctx: Option<blood.diag.StoreSpanContext>) {
+    let .Some(source) = member.source else { return }
+    if !source.logical.any(|step| step.role == "requires") { return }
+    let rows = contract_logic_spans(ctx)
+    for j in 0..source.logical.len() {
+        let step = source.logical[j]
+        if step.role != "requires" { continue }
+        let id = blood.smt.logical_call_key(b, i, j)
+        let at = d.goals.len()
+        if target.logical.len() > 0 {
+            contract_expect(mut d, point, id, .Requires, "logical precondition and definedness")
+        } else {
+            contract_expect(mut d, point, id, .Unsupported, "unmodeled logical call precondition")
+        }
+        d.goals[at].ordinal = .Some(source.pre.len() + j)
+        if step.section is .Some(n) && n < rows.len() && step.ordinal < rows[n].1.len() &&
+            contract_logic_point(ctx, rows[n].1[step.ordinal]) is .Some(declared) {
+            d.goals[at].diagnostic.declaration = declared.span.clone()
+            if declared.located { d.goals[at].declared = "${declared.file}:${declared.line}:${declared.col}" }
+        }
     }
 }

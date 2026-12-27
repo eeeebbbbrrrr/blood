@@ -91,13 +91,13 @@ priv fn proof_modes(params: Vec<blood.SigParam>, mode: blood.Binder) -> Vec<u32>
 /// Reuse the canonical expression codec. It enforces the parameter scope on
 /// requires, adds exactly one binder per ensures and writes external identities
 /// instead of the local slot number. No traversal starts at the old body.
-priv fn proof_declaration(move d: blood.Def) -> Option<Vec<u8>> {
+priv fn proof_declaration(move d: blood.Def, move header: blood.codec.ProofHeaderProjection) -> Option<Vec<u8>> {
     if d.group is .Some { return .None }
     let .Fn { func } = d.kind else { return .None }
     let empty = std.meta.Expr { id: d.exprs.len() }
     let spec = blood.DefFn { body: empty, always_inline: false, inline_hint: false,
         inline_never: false, cold: false, budget: .None, todo: .None,
-        overflow: .Trap, target_features: 0, ..func.clone() }
+        overflow: .Trap, target_features: 0, logical: header.into_wire(), ..func.clone() }
     d.exprs.push(.Lit { lit: .Unit })
     d.kind = .Fn { func: spec }
     try { .Some(blood.codec.encode(d)?) } catch { _ => .None }
@@ -136,7 +136,9 @@ priv fn proof_shape(input: MemberInput, sig: blood.Sig, core: CheckCore, move d:
     let promises = ProofPromises { termination: .Unspecified, may_write: proof_modes(params, .Mut),
         consumes: proof_modes(params, .Move), needs: needs.clone(), failures: errors.clone(),
         forwards_failures: forwards_fails, escapes: escapes.clone(), realm: blood.realm_byte(input.trust), premises: [] }
-    let declaration = proof_declaration(move d) ?? return .Err(.Unsupported)
+    if !blood.check.erasure_matches(cfg, d) { return .Err(.Incompatible) }
+    let header = blood.codec.ProofHeaderProjection.checked(func.logical.view_of()) ?? return .Err(.Unsupported)
+    let declaration = proof_declaration(move d, move header) ?? return .Err(.Unsupported)
     let selections: Vec<ProofSelection> = [ProofSelection { argument: b.arg, operation: b.op } for b in core.bounds]
     .Ok(ProofInterface { types: sig.types.clone(), generics: sig.generics.clone(), params: params.clone(), ret,
         promises, declaration, requires_count: n, ensures_count: m, selections, exported: input.visibility is .Public })

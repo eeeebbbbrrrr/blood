@@ -1,0 +1,44 @@
+namespace blood.check;
+
+test "a sparse variant permits pattern binding of initialized live fields only" {
+    let byte = blood.proof_builtin_type("u8")
+    let layout = logic_layout(blood.digest("token", [9u8]), [
+        ModelCase { tag: .Some(2) }, ModelCase { tag: .Some(37), fields: [byte, byte] }
+    ]).get()?
+    assert layout.begin(.Some(0)) is .None
+    let value = layout.begin(.Some(37)).get()?
+    assert value.finish() is .None && value.bind_fields(.Some(37), [0]) is .None
+    assert !value.put(.Some(2), 0, model_byte(7)?) && !value.put(.Some(37), 1, LogicModel.truth(true))
+    assert !value.put(.Some(37), 2, model_byte(7)?)
+    assert value.put(.Some(37), 1, model_byte(7)?)
+    assert value.bind_fields(.Some(37), [1]).get()? == [model_byte(7)?]
+    assert value.bind_fields(.Some(2), [1]) is .None && value.bind_fields(.Some(37), [0, 1]) is .None
+    assert value.put(.Some(37), 0, model_byte(8)?)
+    assert value.bind_fields(.Some(37), [1, 0]).get()? == [model_byte(7)?, model_byte(8)?]
+    let complete = value.finish().get()?
+    assert value.take(.Some(2), 1) is .None
+    assert value.take(.Some(37), 1).get()? == model_byte(7)?
+    assert value.finish() is .None && value.take(.Some(37), 1) is .None
+    assert complete.field(.Some(37), 1).get()? == model_byte(7)?
+    let absent = layout.begin(.Some(2)).get()?.finish().get()?
+    assert absent.active(2) == .Some(true) && absent.field(.Some(2), 0) is .None
+}
+
+test "nested product initialization and replacement keep unrelated fields unchanged" {
+    let byte = blood.proof_builtin_type("u8")
+    let pair = logic_layout(blood.digest("pair", [3u8]), [ModelCase { fields: [byte, byte] }]).get()?
+    let p = pair.begin(.None).get()?
+    assert p.put(.None, 0, model_byte(4)?) && p.put(.None, 1, model_byte(5)?)
+    let child = p.finish().get()?
+    let enclosing = logic_layout(blood.digest("box", [4u8]), [ModelCase { fields: [child.ty().key, byte] }]).get()?
+    let outer = enclosing.begin(.None).get()?
+    assert outer.put(.None, 0, child) && outer.put(.None, 1, model_byte(9)?)
+    let before = outer.finish().get()?
+    let next = child.with_field(.None, 0, model_byte(21)?).get()?
+    assert outer.put(.None, 0, next)
+    let after = outer.finish().get()?
+    assert before.field(.None, 0).get()?.field(.None, 0).get()? == model_byte(4)?
+    assert after.field(.None, 0).get()?.field(.None, 0).get()? == model_byte(21)?
+    assert after.field(.None, 0).get()?.field(.None, 1).get()? == model_byte(5)?
+    assert after.field(.None, 1) == before.field(.None, 1)
+}

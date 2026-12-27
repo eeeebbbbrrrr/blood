@@ -1,0 +1,53 @@
+/// A ghost cursor splits one particular initialized view into a completed
+/// prefix and a suffix still equal to the entry image. Keep the image when
+/// advancing so a later write cannot silently replace a saved observation.
+namespace blood.check;
+
+pub struct LogicCursor {
+    priv entry: LogicView
+    priv current: LogicView
+    priv at: u64
+}
+
+pub fn LogicView.cursor(x: LogicView) -> LogicCursor {
+    LogicCursor { entry: x.clone(), current: x.clone(), at: 0 }
+}
+
+pub fn LogicCursor.position(c: LogicCursor) -> u64 { c.at }
+
+pub fn LogicCursor.processed(c: LogicCursor) -> Option<LogicModel> {
+    c.current.slice(0, c.at)?.contents()
+}
+
+pub fn LogicCursor.remaining(c: LogicCursor) -> Option<LogicModel> {
+    c.entry.slice(c.at, c.entry.length)?.contents()
+}
+
+/// A step can write only the newly consumed interval. Check both sides of
+/// it, including initialized storage outside a subslice. The empty step is
+/// meaningful as an observation but cannot witness progress.
+pub fn LogicCursor.advance(c: LogicCursor, end: u64, after: LogicView) -> Option<LogicCursor> {
+    let entry = c.entry
+    if c.at >= end || end > entry.length || after.storage != entry.storage ||
+        after.start != entry.start || after.length != entry.length || after.initialized.ty != entry.initialized.ty {
+        return .None
+    }
+    let .Ordered { fields, .. } = entry.initialized.data else { return .None }
+    let .Ordered { fields: now, .. } = after.initialized.data else { return .None }
+    if fields.len() != now.len() { return .None }
+    let lo = entry.start + c.at
+    let hi = entry.start + end
+    if after.initialized.slice(0, lo)? != c.current.initialized.slice(0, lo)? ||
+        after.initialized.slice(hi, fields.len())? != entry.initialized.slice(hi, fields.len())? { return .None }
+    .Some(LogicCursor { entry: entry.clone(), current: after.clone(), at: end })
+}
+
+/// Extend a negative search observation on the original sequence. Verify
+/// the old invariant as well as every newly skipped value. No query about
+/// the remaining suffix can be discharged by a sample of its contents.
+pub fn LogicCursor.skip_absent(c: LogicCursor, end: u64, needle: LogicModel) -> Option<LogicCursor> {
+    if c.current.initialized != c.entry.initialized || c.processed()?.contains(needle)? { return .None }
+    let skipped = c.entry.slice(c.at, end)?.contents()?
+    if skipped.contains(needle)? { return .None }
+    c.advance(end, c.current)
+}

@@ -1,0 +1,136 @@
+/// Closed scalar calls are expanded only within the checked host module.
+/// No equation, postcondition or trusted premise is added to the SMT script.
+namespace blood.smt;
+
+pub struct ScalarSpecs {
+    priv definitions: Map<blood.Hash, Vec<blood.codec.ProofNode>> = Map.new()
+    priv covered: Set<u64> = Set.new()
+    priv before: u64 = 0
+    priv inventory: blood.Hash = blood.zero_hash()
+}
+
+/// Index in the source inventory, which flattens the host header but
+/// counts each declaration exactly once, including unused declarations.
+pub fn modeled_spec(specs: ScalarSpecs, index: u64) -> bool { specs.covered.contains(index) }
+
+priv fn scalar_header_offset(specs: ScalarSpecs) -> u64 { specs.before }
+
+/// A spec with guarantees needs its own proof. Never treat a declaration
+/// as discharged merely because its calls can be evaluated.
+priv fn spec_terms(nodes: Vec<blood.codec.ProofNode>, types: Map<blood.Hash, blood.check.LogicType>) -> bool {
+    for n in nodes {
+        if n.resolved.ty != blood.zero_hash() {
+            let ty = types.lookup(n.resolved.ty) ?? return false
+            if !(ty.sort is .Bool | .Natural | .Integer | .Machine) { return false }
+        }
+        match n.code {
+            .Spec | .Formals | .ReturnType | .Header | .Requires | .Body |
+                .Literal | .Unary | .Binary | .If | .Int | .Nat | .Narrow | .Binder | .Forall | .Exists => ()
+            .Name if n.resolved.referent is .Binding { role: .Formal | .Quantified, .. } => ()
+            .Call if n.resolved.referent is .Spec => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn spec_claims(d: blood.codec.ProofDefinition, mut specs: ScalarSpecs,
+                    mut gap: Option<str>) -> Option<Vec<blood.codec.ProofNode>> {
+    let header = for i in 0..d.attachments.len() {
+        if d.attachments[i].nodes[0].code is .Header { break i }
+    } else { return .None }
+    let nodes = header_nodes(d.attachments[header].nodes, true)
+    if nodes.len() == 0 { return .None }
+    for i in 0..d.attachments.len() {
+        if i != header && !(d.attachments[i].nodes[0].code is .Spec | .Lemma) { return .None }
+    }
+    let .Some((_, reachable)) = blood.codec.header_definitions(d, header) else {
+        gap = .Some("unavailable, private or unsupported specification dependency")
+        return .None
+    }
+    let types = blood.check.logic_numeric_types()
+    let costs = Map.new<blood.Hash, u64>()
+    for i in reachable {
+        let a = d.attachments[i]
+        match scalar_quant_work(a.nodes, costs) {
+            .Ok(count) => costs.insert(a.seat.owner, count)
+            .Err(why) => {
+                gap = .Some("specification $i requires expansion but $why")
+                return .None
+            }
+        }
+        if !spec_terms(a.nodes, types) {
+            gap = .Some("specification $i has an unverified guarantee or unsupported expression")
+            return .None
+        }
+        specs.definitions.insert(a.seat.owner, a.nodes.clone())
+        let index = if i < header { i } else { i + nodes[0].arity - 1 }
+        let _ = specs.covered.insert(index)
+    }
+    if scalar_quant_work(nodes, costs) is .Err(why) {
+        gap = .Some(move why)
+        return .None
+    }
+    specs.before = header
+    .Some(move nodes)
+}
+
+/// Each precondition must be both defined and true for the evaluated
+/// arguments. Compute validity as a term so an enclosing conditional can
+/// leave this entire call unentered. Never restrict the machine path.
+priv fn spec_body(mut ex: Ex, mut frame: NumericFrame, callee: Vec<blood.codec.ProofNode>,
+                  depth: u64, move valid: str) -> Option<NumericTerm> {
+    let root = callee[1].arity + 2
+    let out = Outcome { pc: "true", value: .Unit, finals: [] }
+    frame.at = root + 1
+    if callee[frame.at].code is .Header {
+        let count = callee[frame.at].arity
+        frame.at += 1
+        for _ in 0..count {
+            if frame.at >= callee.len() || !(callee[frame.at].code is .Requires) { return .None }
+            frame.at += 1
+            let pre = numeric_expr(mut ex, mut frame, callee, [], out, true, depth)?
+            if !(pre.ty is .Bool) { return .None }
+            valid = both(mut ex, valid, pre.valid)
+            valid = both(mut ex, valid, pre.value)
+        }
+    }
+    if frame.at >= callee.len() || !(callee[frame.at].code is .Body) { return .None }
+    frame.at += 1
+    let answer = numeric_expr(mut ex, mut frame, callee, [], out, true, depth)?
+    let result_type = frame.types.lookup(callee[root].resolved.ty)?
+    if frame.at != callee.len() || result_type.sort != answer.ty { return .None }
+    answer.valid = both(mut ex, valid, answer.valid)
+    .Some(move answer)
+}
+
+/// Evaluate every actual in the caller before installing any formals. A
+/// partial unused argument still invalidates a reached call. Quantifiers
+/// and formals use owner-local ids, so save and replace the lexical stack.
+priv fn numeric_spec(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>,
+                     out: Outcome, entry: bool, depth: u64, call: blood.codec.ProofNode) -> Option<NumericTerm> {
+    let .Spec { id } = call.resolved.referent else { return .None }
+    let size = (frame.specs.definitions.get_view(id)?).len()
+    if size > frame.fuel { return .None }
+    frame.fuel -= size
+    let callee = frame.specs.definitions.get_cloned(id)?
+    if call.arity != callee[1].arity || call.resolved.ty != callee[2 + call.arity].resolved.ty { return .None }
+    let actuals: Vec<ScalarBinding> = []
+    let valid = "true"
+    for i in 0..call.arity {
+        let binding = callee[2 + i].resolved
+        if frame.at >= nodes.len() || nodes[frame.at].resolved.ty != binding.ty { return .None }
+        let value = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth + 1)?
+        let expected = frame.types.lookup(binding.ty)?
+        if value.ty != expected.sort { return .None }
+        valid = both(mut ex, valid, value.valid)
+        actuals.push(ScalarBinding { binding, value: move value.value })
+    }
+    let resume = frame.at
+    let outer = std.mem.take(mut frame.bound)
+    frame.bound = move actuals
+    let result = spec_body(mut ex, mut frame, callee, depth + 1, move valid)
+    frame.at = resume
+    frame.bound = move outer
+    move result
+}

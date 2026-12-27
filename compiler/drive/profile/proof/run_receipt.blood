@@ -34,7 +34,7 @@ priv fn proof_status(rep: ContractReport) -> str {
         return "unresolved"
     }
     if rep.strict { return "verified" }
-    if rep.discharge.any(|d| !d.closed) || rep.scope.any(|m| m.limitation != "") { return "conditional" }
+    if rep.discharge.any(|d| !d.closed) || rep.scope.any(|m| m.limitation != "") || !progress_requirements(rep) { return "conditional" }
     "advisory"
 }
 

@@ -52,16 +52,17 @@ pub fn Proc.success_scalar(pr: Proc) -> Option<compiler.BirScalar> {
     pr.integer_type(decl.variants[0].fields[0].ty)
 }
 
-/// Restrict exact witnesses to locally constructed scalar values, such as
-/// an error record with an integer code. An opaque aggregate is not evidence.
-priv fn scalar_record(v: Val) -> bool {
-    v is .Rec { fields } && !fields.any(|x| !(x is .Unit | .Bool | .Int))
-}
-
-priv fn exact_variant(v: Val) -> bool {
-    let .Var { alts, .. } = v else { return false }
-    alts.len() != 0 && !alts.any(|a| a.fields.len() != 1 ||
-        (!(a.fields[0] is .Unit | .Bool | .Int) && !scalar_record(a.fields[0])))
+/// Exact local observations must bottom out at known scalar leaves. A
+/// partial write may leave untouched fields empty. A read never may.
+priv fn exact_product(v: Val, partial: bool = false, depth: u64 = 0) -> bool {
+    if depth >= 128 { return false }
+    match v {
+        .Unit | .Bool | .Int => true
+        .Uninit => partial
+        .Rec { fields } => fields.all(|x| exact_product(x, partial, depth + 1))
+        .Var { alts, .. } => alts.len() > 0 && alts.all(|a| a.fields.all(|x| exact_product(x, partial, depth + 1)))
+        _ => false
+    }
 }
 
 /// The callee's final slot may be written back directly only for a unique

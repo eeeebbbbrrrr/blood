@@ -93,6 +93,9 @@ priv fn logic_invoke(tree: blood.Surface, env: LogicCatalog, mut out: blood.Proo
     }
     let i = target ?? fail logic_fault(e.span, "only a resolved proof declaration may be called")
     let callee = env.calls[i]
+    if !logic_model_target(env, callee) {
+        fail logic_fault(e.span, "inconsistent logical model operation")
+    }
     if !callee.accessible || !callee.pure || callee.lemma != lemma || callee.id == blood.zero_hash() {
         fail logic_fault(e.span, "inaccessible or effectful declaration, or wrong proof call role")
     }

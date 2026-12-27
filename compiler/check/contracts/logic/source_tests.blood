@@ -1,5 +1,26 @@
 namespace blood.check;
 
+test "closed logical declarations require definedness even after restoring a matching typed record" {
+    let module = blood.digest("spec namespace", [3u8])
+    let good = "spec fn ratio(x: math.int) -> math.int @proof { requires x != 0; } { 1 / x }"
+    let checked = check_closed_logic(good, module)?
+    let bytes = blood.codec.encode_proofs(checked.proof.definition)?
+    let warm = check_closed_logic(good, module, "", .Some(bytes))?
+    assert warm.numeric_key == checked.numeric_key
+    for text in [
+        "spec fn ratio(x: math.int) -> math.int { 1 / x }",
+        "spec fn a() -> bool { b() }\nspec fn b() -> bool { a() }",
+        "lemma fn loopback() @proof { ensures false; } { apply loopback(); }",
+    ] {
+        let tree = blood.parse_proof_source(text)?
+        let typed = check_logical_module(tree, module, [], LogicCatalog {})?
+        let record = blood.codec.encode_proofs(typed.proof.definition)?
+        let cold: Option<LogicalUnit> = try check_closed_logic(text, module)
+        let restored: Option<LogicalUnit> = try check_closed_logic(text, module, "", .Some(record))
+        assert cold is .None && restored is .None
+    }
+}
+
 test "a proof module checks actual hosts, typed terms and path requirements across warm restoration" {
     let module = blood.digest("logical module", [1u8])
     let text = "spec fn valid(x: u8) -> bool { x > 0 }\nlemma fn bound(n: math.nat) @proof { ensures n >= 0; } { assert n >= 0; }\nfn id(x: u8) -> u8 @proof { ghost(y: u8); requires y == x; ensures { r => old(x) == r }; } { let a = x; @proof { ghost v = a; snapshot here; }; @proof { set v = x; assert old[here](v) == y; apply bound(math.nat(x)); }; a }\nfn test_value(n: u8) -> bool @proof { requires n == 0 || 8u8 / n > 0; ensures { r => forall (x: u8) { exists (y: u8) { x == y && r == valid(n) } } }; } { n > 0u8 }"

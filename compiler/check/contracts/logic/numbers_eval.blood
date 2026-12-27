@@ -1,0 +1,145 @@
+/// Exact ground evaluation for checked logical terms. No result discharges
+/// a proof. Undefined signals a failed domain condition at this observation,
+/// while Unknown includes symbolic inputs and resource limits.
+namespace blood.check;
+
+/// These limits apply only to optional ground evaluation. The symbolic term
+/// and its definedness checks survive when the evaluator declines to fold.
+priv const NUMERIC_FOLD_LITERAL_BYTES: u64 = 8192
+priv const NUMERIC_FOLD_INPUT_BITS: u64 = 65536
+
+@derive(Eq)
+pub enum LogicNumeric {
+    Exact { value: std.bigint.BigInt }
+    Truth { value: bool }
+    Undefined
+    Unknown
+}
+
+priv fn numeric_result(sort: LogicSort, move value: std.bigint.BigInt) -> LogicNumeric {
+    match sort {
+        .Machine { bits, signed } => {
+            if logic_narrow_bits(value, bits, signed) is .None { return .Undefined }
+        }
+        .Natural => { if value.is_neg() { return .Undefined } }
+        .Integer => {}
+        _ => return .Unknown
+    }
+    .Exact { value: move value }
+}
+
+pub fn numeric_literal(word: str, sort: LogicSort) -> LogicNumeric {
+    if word == "true" || word == "false" { return .Truth { value: word == "true" } }
+    if word == "()" || word.len() > NUMERIC_FOLD_LITERAL_BYTES { return .Unknown }
+    let text = word.strip_prefix("-") ?? word
+    let (size, _) = blood.codec.numeric_suffix(text, text.starts_with("0x") || text.starts_with("0X"))
+    let digits = word[0..word.len() - size].clone().replace("_", "")
+    let .Ok(value) = (try std.bigint.BigInt.parse(digits)) else { return .Unknown }
+    numeric_result(sort, move value)
+}
+
+priv fn numeric_pair(a: std.bigint.BigInt, b: std.bigint.BigInt, op: std.meta.BinOp, sort: LogicSort) -> LogicNumeric {
+    // Refusing to fold an expensive expression never changes its sort,
+    // value in the theory, range checks or definedness requirements.
+    if a.bit_len() + b.bit_len() > NUMERIC_FOLD_INPUT_BITS { return .Unknown }
+    match op {
+        .Eq => .Truth { value: a == b }
+        .Ne => .Truth { value: a != b }
+        .Lt => .Truth { value: a.cmp(b) is .Less }
+        .Le => .Truth { value: a.cmp(b) is .Less | .Equal }
+        .Gt => .Truth { value: a.cmp(b) is .Greater }
+        .Ge => .Truth { value: a.cmp(b) is .Greater | .Equal }
+        .Add => numeric_result(sort, a.add(b))
+        .Sub => numeric_result(sort, a.sub(b))
+        .Mul => numeric_result(sort, a.mul(b))
+        .Div | .Rem => {
+            // Mathematical div_rem truncates toward zero. Both checked
+            // machine operators also require a representable quotient.
+            let .Ok((q, r)) = (try a.div_rem(b)) else { return .Undefined }
+            if sort is .Machine { bits, signed } && logic_narrow_bits(q, bits, signed) is .None {
+                return .Undefined
+            }
+            if op is .Div { numeric_result(sort, move q) } else { numeric_result(sort, move r) }
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn numeric_binary(lhs: LogicNumeric, rhs: LogicNumeric, op: std.meta.BinOp, sort: LogicSort) -> LogicNumeric {
+    if lhs is .Undefined { return .Undefined }
+    if lhs is .Truth { value } {
+        if op is .And | .Or {
+            return if value == (op is .And) { rhs.clone() } else { lhs.clone() }
+        }
+        if rhs is .Truth { value: b } { return .Truth { value: (value == b) == (op is .Eq) } }
+    }
+    if lhs is .Unknown { return .Unknown }
+    if rhs is .Undefined { return .Undefined }
+    if lhs is .Exact { value: a } && rhs is .Exact { value: b } { return numeric_pair(a, b, op, sort) }
+    .Unknown
+}
+
+priv fn numeric_node(n: blood.codec.ProofNode, sort: LogicSort, values: Vec<LogicNumeric>, span: blood.TextSpan)
+    -> LogicNumeric fails { LogicFault }
+{
+    if n.code is .Literal { return numeric_literal(n.literal, sort) }
+    if n.arity == 0 { return .Unknown }
+    let i = values.len() - 1
+    let first = values[i]
+    match n.code {
+        .If => match first {
+            .Truth { value } => if value { values[i - 1].clone() } else { values[i - 2].clone() }
+            .Undefined => .Undefined
+            _ => .Unknown
+        }
+        .Binary => numeric_binary(first, values[i - 1], logic_binary_tag(n, span)?, sort)
+        .Unary => match first {
+            .Truth { value } => .Truth { value: !value }
+            .Exact { value } => numeric_result(sort, value.neg())
+            _ => first.clone()
+        }
+        .Int | .Nat | .Narrow => {
+            if first is .Exact { value } { return numeric_result(sort, value.clone()) }
+            first.clone()
+        }
+        _ => .Unknown
+    }
+}
+
+/// Observe one canonical node in isolation. Callers inspecting a partial
+/// subterm must still account for its path. Evaluating its enclosing Boolean
+/// expression respects the original short-circuit and conditional branches.
+priv fn logic_numeric_value(unit: LogicalUnit, attachment: u64, node: u64) -> LogicNumeric fails { LogicFault } {
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    if unit.numeric_key != check_logic_numbers(unit)? || attachment >= unit.proof.definition.attachments.len() {
+        fail logic_fault(root, "stale logical arithmetic request")
+    }
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    if node >= nodes.len() { fail logic_fault(root, "unknown logical arithmetic node") }
+    let end = node
+    let pending = 1u64
+    while pending != 0 {
+        pending = pending - 1 + nodes[end].arity
+        end += 1
+    }
+    numeric_fold(unit, attachment, node, end)?
+}
+
+/// Both callers have validated this prefix subtree against the typed unit.
+priv fn numeric_fold(unit: LogicalUnit, attachment: u64, node: u64, limit: u64) -> LogicNumeric fails { LogicFault } {
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    let end = limit
+    let values: Vec<LogicNumeric> = []
+    let types = logic_numeric_types()
+    while end > node {
+        end -= 1
+        let n = nodes[end]
+        let span = unit.proof.origins[attachment][end].span
+        let value = if types.lookup(n.resolved.ty) is .Some(t) {
+            numeric_node(n, t.sort, values, span)?
+        } else { LogicNumeric.Unknown }
+        values.truncate(values.len() - n.arity)
+        values.push(move value)
+    }
+    values.pop() ?? fail logic_fault(unit.proof.origins[attachment][node].span, "missing logical arithmetic result")
+}

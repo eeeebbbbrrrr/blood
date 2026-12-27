@@ -1,0 +1,63 @@
+/// A view is an observation of an initialized prefix. Keep storage identity
+/// and absolute start outside the extensional sequence. Equal contents
+/// cannot license a read or write at a different address.
+namespace blood.check;
+
+pub struct LogicView {
+    priv storage: blood.Hash
+    priv initialized: LogicModel
+    priv start: u64
+    priv length: u64
+}
+
+priv fn logic_view(storage: blood.Hash, initialized: LogicModel, start: u64, length: u64) -> Option<LogicView> {
+    if storage == blood.zero_hash() || !(initialized.ty.sort is .Sequence) { return .None }
+    let .Ordered { fields, .. } = initialized.data else { return .None }
+    if start > fields.len() || length > fields.len() - start { return .None }
+    .Some(LogicView { storage, initialized: initialized.clone(), start, length })
+}
+
+/// Bridge concrete fixed-width observations. The caller supplies evidence
+/// of storage identity and which prefix is initialized. Capacity may exceed
+/// the prefix. Never inspect spare storage, even when it happens to be zero.
+priv fn logic_words(storage: blood.Hash, ty: LogicType, words: [u64], initialized: u64) -> Option<LogicView> {
+    if initialized > words.len() || storage == blood.zero_hash() { return .None }
+    let .Machine { bits, signed } = ty.sort else { return .None }
+    if logic_numeric_types().lookup(ty.key) != .Some(ty) { return .None }
+    let fields: Vec<LogicModel> = []
+    for i in 0..initialized {
+        let value = logic_lift_bits(words[i], bits, signed)?
+        fields.push(LogicModel { ty, data: .Number { value: move value } })
+    }
+    let seq = logic_collection(.Sequence { element: ty.key })?
+    let full = LogicModel { ty: seq, data: .Ordered { tag: .None, fields: move fields } }
+    .Some(LogicView { storage, initialized: move full, start: 0, length: initialized })
+}
+
+pub fn LogicView.length(x: LogicView) -> u64 { x.length }
+
+pub fn LogicView.slice(x: LogicView, lo: u64, hi: u64) -> Option<LogicView> {
+    if lo > hi || hi > x.length { return .None }
+    logic_view(x.storage, x.initialized, x.start + lo, hi - lo)
+}
+
+pub fn LogicView.contents(x: LogicView) -> Option<LogicModel> {
+    x.initialized.slice(x.start, x.start + x.length)
+}
+
+/// The executable index must equal the absolute address of the logical
+/// element and the observed value must match that initialized element.
+pub fn LogicView.read_agrees(x: LogicView, storage: blood.Hash, index: u64, physical: u64, read: LogicModel) -> bool {
+    if storage != x.storage || index >= x.length || physical != x.start + index { return false }
+    let .Some(v) = x.initialized.at(physical) else { return false }
+    v == read
+}
+
+/// Check an in-place store. Compare the whole initialized prefix so changes
+/// outside this view, a resize or a reallocation cannot escape the frame.
+pub fn LogicView.write_agrees(x: LogicView, index: u64, physical: u64, value: LogicModel, after: LogicView) -> bool {
+    if x.storage != after.storage || x.start != after.start || x.length != after.length ||
+        index >= x.length || physical != x.start + index { return false }
+    let .Some(expected) = x.initialized.store(physical, value) else { return false }
+    expected == after.initialized
+}

@@ -1,0 +1,41 @@
+namespace blood.smt;
+
+test "loop frame includes exit-only stores, aliasing arguments and ownership without forgetting unmodified inputs" {
+    let f = et_fn(2, 2, 2, [2, 2, 2], [
+        et_block(0, [et_load(0, 0), et_store(3, 0)], .Jump { target: 1 })
+        et_block(1, [et_load(1, 1)], et_branch(1, 2, 3))
+        et_block(2, [
+            .Call { dst: 2, callee: 0, args: [.ByPlace { place: et_place(1), convention: .Inout }] }
+        ], .Jump { target: 1 })
+        et_block(3, [et_store(2, 1)], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("turn", move f, [.None])
+    let cut = blood.cfg.LoopCut { origin: 1, head: 1, members: [1, 2, 3] }
+    let .Some(before) = loop_frame(pr, cut) else { assert false; return }
+    assert before.slots == [false, true, true, false] && before.regs == [false, true, true]
+    pr.f.blocks[3].insts[0].ownership = .Some(.ScopeEnd { slots: [3] })
+    let .Some(after) = loop_frame(pr, cut) else { assert false; return }
+    assert after.slots == [false, true, true, true]
+    cut.opaque_writes = true
+    let .Some(opaque) = loop_frame(pr, cut) else { assert false; return }
+    assert opaque.opaque && opaque.slots == [true, true, true, true]
+    cut.members.push(4)
+    assert loop_frame(pr, cut) is .None
+}
+
+test "a cycle bypassing its claimed header cannot reuse the loop induction" {
+    let f = et_fn(1, 0, 1, [1], [
+        et_block(0, [et_load(0, 0)], .Jump { target: 1 })
+        et_block(1, [], .Jump { target: 2 })
+        et_block(2, [], et_branch(0, 1, 2))
+    ])
+    f.blocks[1].loop_origin = .Some(4)
+    let entry = blood.cfg.LoopArc { from_block: 0, edge: 0, target: .Some(1), kind: .Enter, expr: .None }
+    let latch = blood.cfg.LoopArc { from_block: 2, kind: .Back, ..entry }
+    let cut = blood.cfg.LoopCut { head: 1, origin: 4, members: [1, 2], incoming: [entry], back: [latch] }
+    assert !blood.cfg.loop_coverage(f, [cut.clone()])
+    f.blocks[2].term = .Jump { target: 1 }
+    assert blood.cfg.loop_coverage(f, [cut.clone()])
+    cut.back = []
+    assert !blood.cfg.loop_coverage(f, [cut])
+}

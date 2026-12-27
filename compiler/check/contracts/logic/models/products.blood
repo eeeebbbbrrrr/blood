@@ -1,0 +1,104 @@
+namespace blood.check;
+
+/// One None-tagged row is a record. Otherwise every tag is an explicit
+/// discriminant and may be sparse. Field indices follow declaration order.
+pub struct ModelCase {
+    pub tag: Option<u64> = .None
+    pub fields: Vec<blood.Hash> = []
+}
+
+pub struct ModelLayout {
+    priv ty: LogicType
+    priv cases: Vec<ModelCase>
+}
+
+/// Bind the declaration, active case labels and all field types into the
+/// logical identity. An untyped byte buffer cannot instantiate a record.
+priv fn logic_layout(owner: blood.Hash, cases: Vec<ModelCase>) -> Option<ModelLayout> {
+    if owner == blood.zero_hash() || cases.len() == 0 { return .None }
+    let labels = Set.new<u64>()
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(owner, mut bytes.items)
+    bind.Pack.pack(cases.len(), mut bytes.items)
+    for c in cases {
+        if c.tag is .Some(t) {
+            if !labels.insert(t) { return .None }
+        } else if cases.len() != 1 { return .None }
+        bind.Pack.pack(c.tag, mut bytes.items)
+        bind.Pack.pack(c.fields.len(), mut bytes.items)
+        for field in c.fields {
+            if field == blood.zero_hash() { return .None }
+            bind.Pack.pack(field, mut bytes.items)
+        }
+    }
+    let key = blood.digest("blood.model.product.v1", bytes.view_of())
+    .Some(ModelLayout { ty: LogicType { key, sort: .Nominal }, cases: cases.clone() })
+}
+
+pub fn LogicModel.product(layout: ModelLayout, tag: Option<u64>, fields: Vec<LogicModel>) -> Option<LogicModel> {
+    for c in layout.cases {
+        if c.tag != tag { continue }
+        if fields.len() != c.fields.len() { return .None }
+        for i in 0..fields.len() { if fields[i].ty.key != c.fields[i] { return .None } }
+        return .Some(LogicModel { ty: layout.ty, data: .Ordered { tag, fields: fields.clone() } })
+    }
+    .None
+}
+
+pub fn LogicModel.optional(element: blood.Hash, value: Option<LogicModel>) -> Option<LogicModel> {
+    let ty = logic_collection(.Optional { element })?
+    if value is .Some(x) {
+        if x.ty.key != element { return .None }
+        return .Some(LogicModel { ty, data: .Ordered { tag: .Some(1), fields: [x.clone()] } })
+    }
+    .Some(LogicModel { ty, data: .Ordered { tag: .Some(0), fields: [] } })
+}
+
+pub fn LogicModel.active(x: LogicModel, tag: u64) -> Option<bool> {
+    let .Ordered { tag: .Some(actual), .. } = x.data else { return .None }
+    .Some(tag == actual)
+}
+
+pub fn LogicModel.field(x: LogicModel, tag: Option<u64>, i: u64) -> Option<LogicModel> {
+    if !(x.ty.sort is .Nominal | .Optional | .Inductive) { return .None }
+    let .Ordered { tag: actual, fields } = x.data else { return .None }
+    if actual != tag || i >= fields.len() { return .None }
+    .Some(fields[i].clone())
+}
+
+priv fn model_replace(x: LogicModel, tag: Option<u64>, i: u64, value: LogicModel) -> Option<LogicModel> {
+    let .Ordered { tag: actual, fields } = x.data else { return .None }
+    if actual != tag || i >= fields.len() || fields[i].ty != value.ty { return .None }
+    let now = fields.clone()
+    now[i] = value.clone()
+    .Some(LogicModel { ty: x.ty, data: .Ordered { tag, fields: move now } })
+}
+
+pub fn LogicModel.with_field(x: LogicModel, tag: Option<u64>, i: u64, value: LogicModel) -> Option<LogicModel> {
+    if !(x.ty.sort is .Nominal | .Optional) { return .None }
+    model_replace(x, tag, i, value)
+}
+
+/// Deduplicating a sequence and counting its occurrences are distinct
+/// operations. Both use the same typed element equality as membership.
+pub fn LogicModel.frequencies(x: LogicModel, multiplicity: bool) -> Option<LogicModel> {
+    let .Sequence { element } = x.ty.sort else { return .None }
+    let .Ordered { fields, .. } = x.data else { return .None }
+    let sort: LogicSort = if multiplicity { .Multiset { element } } else { .FiniteSet { element } }
+    let ty = logic_collection(sort)?
+    let rows: Vec<ModelPair> = []
+    for item in fields {
+        if model_position(rows, item) is .Some(i) {
+            if multiplicity {
+                let n = rows[i].value.integer()?.add(std.bigint.BigInt.from_u64(1))
+                rows[i].value = LogicModel { ty: logic_math(true), data: .Number { value: move n } }
+            }
+        } else {
+            let value = if multiplicity {
+                LogicModel { ty: logic_math(true), data: .Number { value: std.bigint.BigInt.from_u64(1) } }
+            } else { LogicModel.truth(true) }
+            rows.push(ModelPair { key: item.clone(), value: move value })
+        }
+    }
+    .Some(LogicModel { ty, data: .Keyed { rows: move rows } })
+}

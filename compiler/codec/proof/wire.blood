@@ -52,6 +52,16 @@ priv fn proof_read_use(bs: [u8], mut r: Reader) -> blood.ProofUse fails { Malfor
     blood.ProofUse { ty, referent }
 }
 
+priv fn proof_put_node(mut bytes: Vec<u8>, node: ProofNode) fails { Malformed } {
+    bytes.push(proof_tag(node.code))
+    put_le(mut bytes, node.arity, 4)
+    proof_put_use(mut bytes, node.resolved)
+    if node.code is .Call { put_hash(mut bytes, node.evidence) }
+    bytes.push(node.op)
+    if bytes.len() > PROOF_BYTES || node.literal.len() > PROOF_BYTES - bytes.len() { fail Malformed { at: bytes.len() } }
+    put_str(mut bytes, node.literal)
+}
+
 /// Fixed-width little-endian integers and length-delimited UTF-8. Always
 /// validate before writing so no invalid in-memory field can be discarded.
 pub fn encode_proofs(d: ProofDefinition) -> Vec<u8> fails { Malformed } {
@@ -76,15 +86,7 @@ pub fn encode_proofs(d: ProofDefinition) -> Vec<u8> fails { Malformed } {
         put_le(mut bytes, a.occurrence.to_u64(), 4)
         bytes.push(a.visibility)
         put_le(mut bytes, a.nodes.len(), 4)
-        for node in a.nodes {
-            bytes.push(proof_tag(node.code))
-            put_le(mut bytes, node.arity, 4)
-            proof_put_use(mut bytes, node.resolved)
-            if node.code is .Call { put_hash(mut bytes, node.evidence) }
-            bytes.push(node.op)
-            if bytes.len() > PROOF_BYTES || node.literal.len() > PROOF_BYTES - bytes.len() { fail Malformed { at: bytes.len() } }
-            put_str(mut bytes, node.literal)
-        }
+        for node in a.nodes { proof_put_node(mut bytes, node)? }
     }
     if bytes.len() > PROOF_BYTES { fail Malformed { at: bytes.len() } }
     bytes
@@ -93,6 +95,39 @@ pub fn encode_proofs(d: ProofDefinition) -> Vec<u8> fails { Malformed } {
 pub fn proof_definition_key(d: ProofDefinition) -> blood.Hash fails { Malformed } {
     let bytes = encode_proofs(d)?
     blood.digest(PROOF_SIDECAR_DOMAIN, bytes.view_of())
+}
+
+@derive(Copy, Eq)
+pub struct ProofDeclarationParts {
+    pub attachment: u64
+    pub body: u64
+    pub header_key: blood.Hash
+    pub full_key: blood.Hash
+}
+
+/// Reuse the wire encoding of each checked node. Stop before the body
+/// marker for an opaque reference. Even the body length must stay private.
+pub fn proof_declaration_parts(d: ProofDefinition) -> Vec<ProofDeclarationParts> fails { Malformed } {
+    proof_validate(d)?
+    let parts: Vec<ProofDeclarationParts> = []
+    for i in 0..d.attachments.len() {
+        let a = d.attachments[i]
+        if !(a.nodes[0].code is .Spec | .Lemma) { continue }
+        let bytes: Vec<u8> = [PROOF_SIDECAR_VERSION, a.visibility]
+        put_hash(mut bytes, a.seat.module)
+        put_hash(mut bytes, a.seat.owner)
+        put_hash(mut bytes, a.seat.signature)
+        let body = for j in 0..a.nodes.len() {
+            if a.nodes[j].code is .Body | .Steps { break j }
+            proof_put_node(mut bytes, a.nodes[j])?
+        } else { fail Malformed { at: i } }
+        let header_key = blood.digest("blood.proof.statement.v1", bytes.view_of())
+        for j in body..a.nodes.len() { proof_put_node(mut bytes, a.nodes[j])? }
+        if bytes.len() > PROOF_BYTES { fail Malformed { at: i } }
+        parts.push(ProofDeclarationParts { attachment: i, body, header_key,
+            full_key: blood.digest("blood.proof.implementation.v1", bytes.view_of()) })
+    }
+    parts
 }
 
 priv fn proof_count(bs: [u8], mut r: Reader, limit: u64) -> u64 fails { Malformed } {

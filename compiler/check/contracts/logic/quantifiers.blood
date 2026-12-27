@@ -1,0 +1,164 @@
+/// Instantiate only a canonical, typed quantifier. A cached plan describes
+/// syntax and search policy. It never supplies a result or a model value.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub enum QuantTheory { Local, QfBv, QuantifiedSmt }
+
+@derive(Copy, Eq)
+pub struct QuantOptions {
+    pub fuel: u64 = 4096
+    pub samples: u64 = 0
+    pub triggers: bool = true
+    pub theory: QuantTheory = .Local
+}
+
+@derive(Copy, Eq)
+pub struct QuantGroup {
+    pub node: u64
+    pub body: u64
+    pub universal: bool
+    pub trigger: Option<u64> = .None
+}
+
+@derive(Eq)
+pub struct QuantPlan {
+    pub key: blood.Hash
+    pub groups: Vec<QuantGroup>
+    priv ends: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub enum QuantGap {
+    Fuel
+    UnsupportedTheory
+    UnsupportedType
+    UnsupportedTerm
+    Unbounded
+    Sampled
+    Instance
+    Unbound
+    InvalidBinding
+    Undefined
+}
+
+@derive(Copy, Eq)
+pub struct QuantStop { pub node: u64, pub reason: QuantGap }
+
+@derive(Copy, Eq)
+pub enum QuantVerdict { Valid, Refuted, Open { stop: QuantStop } }
+
+/// Concrete substitutions only support observations about these inputs.
+/// A quantified binder can never be supplied as an external input.
+pub struct QuantInput {
+    pub unit: blood.Hash
+    pub attachment: u64
+    pub node: u64
+    pub value: LogicModel
+}
+
+pub struct QuantTrials {
+    pub visits: u64 = 0
+    pub tuples: u64 = 0
+    pub triggered: u64 = 0
+    pub sampled: bool = false
+    pub answer: Option<bool> = .None
+    pub witness: Vec<LogicModel> = []
+}
+
+pub struct QuantReport {
+    pub verdict: QuantVerdict
+    pub trials: QuantTrials
+}
+
+priv fn quant_stop(node: u64, reason: QuantGap) -> QuantStop { QuantStop { node, reason } }
+
+/// Use the first index or application covering every binder of this
+/// group. Do not cross an inner quantifier or match an identifier by text.
+/// Pattern inference can stop early without restricting the exact domain.
+priv fn quant_trigger(nodes: Vec<blood.codec.ProofNode>, ends: Vec<u64>, group: QuantGroup,
+                      mut budget: u64) -> Option<u64> {
+    let i = group.body
+    while i < ends[group.node] {
+        if budget == 0 { return .None }
+        budget -= 1
+        if nodes[i].code is .Forall | .Exists { i = ends[i]; continue }
+        if nodes[i].code is .Index | .Call {
+            let covered = true
+            for b in group.node + 1..group.body {
+                let seen = false
+                for j in i..ends[i] {
+                    if budget == 0 { return .None }
+                    budget -= 1
+                    if nodes[j].code is .Forall | .Exists { covered = false; break }
+                    if nodes[j].code is .Name && nodes[j].resolved == nodes[b].resolved { seen = true }
+                }
+                if !seen || !covered { covered = false; break }
+            }
+            if covered { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn logic_subtree_ends(nodes: Vec<blood.codec.ProofNode>) -> Vec<u64> {
+    let ends = Vec.filled<u64>(nodes.len(), 0)
+    // Codec validation bounds every arity and ensures exact subtree sizes.
+    for n in 0..nodes.len() {
+        let i = nodes.len() - 1 - n
+        let end = i + 1
+        for _ in 0..nodes[i].arity { end = ends[end] }
+        ends[i] = end
+    }
+    ends
+}
+
+priv fn logic_quant_plan(unit: LogicalUnit, attachment: u64, node: u64, options: QuantOptions = QuantOptions {})
+    -> QuantPlan fails { LogicFault }
+{
+    let root = blood.TextSpan { lo: 0, hi: 0 }
+    if attachment >= unit.proof.definition.attachments.len() || check_logic_numbers(unit)? != unit.numeric_key {
+        fail logic_fault(root, "stale quantified definition")
+    }
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    if node >= nodes.len() || !(nodes[node].code is .Forall | .Exists) { fail logic_fault(root, "expected a quantifier") }
+    let ends = logic_subtree_ends(nodes)
+    let groups = logic_quant_groups(unit, attachment, node, ends, options.triggers)?
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(unit.numeric_key, mut bytes.items)
+    bind.Pack.pack(attachment, mut bytes.items)
+    bind.Pack.pack(node, mut bytes.items)
+    bind.Pack.pack(options.fuel, mut bytes.items)
+    bind.Pack.pack(options.samples, mut bytes.items)
+    bind.Pack.pack(options.triggers, mut bytes.items)
+    let theory: u8 = match options.theory { .Local => 0, .QfBv => 1, .QuantifiedSmt => 2 }
+    bind.Pack.pack(theory, mut bytes.items)
+    QuantPlan { key: blood.digest("blood.proof.quantifiers.v1", bytes.view_of()), groups: move groups, ends: move ends }
+}
+
+priv fn logic_quant_groups(unit: LogicalUnit, attachment: u64, node: u64, ends: Vec<u64>, triggers: bool)
+    -> Vec<QuantGroup> fails { LogicFault }
+{
+    let nodes = unit.proof.definition.attachments[attachment].nodes
+    let groups: Vec<QuantGroup> = []
+    let budget = if triggers { 131072u64 } else { 0u64 }
+    let truth = blood.proof_builtin_type("bool")
+    for i in node..ends[node] {
+        let n = nodes[i]
+        if !(n.code is .Forall | .Exists) { continue }
+        let body = i + n.arity
+        if n.resolved.ty != truth || nodes[body].resolved.ty != truth {
+            fail logic_fault(unit.proof.origins[attachment][i].span, "non-Boolean quantified predicate")
+        }
+        for b in i + 1..body {
+            if !(nodes[b].code is .Binder && nodes[b].resolved.referent is .Binding { role: .Quantified, .. }) {
+                fail logic_fault(unit.proof.origins[attachment][b].span, "invalid quantified binder")
+            }
+        }
+        let group = QuantGroup { node: i, body, universal: n.code is .Forall }
+        group.trigger = quant_trigger(nodes, ends, group, mut budget)
+        groups.push(group)
+    }
+    groups
+}

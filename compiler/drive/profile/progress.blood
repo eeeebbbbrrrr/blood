@@ -1,0 +1,92 @@
+/// A finite successful execution is evidence of feasibility. Showing that
+/// every admitted execution terminates also needs every continuing edge
+/// and every invoked provider, including calls with unused results.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProgressSite {
+    pub reason: str
+    /// Member-relative BIR coordinate or proof obligation.
+    pub site: str
+    pub target: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProgressLoop {
+    pub head: u32
+    pub continuations: u64
+    pub measure: Option<u64> = .None
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProgressPlan {
+    pub required: bool = false
+    pub direct: u64 = 0
+    pub loops: Vec<ProgressLoop> = []
+    pub premises: Vec<ProgressSite> = []
+}
+
+priv fn progress_plan(pr: blood.smt.Proc) -> ProgressPlan {
+    let plan = ProgressPlan { required: pr.promises is .Some(p) && (p.success is .Some || p.only_errors) }
+    for id in pr.f.needs { plan.premises.push(ProgressSite { reason: "service", site: "needs/$id" }) }
+    for w in pr.f.wired { plan.premises.push(ProgressSite { reason: "service", site: "wired/${w.key}" }) }
+    for c in pr.f.call_caps { plan.premises.push(ProgressSite { reason: "service", site: "capability/${c.site}" }) }
+    if pr.induction is .Some(induction) {
+        for cut in induction.cuts {
+            plan.loops.push(ProgressLoop { head: cut.head, continuations: cut.back.len() })
+        }
+        for row in induction.rows {
+            if row.measure { plan.loops[row.cut].measure = .Some(row.index) }
+        }
+    }
+    move plan
+}
+
+/// Do not infer a call from a function value's construction. Direct
+/// dependencies use ContractCall's exact target, promise and witness body.
+/// All other invocations lack a verified progress provider in this model.
+priv fn progress_instruction(mut plan: ProgressPlan, op: compiler.BirOp, site: str) {
+    let reason = match op {
+        .Call => { plan.direct += 1; return }
+        .CallFn => "callback"
+        .CCall => "foreign call"
+        .HostIo => "host operation"
+        .Park { op: .Wait, .. } => "blocking wait"
+        .InterruptTake => "interruption"
+        _ => return
+    }
+    plan.premises.push(ProgressSite { reason, site: site.clone() })
+}
+
+priv fn progress_terminator(mut plan: ProgressPlan, term: compiler.BirTerminator, block: u64) {
+    let reason = match term {
+        .Interrupt => "interruption"
+        .Trap { kind: .Deadlock, .. } => "deadlock"
+        .Trap { kind: .CallbackOffThread, .. } => "callback"
+        _ => return
+    }
+    plan.premises.push(ProgressSite { reason, site: "term/$block" })
+}
+
+/// Both unconditional and conditional success promises need return
+/// evidence. Conservatively require it over the whole admitted domain.
+priv fn progress_requirements(rep: ContractReport) -> bool {
+    for i in 0..rep.scope.len() {
+        let m = rep.scope[i]
+        if m.kind != "function" { continue }
+        if m.progress is .Some(plan) {
+            if plan.required && (i >= rep.discharge.len() || rep.discharge[i].progress != "proved") { return false }
+        } else if rep.exit_digest != "" { return false }
+    }
+    true
+}
+
+priv fn progress_text(mut text: str, row: ContractDischarge) {
+    let state = if row.progress == "potential-divergence" { "potential divergence" } else { row.progress.clone() }
+    text.push("    termination  $state\n")
+    for gap in row.progress_blockers {
+        text.push("      ${gap.reason}  ${gap.site}")
+        if gap.target != "" { text.push(" -> ${gap.target}") }
+        text.push("\n")
+    }
+}

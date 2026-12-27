@@ -36,8 +36,16 @@ priv fn request_end(prefix: str) -> str {
 /// The exact model options and logic shared by the script and its answer key.
 pub const SCRIPT_HEADER: str = "(set-option :produce-models true)\n(set-logic QF_BV)\n"
 
+/// Combined integer and bit-vector operations require the mixed logic.
+/// The validator still admits only the explicitly supported operations.
+pub const INTEGER_HEADER: str = "(set-option :produce-models true)\n(set-logic ALL)\n"
+
+priv fn script_header(enc: Encoding) -> str {
+    if enc.mathematical { INTEGER_HEADER } else { SCRIPT_HEADER }
+}
+
 priv fn asking(enc: Encoding, questions: str) -> str {
-    let prefix = "$SCRIPT_HEADER; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
+    let prefix = "${script_header(enc)}; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
     if prefix.len() > REQUEST_LIMIT - 80 { return "" }
     "$prefix(echo \"${request_end(prefix)}\")\n"
 }
@@ -199,6 +207,7 @@ priv fn missing_model(line: str, code: u8, at: u64, column: u64, status: SatStat
 /// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the
 /// same bytes have the same verdicts.
 pub fn question(enc: Encoding, mut out: Vec<u8>) {
+    bind.Pack.pack(script_header(enc), mut out.items)
     bind.Pack.pack(enc.term_error, mut out.items)
     bind.Pack.pack(enc.replacements, mut out.items)
     bind.Pack.pack(enc.difference, mut out.items)
@@ -226,6 +235,7 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
         bind.Pack.pack(g.bad, mut out.items)
         bind.Pack.pack(g.blocked, mut out.items)
         bind.Pack.pack(g.inexact, mut out.items)
+        bind.Pack.pack(g.base_bad, mut out.items)
     }
 }
 

@@ -1,0 +1,125 @@
+/// Validate the graph including calls nested in headers and lemma steps.
+/// A proved contract cannot assume itself, even through an opaque edge.
+namespace blood.check;
+
+priv fn spec_target(n: blood.codec.ProofNode) -> Option<blood.Hash> {
+    match n.resolved.referent {
+        .Spec { id } | .Lemma { id } => .Some(id)
+        _ => .None
+    }
+}
+
+priv fn spec_visit(tree: blood.Surface, unit: LogicalUnit, env: LogicCatalog, mut build: SpecBuild,
+                   j: u64, depth: u64) fails { LogicFault } {
+    if build.done.contains(j) { return }
+    let part = build.parts[j]
+    let span = tree.proofs.items[j].span
+    if depth >= 64 { fail logic_fault(span, "specification dependency depth exceeded") }
+    if !build.active.insert(j) { fail logic_fault(span, "recursive proof declarations require a checked descent proof") }
+    let a = part.attachment
+    let nodes = unit.proof.definition.attachments[a].nodes
+    for n in nodes {
+        if n.code is .Call && spec_target(n) is .Some(id) && build.local.lookup(id) is .Some(target) {
+            if spec_siblings(build, j, target) { continue }
+            spec_visit(tree, unit, env, mut build, target, depth + 1)?
+        }
+    }
+    let budget = build.budget
+    let entry = spec_summary(tree, unit, env, build, j, mut budget)?
+    build.budget = budget
+    for call in entry.calls { if call.definition is .Some { build.consumed += 1 } }
+    build.done.insert(j, move entry)
+}
+
+priv fn spec_dependency(tree: blood.Surface, unit: LogicalUnit, env: LogicCatalog, build: SpecBuild, j: u64, target: u64,
+                        i: u64, facts: Vec<LogicCondition>, mut budget: u64) -> SpecDependency fails { LogicFault } {
+    let part = build.parts[j]
+    let source = unit.proof.definition.attachments[part.attachment]
+    let span = unit.proof.origins[part.attachment][i].span
+    let other = unit.proof.definition.attachments[build.parts[target].attachment]
+    let callee = other.nodes
+    let ends = build.ends[j]
+    let n = source.nodes[i]
+    if n.evidence != blood.proof_no_evidence() || (n.resolved.referent is .Lemma) != (callee[0].code is .Lemma) {
+        fail logic_fault(span, "wrong specification specialization")
+    }
+    let actuals: Vec<u64> = []
+    let child = i + 1
+    for _ in 0..n.arity {
+        actuals.push(child)
+        child = ends[child]
+    }
+    spec_preconditions(source.nodes, ends, facts, actuals, callee, build.ends[target], build.requires_at[target], mut budget, span)?
+    let statement = if spec_siblings(build, j, target) {
+        let before = build.ranks.get_view(j) ?? fail logic_fault(span, "missing caller measure")
+        let after = build.ranks.get_view(target) ?? fail logic_fault(span, "missing callee measure")
+        if i <= part.body || !spec_descends(env, source.nodes, ends, actuals, before, after) {
+            fail logic_fault(span, "recursive call does not establish strict descent")
+        }
+        recursive_statement(build, target) ?? fail logic_fault(span, "missing induction group")
+    } else {
+        let entry = build.done.get_view(target) ?? fail logic_fault(span, "unchecked specification dependency")
+        entry.statement
+    }
+    let dep = SpecDependency { node: i, target: other.seat.owner, statement, actuals: move actuals }
+    if build.reveals.lookup((source.seat.owner, i)) is .Some(requested) {
+        if spec_siblings(build, j, target) { fail logic_fault(span, "recursive equation cannot reveal itself") }
+        let entry = build.done.get_view(target) ?? fail logic_fault(span, "unchecked specification reveal")
+        if requested != entry.owner || i <= part.body || !(callee[0].code is .Spec) ||
+            tree.proofs.items[j].ns != tree.proofs.items[target].ns {
+            fail logic_fault(span, "specification reveal outside its defining scope")
+        }
+        dep.definition = .Some(entry.implementation)
+    }
+    dep
+}
+
+priv fn spec_key(part: blood.Hash, calls: Vec<SpecDependency>, limit: u64, domain: str) -> blood.Hash {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(part, mut bytes.items)
+    for c in calls {
+        if c.node >= limit { continue }
+        bind.Pack.pack(c.node, mut bytes.items)
+        bind.Pack.pack(c.target, mut bytes.items)
+        bind.Pack.pack(c.statement, mut bytes.items)
+        bind.Pack.pack(c.definition, mut bytes.items)
+    }
+    blood.digest(domain, bytes.view_of())
+}
+
+priv fn spec_summary(tree: blood.Surface, unit: LogicalUnit, env: LogicCatalog, build: SpecBuild,
+                     j: u64, mut budget: u64) -> SpecEntry fails { LogicFault } {
+    let part = build.parts[j]
+    let a = part.attachment
+    let source = unit.proof.definition.attachments[a]
+    let nodes = source.nodes
+    let ends = build.ends[j]
+    let calls: Vec<SpecDependency> = []
+    for index in build.rows[j] {
+        let row = unit.obligations[index]
+        let i = row.node
+        let span = unit.proof.origins[a][i].span
+        spec_charge(mut budget, nodes.len(), span)?
+        let facts = spec_facts(nodes, ends, build.requires_at[j], row)
+        let valid = match row.check {
+            .Spec | .Lemma => {
+                let id = spec_target(nodes[i]) ?? fail logic_fault(span, "missing specification target")
+                if build.local.lookup(id) is .Some(target) {
+                    calls.push(spec_dependency(tree, unit, env, build, j, target, i, facts, mut budget)?)
+                    true
+                } else { spec_model_defined(env, nodes, ends, facts, i, build.recursive.contains(j)) }
+            }
+            .Index => spec_in_range(env, nodes, ends, facts, i + 1, ends[i + 1], false)
+            .Arithmetic | .Natural | .Narrow => spec_arithmetic(unit, ends, facts, row)?
+        }
+        if !valid { fail logic_fault(span, "specification operation has no established domain or total definition") }
+    }
+    let statement = recursive_statement(build, j) ?? spec_key(part.header_key, calls, part.body, "blood.spec.interface.v1")
+    let implementation = spec_key(part.full_key, calls, nodes.len(), "blood.spec.implementation.v1")
+    let obligations: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].code is .Ensures | .Assert | .Apply { obligations.push(i) }
+    }
+    SpecEntry { owner: source.seat.owner, attachment: a, statement, implementation,
+        calls: move calls, obligations: move obligations }
+}

@@ -186,6 +186,31 @@ priv fn check_buffer_postcondition(store: bool) {
 test "a checked buffer read cannot refute a postcondition on an empty buffer" { check_buffer_postcondition(false) }
 test "a checked buffer write cannot refute a postcondition on an empty buffer" { check_buffer_postcondition(true) }
 
+test "checked reads introduce only observed elements and retain the guard for a discarded byte" {
+    for mode in 0u64..3 {
+        let ops: Vec<compiler.BirOp> = [buffer_access(false, .Checked, false)]
+        if mode == 1 { ops.push(.Copy { dst: 3, src: 2 }) }
+        let term = if mode == 2 { 2u32 } else if mode == 1 { 3u32 } else { 1u32 }
+        let q = probe([.Buf { elem: 2 }, .Scalar { scalar: .U64 }], [5, 2, 2, 2], [4])
+        q.program.procs[0].f.blocks = [et_block(0, ops, .Return { value: term, origin: .None })]
+        q.st.slots[0].value = object(mut q.ex, "bytes", false)
+        q.fr.regs[0] = window_word(0)
+        feed(mut q, ops)
+        assert q.ex.goals.len() == 1 && q.ex.inputs[0].key == "bytes.len()"
+        let enc = export_terms(q.ex)
+        if mode == 0 {
+            assert q.fr.regs[2] is .Lost && enc.inputs.len() == 1
+            assert !ev_holds(enc, [0], q.st.pc) && ev_holds(enc, [1], q.st.pc)
+        } else {
+            assert enc.inputs.len() == 2 && enc.inputs[1].bits == 8
+            assert q.fr.regs[term.to_u64()] is .Int { t, .. } && t == enc.inputs[1].sym
+            for byte in [0u64, 17, 255] {
+                assert !ev_holds(enc, [0, byte], q.st.pc) && ev_holds(enc, [1, byte], q.st.pc)
+            }
+        }
+    }
+}
+
 test "LLVM compares unsigned buffer indices with the live length unless proved" {
     let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 255 }, .Proved]
     for bounds in modes { for store in [false, true] {

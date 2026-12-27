@@ -70,6 +70,10 @@ priv struct ProofExplanation {
 }
 
 priv fn proof_meaning(g: ContractGoal) -> str {
+    if g.clause == "lemma" {
+        if g.verdict == "proved" { return "The checker established the lemma on every admitted assignment in its finite domain." }
+        if g.verdict == "refuted" { return "A concrete assignment violates the lemma or a local proof step." }
+    }
     match g.verdict {
         "proved" => match g.clause {
             "domain" => "At least one input satisfies the entry conditions."
@@ -148,7 +152,7 @@ priv fn proof_explanation(rep: ContractReport, d: ContractDef, g: ContractGoal) 
     for i in 0..g.failure.len() {
         proof_location(mut view.navigation, if i + 1 == g.failure.len() { "failure" } else { "call step" }, g.failure[i].site)
     }
-    if g.clause != "unsupported" && g.gap != "missing" {
+    if g.clause != "unsupported" && g.clause != "lemma" && g.gap != "missing" {
         view.replay_selector = .Some("${rep.manifest}/${g.id}")
     }
     .Some(move view)
@@ -178,6 +182,7 @@ priv fn render_proof_explanation(rep: ContractReport, fmt: blood.diag.RenderForm
     }
     if view.navigation.len() == 0 { text.push("    no anchored source range available\n") }
     if view.dependency_chain.len() > 1 { text.push("dependency chain  ${std.text.join(view.dependency_chain, " -> ")}\n") }
+    if view.discharge is .Some(row) { progress_text(mut text, row) }
     if !rep.listed && view.discharge is .Some(row) && !row.closed {
         if row.conditional { text.push("The local proof remains conditional.\n") }
         else { text.push("The function still has unresolved checks.\n") }

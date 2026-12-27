@@ -130,6 +130,7 @@ priv fn contract_bind_exits(
         let unit = for i in 0..units.len() { if units[i].member == member { break Option<u64>.Some(i) } } else { Option<u64>.None }
         let at = unit ?? return .Err("no linked body for '${spec.member}'")
         let pr = bodies.program.procs[at]
+        if pr.induction is .Some { return .Err("loop induction does not model an external exit policy for '${spec.member}'") }
         if pr.promises is .Some { return .Err("duplicate exit policy for '${spec.member}'") }
         let plan = contract_plan(at, member, pr.laws.params, contract_context(sites, units[at].def, m))
         let policy = try { contract_exit_policy(prog, prog.units[units[at].ui].content, pr, plan.params, source, spec)? } catch {

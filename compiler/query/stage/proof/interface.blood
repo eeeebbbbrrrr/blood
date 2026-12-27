@@ -92,7 +92,8 @@ pub fn ProofInterface.header(p: ProofInterface) -> Option<blood.Def> {
         for src in row.origins { if src.param.to_u64() >= p.params.len() { return .None } }
     }
     if !proof_valid_types(p, d.slots.len()) || !proof_valid_refs(p, d) { return .None }
-    let canon = proof_declaration(d.clone())?
+    let header = blood.codec.ProofHeaderProjection.published(move func.logical.clone())?
+    let canon = proof_declaration(d.clone(), move header)?
     if canon != p.declaration { return .None }
     // Present a resolved Owner.op call to consumers. Keep every expression
     // number stable so it still addresses the checked dispatch table.
@@ -106,11 +107,19 @@ pub fn ProofInterface.header(p: ProofInterface) -> Option<blood.Def> {
     .Some(d)
 }
 
+/// A logical contract is still declared even when no runtime precondition
+/// or postcondition exists. The two clause counts remain executable only.
+pub fn proof_declared(d: blood.Def) -> bool {
+    d.kind is .Fn { func } && (func.pre.len() != 0 || func.post.len() != 0 || func.logical.len() != 0)
+}
+
 priv fn proof_valid(result: ProofExport) -> bool {
     match result {
         .Unavailable(_) => true
-        .Declared(p) => (p.requires_count > 0 || p.ensures_count > 0) && p.header() is .Some
-        .Missing(p) => p.requires_count == 0 && p.ensures_count == 0 && p.header() is .Some
+        .Declared(p) | .Missing(p) => {
+            let d = p.header() ?? return false
+            proof_declared(d) == (result is .Declared)
+        }
     }
 }
 

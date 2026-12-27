@@ -111,7 +111,21 @@ pub fn bind_logic(tree: blood.Surface, env: LogicCatalog, move inventory: blood.
     }
     for i in 0..tree.proofs.items.len() { logic_item(tree, env, mut work, i)? }
     let order: Vec<(u32, u64)> = []
-    for i in 0..hosts.len() { order.push((logic_site(tree.proofs.sections[i]).lo, i)) }
+    let actuals = Set.new<u32>()
+    for i in 0..hosts.len() {
+        let section = tree.proofs.sections[i]
+        order.push((logic_site(section).lo, i))
+        if section is .Arguments { call, span, .. } && !actuals.insert(blood.Ordinal.index(call).to_u32()) {
+            fail logic_fault(span, "duplicate ghost argument list")
+        }
+    }
+    for k in env.ghost_args.keys_view() {
+        if !actuals.contains(k) {
+            let span = if k.to_u64() < tree.exprs.len() { tree.exprs[k.to_u64()].span }
+                else { tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 } }
+            fail logic_fault(span, "missing ghost arguments at the selected call")
+        }
+    }
     order.sort_by_key(|pair: (u32, u64)| -> u32 { pair.0 })
     let exports = Map.new<u32, LogicExports>()
     let counters = Map.new<blood.Hash, u32>()

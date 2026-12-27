@@ -1,0 +1,38 @@
+namespace blood.check;
+
+test "direct measured peers are checked as a closed set without importing executable bodies as facts" {
+    let src = """
+        fn even(n: u8) -> bool @proof { decreases(math.nat(n)); } {
+            if n == 0u8 { true } else { odd(n - 1u8) }
+        }
+        fn odd(n: u8) -> bool @proof { decreases(math.nat(n)); } {
+            if n == 0u8 { false } else { even(n - 1u8) }
+        }
+        """
+    let module = blood.digest("rank", [7u8])
+    let unit = check_closed_logic(src, module)?
+    let bytes = blood.codec.encode_proofs(unit.proof.definition)?
+    let again = check_closed_logic("\n$src", module, "", .Some(bytes.clone()))?
+    assert again.proof.definition == unit.proof.definition
+    assert unit.proof.definition.attachments.len() == 2
+    let tree = blood.resolve.parse_for_path("parity.blood", src)?
+    for item in tree.items {
+        let one = blood.codec.function_proofs(item.logical.view_of())?
+        assert one.attachments.len() == 1 && one.attachments[0].nodes[1].code is .Decreases
+    }
+    let stale: Option<LogicalUnit> = try check_closed_logic(src.replace("odd(n - 1u8)", "odd(n)"), module, "", .Some(bytes))
+    assert stale is .None
+    for bad in [src.replace("odd(n - 1u8)", "absent(n)"), src.replace("odd(n - 1u8)", "odd(true)"),
+        src.replace("fn odd(n: u8)", "fn odd(n: u16)"), src.replace("false", "5u8")] {
+        let rejected: Option<LogicalUnit> = try check_closed_logic(bad, module)
+        assert rejected is .None
+    }
+}
+
+test "self recursion uses the actual function signature even with no peers" {
+    let src = "fn count(n: u8) -> u8 @proof { decreases(math.nat(n)); } { if n == 0u8 { 0u8 } else { count(n - 1u8) } }"
+    let module = blood.digest("rank", [4u8])
+    assert check_closed_logic(src, module)?.proof.definition.attachments.len() == 1
+    let wrong: Option<LogicalUnit> = try check_closed_logic(src.replace("count(n - 1u8)", "count(false)"), module)
+    assert wrong is .None
+}

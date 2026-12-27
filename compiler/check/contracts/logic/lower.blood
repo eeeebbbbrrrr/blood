@@ -19,6 +19,8 @@ pub struct LogicObligation {
 pub struct LogicalUnit {
     pub proof: blood.codec.LocatedProof
     pub obligations: Vec<LogicObligation> = []
+    pub numeric_key: blood.Hash = blood.zero_hash()
+    priv observations: GhostPlan = GhostPlan {}
     /// Executable binders by checked owner, scope and slot. Scope zero
     /// holds parameters. These source coordinates never enter proof bytes.
     pub sources: Map<(blood.Hash, u32, u32), blood.SurfaceExprId> = Map.new()
@@ -93,6 +95,8 @@ pub fn check_logical_unit(tree: blood.Surface, owners: Vec<blood.ProofHostOwner>
         blood.codec.lower_proofs(tree, bound.bindings) ?? fail logic_fault(source, "invalid or excessive proof definition")
     }
     let unit = logical_obligations(tree, move located, bound.demands, source)?
+    unit.numeric_key = check_logic_numbers(unit)?
+    unit.observations = ghost_plan(unit)?
     unit.sources = move sources
     unit
 }

@@ -1,0 +1,51 @@
+namespace app;
+
+/// Deliberate counterexamples for the same shared contracts used in
+/// compose.blood. Each has valid executions and a false postcondition.
+pub fn duplicate_emit(head: u64, k: u64, left: bool, right: bool) -> u64
+    requires (!left || head < k) && (!right || head < k)
+    ensures { count => count <= 1 }
+{
+    let once = emit_equal(head, k, left, right)
+    count_step(head, k, once)
+}
+
+pub fn lose_repeat(a: u64, b: u64, probe: u64) -> bool
+    ensures { preserved => preserved }
+{
+    let first = count_step(a, probe, 0)
+    let both = count_step(b, probe, first)
+    let collapsed = if a == b { first } else { both }
+    collapsed == both
+}
+
+/// Skipping an equal pivot puts a qualifying value in the discarded prefix.
+pub fn skip_equal(lo: u64, hi: u64, p: u64, value: u64, key: u64) -> u64
+    requires lo <= p && p < hi && value <= key
+    ensures { start => start <= p || value < key }
+{ p + 1 }
+
+/// Direct versions expose the exact counterexamples even when a model
+/// for an abstract result in the clients above would be inconclusive.
+pub fn duplicated_count(head: u64, k: u64, left: bool, right: bool) -> u64
+    requires (!left || head < k) && (!right || head < k)
+    ensures { count => count <= 1 }
+{
+    let rest = if left && right { 1u64 } else { 0u64 }
+    let extra = if head == k { 1u64 } else { 0u64 }
+    rest + extra + extra
+}
+
+pub fn collapsed_count(a: u64, b: u64, probe: u64) -> bool
+    ensures { preserved => preserved }
+{
+    let first = if a == probe { 1u64 } else { 0u64 }
+    let both = if b == probe { first + 1 } else { first }
+    let collapsed = if a == b { first } else { both }
+    collapsed == both
+}
+
+test "valid neighboring inputs still satisfy both versions of each negative control" {
+    assert duplicate_emit(3, 4, true, true) == duplicated_count(3, 4, true, true)
+    assert lose_repeat(2, 2, 1) && collapsed_count(2, 2, 1)
+}

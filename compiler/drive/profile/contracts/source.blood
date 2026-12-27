@@ -35,6 +35,7 @@ pub struct ContractTrapSite { pub expr: u32, pub op: u64 }
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractSource {
     pub logical: Vec<ContractLogic> = []
+    pub logical_interface: str = ""
     pub key: str
     pub owner: str
     pub expansion: str = ""
@@ -109,7 +110,7 @@ priv fn contract_source(
     let result: Option<ContractBinding> = if x.result is .Some(r) { .Some(contract_binding(r)) } else { .None }
     ContractSource {
         key, owner, expansion, overflow, ownership, result,
-        logical: contract_logic(x.logical),
+        logical: contract_logic(x.logical), logical_interface: logical_interface(x.logical),
         params: [contract_binding(p) for p in x.params],
         pre: [contract_site(c) for c in x.pre],
         post: [contract_site(c) for c in x.post],
@@ -127,7 +128,7 @@ priv fn contract_source(
 }
 
 priv fn contract_sources(
-    mut cs: blood.query.QuerySession, units: Vec<ContractUnit>, bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport,
+    mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport,
 ) -> Map<str, blood_core.DefName> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let names = Map.new<str, blood_core.DefName>()
     for at in 0..units.len() {
@@ -145,6 +146,36 @@ priv fn contract_sources(
                     if cs.binding(target) is .Some(name) { names.insert(m.id.clone(), name) }
                 }
                 let source = contract_source(m, rep.target, u.def, declaration, f)
+                if declaration.expansion is .None && declaration.origins.calls.len() != 0 &&
+                    source.logical.len() == 1 && source.logical[0].role == "decreases" {
+                    let _ = blood.smt.load_recurrence(mut bodies.program.procs[at], declaration.origins.logical.view_of())
+                }
+                if declaration.expansion is .None && (declaration.origins.calls.len() == 0 || f.blocks.any(|b| b.loop_origin is .Some)) &&
+                    f.fails is .None && f.needs.len() == 0 && f.params.all(|p| p.convention is .Read) {
+                    if source.logical.any(|step| step.role == "invariant" || step.role == "decreases") {
+                        let context = sites.context(u.def)
+                        let loops = try cs.proof_loops(declaration.id, true)
+                        match move loops {
+                            .Ok(trace) => {
+                                let _ = contract_induction(mut bodies.program.procs[at], context, u.def.ns, trace,
+                                    declaration.origins.logical, prog.units[u.ui].unit.unit.hash)
+                            }
+                            .Err(.MissingTrace) => {
+                                bodies.program.procs[at].logical_gap = .Some("loop metadata missing from the checked control flow")
+                            }
+                            .Err(fault) => fail fault
+                        }
+                    } else if declaration.origins.calls.len() == 0 {
+                        blood.smt.load_scalar_claims(mut bodies.program.procs[at], declaration.origins.logical.view_of())
+                    }
+                }
+                if source.logical.any(|step| step.role == "requires") && bodies.program.procs[at].logical.len() == 0 &&
+                    bodies.program.procs[at].logical_gap is .None {
+                    bodies.program.procs[at].logical_gap = .Some("unmodeled logical preconditions")
+                }
+                if source.logical.any(|step| step.lemma is .Some) {
+                    bodies.lemma_bytes.insert(u.member, declaration.origins.logical.clone())
+                }
                 rep.scope[u.member].source = .Some(move source)
             }
             .Err(gap) => {

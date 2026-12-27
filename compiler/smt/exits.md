@@ -81,6 +81,26 @@ reject that lack of a successful exit. A missing continuation, loop without a pr
 unknown write or unsupported effect cannot establish total success. A trap remains a
 separate safety violation even where a typed failure would have been permitted.
 
+## Termination
+
+Read `scope[].progress` for the planned loop checks and external dependencies.
+Read `discharge[].progress` and `progress_blockers` for the outcome. A closed
+proof of a postcondition can coexist with an unproved termination claim.
+
+| Outcome | Meaning |
+|---|---|
+| `proved` | Every modeled execution on an admitted input terminates under the stated premises. It may end in a permitted typed failure. |
+| `potential-divergence` | A cycle lacks a verified bound or a continuing edge lacks a descent proof. The program might still terminate. |
+| `conditional` | A provider, callback, service or external operation still owes progress evidence. |
+| `incomplete` | Other missing or failed checks prevent a termination proof. Check the individual goals, including the postconditions. |
+| `unchecked` or `not-applicable` | The command listed the checks or the member is a declaration. |
+
+The verifier checks each direct call against the linked implementation. A loop
+measure cannot force a callback to return. A stalled peer blocks the entire
+recursive group. Strict success and error-only policies require termination
+over the whole admitted domain, even when the requested success predicate
+covers only some inputs. The model assumes sufficient runtime resources.
+
 The model relies on checked parameter bindings, field layouts, typed failure wrappers,
 cleanup lowering and exclusive scalar mutable places in the linked BIR. Error rows refer to
 that snapshot. Verify the reported error order and pin the signature when changing it could

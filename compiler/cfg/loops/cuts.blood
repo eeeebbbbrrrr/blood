@@ -1,0 +1,157 @@
+/// Coordinates in a verified BIR body. Each arc runs after the stores and
+/// ownership events on its path. A terminal exit has no target.
+namespace blood.cfg;
+
+@derive(Eq, Copy)
+pub struct LoopArc {
+    pub from_block: u32
+    pub edge: u32
+    pub target: Option<u32>
+    pub kind: LoopTransfer
+    pub expr: Option<u32>
+}
+
+@derive(Eq)
+pub struct LoopCut {
+    pub origin: u32
+    pub head: u32
+    pub parent: Option<u32> = .None
+    pub step: Option<u32> = .None
+    pub members: Vec<u32> = []
+    pub state: Vec<u32> = []
+    pub incoming: Vec<LoopArc> = []
+    pub back: Vec<LoopArc> = []
+    pub steps: Vec<LoopArc> = []
+    pub exits: Vec<LoopArc> = []
+    pub writes: Vec<u32> = []
+    pub opaque_writes: bool = false
+}
+
+priv struct LoopLocations {
+    priv blocks: Vec<u32> = []
+    priv bridges: Map<(u32, u32), u32> = Map.new()
+}
+
+/// Restrict this projection to direct scalar control flow. An optimizer
+/// changing the shape needs its own edge witness. Never guess a new label.
+priv fn loop_term_matches(t: Term, term: compiler.BirTerminator) -> bool {
+    match t {
+        .Branch => term is .Branch
+        .Goto => term is .Jump
+        .Return | .Raise => term is .Return
+        .Trap { kind } => term is .Trap { kind: k, .. } && kind == k
+        .Unreachable => term is .Trap
+        .Interrupt => term is .Interrupt
+        _ => false
+    }
+}
+
+/// Request the actual surviving terminator. A release or a cold-block
+/// permutation can change coordinates without changing the edge identity.
+priv fn loop_locations(g: Cfg, f: compiler.BirFunction, emitted: GuardEmission) -> Option<LoopLocations> {
+    let loc = LoopLocations {}
+    if g.locals.rows.len() > f.slots.len() || g.header.param_count.to_u64() != f.params.len() { return .None }
+    for i in 0..g.locals.rows.len() {
+        if f.slots[i].id.to_u64() != i || g.locals.rows[i].pres_local != f.slots[i].pres_local { return .None }
+        if i < f.params.len() && f.params[i].slot.to_u64() != i { return .None }
+    }
+    let used = Set.new<u32>()
+    for bi in 0..g.blocks.rows.len() {
+        let terminal: Option<u32> = .None
+        for row in emitted.positions(bi.to_u32(), .None) {
+            match row {
+                .Emitted { block, inst: .None } => {
+                    if terminal is .Some { return .None }
+                    terminal = .Some(block)
+                }
+                .Emitted => ()
+                _ => return .None
+            }
+        }
+        let id = terminal?
+        if id.to_u64() >= f.blocks.len() || !used.insert(id) { return .None }
+        let b = f.blocks[id.to_u64()]
+        let raw = g.blocks.rows[bi]
+        if b.id != id || raw.loop_head != b.loop_origin || !loop_term_matches(raw.term, b.term) { return .None }
+        loc.blocks.push(id)
+    }
+    if blood.Ordinal.index(g.entry) >= loc.blocks.len() || loc.blocks[blood.Ordinal.index(g.entry)] != 0 { return .None }
+    for bi in 0..loc.blocks.len() {
+        let from_block = loc.blocks[bi]
+        let targets = term_targets(g.blocks.rows[bi].term)
+        let actual = compiler.successors(f.blocks[from_block.to_u64()].term)
+        if targets.len() != actual.len() { return .None }
+        for i in 0..targets.len() {
+            let ti = blood.Ordinal.index(targets[i])
+            if ti >= loc.blocks.len() { return .None }
+            let to = loc.blocks[ti]
+            let mid = actual[i]
+            if mid == to { continue }
+            // Ownership splits a critical edge with a dedicated jump.
+            // Include its retirements before checking the outgoing state.
+            if mid.to_u64() >= f.blocks.len() || !used.insert(mid) { return .None }
+            let b = f.blocks[mid.to_u64()]
+            if b.id != mid || b.loop_origin is .Some || !(b.term is .Jump { target } && target == to) { return .None }
+            loc.bridges.insert((from_block, i.to_u32()), mid)
+        }
+    }
+    if used.len() != f.blocks.len() { return .None }
+    .Some(move loc)
+}
+
+priv fn loop_location(loc: LoopLocations, bb: BlockId) -> Option<u32> {
+    let i = blood.Ordinal.index(bb)
+    if i < loc.blocks.len() { .Some(loc.blocks[i]) } else { .None }
+}
+
+priv fn loop_arcs(loc: LoopLocations, edges: Vec<LoopEdge>) -> Option<Vec<LoopArc>> {
+    let rows: Vec<LoopArc> = []
+    for e in edges {
+        let from_block = loop_location(loc, e.from_block)?
+        let target: Option<u32> = if e.target is .Some(t) { .Some(loop_location(loc, t)?) } else { .None }
+        let bridge = loc.bridges.lookup((from_block, e.edge))
+        rows.push(LoopArc { from_block: bridge ?? from_block, edge: if bridge is .Some { 0 } else { e.edge },
+            target, kind: e.kind, expr: e.expr })
+    }
+    .Some(move rows)
+}
+
+priv fn loop_project(g: Cfg, site: LoopSite, loc: LoopLocations, f: compiler.BirFunction) -> Option<LoopCut> {
+    let head = loop_location(loc, site.head)?
+    if f.blocks[head.to_u64()].loop_origin != .Some(site.origin) { return .None }
+    let cut = LoopCut { head, origin: site.origin, opaque_writes: site.opaque_writes,
+        incoming: loop_arcs(loc, site.incoming)?, back: loop_arcs(loc, site.back)?,
+        steps: loop_arcs(loc, site.steps)?, exits: loop_arcs(loc, site.exits)? }
+    if site.parent is .Some(p) { cut.parent = .Some(loop_location(loc, p)?) }
+    if site.step is .Some(s) { cut.step = .Some(loop_location(loc, s)?) }
+    for b in site.members {
+        let id = loop_location(loc, b)?
+        cut.members.push(id)
+        let n = compiler.successors(f.blocks[id.to_u64()].term).len()
+        for i in 0..n {
+            if loc.bridges.lookup((id, i.to_u32())) is .Some(mid) { cut.members.push(mid) }
+        }
+    }
+    for local in site.state {
+        let i = blood.Ordinal.index(local)
+        if i >= g.locals.rows.len() { return .None }
+        cut.state.push(i.to_u32())
+    }
+    for local in site.writes {
+        let i = blood.Ordinal.index(local)
+        if i >= g.locals.rows.len() { return .None }
+        cut.writes.push(i.to_u32())
+    }
+    .Some(move cut)
+}
+
+/// Require a complete correspondence with the selected replay. Unsupported
+/// tiling, split exits, detached blocks and irreducible cycles remain open.
+pub fn loop_cuts(g: Cfg, trace: LoopTrace, f: compiler.BirFunction, emitted: GuardEmission) -> Option<Vec<LoopCut>> {
+    if trace.dropped.len() != 0 { return .None }
+    let loc = loop_locations(g, f, emitted)?
+    let out: Vec<LoopCut> = []
+    for site in trace.sites { out.push(loop_project(g, site, loc, f)?) }
+    if !loop_coverage(f, out) { return .None }
+    .Some(move out)
+}

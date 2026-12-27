@@ -1,0 +1,121 @@
+/// Cross-check a projected cut against the final BIR graph independently
+/// of source block order, guard labels and clause counts.
+namespace blood.cfg;
+
+priv fn loop_arc_matches(f: compiler.BirFunction, arc: LoopArc) -> bool {
+    let i = arc.from_block.to_u64()
+    if i >= f.blocks.len() { return false }
+    let term = f.blocks[i].term
+    let targets = compiler.successors(term)
+    if arc.target is .Some(to) {
+        let j = arc.edge.to_u64()
+        if j >= targets.len() || targets[j] != to { return false }
+        return arc.kind is .Enter | .Back | .Step | .GuardFalse | .Exhausted | .Break | .Outside
+    }
+    if targets.len() != 0 || arc.edge != 0 { return false }
+    match arc.kind {
+        .Return | .Raise => term is .Return
+        .Interrupt => term is .Interrupt
+        .Unreachable | .Trap => term is .Trap
+        _ => false
+    }
+}
+
+priv fn loop_boundary(f: compiler.BirFunction, cut: LoopCut, inside: Set<u32>, incoming: Vec<u32>,
+                      mut backs: Set<(u32, u32)>) -> bool {
+    if !inside.contains(cut.head) || inside.contains(0) || cut.incoming.len() != 1 { return false }
+    if cut.step is .Some(step) && (!inside.contains(step) || step == cut.head) { return false }
+    let entry = cut.incoming[0]
+    if !(entry.kind is .Enter) || !loop_arc_matches(f, entry) || inside.contains(entry.from_block) ||
+        entry.target != .Some(cut.head) { return false }
+    let seen = Set.new<(u32, u32)>()
+    for arc in cut.back {
+        if !(arc.kind is .Back) || !loop_arc_matches(f, arc) || arc.target != .Some(cut.head) ||
+            !inside.contains(arc.from_block) || !seen.insert((arc.from_block, arc.edge)) ||
+            !backs.insert((arc.from_block, arc.edge)) { return false }
+    }
+    for arc in cut.steps {
+        if !(arc.kind is .Step) || !loop_arc_matches(f, arc) || arc.target != cut.step ||
+            !inside.contains(arc.from_block) || !seen.insert((arc.from_block, arc.edge)) { return false }
+    }
+    for arc in cut.exits {
+        if arc.kind is .Enter | .Back | .Step { return false }
+        if !loop_arc_matches(f, arc) || !inside.contains(arc.from_block) || !seen.insert((arc.from_block, arc.edge)) { return false }
+        if arc.target is .Some(t) && inside.contains(t) { return false }
+    }
+    // All inbound edges other than the single named entry must come from
+    // within the region. Count by occurrence so duplicate targets matter.
+    let arrivals: u64 = 0
+    let internal: u64 = 0
+    let covered: u64 = 0
+    for b in cut.members {
+        arrivals += incoming[b.to_u64()].to_u64()
+        let targets = compiler.successors(f.blocks[b.to_u64()].term)
+        if targets.len() == 0 {
+            if !seen.contains((b, 0u32)) { return false }
+            covered += 1
+        }
+        for j in 0..targets.len() {
+            let t = targets[j]
+            if inside.contains(t) {
+                internal += 1
+                if t != cut.head && cut.step != .Some(t) { continue }
+            }
+            if !seen.contains((b, j.to_u32())) { return false }
+            covered += 1
+        }
+    }
+    arrivals == internal + 1 && covered == seen.len()
+}
+
+/// Remove only identified latches. Every residual cycle would escape an
+/// induction check, including a second cycle sharing part of the body.
+priv fn loop_acyclic(f: compiler.BirFunction, backs: Set<(u32, u32)>, move incoming: Vec<u32>) -> bool {
+    for (b, j) in backs.items_view() {
+        let to = compiler.successors(f.blocks[b.to_u64()].term)[j.to_u64()].to_u64()
+        incoming[to] -= 1
+    }
+    let ready: Vec<u64> = [i for i in 0..incoming.len() if incoming[i] == 0]
+    let at: u64 = 0
+    while at < ready.len() {
+        let i = ready[at]
+        at += 1
+        let targets = compiler.successors(f.blocks[i].term)
+        for j in 0..targets.len() {
+            if backs.contains((i.to_u32(), j.to_u32())) { continue }
+            let t = targets[j].to_u64()
+            incoming[t] -= 1
+            if incoming[t] == 0 { ready.push(t) }
+        }
+    }
+    at == f.blocks.len()
+}
+
+pub fn loop_coverage(f: compiler.BirFunction, cuts: Vec<LoopCut>) -> bool {
+    let n = f.blocks.len()
+    let incoming = Vec.filled(n, 0u32)
+    let heads: u64 = 0
+    for b in f.blocks {
+        if b.loop_origin is .Some { heads += 1 }
+        for t in compiler.successors(b.term) {
+            if t.to_u64() >= n || incoming[t.to_u64()] == std.u32.MAX { return false }
+            incoming[t.to_u64()] += 1
+        }
+    }
+    if n == 0 || heads != cuts.len() { return false }
+    let owner = Vec.filled(n, Option<u32>.None)
+    let seen = Set.new<u32>()
+    let backs = Set.new<(u32, u32)>()
+    for cut in cuts {
+        if cut.head.to_u64() >= n || !seen.insert(cut.head) ||
+            f.blocks[cut.head.to_u64()].loop_origin != .Some(cut.origin) { return false }
+        let inside = Set.new<u32>()
+        for id in cut.members {
+            let b = id.to_u64()
+            if b >= n || owner[b] != cut.parent || !inside.insert(id) { return false }
+            owner[b] = .Some(cut.head)
+        }
+        if !loop_boundary(f, cut, inside, incoming, mut backs) { return false }
+    }
+    loop_acyclic(f, backs, move incoming)
+}

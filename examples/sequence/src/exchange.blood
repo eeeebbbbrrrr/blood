@@ -1,0 +1,46 @@
+namespace app;
+
+/// Only the middle pair may move. The source and result have the same
+/// endpoints and the same count for each possible probe, even when both
+/// middle values are equal to each other.
+pub fn exchange(xs: [u8; 4], key: u8) -> [u8; 4]
+    @proof {
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 0, 1), seq_u8.slice(old(xs), 0, 1)) };
+        ensures { r => seq_u8.equals(seq_u8.slice(r, 3, 4), seq_u8.slice(old(xs), 3, 4)) };
+        ensures { r => seq_u8.at(r, 1) == seq_u8.at(old(xs), 2) && seq_u8.at(r, 2) == seq_u8.at(old(xs), 1) };
+        ensures { r =>
+            (if seq_u8.at(r, 1) == key { 1u8 } else { 0u8 }) + (if seq_u8.at(r, 2) == key { 1u8 } else { 0u8 }) ==
+            (if seq_u8.at(old(xs), 1) == key { 1u8 } else { 0u8 }) + (if seq_u8.at(old(xs), 2) == key { 1u8 } else { 0u8 })
+        };
+    }
+{
+    let result = xs
+    result[1] = xs[2]
+    result[2] = xs[1]
+    result
+}
+
+/// Losing a repeated value can preserve membership. The counts must
+/// still agree for a permutation.
+pub fn discard_repeat(xs: [u8; 4], key: u8) -> [u8; 4]
+    @proof {
+        requires seq_u8.at(xs, 0) == key && seq_u8.at(xs, 1) == key;
+        requires seq_u8.at(xs, 2) != key;
+        ensures { r => seq_u8.at(r, 0) == key };
+        ensures { r =>
+            (if seq_u8.at(r, 0) == key { 1u8 } else { 0u8 }) + (if seq_u8.at(r, 1) == key { 1u8 } else { 0u8 }) ==
+            (if seq_u8.at(old(xs), 0) == key { 1u8 } else { 0u8 }) + (if seq_u8.at(old(xs), 1) == key { 1u8 } else { 0u8 })
+        };
+    }
+{
+    let result = xs
+    result[1] = xs[2]
+    result
+}
+
+test "adjacent exchange preserves both occurrences and disjoint elements" {
+    let a = exchange([2, 2, 4, 7], 2)
+    assert a[0] == 2 && a[1] == 4 && a[2] == 2 && a[3] == 7
+    let b = exchange([2, 4, 4, 7], 4)
+    assert b[0] == 2 && b[1] == 4 && b[2] == 4 && b[3] == 7
+}

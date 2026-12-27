@@ -168,6 +168,9 @@ pub fn loop_exit(env: Env, mut s: State, mut frame: LoopFrame, n: u32, origin: s
             s.b.unwind_holding(ef.unwind_depth, [temp])?
             if s.b.is_dead() { return }
             let value = v_like_temp(mut s, Option.Some(temp), n, origin)
+            if s.b.loop_log.enabled && s.b.at is .Some(bb) {
+                loop_note_break(mut s.b, ef.head, bb, origin.id.to_u32(), temp)
+            }
             frame.breaks.push(v_arm_end(mut s, value))
         }
         _ => s.b.emit_nonlocal(blood.cfg.NonlocalKind.Break, Option.Some(temp))?

@@ -1,0 +1,119 @@
+/// Execute the same stores and bounds through the ordinary SMT instruction
+/// walk used by a checked function. The reference uses absolute indices.
+namespace blood.smt;
+
+priv fn edit_at(slot: u32, index: u32, src: u32) -> compiler.BirOp {
+    let place = compiler.BirPlace { root: slot, projections: [.Index { index, elem_ty: 2, bounds: .Checked }] }
+    .StorePlace { place, src }
+}
+
+/// Slots 1 and 2 cover [1,4) and [2,6) in the same six-byte array.
+/// The initial contents are seven at every index.
+priv fn edit_probe() -> Probe {
+    let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 6 }, .Slice { elem: 2 }],
+        [4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 5, 6, 6, 6, 2, 5, 2, 2], [5, 6, 6, 5])
+    q.ex.probes = SAFETY
+    q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x"), bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: oracle_symbol(mut q.ex, "y"), bits: 64, signed: false }
+    for k in 0u64..5 { q.fr.regs[2 + k] = window_word(k) }
+    q.fr.regs[7] = window_word(6)
+    feed(mut q, [
+        edge_const(8, 7), edge_const(9, 13), edge_const(10, 23)
+        .MakeArrayRepeat { dst: 11, elem_ty: 2, elem: 8, len: 6 }
+        et_store(0, 11)
+        .BufSlice { dst: 12, place: et_place(0), elem_ty: 2, start: 2, end: 7, writable: true, bounds: .Checked }
+        .SliceSub { dst: 13, src: 12, elem_ty: 2, start: 3, end: 6, bounds: .Checked }
+        .SliceSub { dst: 14, src: 12, elem_ty: 2, start: 4, end: 7, bounds: .Checked }
+        et_store(1, 13), et_store(2, 14)
+    ])
+    assert !q.ex.elements_retired && q.st.pc == "true" && q.ex.term_error is .None
+    q
+}
+
+test "an overlapping slice observes an edit exactly at equal absolute indices" {
+    for repeat in [false, true] {
+        let q = edit_probe()
+        feed(mut q, [edit_at(1, 0, 9)])
+        if repeat { feed(mut q, [edit_at(1, 0, 10)]) }
+        feed(mut q, [window_read(15, 2, 1)])
+        let terms = scalar_terms(q.ex, q.st.pc, q.fr.regs[15])
+        for i in [0u64, 1, 2, 3, std.u64.MAX] { for j in [0u64, 1, 2, 3, 4, std.u64.MAX] {
+            let x = Sv.N { n: i, bits: 64 }
+            let y = Sv.N { n: j, bits: 64 }
+            let valid = i < 3 && j < 4
+            let changed = valid && 1 + i == 2 + j
+            let now = if repeat { 23u64 } else { 13u64 }
+            let expected: Expected = if !valid { .Trap } else if changed { .Bits(now) } else { .Bits(7) }
+            assert terms_agree(mut terms, x, y, expected, 8)
+            if changed { assert !terms_agree(mut terms, x, y, .Bits(7), 8) }
+            if valid && !changed { assert !terms_agree(mut terms, x, y, .Bits(now), 8) }
+        } }
+    }
+}
+
+test "array values freeze a version while views keep following the original storage" {
+    let q = edit_probe()
+    feed(mut q, [
+        edit_at(1, 3, 9), et_load(16, 0)
+        edit_at(1, 3, 10), et_store(3, 16)
+        window_read(15, 3, 4), window_read(17, 2, 2)
+        edit_at(3, 4, 8), window_read(18, 0, 4)
+    ])
+    assert q.fr.regs[15] == q.fr.regs[9]
+    assert q.fr.regs[17] == q.fr.regs[10] && q.fr.regs[18] == q.fr.regs[10]
+    assert q.ex.term_error is .None && q.st.pc == "true"
+    feed(mut q, [et_store(0, 11), window_read(18, 1, 3)])
+    assert q.ex.elements_retired && q.fr.regs[18] is .Lost
+}
+
+test "an edit on a different path cannot leak its value through a joined array" {
+    let f = et_fn(1, 1, 1, [1, 2, 2, 4, 2, 2, 1], [
+        et_block(0, [
+            et_load(0, 0), edge_const(1, 7), edge_const(2, 13)
+            .MakeArrayRepeat { dst: 3, elem_ty: 2, elem: 1, len: 4 }
+            et_store(1, 3), edge_const(4, 1)
+        ], et_branch(0, 1, 2))
+        et_block(1, [edit_at(1, 4, 2)], .Jump { target: 3 })
+        et_block(2, [], .Jump { target: 3 })
+        et_block(3, [window_read(5, 1, 4), et_bin(6, 2, .Eq, 5, 2)], et_branch(6, 4, 5))
+        et_block(4, [], .Return { value: 5, origin: .None })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .Some(22) })
+    ])
+    f.return_type = 2
+    f.slots[1].ty = 4
+    let pr = et_proc("edit_one_arm", f, [])
+    pr.types.push(.Array { elem: 2, len: 4 })
+    let enc = encode(Program { procs: [pr] }, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+    assert validate(enc) is .Ok && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+    let post = safety_row(enc, "post/5")
+    assert ev_holds(enc, [0], post.bad) && !ev_holds(enc, [1], post.bad)
+}
+
+test "syntactically different indices that coincide must give the same input read" {
+    let q = probe([.Array { elem: 2, len: 4 }, .Scalar { scalar: .U64 }], [5, 5, 2, 2, 1], [4])
+    q.ex.probes = SAFETY
+    q.st.slots[0].value = object(mut q.ex, "items", false)
+    q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x"), bits: 64, signed: false }
+    q.fr.regs[1] = .Int { t: oracle_symbol(mut q.ex, "y"), bits: 64, signed: false }
+    feed(mut q, [window_read(2, 0, 0), window_read(3, 0, 1), et_bin(4, 2, .Eq, 2, 3)])
+    let enc = export_terms(q.ex)
+    let .Bool { t } = q.fr.regs[4] else { assert false; return }
+    assert enc.inputs.len() == 4 && enc.term_error is .None
+    for i in 0u64..4 { for j in 0u64..4 {
+        assert ev_holds(enc, [i, j, 13, 23], t) == (i == j)
+        assert ev_holds(enc, [i, j, 23, 23], t)
+    } }
+}
+
+test "an unresolved mutable slice and an exhausted edit budget both lose old observations" {
+    for untracked in [false, true] {
+        let q = edit_probe()
+        if untracked { q.st.slots[1].value = object(mut q.ex, "unknown", false) }
+        else {
+            for _ in 0..EDIT_BOUND { feed(mut q, [edit_at(1, 3, 9)]) }
+            assert !q.ex.elements_retired
+        }
+        feed(mut q, [edit_at(1, 3, 10), window_read(15, 2, 2)])
+        assert q.ex.elements_retired && q.fr.regs[15] is .Lost
+    }
+}

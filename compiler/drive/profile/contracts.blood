@@ -59,6 +59,7 @@ pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal>, id: str
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
+    pub metrics: ProofMetrics = ProofMetrics {}
     ok: bool
     strict: bool = false
     listed: bool = false
@@ -390,7 +391,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, opts: ContractOptions, cache: Pr
             blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
         let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
-            proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs())
+            proof_run(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs(), mut rep.metrics)
         } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve solver working directory") }
         if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove solver working directory") }
         match result {

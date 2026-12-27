@@ -1,6 +1,11 @@
 /// Solver agreement, with shell scripts standing in for solvers.
 namespace blood.drive;
 
+priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let run = ProofMetrics {}
+    solver_run(solvers, dir, encs, width, mut run)
+}
+
 // The folded violation needs only reachability, collectively on the first pass and
 // individually on retries. The cache tests also pass a solver flag before the script.
 priv const SV_PROVED: str = "if grep -q '@all' \"$$1\"; then echo '@all'; else echo '@reach 0'; fi; echo sat; echo \"$$end\""

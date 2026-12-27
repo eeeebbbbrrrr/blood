@@ -41,7 +41,10 @@ pub fn partition_step(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64
     requires (y < key && i <= p && x <= y) || (y >= key && i >= p && x >= y)
     ensures { cut => (y >= key || (i < cut && x < key)) && (y < key || (i >= cut && x >= key)) }
 {
-    if y < key { lower_left(lo, hi, p, i, x, y, key) }
+    if y < key {
+        assert extend_order(x, y, key)
+        lower_left(lo, hi, p, i, x, y, key)
+    }
     else { lower_right(lo, hi, p, i, x, y, key) }
 }
 

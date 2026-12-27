@@ -46,7 +46,10 @@ authorize an unchecked memory access or certify the caller's loop.
   Equal membership alone would miss a lost repetition.
 
 The [clients](src/compose.blood) import their helpers' public contracts.
-The left search step and both asymmetric merge steps share `extend_order`.
+The left search branch and both asymmetric merge steps share `extend_order`.
+Both search helpers prove their new endpoint lies strictly inside the
+discarded side. Separate logical clauses prove those endpoint bounds imply
+a strict decrease in interval width without underflow.
 A weaker postcondition can invalidate the client even with the same
 helper body. The [negative cases](src/controls.blood) duplicate an output,
 discard a repeated occurrence, or skip a qualifying pivot.

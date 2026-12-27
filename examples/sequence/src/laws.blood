@@ -36,19 +36,18 @@ pub fn same_index(n: u64, cut: u64, i: u64, left: u64, right: u64, value: u64) -
 pub fn lower_left(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64) -> u64
     requires lo <= p && p < hi && lo <= i && i <= p
     requires x <= y && y < key
-    ensures { start => lo < start && start <= hi && hi - start < hi - lo }
+    ensures { start => lo < start && start <= hi }
     ensures { start => start == p + 1 && i < start && x < key }
-{
-    assert extend_order(x, y, key)
-    p + 1
-}
+    @proof { ensures { start => !(lo < start && start <= hi) || hi - start < hi - lo }; }
+{ p + 1 }
 
 /// Equality goes to the right range to retain the first duplicate.
 pub fn lower_right(lo: u64, hi: u64, p: u64, i: u64, x: u64, y: u64, key: u64) -> u64
     requires lo <= p && p < hi && p <= i && i < hi
     requires key <= y && y <= x
-    ensures { end => lo <= end && end < hi && end - lo < hi - lo }
+    ensures { end => lo <= end && end < hi }
     ensures { end => end == p && end <= i && key <= x }
+    @proof { ensures { end => !(lo <= end && end < hi) || end - lo < hi - lo }; }
 { p }
 
 /// At the cut, head denotes the first remaining element when one exists.

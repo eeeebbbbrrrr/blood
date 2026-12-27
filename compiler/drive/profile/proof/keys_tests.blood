@@ -112,6 +112,7 @@ test "compiler theory model target and axiom versions reach obligations and answ
             ProofPolicy { target: "wasm32-unknown-unknown" }
             ProofPolicy { ptr_width: .B32 }
             ProofPolicy { modular: true }
+            ProofPolicy { search_bound: true }
             ProofPolicy { axioms: [blood_core.digest("axiom", [0u8])] }
         ]
         for policy in changes {

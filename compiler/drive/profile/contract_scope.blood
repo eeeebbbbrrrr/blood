@@ -1,0 +1,147 @@
+/// Solver-independent contract inventory. The link fixes the graph before the SMT encoder
+/// decides which bodies have clauses. Names are for display. The graph uses instance identities.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractMember {
+    id: str
+    name: str
+    package: str
+    file: str
+    kind: str
+    root: bool
+    reason: str = ""
+    signature: str = ""
+    body: str = ""
+    dependencies: Vec<str> = []
+    premises: Vec<str> = []
+}
+
+priv fn contract_node_id(node: blood.query.CloseNode) -> str {
+    match node {
+        .Member { def } => {
+            let id = blood.query.as_id(def)
+            "def-${id.hi}-${id.lo}"
+        }
+        .Inst { memo } => "inst-${memo.hex()}"
+    }
+}
+
+/// Keep an unavailable declaration in the inventory even when it has no linkable member.
+priv fn contract_exclude(mut rep: ContractReport, n: blood_core.DefName, id: Option<blood_core.DefId>, sites: ImportSites, kind: str, reason: str) {
+    let key = if id is .Some(d) { contract_node_id(.Member { def: blood.query.as_lineage(d) }) }
+        else { "unbound-${blood.digest("blood.proof.unbound.v1", blood_core.packed(n)).hex()}" }
+    rep.scope.push(ContractMember {
+        id: key, name: query_def_display_name(n), package: n.pkg.clone(), file: prof_k2_site_path(sites, n),
+        kind: kind.clone(), reason: reason.clone(), root: true,
+    })
+    if kind != "declaration" { rep.skipped += 1 }
+}
+
+/// The ready part of the inventory. Only these entries have an actual unit to encode.
+priv struct ContractUnit { member: u64, ui: u64, def: blood_core.DefName }
+
+/// Walk the same labeled graph the query engine closed. A requested instance narrows the
+/// roots to that one concrete node, never to every function sharing its source name.
+priv fn contract_scope(
+    inputs: blood.query.LinkInputs,
+    prog: blood.query.ClosedBundle,
+    sites: ImportSites,
+    mut rep: ContractReport,
+) -> Result<Vec<ContractUnit>, str> {
+    if inputs.request.target != rep.target || prog.target != rep.target { return .Err("proof target changed during linking") }
+    let graph = Map.with_capacity<blood.query.CloseNode, u64>(inputs.graph.len())
+    let rows = Map.with_capacity<blood.query.CloseNode, u64>(inputs.units.len())
+    let native = Map.new<blood.link.UnitId, Option<blood.query.CloseNode>>()
+    for id in inputs.native_roots { native.insert(id, .None) }
+    for i in 0..inputs.graph.len() {
+        let node = inputs.graph[i].node
+        if graph.contains(node) { return .Err("duplicate proof graph node ${contract_node_id(node)}") }
+        graph.insert(node, i)
+        let id = inputs.graph[i].summary.id
+        if native.contains(id) { native.insert(id, .Some(node)) }
+    }
+    let queue: Vec<blood.query.CloseNode> = []
+    for def in inputs.request.exports { queue.push(.Member { def }) }
+    if queue.len() == 0 { return .Err("empty proof link") }
+    for i in 0..inputs.units.len() {
+        let row = inputs.units[i]
+        let node = blood.query.close_node(row.key)
+        if rows.contains(node) { return .Err("duplicate proof unit ${contract_node_id(node)}") }
+        rows.insert(node, i)
+        if native.contains(row.id) { native.insert(row.id, .Some(node)) }
+    }
+    if rep.instance != "" {
+        let found: Option<blood.query.CloseNode> = .None
+        for node in graph.keys_view() {
+            if node is .Inst { .. } && contract_node_id(node) == rep.instance { found = .Some(node) }
+        }
+        let .Some(instance) = found else { return .Err("no specialization or closure named `${rep.instance}` in the selected link") }
+        queue = [instance]
+        rep.scope = []
+        rep.skipped = 0
+    }
+    let roots = queue.len()
+    // Native code may call these even when the selected instance has no direct edge.
+    for id in inputs.native_roots {
+        let .Some(.Some(node)) = native.lookup(id) else { return .Err("native callback missing from the selected link") }
+        queue.push(node)
+    }
+    let excluded: Set<str> = []
+    for item in rep.scope {
+        if !excluded.insert(item.id.clone()) { return .Err("duplicate excluded proof member ${item.id}") }
+    }
+    let out: Vec<ContractUnit> = []
+    let seen: Set<blood.query.CloseNode> = []
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let node = queue[cursor]
+        let root = cursor < roots
+        cursor += 1
+        if !seen.insert(node) { continue }
+        let key = contract_node_id(node)
+        if excluded.contains(key) { return .Err("excluded proof member $key is required by the selected link") }
+        let at = rows.lookup(node)
+        let item = if at is .Some(ri) {
+            let row = inputs.units[ri]
+            ContractMember {
+                id: key, name: query_def_display_name(row.name), package: row.name.pkg.clone(),
+                file: prof_k2_site_path(sites, row.name), root, kind: "function", signature: row.signature.hex(), body: row.stamp.hex(),
+            }
+        } else {
+            ContractMember { id: key.clone(), name: key, package: "", file: "", root, kind: "unavailable", reason: "no unit for dependency" }
+        }
+        // A missing unit still has outgoing obligations when its summary is present.
+        if graph.lookup(node) is .Some(gi) {
+            let summary = inputs.graph[gi].summary
+            if at is .Some(ri) && summary.id != inputs.units[ri].id { return .Err("mismatched proof unit ${item.id}") }
+            if native.contains(summary.id) { item.premises.push("native callback") }
+            for edge in summary.callees {
+                let child: blood.query.CloseNode = match edge {
+                    .Concrete { def } => .Member { def }
+                    .Inst { req } => .Inst { memo: req.memo }
+                    .Runtime { sym } => { item.premises.push("runtime $sym"); continue }
+                }
+                item.dependencies.push(contract_node_id(child))
+                queue.push(child)
+            }
+            for def in summary.consts { item.premises.push("constant ${contract_node_id(.Member { def })}") }
+            for def in summary.layouts { item.premises.push("layout ${contract_node_id(.Member { def })}") }
+        } else { item.reason = "missing dependency summary" }
+        if item.reason == "" && at is .Some(ri) {
+            let row = inputs.units[ri]
+            if prog.unit_by_id.lookup(row.id) is .Some(ui) {
+                let unit = prog.units[ui].unit
+                item.kind = match unit.origin {
+                    .Lifted { .. } => "closure"
+                    .Instance { .. } => "specialization"
+                    .Plain => if node is .Inst { .. } { "generated" } else { "function" }
+                }
+                out.push(ContractUnit { member: rep.scope.len(), ui, def: row.name.clone() })
+            } else { item.reason = "missing closed body" }
+        }
+        if item.reason != "" { rep.skipped += 1 }
+        rep.scope.push(move item)
+    }
+    .Ok(out)
+}

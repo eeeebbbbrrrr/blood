@@ -184,7 +184,18 @@ general static proof system. A failing `requires` traps with `RequiresViolation`
 and its call site, and a failing `ensures` (skipped on `fail`) traps with `EnsuresViolation` blaming
 the callee; trivial unsigned-literal `requires` violations may be rejected statically
 (`contract_violation_static`). They also help remove redundant checks in the body, and
-`blood proof` asks SMT solvers if one can fail.
+`blood proof` asks external SMT solvers whether supported clauses can fail. This advice leaves runtime checks in place.
+
+Use `blood --json proof --list [ROOT...]` to inspect the scope without a solver. Roots default to
+`.` and accept files, directories, packages, or exact symbols. Qualify ambiguous names as
+`pkg:ns.symbol`. The `scope` array includes dependencies and functions without contracts. Tests
+and unspecialized generic declarations carry a reason when skipped. Select a concrete specialization
+or closure by passing its reported `id` to `--instance ID` with the same roots. The link retains native
+callbacks as dependencies. Run separate commands for packages with different FFI grants or callbacks.
+Use `--target TRIPLE` to override `BLOOD_NATIVE_TARGET` or the host target.
+Remove `--list` to check clauses, optionally choosing
+solvers with `--solver NAME,...`. `blood profile --prove` inspects the compiler's own BIR checks.
+
 Tuples are `(a, b)`; read fields with `.0`/`.1` or `match p { (a, b) => .. }`.
 
 ## Control flow

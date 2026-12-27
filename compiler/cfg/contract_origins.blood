@@ -52,6 +52,7 @@ pub struct ContractOrigins {
     pub calls: Vec<ContractCallOrigin> = []
     pub overflow: std.meta.OverflowMode
     pub trapping: Vec<ContractTrapOrigin> = []
+    pub guards: Vec<GuardCandidate> = []
 }
 
 /// A source or graph marker was absent, ambiguous or outside the supported shape.
@@ -292,7 +293,7 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
     }
     if !same_mode { fail .Function }
     if (try g.validate_shape()) is .Err { fail .Function }
-    let out = ContractOrigins { overflow: g.header.overflow }
+    let out = ContractOrigins { overflow: g.header.overflow, guards: guard_candidates(g) }
     for i in 0..func.params.len() {
         let binder: blood.Binder = match func.params[i].binder {
             .View => .View

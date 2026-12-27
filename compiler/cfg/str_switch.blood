@@ -854,6 +854,41 @@ priv fn ss_apply_chain(move f: compiler.BirFunction, tys: StrSwitchTypes, move c
     (out, BlockSpan { start, end })
 }
 
+/// ss_match_step requires single definitions for these registers. The
+/// re-pushed head load and sequential fallback keep their original registers.
+/// Packed checks and other generated instructions have fresh destinations.
+priv fn ss_guard_reg(op: compiler.BirOp) -> Option<u32> {
+    match op {
+        .LoadPlace { dst, .. } => .Some(dst)
+        .StrConst { dst, .. } => .Some(dst)
+        .StrEq { dst, .. } => .Some(dst)
+        _ => .None
+    }
+}
+
+priv fn ss_guard_take(mut trace: GuardTrace, f: compiler.BirFunction, ch: StrChain) -> Map<u32, u64> {
+    let saved = Map.new<u32, u64>()
+    for bb in ch.consumed {
+        let bi = bb.to_u64()
+        let keep = if bb == ch.head_bb { ch.keep_end } else { 0u64 }
+        for ii in keep..trace.blocks[bi].insts.len() {
+            let slot = trace.blocks[bi].insts[ii]
+            if ss_guard_reg(f.blocks[bi].insts[ii].op) is .Some(reg) { saved.insert(reg, slot) }
+            guard_erase(mut trace, slot, "string comparison replaced by switch")
+        }
+        trace.blocks[bi].insts.truncate(keep)
+        guard_replace_term(mut trace, bi, "string chain replaced by switch")
+    }
+    saved
+}
+
+priv fn ss_guard_put(mut row: GuardBlock, b: compiler.BirBlock, saved: Map<u32, u64>) {
+    for i in row.insts.len()..b.insts.len() {
+        let slot = if ss_guard_reg(b.insts[i].op) is .Some(reg) { saved.lookup(reg) ?? NO_GUARD } else { NO_GUARD }
+        row.insts.push(slot)
+    }
+}
+
 /// Lower chains of `>= 4` side-effect-free `BirOp.StrEq` literal comparisons on one `str` (or
 /// `view str`) into a `Switch` on `StrLen`, then a single packed-word `Switch` for `2..=8`-byte
 /// buckets when the needed scalar type is interned (`u8` for `2..=3`, `u32` for `4..=7`, `u64` for
@@ -867,6 +902,11 @@ priv fn ss_apply_chain(move f: compiler.BirFunction, tys: StrSwitchTypes, move c
 /// block-index order. Like `fold_identity_tag_switches`, final reachability compaction drops any
 /// blocks unreachable from entry (not only blocks consumed by rewritten chains).
 priv fn lower_str_eq_switches(types: Vec<compiler.BirTypeNode>, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let trace = GuardTrace {}
+    lower_str_traced(types, move f, mut trace)
+}
+
+priv fn lower_str_traced(types: Vec<compiler.BirTypeNode>, move f: compiler.BirFunction, mut trace: GuardTrace) -> compiler.BirFunction {
     let nb = f.blocks.len()
     if f.budget is Option.Some || nb < SS_MIN_ARMS { return f }
     if !ss_own_shape_ok(f) { return f }
@@ -932,8 +972,17 @@ priv fn lower_str_eq_switches(types: Vec<compiler.BirTypeNode>, move f: compiler
     let out = f
     for ch in move chains {
         let hi = ch.head_bb.to_u64()
+        let saved = if trace.enabled { ss_guard_take(mut trace, out, ch) } else { Map.new<u32, u64>() }
         let (next_f, span) = ss_apply_chain(move out, tys, move ch)
         out = next_f
+        if trace.enabled {
+            ss_guard_put(mut trace.blocks[hi], out.blocks[hi], saved)
+            for bi in span.start..span.end {
+                let row = GuardBlock {}
+                ss_guard_put(mut row, out.blocks[bi], saved)
+                trace.blocks.push(move row)
+            }
+        }
         inserted[hi] = span
     }
 
@@ -953,5 +1002,6 @@ priv fn lower_str_eq_switches(types: Vec<compiler.BirTypeNode>, move f: compiler
             }
         }
     }
+    guard_reorder(mut trace, order, "unreachable after string switch lowering")
     remap_bir_blocks(move out, order, to_new)
 }

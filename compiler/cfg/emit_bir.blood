@@ -90,6 +90,9 @@ pub struct WriteEnv {
     /// Cached `TyId` entries in `types` for `lower_word` (`u64`) / `lower_bool` (`bool`), verified on read.
     word_ty: Option<blood.TyId> = Option.None
     bool_ty: Option<blood.TyId> = Option.None
+    /// Original block, its final tail and its global operation IDs. Only
+    /// blocks split by lower_bir need a projection back to expanded CFG.
+    pub guard_splits: Vec<(BlockId, BlockId, Vec<OpId>)> = []
 }
 
 pub fn WriteEnv.op_at(env: WriteEnv, id: OpId) -> OpEmit {

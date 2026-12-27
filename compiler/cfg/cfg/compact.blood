@@ -428,6 +428,13 @@ priv fn compact_remap_refs(g: Cfg, ops: blood.Column<OpId, Op>, m: IdMap, mut ta
 /// ids index: the stubs of the closures this graph makes are renamed with its blocks.
 /// Returns where each op went (None: dropped).
 pub fn compact(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead: Set<OpId>, folds: Vec<BlockId>, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> Vec<Option<OpId>> fails { blood.Unsupported } {
+    let (ops, _) = compact_ids(mut g, mut blocks, mut uses, dead, folds, mut table)?
+    ops
+}
+
+/// Expansion also needs the block renaming for terminators. An empty block
+/// map denotes the fast path where every block and operation kept its id.
+priv fn compact_ids(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead: Set<OpId>, folds: Vec<BlockId>, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> (Vec<Option<OpId>>, Vec<Option<BlockId>>) fails { blood.Unsupported } {
     let n = blocks.len()
     let nops = g.ops.rows.len()
     let has_dead = dead.len() != 0
@@ -454,7 +461,7 @@ pub fn compact(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead:
         if compact_is_identity(g, n, uses, table) {
             let ident: Vec<Option<OpId>> = Vec.with_capacity(nops)
             for i in 0..nops { ident.push(Option.Some(blood.Ordinal.of(i))) }
-            return ident
+            return (ident, [])
         }
     }
     let bmap: Vec<Option<BlockId>> = Vec.filled(n, Option<BlockId>.None)
@@ -520,7 +527,7 @@ pub fn compact(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead:
     g.block_calls = calls
     blocks = out
     uses = sites
-    m.ops
+    (m.ops, m.blocks)
 }
 
 /// Moves an open graph's blocks and use sites into `g` (replacing `g.blocks` and `g.uses`).

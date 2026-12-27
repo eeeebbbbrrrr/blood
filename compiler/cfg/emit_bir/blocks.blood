@@ -281,7 +281,8 @@ priv fn write_term(env: WriteEnv, g: Cfg, regs: Vec<u32>, term: Term, term_span:
 /// coordinate search, byte serialization or old-solver dependency belongs here. One `AbiMemo`
 /// answers the body's `size_of`/`align_of` ops, so none of them re-walks a type.
 pub fn emit_bir(env: WriteEnv, p: Planned) -> compiler.BirFunction fails { WriteGap } {
-    emit_bir_core(env, p.graph, p.plan)?
+    let trace = GuardTrace {}
+    emit_bir_core(env, p.graph, p.plan, mut trace)?
 }
 
 /// The lowered body's alias-relevant register/slot operands, before slot fullness and drop
@@ -327,7 +328,7 @@ priv fn write_op_at(env: WriteEnv, g: Cfg, plan: Plan, oi: OpId, regs: Vec<u32>,
     }
 }
 
-priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction fails { WriteGap } {
+priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan, mut trace: GuardTrace) -> compiler.BirFunction fails { WriteGap } {
     if env.header.slots.len() != plan.boundary.slot_own.len() { fail WriteGap.SlotRows }
     if blood.Ordinal.index(g.entry) != 0 { fail WriteGap.Control }
     let n_temps = g.temps.rows.len()
@@ -407,12 +408,19 @@ priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction
                     out.counts.push(write_count(plan.temps.ops[i][j], plan.slot_steps.ops[i][j]))
                 }
             }
+            if trace.enabled {
+                let erased: Option<str> = if env.op_elide_read(oi) { .Some("read elided by write plan") }
+                    else if g.ops.rows[i] is Op.ScopeEnd | Op.SpliceMut { .Some("ownership marker erased") }
+                    else { .None }
+                guard_record(mut trace, bi, .Some(i), start, out.insts.len(), erased)
+            }
             if schedule.has_any && schedule.after[i].len() != 0 { write_events(mut out, plan.slot_steps, mut schedule.after[i], op_origin) }
         }
         if schedule.has_any && schedule.term[bi].len() != 0 {
             let term_origin: Option<u32> = opt_or_u32(write_block_last_span(g, bi), entry_span)
             write_events(mut out, plan.slot_steps, mut schedule.term[bi], term_origin)
         }
+        let term_start = out.insts.len()
         let term = try { write_block_term(env, g, reg_types, blood.Ordinal.of(bi), g.blocks.rows[bi].term, g.blocks.rows[bi].term_span, n_blocks.to_u32(), mut out)? } catch {
             gap => {
                 let site = block_term_site(g, blood.Ordinal.of(bi))
@@ -420,10 +428,12 @@ priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction
             }
         }
         let term = if is_view_str_ret { write_view_return(env, plan, mut reg_types, mut reg_flags, mut out, move term)? } else { term }
+        if trace.enabled { guard_record(mut trace, bi, .None, term_start, out.insts.len(), .None) }
         blocks.push(compiler.BirBlock { id: bi.to_u32(), label: emit_block_label(bi), insts: out.insts, term, loop_origin: g.blocks.rows[bi].loop_head })
         counts.push(compiler.BlockOwnership { dead_on_entry: write_ids(plan.temps.blocks[bi].dead_on_entry), entry: plan.boundary.entry[bi].clone(), insts: out.counts })
     }
     if needs_trap {
+        if trace.enabled { trace.blocks.push(GuardBlock {}) }
         blocks.push(compiler.BirBlock { id: blocks.len().to_u32(), label: "unmatched", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None })
         counts.push(compiler.BlockOwnership { dead_on_entry: [], entry: Vec.filled(n_slots, compiler.SlotState.Maybe), insts: [] })
     }
@@ -438,5 +448,8 @@ priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction
         call_muts: write_call_muts(env, g),
         counted: Option.Some(compiler.FnOwnership { regs: reg_flags, slots: slot_flags, blocks: counts }),
     }
-    cold_trap_tails_last(hoist_loop_guards(env.module.types, lower_str_eq_switches(env.module.types, fold_identity_tag_switches(env.module, move function))))
+    let folded = fold_identity_traced(env.module, move function, mut trace)
+    let switches = lower_str_traced(env.module.types, move folded, mut trace)
+    let strided = hoist_loop_traced(env.module.types, move switches, mut trace)
+    cold_last_traced(move strided, mut trace)
 }

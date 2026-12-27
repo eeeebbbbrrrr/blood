@@ -1,0 +1,126 @@
+namespace blood.cfg;
+
+priv fn guard_test_sum(mut b: blood.check.CfgBuilder, expr: u32) fails { blood.Unsupported } {
+    let a = xt_lit(mut b, 4)?
+    let c = xt_lit(mut b, 5)?
+    b.span = .Some(expr)
+    let _ = xt_bin(mut b, .Add, 2, a, c)?
+}
+
+test "guard copies preserve callee and literal origins under two call spans and remap the caller tail" {
+    let sigs = xt_sigs([xt_block_param()], 0, true, 0)
+    let f = xt_builder(0)
+    let _ = xt_local(mut f, 11, true, .Move)
+    guard_test_sum(mut f, 51)?
+    f.span = .Some(52)
+    let unit = f.call(blood.Ordinal.of(0), .Local { local: 0 }, [], [], [], [])?
+    f.block_call(blood.Ordinal.of(f.g.ops.rows.len() - 1), .Some(0), .None)?
+    f.return_value(unit)?
+    let callee = f.finish(blood.Sigs.empty())?
+    let b = xt_builder(0)
+    for span in [31u32, 32u32] {
+        let child = b.detached_block(blood.Ordinal.of(0), 0)
+        guard_test_sum(mut child, 71)?
+        let u = xt_unit(mut child)?
+        child.return_value(u)?
+        let ct = xt_closure(mut b, child.finish(blood.Sigs.empty())?, [], [], [])?
+        b.span = .Some(span)
+        let _ = xt_call(mut b, 0, [.Temp { temp: ct }], [.Move], [])?
+    }
+    guard_test_sum(mut b, 99)?
+    b.span = .Some(100)
+    b.end(.Unreachable)?
+    let caller = b.finish(blood.Sigs.empty())?
+    let before = guard_copies(caller)
+    assert caller.guard_copies is .None
+    assert before.len() == 4
+    for row in before {
+        assert row.path.len() == 0 && row.block == .Some(row.source.block) && row.op == row.source.op
+    }
+    let out = expand_cfg(caller, sigs, blood.zero_hash(), xt_kind(), xt_bodies(move callee))? ?? fail NotFound {}
+    let rows = guard_copies(out.cfg)
+    let seen: Vec<Option<u32>> = []
+    let literals: Vec<Option<u32>> = []
+    let removed = 0u64
+    let local = false
+    let tail = false
+    for row in rows {
+        if row.source.kind is .Call {
+            assert row.block is .None && row.op is .None
+            removed += 1
+            continue
+        }
+        let bi = row.block ?? fail NotFound {}
+        let block = out.cfg.blocks.rows[bi.to_u64()]
+        if row.source.kind is .Unreachable {
+            assert row.op is .None && row.source.block != bi && block.term is .Unreachable
+            tail = true
+            continue
+        }
+        let oi = row.op ?? fail NotFound {}
+        let id: OpId = blood.Ordinal.of(oi.to_u64())
+        assert block.ops.contains(id)
+        assert out.cfg.op(id) is .Pure { scalar: .Binary { op: .Add } }
+        if row.path.len() == 0 {
+            assert row.source.expr == .Some(99) && row.source.op != row.op && row.source.block != bi
+            local = true
+        } else if row.path.len() == 1 {
+            assert row.source.expr == .Some(51) && row.path[0].def == xt_hash()
+            assert row.path[0].expr == out.cfg.op_span(id)
+            seen.push(row.path[0].expr)
+        } else {
+            assert row.path.len() == 2 && row.source.expr == .Some(71)
+            assert row.path[1].expr == .Some(52) && row.path[1].def == blood.zero_hash()
+            literals.push(row.path[1].closure)
+        }
+    }
+    assert seen == [.Some(31u32), .Some(32u32)]
+    assert literals == [.Some(0u32), .Some(1u32)]
+    assert local && tail && removed == 4
+
+    let bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(out.cfg, mut bytes)
+    let input = bytes.view_of()
+    let r = bind.reader(input)?
+    let reloaded: Cfg = bind.Pack.unpack(input, mut r)?
+    bind.finished(input, r)?
+    assert reloaded.guard_copies == .Some(rows.clone())
+    assert guard_intact(reloaded) && reloaded.guard_inventory is .Some
+    let missing = [r.clone() for r in rows if r.source.expr != .Some(51) || r.path.len() == 0 || r.path[0].expr != .Some(32)]
+    assert missing.len() + 1 == rows.len()
+    reloaded.guard_copies = .Some(move missing)
+    assert !guard_intact(reloaded)
+}
+
+test "compaction keeps a dropped terminator distinct from a surviving identical one" {
+    let b = xt_builder(0)
+    b.end(.Unreachable)?
+    let g = b.finish(blood.Sigs.empty())?
+    blood.Column.append(mut g.blocks, g.blocks.rows[0].clone())
+    let x = xt_ty_xout(blood.Sigs.empty(), xt_types())
+    let d = XG.of(g)
+    let compacted = x_finish(mut x, move d)?
+    let rows = guard_copies(compacted)
+    assert rows.len() == 2 && rows[0].block == .Some(0) && rows[1].block is .None
+    assert rows[0].source.block == 0 && rows[1].source.block == 1
+    assert rows[0].op is .None && rows[1].op is .None
+}
+
+test "extra unwind chains carry distinct paths for the same source guard" {
+    let sigs = xt_sigs_err([xt_block_param()], 0)
+    let caller = xt_two_exit_caller(sigs)?
+    let f = xt_builder(0)
+    let _ = xt_local(mut f, 11, true, .Move)
+    let scope = f.begin_defer()
+    guard_test_sum(mut f, 88)?
+    let _ = f.end_defer(scope)?
+    let unit = f.call(blood.Ordinal.of(0), .Local { local: 0 }, [], [], [], [])?
+    f.block_call(blood.Ordinal.of(f.g.ops.rows.len() - 1), .Some(0), .None)?
+    f.return_value(unit)?
+    let callee = f.finish(blood.Sigs.empty())?
+    let out = expand_cfg(caller, sigs, blood.zero_hash(), xt_kind(), xt_bodies(move callee))? ?? fail NotFound {}
+    let sums = [r.clone() for r in guard_copies(out.cfg) if r.source.kind is .Binary && r.block is .Some]
+    assert sums.len() == 2 && sums[0].source == sums[1].source
+    assert sums[0].op != sums[1].op && sums[0].path != sums[1].path
+    assert sums[0].path[0].copy == 0 && sums[1].path[0].copy != 0
+}

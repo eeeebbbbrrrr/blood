@@ -61,3 +61,56 @@ test "the loop manifest distinguishes initialization, both latches and ordered d
         assert rows.defs[0].goals.any(|g| g.id.ends_with("/logical/1/head"))
     }
 }
+
+test "the search comparison claim is opt in and follows the executable graph" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "search-bound")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 196)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let text = """
+            namespace app;
+            pub fn lower(xs: [u8], n: u64, key: u8) -> u64
+                requires n == xs.len
+                @proof { ensures { cut => math.nat(cut) <= math.len(xs) }; }
+            {
+                let lo = 0u64
+                let hi = n
+                while lo < hi @proof {
+                    invariant lo <= hi && hi <= n;
+                    decreases(math.nat(hi) - math.nat(lo));
+                } {
+                    let mid = lo + (hi - lo) / 2u64
+                    if xs[mid] < key { lo = mid + 1u64 } else { hi = mid }
+                }
+                lo
+            }
+            """
+        b2b_put("$dir/ws", "src/search.blood", text)
+        let normal = contract_inventory_run(dir, id, ["proof", "--list", "app.lower"])?
+        assert normal.code == 0
+        let plain = std.json.decode<ContractReport>(normal.text.trim())?
+        let args: Vec<str> = ["proof", "--list", "--search-bound", "app.lower"]
+        let run = contract_inventory_run(dir, id, args)?
+        assert run.code == 0
+        let report = std.json.decode<ContractReport>(run.text.trim())?
+        assert contract_reconciled(report) && report.manifest != plain.manifest
+        assert report.expected == plain.expected + 2 && report.defs.len() == 1
+        let goals = report.defs[0].goals
+        for phase in ["entry", "back/0"] {
+            assert goals.any(|g| g.id.ends_with("/logical/2/cost/$phase") && g.located && g.origin != "" && g.clause == "ensures")
+        }
+        assert !goals.any(|g| g.clause == "unsupported")
+        for invalid in [text.replace("xs[mid] < key", "xs[mid] < key || key < xs[mid]"), text.replace("u8", "u16")] {
+            b2b_put("$dir/ws", "src/search.blood", invalid)
+            let rerun = contract_inventory_run(dir, id, args)?
+            assert rerun.code == 0
+            let refused = std.json.decode<ContractReport>(rerun.text.trim())?
+            assert refused.manifest != report.manifest && contract_reconciled(refused)
+            assert refused.defs[0].goals.any(|g| g.id.ends_with("/search-bound") && g.clause == "unsupported")
+            assert !refused.defs[0].goals.any(|g| g.id.contains("/cost/"))
+        }
+    }
+}

@@ -1,0 +1,13 @@
+namespace app;
+
+test "insertion points agree with a direct scan at powers of two and adjacent lengths" {
+    let xs: Vec<u8> = []
+    for n in 0u64..513u64 {
+        for key in [0u8, 1u8, 2u8, 63u8, 64u8, 127u8, 128u8, 254u8, 255u8] {
+            let answer = 0u64
+            for x in xs { if x < key { answer += 1 } }
+            assert app.lower(xs.view_of(), n, key) == answer
+        }
+        xs.push((n / 3u64).to_u8())
+    }
+}

@@ -79,7 +79,7 @@ priv fn solver_fault(mut batch: SolverBatch, req: SolverRequest, why: str) {
 
 /// A malformed continuation invalidates only the outstanding reachability
 /// questions. The original reply remains independent evidence for conflicts.
-priv fn solver_record(mut batch: SolverBatch, enc: blood.smt.Encoding, req: SolverRequest, reply: SolverReply, mut follow: Vec<SolverRequest>) -> Option<str> {
+priv fn solver_record(mut batch: SolverBatch, enc: blood.smt.Encoding, req: SolverRequest, reply: SolverReply, mut follow: Vec<SolverRequest>, mut tool: SolverUsage) -> Option<str> {
     let response = match reply {
         .Timeout => return .None
         .Fault { why } => { solver_fault(mut batch, req, why); return .None }
@@ -91,6 +91,7 @@ priv fn solver_record(mut batch: SolverBatch, enc: blood.smt.Encoding, req: Solv
         }
     }
     let .Some(answer) = move response else {
+        tool.faults += 1
         solver_fault(mut batch, req, "incomplete or malformed solver reply")
         return .None
     }

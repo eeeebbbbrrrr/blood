@@ -54,9 +54,11 @@ test "preflight accepts every generated integer binary rule and overflow width" 
 test "input constraints, lazy declarations and fresh terms pass before slicing" {
     assert validate(validation_example()) is .Ok(_)
     let ex = Ex {}
-    let len = leaf_len(mut ex, "data", false)
+    let data = value_id(mut ex)
+    let len = leaf_len(mut ex, "data", false, data)
     let unknown = fresh(mut ex, "Bool", "opaque condition")
-    let tag = leaf_tag(mut ex, "choice", false, ["A", "B"])
+    let choice = value_id(mut ex)
+    let tag = leaf_tag(mut ex, "choice", false, ["A", "B"], choice)
     let picked = define_bv(mut ex, 64, "(ite $unknown $len ((_ zero_extend 32) $tag))")
     let bad = define_bool(mut ex, "(= $picked (_ bv18446744073709551615 64))")
     let enc = validation_example(ex.text, bad)

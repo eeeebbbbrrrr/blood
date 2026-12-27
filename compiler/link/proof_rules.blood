@@ -96,6 +96,9 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .SliceSub => proof_builtin(.SliceSub)
         .BufSlice { writable, .. } => proof_builtin(if writable { .BufSliceMut } else { .BufSlice })
         .RtTrap => proof_builtin(.RtTrap)
+        // The test runner reports failure and stops this execution. This
+        // obligation models the predicate, not the runner's reporting effects.
+        .TestCheck => .Evidence { need: .Guard }
         .MathUnary { op: m, .. } => match m { .Sqrt | .Abs | .Floor | .Ceil | .Trunc => .Unsupported }
         .CarryArith { op: carry, .. } => match carry { .Add | .Sub => .Unsupported }
         .TraceFail { step } => match step { .Raise | .Propagate => .Unsupported }
@@ -119,7 +122,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
         .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .UnwindBegin | .UnwindEnd | .MonotonicNs
-        | .WallNs | .TestCheck | .TargetLinux | .SiteHere | .MakeArrayRepeat | .ConstructRec | .TakeRec
+        | .WallNs | .TargetLinux | .SiteHere | .MakeArrayRepeat | .ConstructRec | .TakeRec
         | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
         | .LoadLe | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
         | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufStrView | .ArenaSave | .ArenaRestore

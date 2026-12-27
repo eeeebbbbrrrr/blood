@@ -13,6 +13,7 @@ pub enum GuardRole {
     Runtime
     Trap { kind: compiler.BirTrapKind }
     Repeat
+    TestCheck
 }
 
 @derive(Copy, Eq, bind.Pack)
@@ -137,6 +138,7 @@ priv fn guard_inst(inst: compiler.BirInst, at: GuardFact, mut out: Vec<GuardFact
         }
         .StrSlice => out.push(GuardFact { role: .Utf8, mode: .Checked, ..at })
         .RtTrap => out.push(GuardFact { role: .Runtime, ..at })
+        .TestCheck => out.push(GuardFact { role: .TestCheck, ..at })
         .MakeArrayRepeat => out.push(GuardFact { role: .Repeat, ..at })
         _ => ()
     }
@@ -211,7 +213,7 @@ priv fn guard_seal(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, move bef
         runs.push(move row)
     }
     let bytes = blood_core.packed(GuardReceipt { routes, runs, inventory, before, unit })
-    let digest = blood.digest("blood.proof.guards.v1", bytes)
+    let digest = blood.digest("blood.proof.guards.v2", bytes)
     bind.Pack.pack(digest, mut bytes.items)
     bytes
 }
@@ -229,7 +231,7 @@ priv fn guard_open(bytes: [u8], actual: blood.Hash) -> Option<GuardReceipt> fail
     let cursor = bind.reader(bytes) ?? return .None
     let r: GuardReceipt = bind.Pack.unpack(bytes, mut cursor)?
     if r.unit != actual { return .None }
-    let digest = blood.digest("blood.proof.guards.v1", bytes[0..cursor.at])
+    let digest = blood.digest("blood.proof.guards.v2", bytes[0..cursor.at])
     let stored: blood.Hash = bind.Pack.unpack(bytes, mut cursor)?
     if cursor.at != bytes.len() || stored != digest { return .None }
     .Some(move r)

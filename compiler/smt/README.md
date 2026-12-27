@@ -4,9 +4,9 @@
 
 See [Verification claims and evidence](verification.md) for the limits of the current BIR checks.
 
-`blood proof [ROOT...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
-any input. `compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood`) and reads the
-answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` finds the functions and
+`blood proof [ROOT...]` checks entry conditions, postconditions and individual safety checks.
+`compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood` and `script.blood`) and
+validates replies (`protocol.blood`). `compiler/drive/profile/contracts.blood` finds the functions and
 `solvers.blood` runs the solvers.
 
 ## Choosing the scope
@@ -111,7 +111,38 @@ calls, precondition evaluation safety can still be unresolved.
 Strict success covers the recorded obligations under the stated scalar BIR premises. The driver
 trusts the front end, typed scalar ownership bookkeeping, lowering and solver. External services,
 native boundaries and non-scalar state can prevent strict acceptance even without clauses.
-Arithmetic guards have no independent solver discharge yet. No mode removes a runtime check.
+No mode removes a runtime check.
+
+## Checking a guard
+
+Each modeled guard asks whether the incoming path can reach a failing operation. Only the
+continuation of a successful check may assume its predicate. This includes checked integer
+operations for which the deterministic compiler already inferred safety. An explicitly
+wrapping addition has no overflow precondition. Signed division and remainder check both
+zero and the signed minimum paired with minus one. A body with only a safety check still
+requires a separate witness of successful return.
+
+For example, a postcondition that computes `r + 1` on a byte may hold on all returning
+paths while the addition itself traps at 255. Read the separate `safety` verdict even when
+`ensures` is proved. A refutation fails both exit policies. A missing guard answer stays
+open. An `after_guard` ID identifies a preceding check that restricted the path. It need
+not be the reason the later operation was unreachable.
+
+An ordinary failed assertion follows its explicit trap edge. A built-in `TestCheck`
+terminates the failing path according to [the test runtime](../../std/asserts.blood).
+A call to a user-defined reporting function follows ordinary call semantics. A report
+that returns can continue to a later check. Test harnesses can still be excluded from
+the selected scope.
+
+## Reading the work report
+
+JSON `metrics` applies to the current command. The driver records elapsed and solver
+nanoseconds, the batch count, answer hits, worker limit, time and memory limits, and
+per-tool attempts, follow-ups, retries, timeouts, faults and request and response bytes.
+On a whole-report hit, `report_hit` is true. The previous tool identities remain visible
+with zero new solver work. An answer hit alone also avoids starting the tool. Captured
+reply bytes count accepted process output before protocol validation. The memory limit
+reports the configured budget. Peak usage is unavailable.
 
 ## Choosing a solver
 
@@ -136,8 +167,9 @@ privileges of the user running Blood. Process limits do not sandbox malicious co
 | `cvc5` | `--incremental --produce-models` | Unverified |
 
 The [driver](../drive/profile/solvers.blood) selects flags by executable basename.
-Other names receive only the file path. Blood skips version negotiation. Test the
-protocol on each optional backend release before relying on it.
+Other names receive only the file path. After use the driver may query the version
+of up to four recognized programs with a 250 ms limit each. The optional version
+string is informational. Test the protocol on each backend release before relying on it.
 
 Every selected solver receives each initial request, with one second per process
 and a separate second for any necessary reachability follow-up. For a goal still
@@ -197,11 +229,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood --json proof --solver "$Z3" std.hi4_leading_zeros
 blood --json proof --strict --solver "$Z3" std.hi4_leading_zeros
 ```
 
-The reference run on `aarch64-apple-darwin` listed six obligations.
-[`checked_year`](../../std/time.blood) passed strict mode with an inhabited domain
-and a successful return. [`hi4_leading_zeros`](../../std/text/fmt.blood) had a proved
-postcondition and three unknowns covering two addition guards and the return witness.
-Its advisory run exited 0. The final command deliberately exercises strict exit 1.
+Check the entry and return witnesses for [`checked_year`](../../std/time.blood).
+For [`hi4_leading_zeros`](../../std/text/fmt.blood), inspect both addition guards,
+the postcondition and the return witness individually. Compare both modes using
+the same compiler, target and solver.
 
 ### Query format
 

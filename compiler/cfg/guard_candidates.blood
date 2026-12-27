@@ -60,6 +60,7 @@ priv fn guard_intrinsic(g: Cfg, at: GuardCandidate, dst: TempId, row: blood.intr
                         args: Vec<Arg>, mut rows: Vec<GuardCandidate>) {
     let bounds = GuardCandidate { kind: .Bounds { row }, ..at }
     match row {
+        .TestCheck => rows.push(GuardCandidate { kind: .Intrinsic { row }, ..at })
         .SliceSwap | .BufSwap => {
             // Each index occurs in SwapPlaces. With a possible copy-on-write,
             // each also has an independent eager check before either write.
@@ -147,6 +148,7 @@ pub fn guard_candidates(g: Cfg) -> Vec<GuardCandidate> {
                     }
                 }
                 .Intrinsic { dst, row, args } => guard_intrinsic(g, at, dst, row, args, mut out.rows)
+                .Assert => out.rows.push(GuardCandidate { kind: .Intrinsic { row: .TestCheck }, ..at })
                 .Call => out.rows.push(GuardCandidate { kind: .Call, ..at })
                 .Make { shape: .Repeat, parts } if parts.len() == 2 => out.rows.push(GuardCandidate { kind: .Repeat, ..at })
                 _ => ()

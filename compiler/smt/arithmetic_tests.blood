@@ -97,21 +97,32 @@ priv fn byte_rules() -> Vec<(compiler.BirBinOp, Expected, Expected)> {
 /// Collect the actual lowered result, surviving path and precondition trap goals. Tokenize
 /// once per instruction. [[ev_term]] interprets the SMT side only.
 priv fn scalar_terms(ex: Ex, pc: str, result: Val) -> Eval {
-    assert ex.taint.len() == 0
+    assert ex.taint.len() == 0 && ex.term_error is .None
     let term = match result {
         .Int { t, .. } | .Bool { t } => t.clone()
         _ => { assert false; "" }
     }
-    let text = "${ex.text}$term\n$pc\n"
+    let text = ""
+    for line in ex.text.lines() {
+        if !line.starts_with("(declare-const i") { text.push("$line\n") }
+    }
+    text.push("$term\n$pc\n")
     for g in ex.goals {
         assert g.kind is .RequiresTrap { .. } && g.inexact is .None && g.blocked is .None
         text.push("${g.reach}\n${g.bad}\n")
     }
-    Eval { env: Map.new(), toks: ev_tokens(text), at: 0 }
+    // The independent evaluator supplies x and y. Translate only declared
+    // operand symbols, without rewriting operator names or other tokens.
+    let toks = ev_tokens(text)
+    for v in ex.inputs {
+        assert v.key == "x" || v.key == "y"
+        for token in mut toks { if token == v.sym { token = v.key.clone() } }
+    }
+    Eval { env: Map.new(), toks, at: 0 }
 }
 
 priv fn scalar_frame() -> Frame {
-    Frame { regs: [], escaped: [], blame: .Some(Blame { callee: "f", at: 0, site: .None }) }
+    Frame { regs: [], blame: .Some(Blame { callee: "f", at: 0, site: .None }) }
 }
 
 /// Type indices 2 through 9 pair the unsigned and signed integers of each width.
@@ -130,16 +141,23 @@ priv fn scalar_width(id: u32) -> u64 {
     }
 }
 
-priv fn scalar_input(id: u32, name: str) -> Val {
-    if id == 1 { .Bool { t: name.clone() } }
-    else { .Int { t: name.clone(), bits: scalar_width(id), signed: id % 2 == 1 } }
+priv fn oracle_symbol(mut ex: Ex, key: str, bits: u64 = 64, signed: bool = false) -> str {
+    let sort = if bits == 0 { "Bool" } else { "(_ BitVec $bits)" }
+    input(mut ex, key, sort, bits, signed, false, [])
+}
+
+priv fn scalar_input(mut ex: Ex, id: u32, name: str) -> Val {
+    if id == 1 { return .Bool { t: oracle_symbol(mut ex, name, 0) } }
+    let bits = scalar_width(id)
+    let signed = id % 2 == 1
+    .Int { t: oracle_symbol(mut ex, name, bits, signed), bits, signed }
 }
 
 priv fn scalar_probe(src: u32, rhs: u32, dst: u32) -> Probe {
     let q = probe([compiler.BirTypeNode.Scalar { scalar: scalar_type(i) } for i in 4u32..10],
         [src, rhs, dst, src], [])
-    q.fr.regs[0] = scalar_input(src, "x")
-    q.fr.regs[1] = scalar_input(rhs, "y")
+    q.fr.regs[0] = scalar_input(mut q.ex, src, "x")
+    q.fr.regs[1] = scalar_input(mut q.ex, rhs, "y")
     q
 }
 

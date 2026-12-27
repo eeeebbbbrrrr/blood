@@ -10,9 +10,9 @@ priv fn probe(extra: Vec<compiler.BirTypeNode>, regs: Vec<u32>, slots: Vec<u32>)
     for i in 0..slots.len() { p.f.slots[i].ty = slots[i] }
     let fr = scalar_frame()
     fr.regs = [Val.Unit for _ in regs]
-    fr.escaped = [Option<str>.None for _ in slots]
-    let st = State { slots: [Val.Unit for _ in slots], pc: "true" }
-    Probe { program: Program { procs: [move p] }, ex: Ex {}, fr, st }
+    let ex = Ex {}
+    let st = State { slots: [slot_value(mut ex, .Unit) for _ in slots], pc: "true" }
+    Probe { program: Program { procs: [move p] }, ex, fr, st }
 }
 
 priv fn feed(mut q: Probe, ops: Vec<compiler.BirOp>) {
@@ -50,7 +50,7 @@ test "constants, copies and aggregate projections preserve the selected value" {
 
 test "a field store preserves its sibling, a move, drop or mutable loan loses the slot" {
     let q = probe([.Tuple { items: [2, 2] }, .View { elem: 2 }, .Mut { elem: 2 }], [2, 2, 2, 5, 2, 6, 2], [4, 2])
-    q.st.slots[0] = .Obj { key: "pair", vague: false }
+    q.st.slots[0].value = object(mut q.ex, "pair", false)
     let left = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
     let right = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 1, field_ty: 2 }] }
     feed(mut q, [
@@ -66,9 +66,9 @@ test "a field store preserves its sibling, a move, drop or mutable loan loses th
     assert q.fr.regs[0] is .Int && q.fr.regs[0] == q.fr.regs[2]
     assert q.fr.regs[1] == .Int { t: "(_ bv12 8)", bits: 8, signed: false }
     assert q.fr.regs[3] == q.fr.regs[1] && q.fr.regs[4] == q.fr.regs[1]
-    assert q.st.slots[1] is .Lost
+    assert q.st.slots[1].value is .Lost
     feed(mut q, [et_store(1, 1), .DropSlot { slot: 1 }])
-    assert q.st.slots[1] is .Lost
+    assert q.st.slots[1].value is .Lost
     feed(mut q, [et_store(1, 1), .LendPlace { dst: 5, place: et_place(1) }, et_load(6, 1)])
     assert q.fr.regs[6] is .Lost
 }
@@ -76,10 +76,10 @@ test "a field store preserves its sibling, a move, drop or mutable loan loses th
 test "checked subranges enforce both endpoints and compute the half-open length" {
     for buffer in [false, true] {
         let q = probe([.Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Buf { elem: 2 }], [4, 4, 5, 5, 4, 4], [5, 6])
-        q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
-        q.fr.regs[1] = .Int { t: "y", bits: 64, signed: false }
+        q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x"), bits: 64, signed: false }
+        q.fr.regs[1] = .Int { t: oracle_symbol(mut q.ex, "y"), bits: 64, signed: false }
         q.fr.regs[2] = .Seq { len: "(_ bv4 64)" }
-        q.st.slots[1] = .Seq { len: "(_ bv4 64)" }
+        q.st.slots[1].value = .Seq { len: "(_ bv4 64)" }
         if buffer {
             feed(mut q, [
                 .BufSlice { dst: 3, elem_ty: 2, place: et_place(1), start: 0, end: 1, bounds: .Checked, writable: true }
@@ -100,8 +100,8 @@ test "checked subranges enforce both endpoints and compute the half-open length"
 
 test "sequence lengths count bytes or elements while indexed values remain abstract" {
     let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 4 }, .Str], [4, 6, 4, 2], [5])
-    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
-    q.st.slots[0] = .Obj { key: "a", vague: false }
+    q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x"), bits: 64, signed: false }
+    q.st.slots[0].value = object(mut q.ex, "a", false)
     feed(mut q, [
         .StrConst { dst: 1, value: "é" }
         .StrLen { dst: 2, src: 1 }
@@ -127,7 +127,7 @@ test "a switch separates successful returns from a trap and interruption" {
         et_block(3, [], .Return { value: 0, origin: .None })
     ])
     let ex = Ex {}
-    let arg = leaf(mut ex, et_types(), 2, "x", false)
+    let arg = leaf(mut ex, et_types(), 2, "x", false, .Parameter { index: 0 })
     let end = run(mut ex, Program { procs: [et_proc("f", f, [])] }, 0, [arg.clone()], "true", .None, false, [0])
     assert end.value == arg
     let enc = Encoding { text: ex.text.clone(), inputs: ex.inputs.clone(), goals: [] }
@@ -149,9 +149,9 @@ test "lazy input fields reuse their symbols and enum and length assumptions reje
         .Scalar { scalar: .U64 }], [4, 5, 7, 2, 2, 8, 2, 7], [6])
     q.program.procs[0].nominals.insert(0, Nominal { variants: ["A", "B"] })
     q.program.procs[0].nominals.insert(1, Nominal { fields: ["item"] })
-    q.fr.regs[0] = .Obj { key: "choice", vague: false }
-    q.fr.regs[1] = .Obj { key: "box", vague: false }
-    q.st.slots[0] = .Obj { key: "s", vague: false }
+    q.fr.regs[0] = object(mut q.ex, "choice", false)
+    q.fr.regs[1] = object(mut q.ex, "box", false)
+    q.st.slots[0].value = object(mut q.ex, "s", false)
     feed(mut q, [
         .ExtractEnumTag { dst: 2, enum_hash: 0, src: 0 }
         .ExtractEnumField { dst: 3, enum_hash: 0, variant_idx: 1, field_idx: 0, src: 0 }
@@ -174,21 +174,22 @@ test "lazy input fields reuse their symbols and enum and length assumptions reje
         let valid = ev_holds(enc, vals, constraints[0]) && ev_holds(enc, vals, constraints[1])
         assert valid == (tag < 2 && n < limit)
     } }
-    let unknown = leaf_tag(mut q.ex, "opaque", false, [])
+    let origin = value_id(mut q.ex)
+    let unknown = leaf_tag(mut q.ex, "opaque", false, [], origin)
     assert taint_of(q.ex, unknown) is .Some(_)
 }
 
 test "checked element stores preserve the length and forget the old contents" {
     let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 3 }, .Slice { elem: 2 }],
         [4, 2, 2, 6], [5])
-    q.st.slots[0] = .Obj { key: "a", vague: false }
-    q.fr.regs[0] = .Int { t: "x", bits: 64, signed: false }
+    q.st.slots[0].value = object(mut q.ex, "a", false)
+    q.fr.regs[0] = .Int { t: oracle_symbol(mut q.ex, "x"), bits: 64, signed: false }
     let place = compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 2, bounds: .Checked }] }
     feed(mut q, [
         .Const { dst: 1, value: .Scalar { scalar: .U8, bits: 17 } }
         .StorePlace { place: place.clone(), src: 1 }
     ])
-    assert q.st.slots[0] == .Seq { len: "(_ bv3 64)" }
+    assert q.st.slots[0].value == .Seq { len: "(_ bv3 64)" }
     let e = scalar_terms(q.ex, q.st.pc, q.fr.regs[1])
     for n in [0u64, 2, 3, std.u64.MAX] {
         let want: Expected = if n < 3 { .Bits(17) } else { .Trap }
@@ -201,11 +202,11 @@ test "checked element stores preserve the length and forget the old contents" {
 test "shared views preserve input values but pointers and mutable references lose precision" {
     let q = probe([.View { elem: 2 }, .Mut { elem: 2 }, .Scalar { scalar: .U64 }], [2, 2, 2], [4, 5, 6])
     let types = q.program.procs[0].types
-    let x = leaf(mut q.ex, types, 2, "x", false)
-    q.st.slots[0] = leaf(mut q.ex, types, 4, "x", false)
-    q.st.slots[1] = leaf(mut q.ex, types, 5, "y", false)
-    q.st.slots[2] = .Int { t: "(_ bv16 64)", bits: 64, signed: false }
-    assert q.st.slots[1] is .Lost
+    let x = leaf(mut q.ex, types, 2, "x", false, .Parameter { index: 0 })
+    q.st.slots[0].value = leaf(mut q.ex, types, 4, "x", false, .Parameter { index: 0 })
+    q.st.slots[1].value = leaf(mut q.ex, types, 5, "y", false, .Parameter { index: 1 })
+    q.st.slots[2].value = .Int { t: "(_ bv16 64)", bits: 64, signed: false }
+    assert q.st.slots[1].value is .Lost
     for root in 0u32..3 {
         let place = compiler.BirPlace { root, projections: [.Deref { elem_ty: 2, mutable: root == 1 }] }
         feed(mut q, [.LoadPlace { dst: root, place }])

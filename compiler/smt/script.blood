@@ -187,11 +187,13 @@ priv fn missing_model(line: str, code: u8, at: u64, column: u64) -> bool {
 /// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the
 /// same bytes have the same verdicts.
 pub fn question(enc: Encoding, mut out: Vec<u8>) {
+    bind.Pack.pack(enc.term_error, mut out.items)
     bind.Pack.pack(enc.text, mut out.items)
     bind.Pack.pack(enc.inputs, mut out.items)
     bind.Pack.pack(enc.goals.len(), mut out.items)
     for g in enc.goals {
         let (role, callee) = match g.kind {
+            .Safety => ("safety", "")
             .Ensures => ("ensures", "")
             .Domain => ("domain", "")
             .NormalExit => ("exit", "")
@@ -200,6 +202,8 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
             .CallEntry { callee } => ("entry", callee.clone())
         }
         bind.Pack.pack((role, callee), mut out.items)
+        if g.kind is .Safety { point } { bind.Pack.pack(point, mut out.items) }
+        bind.Pack.pack(g.prior, mut out.items)
         bind.Pack.pack(g.key, mut out.items)
         bind.Pack.pack(g.site, mut out.items)
         bind.Pack.pack(g.clause, mut out.items)
@@ -214,6 +218,7 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
 /// Initial verdicts or one complete full-batch response. Callers with process
 /// status or a selection must use [[checked_response]] directly.
 pub fn verdicts(enc: Encoding, answer: str = "") -> Vec<Verdict> {
+    if enc.term_error is .Some(why) { return [Verdict.Unknown { why: why.clone() } for _ in enc.goals] }
     if answer != "" && checked_response(enc, [], answer, 0) is .Some(response) {
         return [r.verdict.clone() for r in response.rows]
     }

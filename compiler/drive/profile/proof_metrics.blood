@@ -1,0 +1,87 @@
+/// Observations about this invocation. They have no role in authorizing
+/// a proof, identifying a logical question or validating an answer.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct SolverUsage {
+    pub name: str
+    pub flags: Vec<str>
+    /// First printable line from a bounded version query for a known tool.
+    pub version: Option<str> = .None
+    pub attempts: u64 = 0
+    pub retries: u64 = 0
+    pub followups: u64 = 0
+    pub timeouts: u64 = 0
+    pub faults: u64 = 0
+    pub request_bytes: u64 = 0
+    pub response_bytes: u64 = 0
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProofMetrics {
+    pub report_hit: bool = false
+    pub answer_hits: u64 = 0
+    pub batches: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub solve_ns: u64 = 0
+    pub workers: u64 = 0
+    pub memory_limit_bytes: u64 = SOLVER_MEMORY_BYTES
+    pub first_limit_ms: u64 = SOLVER_FIRST_MS
+    pub retry_limit_ms: u64 = SOLVER_RETRY_MS
+    pub solvers: Vec<SolverUsage> = []
+}
+
+priv fn solver_usage(s: Solver) -> SolverUsage {
+    let name = std.path.file_name(s.path) ?? s.path.clone()
+    SolverUsage { name, flags: s.args.clone() }
+}
+
+/// A cached report keeps its tool identities, never the charges of the
+/// original invocation. Reading cache entries does not start any process.
+priv fn report_reused(old: ProofMetrics, start: u64) -> ProofMetrics {
+    let tools = [SolverUsage { name: s.name.clone(), flags: s.flags.clone(), version: s.version.clone() } for s in old.solvers]
+    ProofMetrics { report_hit: true, elapsed_ns: std.rt.monotonic_ns() - start, solvers: move tools }
+}
+
+priv fn solver_version_line(raw: str) -> Option<str> {
+    let first = raw.trim().lines()
+    if first.len() == 0 { return .None }
+    let line = first[0].trim()
+    if line.len() == 0 || line.len() > 256 { return .None }
+    for i in 0..line.len() {
+        if line.byte(i) < ' ' || line.byte(i) > '~' { return .None }
+    }
+    .Some(line.clone())
+}
+
+/// This optional metadata request runs only after a real solver invocation.
+/// Use the same private directory, memory controls and cancellation handling.
+/// A custom adapter may have side effects or no version flag at all.
+priv fn solver_version(s: Solver, dir: str, flag: str) -> Option<str> needs { ProofInterrupt, std.sys.Process } {
+    if solver_cancelled() { return .None }
+    let cmd = solver_command(s, blood.drive_core.path_join_sep(dir, "version"), 250)
+    cmd.args = [flag.clone()]
+    let child = std.sys.spawn_captured(cmd, 4096, SOLVER_MEMORY_BYTES) ?? return .None
+    loop {
+        if solver_cancelled() { child.abort(); return .None }
+        if solver_poll(mut child) { break }
+    }
+    let got = child.close() ?? return .None
+    if got.timed_out || got.stderr != "" || !(got.status is .Code { code: 0 }) { return .None }
+    solver_version_line(got.stdout)
+}
+
+priv fn solver_versions(solvers: Vec<Solver>, dir: str, mut usage: Vec<SolverUsage>) needs { ProofInterrupt, std.sys.Process } {
+    let budget = 4u64
+    for i in 0..usage.len() {
+        if budget == 0 || solver_cancelled() { return }
+        if usage[i].attempts == 0 { continue }
+        let flag = match std.text.lower(blood.drive_core.strip_exe_suffix(usage[i].name)) {
+            "z3" => "-version"
+            "yices-smt2" | "cvc5" | "bitwuzla" => "--version"
+            _ => continue
+        }
+        budget -= 1
+        usage[i].version = solver_version(solvers[i], dir, flag)
+    }
+}

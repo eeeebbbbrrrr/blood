@@ -63,6 +63,7 @@ pub fn request_fits(enc: Encoding, only: Vec<u64> = []) -> bool {
         let g = enc.goals[i]
         if g.known > enc.inputs.len() { return false }
         bytes += g.bad.len() + g.reach.len() + g.key.len() + 192
+        if g.prior is .Some(key) { bytes += key.len() }
         if g.blocked is .Some(why) { bytes += why.len() }
         if g.inexact is .Some(why) { bytes += why.len() }
         match g.kind {

@@ -22,8 +22,8 @@ test "a settled question is asked once, and again when anything it depends on ch
         assert pc_runs(dir, cache, good, enc) == 2
         assert pc_runs(dir, ProofCache { write: false, ..cache.clone() }, good, enc) == 2
         // A new input, another compiler and other solver flags are all new questions.
-        let input = blood.smt.Input { key: "n", sym: "n", bits: 64, signed: false, vague: false }
-        assert pc_runs(dir, cache, good, blood.smt.Encoding { inputs: [input], ..enc.clone() }) == 3
+        let input = blood.smt.Input { key: "n", sym: "i0", bits: 64, signed: false, vague: false }
+        assert pc_runs(dir, cache, good, blood.smt.Encoding { text: "(declare-const i0 (_ BitVec 64))\n", inputs: [input], ..enc.clone() }) == 3
         assert pc_runs(dir, ProofCache { compiler: blood.Hash { a: 9, b: 2, c: 3, d: 4 }, ..cache.clone() }, good, enc) == 4
         assert pc_runs(dir, cache, Solver { args: ["--x"], ..good.clone() }, enc) == 5
         // None of them pushed the first answer out, and a damaged file is only a miss.
@@ -97,5 +97,31 @@ test "a report is kept under its facts, solvers, compiler and list switch" {
             proof_report_keep(cache, next, rep)
         }
         assert proof_report_find(cache, key) is .None && proof_report_rows(cache).len() == PROOF_REPORT_MAX
+    }
+}
+
+test "invalid SMT rejects the whole batch before starting a solver or accepting a cached answer" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-preflight")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let s = sv_solver(dir, "solver", SV_PROVED)
+        let c = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        for text in [
+            "(declare-const u0 Bool)\n(declare-const u0 Bool)\n"
+            "(define-fun t0 () (_ BitVec 8) (_ bv256 8))\n"
+            "(declare-const u0 (Array Bool Bool))\n"
+        ] {
+            let invalid = blood.smt.Encoding { text: text.clone(), ..sv_enc() }
+            // Even a correctly keyed, settled cache entry cannot confer validity.
+            let raw = proof_cache_tools(c, [s.clone()]) ?? { assert false; return }
+            blood.smt.question(invalid, mut raw)
+            proof_cache_save(c, [blood_core.digest(PROOF_CACHE_TAG, raw)], [[.Proved]], [])
+            assert proof_cache_rows(c).len() == 1
+            assert proof_answers(c, [s.clone()], dir, [invalid.clone()], 2) is .Err(why) && why.contains("invalid SMT")
+            let fresh = ProofCache { file: .None, write: false, ..c.clone() }
+            assert proof_answers(fresh, [s.clone()], dir, [sv_enc(), invalid], 2) is .Err(why) && why.contains("invalid SMT")
+            assert !std.sys.Fs.exists("$dir/pids")?
+        }
     }
 }

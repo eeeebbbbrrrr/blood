@@ -1,0 +1,199 @@
+/// Cross-check the ordinary BIR bytes as well as the exact producer coordinates.
+namespace blood.cfg;
+
+priv fn guard_writer(t: WriterFixture) -> (compiler.BirFunction, GuardEmission) fails { WriteGap, NotFound } {
+    let plan = Planned.of(t.graph.clone(), t.plan.clone()) ?? fail NotFound {}
+    let env = t.env.clone()
+    env.defined_temps = cfg_defined_temps(t.graph)
+    let plain = emit_bir(env, plan)?
+    let (f, positions) = emit_bir_traced(env, plan)?
+    assert compiler.pack_function(plain, .None) == compiler.pack_function(f, .None)
+    (move f, move positions)
+}
+
+priv fn guard_at(block: u32, inst: Option<u32>) -> GuardWitness {
+    GuardWitness.Emitted { block, inst }
+}
+
+test "guard emission uses global operation IDs and follows reordered trap blocks" {
+    let (f, e) = guard_writer(writer_trap_tail())?
+    assert f.blocks[3].term is .Trap { kind: .BoundsCheck }
+    assert e.positions(2, .None) == [guard_at(3, .None)]
+    assert e.positions(3, .None) == [guard_at(2, .None)]
+    assert e.positions(0, .Some(1)) == [guard_at(0, .Some(1))]
+    let (_, l) = guard_writer(writer_loop())?
+    assert l.positions(1, .Some(2)) == [guard_at(1, .Some(0))]
+    assert l.positions(1, .Some(0))[0] is .Missing
+    assert l.positions(0, .Some(std.u32.MAX))[0] is .Missing
+    assert l.positions(std.u32.MAX, .None)[0] is .Missing
+}
+
+test "guard emission skips ownership schedule events and includes complete operation expansions" {
+    let t = writer_heap(false)
+    t.plan.actions[0] = PlannedAction.Drop { of: Drop { slot: 0, steps: [], at: .AfterOp { op: blood.Ordinal.of(2) } } }
+    let (f, e) = guard_writer(t)?
+    assert f.blocks[0].insts[3].ownership is .Some(.Drop)
+    assert e.positions(0, .Some(2)) == [guard_at(0, .Some(2))]
+    assert e.positions(0, .Some(3)) == [guard_at(0, .Some(4))]
+    assert e.positions(0, .None) == [guard_at(0, .None)]
+    let (_, b) = guard_writer(writer_bind_fixture(1, 1, 1))?
+    assert b.positions(0, .Some(0)) == [guard_at(0, .Some(0)), guard_at(0, .Some(1))]
+    assert b.positions(0, .Some(1)) == [guard_at(0, .Some(2))]
+}
+
+test "guard emission explains an erased read without transferring it to its neighbor" {
+    let t = writer_fixture()
+    let input = writer_local(mut t, 0, true)
+    let scratch = writer_temp(mut t, 0, .Plain)
+    let result = writer_temp(mut t, 0, .Plain)
+    let read = writer_read(mut t, scratch, input, .Copy)
+    let ret = writer_op(mut t, Op.Pure { dst: result, scalar: .Lit { bits: 7 }, args: [], traps: false })
+    writer_block(mut t, [read, ret], Term.Return { value: result }, [.Init])
+    writer_rows(mut t, [[], []], [])
+    let (_, original) = guard_writer(t)?
+    assert original.positions(0, .Some(0)) == [guard_at(0, .Some(0))]
+    t.env.set_op(read, OpEmit { elide_read: true })
+    let (f, e) = guard_writer(t)?
+    assert f.blocks[0].insts.len() == 1 && f.blocks[0].insts[0].op is .Const
+    assert e.positions(0, .Some(0))[0] is .Elided { why } && why.contains("read")
+    assert e.positions(0, .Some(1)) == [guard_at(0, .Some(0))]
+}
+
+test "guard emission tracks a whole view return including the checked slice" {
+    let t = writer_view_str()
+    let s = writer_temp(mut t, 1, .Static)
+    let a = writer_op(mut t, Op.Pure { dst: s, scalar: .Text { value: "abc" }, args: [], traps: false })
+    writer_block(mut t, [a], Term.Return { value: s }, [])
+    writer_rows(mut t, [[]], [])
+    let (f, e) = guard_writer(t)?
+    assert f.blocks[0].insts[3].op is .StrSlice
+    assert e.positions(0, .None) == [guard_at(0, .Some(1)), guard_at(0, .Some(2)), guard_at(0, .Some(3)), guard_at(0, .None)]
+}
+
+test "guard emission distinguishes folded switch arms and transfers the merged continuation" {
+    let t = id_tag_switch_fixture(7, .Tag { tag: .U8 }, .U8, false, false, false, false)
+    let (f, e) = guard_writer(t)?
+    assert f.blocks.len() == 1 && f.blocks[0].insts[3].op is .LoadPlace
+    let switch = e.positions(0, .None)
+    assert switch.len() == 2 && switch[0] == guard_at(0, .Some(1)) && switch[1] is .Elided
+    assert e.positions(8, .Some(1))[0] is .Elided
+    assert e.positions(1, .None)[0] is .Elided
+    assert e.positions(15, .Some(15)) == [guard_at(0, .Some(3))]
+    assert e.positions(15, .None) == [guard_at(0, .None)]
+    let trap = id_tag_switch_fixture(7, .Tag { tag: .U8 }, .U8, false, false, true, false)
+    let (kept, original) = guard_writer(trap)?
+    assert kept.blocks[16].term is .Trap { kind: .BoundsCheck }
+    assert original.positions(16, .None) == [guard_at(16, .None)]
+}
+
+/// Existing rewrite fixtures start at BIR. Give every original instruction
+/// its own operation, in block order, and exercise the actual rewrite passes.
+priv fn guard_seed(f: compiler.BirFunction) -> GuardTrace {
+    let n = 0u64
+    for b in f.blocks { n += b.insts.len() }
+    let t = guard_trace(f.blocks.len(), n)
+    let at = 0u64
+    for bi in 0..f.blocks.len() {
+        let end = f.blocks[bi].insts.len()
+        for ii in 0..end {
+            guard_record(mut t, bi, .Some(at), ii, ii + 1, .None)
+            at += 1
+        }
+        guard_record(mut t, bi, .None, end, end, .None)
+    }
+    t
+}
+
+test "guard emission follows the relocated latch store and leaves new stride checks unclaimed" {
+    let raw = ls_counted(ls_filter(30, 4, 2, false, []))
+    let t = guard_seed(raw)
+    let plain = hoist_loop_guards(ls_types(), raw.clone())
+    let f = hoist_loop_traced(ls_types(), move raw, mut t)
+    assert compiler.pack_function(f, .None) == compiler.pack_function(plain, .None)
+    let e = guard_finish(move t, f)
+    assert f.blocks.len() == 8 && f.blocks[7].insts[1].op is .StorePlace
+    assert e.positions(5, .Some(25)) == [guard_at(5, .Some(0))]
+    assert e.positions(5, .Some(26)) == [guard_at(7, .Some(1))]
+    assert e.positions(5, .None) == [guard_at(7, .None)]
+    assert e.positions(2, .Some(17)) == [guard_at(2, .Some(8))]
+    assert !e.slots.contains(guard_at(7, .Some(0)))
+}
+
+test "guard emission follows reordered load and reused string comparisons through compaction" {
+    let arms: Vec<(str, u64)> = [("ab", 1), ("bc", 2), ("cd", 3), ("abc", 4)]
+    for packed in [true, false] {
+        let types = if packed { sst_types_full() } else { sst_types_no_u8() }
+        let raw = sst_build_chain(arms, 2, false, false, false, false, true, false)
+        let t = guard_seed(raw)
+        let plain = lower_str_eq_switches(types, raw.clone())
+        let f = lower_str_traced(types, move raw, mut t)
+        assert compiler.pack_function(f, .None) == compiler.pack_function(plain, .None)
+        let e = guard_finish(move t, f)
+        assert f.blocks[0].insts[0].op is .LoadPlace && f.blocks[0].term is .Switch
+        assert e.positions(0, .Some(1)) == [guard_at(0, .Some(0))]
+        assert e.positions(0, .None)[0] is .Elided
+        assert e.positions(1, .Some(4))[0] is .Elided
+        let eq = e.positions(1, .Some(5))
+        if packed {
+            assert eq[0] is .Elided && sst_count_ops(f).checked_bounds > 0
+        } else {
+            let GuardWitness.Emitted { block, inst: .Some(ii) } = eq[0] else { assert false; return }
+            assert f.blocks[block.to_u64()].insts[ii.to_u64()].op is .StrEq
+        }
+        let GuardWitness.Emitted { block: def, inst: .None } = e.positions(4, .None)[0] else { assert false; return }
+        assert f.blocks[def.to_u64()].label == "def"
+        for w in e.slots { assert !(w is .Missing) }
+    }
+}
+
+test "guard emission follows two repeat splits and the original trap through cold ordering" {
+    let t = writer_fixture()
+    t.graph.types.nodes = [
+        blood.TyNode.Int { signed: false, bits: 64 },
+        blood.TyNode.Array { elem: blood.Ordinal.of(0), len: 3 },
+        blood.TyNode.Bool,
+    ]
+    t.env.module.types.push(.Array { elem: 0, len: 3 })
+    t.env.types = [0u32, 5u32, 2u32]
+    let item = r15_temp(mut t.graph)
+    let len = r15_temp(mut t.graph)
+    let a: TempId = blood.push_id(mut t.graph.temps, blood.Ordinal.of(1))
+    let b: TempId = blood.push_id(mut t.graph.temps, blood.Ordinal.of(1))
+    let seven = writer_op(mut t, .Pure { dst: item, scalar: .Lit { bits: 7 }, args: [], traps: false })
+    let three = writer_op(mut t, .Pure { dst: len, scalar: .Lit { bits: 3 }, args: [], traps: false })
+    let first = writer_op(mut t, .Make { dst: a, shape: .Repeat, parts: [item, len] })
+    let last = writer_op(mut t, .Make { dst: b, shape: .Repeat, parts: [item, len] })
+    writer_block(mut t, [seven, three, first, last], .Trap { kind: .AssertionFailed }, [])
+    let source = t.graph.clone()
+    let sigs = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let tails = lower_bir(source, sigs, Map.new<OpId, compiler.CSignature>(), mut t.graph, mut t.env)?
+    assert blood.Ordinal.index(tails[0]) == 4
+    for _ in 1..t.graph.blocks.rows.len() {
+        t.plan.boundary.entry.push([])
+        t.plan.boundary.entry_holes.push([])
+    }
+    t.kinds = [TempKind { own: .Plain, storage: .Bits } for _ in t.graph.temps.rows]
+    let changes: Vec<Vec<compiler.SlotChange>> = [[] for _ in t.graph.ops.rows]
+    writer_rows(mut t, move changes, [])
+    let (f, e) = guard_writer(t)?
+    assert f.blocks[1].insts[0].op is .MakeArrayRepeat && f.blocks[4].insts[0].op is .MakeArrayRepeat
+    assert f.blocks[2].term is .Trap { kind: .BoundsCheck } && f.blocks[3].term is .Trap { kind: .BoundsCheck }
+    assert f.blocks[4].term is .Trap { kind: .AssertionFailed }
+    assert e.positions(0, .Some(2)) == [guard_at(1, .Some(0))]
+    assert e.positions(0, .Some(3)) == [guard_at(4, .Some(0))]
+    assert e.positions(0, .None) == [guard_at(4, .None)]
+    assert e.positions(4, .None)[0] is .Missing
+}
+
+test "guard emission exposes a lost or duplicated witness" {
+    let raw = writer_prepared(writer_scalar())?
+    let t = guard_seed(raw)
+    t.blocks[0].insts[0] = NO_GUARD
+    let e = guard_finish(move t, raw)
+    assert e.positions(0, .Some(0))[0] is .Missing
+    let another = guard_seed(raw)
+    another.blocks[0].term = another.blocks[0].insts[0]
+    let damaged = guard_finish(move another, raw)
+    assert damaged.positions(0, .Some(0))[0] is .Missing
+    assert damaged.positions(0, .None)[0] is .Missing
+}

@@ -1,0 +1,32 @@
+namespace blood.link;
+
+test "a guard receipt is checked against the exact solved unit even with no arithmetic" {
+    let unit = frames_lent_unit()?
+    let .Some(r) = guard_receipt(unit) else { assert false; return }
+    assert r.unit == unit.hash
+    let copy = blood_core.unpacked<blood.Unit>(blood_core.packed(unit))?
+    assert copy.guard_bytes == unit.guard_bytes && guard_receipt(copy) is .Some
+    let missing = blood.Unit { guard_bytes: [], ..unit.clone() }
+    assert guard_receipt(missing) is .None
+    let changed = unit.clone()
+    changed.guard_bytes[0] ^= 1
+    assert guard_receipt(changed) is .None
+    let extra = unit.clone()
+    extra.guard_bytes.push(0)
+    assert guard_receipt(extra) is .None
+    let truncated = unit.clone()
+    let _ = truncated.guard_bytes.pop()?
+    assert guard_receipt(truncated) is .None
+    let wrong = unit.clone()
+    wrong.body.push(0)
+    assert guard_receipt(wrong) is .None
+    let different = unit.clone()
+    different.strings.push("different")
+    assert guard_receipt(different) is .None
+    let valid = solved_hash(different.strings, different.types, different.refs, different.body, different.type_args,
+        different.group, different.forwarded_caps)?
+    different.hash = valid
+    assert guard_receipt(different) is .None
+    assert solved_hash(missing.strings, missing.types, missing.refs, missing.body, missing.type_args,
+        missing.group, missing.forwarded_caps)? == unit.hash
+}

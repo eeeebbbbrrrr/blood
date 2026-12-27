@@ -1,0 +1,156 @@
+namespace blood.cfg;
+
+priv fn guard_example(src: str) -> Vec<GuardCandidate> fails { blood.Rejected, blood.Unsupported } {
+    let c = blood.check.ct_check_program_at(src, "app.sample", "guard.blood")?
+    let found = guard_candidates(c.cfg)
+    for candidate in found {
+        let block = c.cfg.blocks.rows[candidate.block.to_u64()]
+        if candidate.op is .Some(id) {
+            let op: OpId = blood.Ordinal.of(id.to_u64())
+            assert block.ops.contains(op) && c.cfg.op_span(op) == candidate.expr
+        } else { assert block.term_span == candidate.expr }
+    }
+    found
+}
+
+test "source guards separate checked midpoint arithmetic from clauses and ordinary comparisons" {
+    assert guard_example("namespace app; fn sample(x: u32) -> u32 { x }")?.len() == 0
+    assert guard_example("namespace app; fn sample(x: i32) -> bool { x >= 0 }")?.len() == 0
+    assert guard_example("namespace app; fn sample(x: f64) -> f64 { x + x }")?.len() == 0
+    let rows = guard_example("""
+namespace app;
+fn sample(lo: u32, hi: u32) -> u32
+    requires lo < hi
+    ensures { r => lo <= r && r < hi }
+{ lo + (hi - lo) / 2 }
+""")?
+    assert rows.len() == 5
+    assert rows.any(|r| r.kind is .Trap { kind: .RequiresViolation } && r.op is .None)
+    assert rows.any(|r| r.kind is .Trap { kind: .EnsuresViolation } && r.op is .None)
+    for op in [std.meta.BinOp.Add, .Sub, .Div] {
+        assert rows.any(|r| r.kind == GuardKind.Binary { op, wrapping: false } && r.expr is .Some(_))
+    }
+}
+
+test "wrapping body operators and checked contract arithmetic keep distinct modes" {
+    let rows = guard_example("""
+namespace app;
+@overflow(wrap)
+fn sample(x: i32, y: i32) -> i32 requires x + y > 0 { -x + (x / y) }
+""")?
+    assert rows.len() == 5
+    assert rows.any(|r| r.kind is .Neg { wrapping: true })
+    assert rows.any(|r| r.kind is .Binary { op: .Add, wrapping: true })
+    assert rows.any(|r| r.kind is .Binary { op: .Add, wrapping: false })
+    assert rows.any(|r| r.kind is .Binary { op: .Div, wrapping: false })
+    let plain = guard_example("namespace app; fn sample(x: i32) -> i32 { -x }")?
+    assert plain.len() == 1 && plain[0].kind is .Neg { wrapping: false }
+}
+
+test "generic arithmetic remains a candidate before a checked type argument settles" {
+    let types = xt_types()
+    let param = types.nodes.len()
+    types.nodes.push(blood.TyNode.Param { index: 0 })
+    let b = blood.check.CfgBuilder.start(types, blood.Column.new<blood.LocalId, CfgLocal>(), FnHeader { ret: blood.Ordinal.of(param) })
+    let x = xt_local(mut b, param, true, .Move)
+    let a = xt_copy(mut b, x)?
+    let rhs = xt_copy(mut b, x)?
+    let sum = xt_bin(mut b, .Add, param, a, rhs)?
+    b.return_value(sum)?
+    let g = b.finish(blood.Sigs.empty())?
+    assert g.ops.rows.any(|op| op is .Pure { scalar: .Binary, traps: false })
+    let rows = guard_candidates(g)
+    assert rows.len() == 1 && rows[0].kind is .Binary { op: .Add, wrapping: false }
+}
+
+test "nested indexes survive as distinct hops on reads and projected writes" {
+    let rows = guard_example("""
+namespace app;
+struct Grid { cells: [[u8; 2]; 2] }
+fn sample(mut g: Grid, i: u64, j: u64) -> u8 {
+    g.cells[i][j] = 9
+    g.cells[j][i]
+}
+""")?
+    assert rows.len() == 4
+    for i in 0..rows.len() {
+        assert rows[i].kind is .Index
+        assert rows[i].hop.to_u64() == i % 2 + 1
+        assert rows[i].operand == (if i < 2 { 1u32 } else { 0u32 })
+    }
+    assert rows[0].op == rows[1].op && rows[2].op == rows[3].op && rows[0].op != rows[2].op
+}
+
+test "a projected call argument is counted once at activation beside its call marker" {
+    let rows = guard_example("""
+namespace app;
+fn update(mut x: u8, v: u8) { x = v }
+fn sample(mut a: [u8; 4], i: u64) { update(mut a[i], 7) }
+""")?
+    assert rows.len() == 2 && rows[0].kind is .Index && rows[1].kind is .Call
+    assert rows[0].op == rows[1].op && rows[0].operand == 0 && rows[0].hop == 0
+}
+
+test "typed swap guards agree with eager checks and both indexed operands in emitted BIR" {
+    let hdr = """
+namespace std;
+fn exchange<T>(xs: [T], i: u64, j: u64) = @intrinsic("slice_swap");
+fn swap_buf<T>(mut b: buf<T>, i: u64, j: u64) = @intrinsic("buf_swap");
+namespace app;
+struct Pair { items: [u64] }
+"""
+    for (buffer, projected, src) in [
+        (false, false, "fn sample(xs: [u64]) { std.exchange(xs, 1, 2) }")
+        (false, true, "fn sample(p: Pair) { std.exchange(p.items, 1, 2) }")
+        (true, false, "fn sample(mut b: buf<u64>) { std.swap_buf(mut b, 1, 2) }")
+    ] {
+        let rows = guard_example("$hdr\n$src")?
+        let (insts, plain) = swap_emit_insts(buffer, projected)?
+        let eager = [r for r in rows if r.kind is .Bounds]
+        let indexes = [r for r in rows if r.kind is .Index]
+        let checks = 0u64
+        for inst in insts { if inst.op is .CheckBounds { checks += 1 } }
+        assert eager.len() == checks && eager.len() == (if plain { 0u64 } else { 2u64 })
+        assert rows.len() == eager.len() + 2 && indexes.len() == 2
+        let .SwapPlaces { a, b } = insts[checks].op else { assert false; return }
+        assert a.projections[indexes[0].hop.to_u64()] is .Index
+        assert b.projections[indexes[1].hop.to_u64()] is .Index
+        for i in 0..2 {
+            assert indexes[i].operand == i.to_u32() + 1
+            assert indexes[i].hop == (if projected { 1u32 } else { 0u32 })
+            if !plain { assert eager[i].operand == indexes[i].operand }
+        }
+    }
+}
+
+test "integer casts, wrapping intrinsics and unchecked buffer lengths have distinct obligations" {
+    let rows = guard_example("""
+namespace std;
+fn widen(x: u8) -> u64 = @intrinsic("cast");
+fn add(x: u64, y: u64) -> u64 = @intrinsic("wrapping_add");
+fn text(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
+namespace app;
+fn sample(move b: buf<u8>, n: u8) -> str { std.text(move b, std.add(std.widen(n), 1)) }
+""")?
+    assert rows.len() == 2 && rows[0].kind is .Binary { op: .Add, wrapping: true }
+    assert rows[1].kind is .Bounds { row: .BufIntoStrUnchecked }
+}
+
+test "range, character boundary, repeat and explicit trap candidates remain separate" {
+    let rows = guard_example("""
+namespace std;
+fn part(s: str, i: u64, j: u64) -> str = @intrinsic("str_slice");
+namespace app;
+fn sample(s: str, i: u64) -> str { std.part(s, 0, i) }
+""")?
+    assert rows.len() == 2 && rows[0].kind is .Bounds { row: .StrSlice } && rows[1].kind is .Utf8
+    assert rows[0].expr == rows[1].expr && rows[0].op == rows[1].op
+    let repeat = guard_example("namespace app; fn sample(x: u8) -> [u8; 3] { [x; 3] }")?
+    assert repeat.len() == 1 && repeat[0].kind is .Repeat
+    let t = writer_fixture()
+    writer_block(mut t, [], .Trap { kind: .BoundsCheck }, [])
+    writer_block(mut t, [], .Unreachable, [])
+    let traps = guard_candidates(t.graph)
+    assert traps.len() == 2 && traps[0].kind is .Trap { kind: .BoundsCheck } && traps[1].kind is .Unreachable
+    assert traps[0].expr is .None && traps[0].op is .None
+}

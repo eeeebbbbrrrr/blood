@@ -239,7 +239,7 @@ privileges of the user running Blood. Process limits do not sandbox malicious co
 |---|---|---|
 | `yices-smt2` | `--incremental` | Unverified |
 | `bitwuzla` | `--produce-models` | Unverified |
-| `z3` | `-memory:512` | 4.16.0, macOS arm64 |
+| `z3` | `-memory:512 sat.random_seed=0 smt.random_seed=0` | 4.16.0, macOS arm64 |
 | `cvc5` | `--incremental --produce-models` | Unverified |
 
 The [driver](../drive/profile/solvers.blood) selects flags by executable basename.
@@ -330,6 +330,47 @@ parser](protocol.blood) validates the whole transcript. For an unsatisfiable
 query Z3 4.16.0 can exit 1 when the next command requests a model. Blood accepts
 that specific missing-model response only in the matching request context.
 
+## Replaying one private question
+
+Run `blood --json proof --list ROOT`. Copy the top-level `manifest` and the
+chosen goal's `id`. Keep the root set, target, instance and additional
+overflow selectors the same. For example, set the two shell variables
+from the inventory and name an explicitly trusted solver.
+
+```sh
+blood --json proof --solver "$Z3" --replay "$MANIFEST/$ID" ROOT
+```
+
+This command bypasses both proof caches and rejects a changed inventory or
+an unsupported question. It executes the selected obligation in isolation
+with and without the term rewriter. A third query checks the equivalence
+of the recorded replacements when necessary. Replaying a single goal
+does not certify its enclosing scope. Use a separate strict run for that.
+A mismatch, unknown result or refutation cannot give a successful result.
+
+Only the replay command emits script text. The JSON includes versioned
+replay metadata, compiler and solver digests, solver version observations,
+flags, deadlines and size budgets. Each `queries[].script` is an SMT-LIB
+file. Save it privately and pass it to the same trusted solver with the
+recorded flags. The final echoed marker must equal the query's `request`.
+An untrusted report is data and cannot select an executable for the driver.
+
+The calculation uses numbered symbols and omits source snippets and named
+model values. Scripts can reveal constants and algorithm structure. The
+compiler and tool IDs are evidence of what ran, not portable certificates.
+An executable can still depend on dynamic libraries and its host environment.
+
+## How folding is checked
+
+Each changed term generates an equality against its original expression.
+The encoder combines the possible disagreements in a balanced tree without
+calling the rewriter on the equality or tree. An additional solver request
+retains the declarations and definitions but omits entry assumptions.
+This keeps even an impossible entry condition from hiding a faulty rule.
+A counterexample to equivalence rejects the run. A missing answer keeps
+that body's obligations unresolved. Affected responses are checked before
+they can be saved. The report records the number of replacements and batches.
+
 ## What enters the encoder
 
 After selecting the proof scope the driver reads the linked units and the matching
@@ -368,7 +409,7 @@ trust the compiler and its query store.
   `unsat` is allowed only when we requested a model. A timeout, unexpected error or malformed reply
   leaves work open for retry. A timeout or solver `unknown` stays unresolved and uncached. A
   broken protocol or failed tool without recovery is a command error.
-  A violation that folds to `false` still needs a reachability answer.
+  Even when the violation folds to `false`, the proof driver requests an explicit answer and checks reachability independently. A pure feasibility probe needs only the reachability answer.
 - **A proof must be reached.** A check no input reaches is `unreachable`, because a contradictory
   `requires` would otherwise prove anything. One question asks for an input that reaches all of a
   function's checks, which settles each of them. When there is none, each is asked about alone.

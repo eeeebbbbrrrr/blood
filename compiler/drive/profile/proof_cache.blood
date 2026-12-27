@@ -7,7 +7,7 @@
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v6"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v7"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v14"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v15"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -60,7 +60,7 @@ priv fn proof_cache_tools(cache: ProofCache, solvers: Vec<Solver>) -> Option<Vec
 }
 
 /// As [[solver_run]], asking only what `cache` can't answer and keeping what gets settled.
-priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, move encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     // Validate the whole batch before any cache hit or worker launch. Slicing
     // may discard an invalid definition even when the remaining script parses.
     if solver_cancelled() { return .Err("proof cancelled") }
@@ -68,9 +68,26 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<b
     for enc in encs {
         if !blood.smt.request_fits(enc) { return .Err("invalid SMT encoding or solver request limit exceeded") }
     }
+    let original = encs.len()
+    for i in 0..original {
+        if (encs[i].replacements == 0) != (encs[i].difference is .None) { return .Err("incomplete rewrite evidence") }
+        if encs[i].difference is .None { continue }
+        let audit = blood.smt.replacement_query(encs[i])
+        if !blood.smt.request_fits(audit) { return .Err("invalid rewrite query") }
+        metrics.replacement_checks += encs[i].replacements
+        encs.push(move audit)
+    }
+    if solver_budget(encs) is .Some(why) { return .Err(why) }
+    metrics.replacement_batches = encs.len() - original
     metrics.batches = encs.len()
     let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
-    let .Some(base) = who else { return solver_run(solvers, dir, encs, width, mut metrics) }
+    let .Some(base) = who else {
+        let results = match solver_run(solvers, dir, encs, width, mut metrics) {
+            .Ok(a) => move a
+            .Err(why) => return .Err(why)
+        }
+        return proof_audited(encs, original, results)
+    }
     let rows = proof_cache_rows(cache)
     let held: Map<blood_core.ContentDigest, u64> = Map.with_capacity(rows.len())
     for i in 0..rows.len() { held.insert(rows[i].key, i) }
@@ -95,8 +112,11 @@ priv fn proof_run(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<b
         else if held.lookup(keys[i]) is .Some(at) { out.push(rows[at].verdicts.clone()) }
     }
     if solver_cancelled() { return .Err("proof cancelled") }
-    if cache.write && ask.len() != 0 { proof_cache_save(cache, keys, out, rows) }
-    .Ok(out)
+    let answers = proof_audited(encs, original, out)
+    if answers is .Ok(accepted) && (original == encs.len() || accepted.all(|a| proof_settled(a))) && cache.write && ask.len() != 0 {
+        proof_cache_save(cache, keys, out, rows)
+    }
+    answers
 }
 
 /// Keeps the settled ones of `answers`, then the older `rows` while there is room. A failed write

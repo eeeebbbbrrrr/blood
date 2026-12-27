@@ -21,7 +21,7 @@ test "solver discovery respects priority and explicit lists are all or nothing" 
         let .Ok(all) = solver_find_with("", root, paths) else { assert false; return }
         assert all.len() == 3
         assert all[0].path == "$bin/yices-smt2" && all[0].args == ["--incremental"]
-        assert all[1].path == "$bin/z3" && all[1].args == ["-memory:512"]
+        assert all[1].path == "$bin/z3" && all[1].args == ["-memory:512", "sat.random_seed=0", "smt.random_seed=0"]
         assert all[2].path == "$bin/cvc5" && all[2].args == ["--incremental", "--produce-models"]
         let .Ok(chosen) = solver_find_with(" cvc5, z3 ", root, paths) else { assert false; return }
         assert chosen.len() == 2 && chosen[0].path == all[2].path && chosen[1].path == all[1].path

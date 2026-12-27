@@ -17,7 +17,7 @@ priv struct Solver { path: str, args: Vec<str> }
 /// none, and is expected to follow the script's own options.
 priv fn solver_args(program: str) -> Vec<str> {
     match std.path.file_name(program) ?? program {
-        "z3" => ["-memory:512"]
+        "z3" => ["-memory:512", "sat.random_seed=0", "smt.random_seed=0"]
         "yices-smt2" => ["--incremental"]
         "cvc5" => ["--incremental", "--produce-models"]
         "bitwuzla" => ["--produce-models"]
@@ -164,7 +164,7 @@ priv fn solver_pass(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding
 
 /// Never accept a completed result before checking the other selected
 /// backends. A retry cannot erase an earlier definite answer or conflict.
-priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut metrics: ProofMetrics, single: bool = false) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     if solvers.len() == 0 { return .Err("no solver selected") }
     if width == 0 { return .Err("no solver workers") }
     if solver_budget(encs) is .Some(why) { return .Err(why) }
@@ -176,7 +176,10 @@ priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>
     let first: Vec<(u64, Option<u64>)> = []
     for i in 0..encs.len() {
         let goals = [SolverEvidence { value: v.clone() } for v in blood.smt.verdicts(encs[i])]
-        if goals.any(|g| g.value is .Open) { first.push((i, .None)) }
+        if single {
+            if goals.len() != 1 || !(goals[0].value is .Open) { return .Err("expected a single replayable query") }
+            first.push((i, .Some(0)))
+        } else if goals.any(|g| g.value is .Open) { first.push((i, .None)) }
         out.push(SolverBatch { goals: move goals })
     }
     let charges = SolverCharges {}
@@ -184,7 +187,7 @@ priv fn solver_run(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>
     let retry: Vec<(u64, Option<u64>)> = []
     for i in 0..out.len() {
         for g in 0..out[i].goals.len() {
-            if out[i].goals[g].value is .Open { retry.push((i, .Some(g))) }
+            if !single && out[i].goals[g].value is .Open { retry.push((i, .Some(g))) }
         }
     }
     if solver_pass(solvers, dir, encs, retry, workers, mut out, mut charges, mut metrics.solvers) is .Some(why) { return .Err(why) }

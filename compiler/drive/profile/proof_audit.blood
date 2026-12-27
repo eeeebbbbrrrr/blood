@@ -1,0 +1,29 @@
+/// Queries for fold equivalence follow the original batches, in body order.
+/// Require an independent witness of a nonempty context and no disagreement
+/// for every replacement before returning the original answers.
+namespace blood.drive;
+
+priv fn proof_audited(encs: Vec<blood.smt.Encoding>, original: u64, answers: Vec<Vec<blood.smt.Verdict>>) -> Result<Vec<Vec<blood.smt.Verdict>>, str> {
+    if original > encs.len() || encs.len() != answers.len() { return .Err("incomplete set of rewrite answers") }
+    let next = original
+    let accepted: Vec<Vec<blood.smt.Verdict>> = []
+    for i in 0..original {
+        if answers[i].len() != encs[i].goals.len() { return .Err("incomplete set of answers for batch $i") }
+        if encs[i].difference is .Some(root) {
+            if next >= encs.len() || answers[next].len() != 1 || encs[next].goals.len() != 1 ||
+                encs[next].goals[0].key != "audit/replacements" || encs[next].goals[0].bad != root {
+                return .Err("missing replacement check for batch $i")
+            }
+            let status = answers[next][0]
+            next += 1
+            if status is .Refuted | .Unreachable { return .Err("inconsistent rewrite evidence for batch $i") }
+            if !(status is .Proved) {
+                accepted.push([blood.smt.Verdict.Unknown { why: "unresolved rewrite equivalence" } for _ in encs[i].goals])
+                continue
+            }
+        }
+        accepted.push(answers[i].clone())
+    }
+    if next != encs.len() { return .Err("unexpected replacement check") }
+    .Ok(move accepted)
+}

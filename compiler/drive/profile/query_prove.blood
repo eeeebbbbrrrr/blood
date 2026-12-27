@@ -601,7 +601,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         } else { [] }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try {
-            blood.query.QuerySession.inspect(move owner, request)?
+            blood.query.QuerySession.inspect(owner.clone(), request)?
         } catch {
             fault => return qv2_b2b_qfault(fault, fmt)
         }
@@ -653,6 +653,13 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if exit_source is .Some(source) &&
                 contract_bind_exits(prog, units, mut bodies, sites, contract_rep, source) is .Err(why) {
                 return contract_error("invalid_exits", why, fmt)
+            }
+            let bindings = try {
+                contract_bind_calls(mut cs, prog, units, mut bodies, contract_rep, move owner, request)?
+            } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            match bindings {
+                .Ok(rows) => contract_premises(units, bodies, rows, mut contract_rep)
+                .Err(why) => return contract_error("invalid_interface", why, fmt)
             }
             let origins = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)

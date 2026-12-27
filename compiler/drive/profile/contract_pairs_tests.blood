@@ -4,6 +4,7 @@ namespace blood.drive;
 
 priv enum PairClaim {
     Post
+    CallPost(str)
     Guard(str)
     Dead(str)
     Requires
@@ -27,9 +28,9 @@ priv fn scalar_pair(name: str, good: str, bad: str, claim: PairClaim = .Post, at
 
 /// Compare a concrete machine operation with an independently calculated
 /// value. The negative control changes only the equality in the guarantee.
-priv fn scalar_value(name: str, head: str, body: str, expected: str, attr: str = "") -> ProofPair {
+priv fn scalar_value(name: str, head: str, body: str, expected: str, attr: str = "", claim: PairClaim = .Post) -> ProofPair {
     scalar_pair(name, "$head ensures { r => r == $expected } { $body }",
-        "$head ensures { r => r != $expected } { $body }", .Post, attr)
+        "$head ensures { r => r != $expected } { $body }", claim, attr)
 }
 
 priv fn scalar_policy(name: str, operation: str, positive: str, negative: str) -> ProofPair {
@@ -77,9 +78,9 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_value("wide", "(x: u64) -> u64 requires x > 0", "(x - 1) + 1", "x")
         scalar_value("signed_wide", "(x: i64) -> i64 requires x == -3", "x >> 1", "-2")
         scalar_value("switch", "(x: u8) -> u8", "match x { 0 => 1, 2 => 1, _ => 0 }", "if x == 0 || x == 2 { 1u8 } else { 0u8 }")
-        scalar_value("store", "(x: u8) -> u8", "let n = 0u8; put(x, mut n); n", "x")
-        scalar_value("cleanup", "(x: u8) -> u8", "let n = 0u8; let v = read(x, mut n) ?? 4u8; n + v", "if x == 0 { 25u8 } else { 8u8 }")
-        scalar_value("catch", "(x: u8) -> u8", "let n = 0u8; try { forward(x, mut n)? } catch { Bad { code } => code }", "if x == 0 { 11u8 } else { 7u8 }")
+        scalar_value("store", "(x: u8) -> u8", "let n = 0u8; put(x, mut n); n", "x", "", .CallPost("app.put"))
+        scalar_value("cleanup", "(x: u8) -> u8", "let n = 0u8; let v = read(x, mut n) ?? 4u8; n + v", "if x == 0 { 25u8 } else { 8u8 }", "", .CallPost("app.read"))
+        scalar_value("catch", "(x: u8) -> u8", "let n = 0u8; try { forward(x, mut n)? } catch { Bad { code } => code }", "if x == 0 { 11u8 } else { 7u8 }", "", .CallPost("app.forward"))
         scalar_value("wrap_add", "(x: u8) -> u8 requires x == 255", "x.wrapping_add(1)", "0")
         scalar_value("wrap_sub", "(x: u8) -> u8 requires x == 0", "x - 1", "255", "@overflow(wrap) ")
         scalar_value("wrap_mul", "(x: u8) -> u8 requires x == 128", "x * 2", "0", "@overflow(wrap) ")

@@ -6,8 +6,9 @@
 /// depends on it is inconclusive. Unbounded effects, omitted control and
 /// unknown traps also block affected checks and the enclosing postcondition.
 /// - A path that traps ends there, so the code after a check may rely on it.
-/// - A direct call runs its callee's body in place. The caller owes both safe evaluation
-///   and truth of each precondition. Traps in the body belong to the callee.
+/// - A modular call uses the published relation. The caller owes definedness
+///   and truth of each ordered precondition. A separate existential check
+///   may consult a body for a concrete execution.
 /// - A loop header forgets every slot the function may write, which covers any number of turns.
 namespace blood.smt;
 
@@ -19,6 +20,9 @@ priv const MAX_BLOCKS: u64 = 256
 priv const TAG_SUFFIX: str = " (variant)"
 
 priv struct Ex {
+    priv used_contract: bool = false
+    /// Exclude impossible fresh choices from whole-outcome tests only.
+    priv choices: str = "true"
     priv edges: Vec<str> = []
     differences: Vec<str> = []
     frames: bool = false
@@ -1039,21 +1043,34 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let recursive = target is .Some(t) && (for s in stack { if s == t { break true } } else { false })
     let top = stack.len() == 1
     if fr.safety && target is .Some(t) { refined_arguments(mut ex, st, p.procs[t], origin, vals) }
-    if target is .Some(t) && readable && !recursive && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit) {
+    let followable = readable && !recursive && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit)
+    let first_goal = ex.goals.len()
+    let abstracted: Option<Outcome> = .None
+    if ex.probes.modular && top && followable && target is .Some(t) && scalar_inout(pr, args) {
+        ex.entry_guards = 0
+        let b = Blame { callee: label.clone(), at: t, site: origin }
+        abstracted = modular_call(mut ex, p.procs[t], vals, st.pc, b)
+        if abstracted is .None { ex.goals.truncate(first_goal) }
+        else { ex.used_contract = true }
+    }
+    if target is .Some(t) && followable && (!ex.probes.modular || abstracted is .Some) {
         if !scalar_inout(pr, args) { uncertain_path(mut ex, mut st, "unresolved mutable call argument") }
         if ex.probes.enabled() {
             for a in args {
                 if a is .ByPlace { place, .. } && place.projections.len() != 0 { witness_gap(mut ex, "a projected call argument") }
             }
         }
-        if top { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
+        if top && !ex.probes.modular { ex.limit = ex.blocks + MAX_BLOCKS; ex.entry_guards = 0 }
         // The proved function's direct calls answer for the callee's `requires`. Further down, that
         // is the callee's own proof, unless the call is itself part of a clause being blamed.
         let blame: Option<Blame> = if top { .Some(Blame { callee: label.clone(), at: t, site: origin }) } else if clause { fr.blame.clone() } else { .None }
         let next = stack.clone()
         next.push(t)
-        let start = ex.goals.len()
-        let out = run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next)
+        let start = first_goal
+        let out = match abstracted {
+            .Some(result) => move result
+            .None => run(mut ex, p, t, move vals, st.pc, move blame, clause && !top, next)
+        }
         if top && ex.probes.normal_exit && p.procs[t].f.blocks.any(|b| b.term is .Trap { kind: .RequiresViolation, .. }) {
             // st.pc still describes entry, before a clause could trap or reject the call.
             let expected = ex.entry_guards
@@ -1087,6 +1104,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     }
     let why = if recursive { "the recursive call to `$label`" }
         else if !readable { "the unavailable body of `$label`" }
+        else if ex.probes.modular { "missing or unsupported public contract for `$label`" }
         else if stack.len() > MAX_DEPTH { "the call depth limit at `$label`" }
         else { "the call block limit at `$label`" }
     uncertain_path(mut ex, mut st, why)
@@ -1660,8 +1678,12 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
         }
         args.push(move v)
     }
+    let saved = if probes.modular && probes.normal_exit { args.clone() } else { [] }
     let result = run(mut ex, p, at, move args, "true", .None, false, [at])
-    if probes.normal_exit { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
+    if probes.normal_exit {
+        if ex.used_contract { concrete_exit(mut ex, p, at, move saved) }
+        else { push_goal(mut ex, .NormalExit, .None, .None, result.pc, "false", 0, ex.gap.clone()) }
+    }
     if pr.promises is .Some {
         if !probes.domain || !probes.normal_exit || !probes.safety {
             term_fault(mut ex, "exit policies require complete domain, safety and return probes")
@@ -1675,6 +1697,13 @@ pub fn encode(p: Program, at: u64, params: Vec<Param>, probes: Feasibility = Fea
     if ex.incomplete is .Some(why) {
         for g in mut ex.goals {
             if g.kind is .Ensures && g.blocked is .None { g.blocked = .Some(why.clone()) }
+        }
+    }
+    if probes.modular {
+        // A header guard initially has only the caller's Call. Retain
+        // a diagnostic frame only after locating the actual operation.
+        for g in mut ex.goals {
+            if g.kind is .RequiresTrap && g.route.len() < 2 { g.route.clear() }
         }
     }
     let replacements = ex.differences.len()

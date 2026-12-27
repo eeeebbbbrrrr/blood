@@ -56,11 +56,37 @@ arbitrary observation using only the two order comparisons it needs.
   `gallop_finish` supplies the same interval as the binary refinement.
   A cut at the exclusive endpoint is valid.
 
-These claims use a symbolic cut and explicit ordering premises. Applying
-them to the actual loops also requires matching the control flow and
-showing that each comparison reads the stated element of the same ordered
-slice. The native differential tests exercise that correspondence on
-boundary cases. They supply no universal proof of the linked kernels.
+### Applying the steps to the reviewed loops
+
+Take the first position at or after the start whose key qualifies, or
+the length when none does. This cut exists by finiteness. Every earlier
+key is too small by minimality. Each key from the cut onward qualifies
+by order. The slice stays unchanged, so each valid comparison in the
+two routines asks about that same cut.
+
+For the binary loop, maintain
+`pos <= base <= cut <= base + len <= n` and use `len` as a natural
+measure. The initial interval covers the entire slice for lower bound,
+or the bracket produced by galloping for the second routine. A right
+move keeps the old upper endpoint. A left move keeps at least the
+pivot as the upper endpoint. Both moves strictly reduce the width.
+At width zero the base is the cut. At width one precisely one valid
+comparison decides between the two possible endpoints.
+
+For galloping, keep `pos + (span >> 1) < cut`,
+`1 <= span <= 8192`, and `pos < hi <= n` with either
+`hi == n` or `hi == pos + span`. The measure is `n - hi`. An
+unsuccessful in-range probe implies `span < n - pos`, so doubling
+and adding the starting position fit in a machine word. After clamping,
+the new lower endpoint equals the previous probe and the upper endpoint
+strictly advances. Stopping at the sentinel needs no read. Stopping on a
+qualifying key puts the cut at or below that probe. Both yield the
+binary invariant.
+
+The checked Blood functions above cover the individual steps. Native
+tests compare the private helpers with independent executable oracles.
+A release claim about the linked kernel also needs evidence about the
+actual loop bindings, dispatcher, buffer operations and result conversion.
 
 Run `blood test pkg/bitmap/intersection_contract_tests.blood` at the
 repository root. Run `blood proof --strict --solver /path/to/z3 app`

@@ -61,6 +61,8 @@ priv struct State {
     slots: Vec<SlotValue>
     pc: str
     consumed: Set<u32> = Set.new()
+    /// Saved depth tokens of active cleanup copies, innermost last.
+    masks: Vec<u32> = []
     prior: Option<str> = .None
     /// Unmodelled effects encountered before reaching this point.
     uncertain: Option<str> = .None
@@ -387,6 +389,24 @@ priv fn tag_of(mut ex: Ex, pr: Proc, ty: u32, v: Val) -> str {
     }
 }
 
+/// The symbolic variant index is a u32. BIR writes the extracted tag to
+/// the unsigned register selected by enum_tag_reg_scalar, often a u8.
+priv fn tag_register(mut ex: Ex, pr: Proc, dst: u32, tag: str) -> Val {
+    let .Scalar { scalar } = node(pr.types, pr.f.reg_types[dst.to_u64()]) else {
+        term_fault(mut ex, "non-integer tag register")
+        return lost("invalid tag register")
+    }
+    if !(scalar is .U8 | .U16 | .U32 | .U64) {
+        term_fault(mut ex, "non-unsigned tag register")
+        return lost("invalid tag register")
+    }
+    let bits = compiler.bit_width(scalar)
+    let t = if bits < 32 { define_bv(mut ex, bits, "((_ extract ${bits - 1} 0) $tag)") }
+        else if bits > 32 { define_bv(mut ex, bits, "((_ zero_extend ${bits - 32}) $tag)") }
+        else { tag.clone() }
+    .Int { t, bits, signed: false }
+}
+
 // --- joining paths ---
 
 priv fn join(mut ex: Ex, cond: str, a: Val, b: Val) -> Val {
@@ -460,6 +480,7 @@ priv fn merge_state(mut ex: Ex, mut dst: State, src: State) {
     }
     for r in src.consumed.items_view() { let _ = dst.consumed.insert(r) }
     if src.prior != dst.prior { dst.prior = .None }
+    if src.masks != dst.masks { uncertain_path(mut ex, mut dst, "inconsistent cleanup mask at join") }
     if dst.uncertain is .None { dst.uncertain = src.uncertain.clone() }
     dst.pc = define_bool(mut ex, "(or ${src.pc} ${dst.pc})")
 }
@@ -971,6 +992,7 @@ priv fn call(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, dst:
     let top = stack.len() == 1
     if fr.safety && target is .Some(t) { refined_arguments(mut ex, st, p.procs[t], origin, vals) }
     if target is .Some(t) && readable && !recursive && stack.len() <= MAX_DEPTH && (top || ex.blocks < ex.limit) {
+        if !scalar_inout(pr, args) { uncertain_path(mut ex, mut st, "unresolved mutable call argument") }
         if ex.probes.enabled() {
             for a in args {
                 if a is .ByPlace { place, .. } && place.projections.len() != 0 { witness_gap(mut ex, "a projected call argument") }
@@ -1033,8 +1055,11 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
     let pr = p.procs[at]
     fr.site = inst.origin
     fr.place = 0
-    if st.consumed.len() != 0 {
+    if st.consumed.len() != 0 || st.masks.len() != 0 {
         let operands = compiler.local_operands(inst.op)
+        if !(inst.op is .UnwindEnd) && operands.reads.any(|r| st.masks.contains(r)) {
+            uncertain_path(mut ex, mut st, "observable cleanup mask depth")
+        }
         if operands.reads.any(|r| st.consumed.contains(r)) {
             term_fault(mut ex, "reuse of a moved register")
             for dst in operands.defs { fr.regs[dst.to_u64()] = lost("a moved register") }
@@ -1080,12 +1105,12 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
         }
         .ExtractEnumTag { dst, src, .. } => {
             let t = tag_of(mut ex, pr, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone())
-            fr.regs[dst.to_u64()] = .Int { t, bits: 32, signed: false }
+            fr.regs[dst.to_u64()] = tag_register(mut ex, pr, dst, t)
         }
         .ReadRecTag { dst, place, .. } => {
             let v = read_place(mut ex, pr, fr, mut st, place)
             let t = tag_of(mut ex, pr, compiler.place_ty(pr.f, place), v)
-            fr.regs[dst.to_u64()] = .Int { t, bits: 32, signed: false }
+            fr.regs[dst.to_u64()] = tag_register(mut ex, pr, dst, t)
         }
         .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
             let v = payload(mut ex, pr, pr.f.reg_types[src.to_u64()], fr.regs[src.to_u64()].clone(), variant_idx, field_idx, pr.f.reg_types[dst.to_u64()])
@@ -1112,7 +1137,28 @@ priv fn step(mut ex: Ex, p: Program, at: u64, mut fr: Frame, mut st: State, inst
             fr.regs[dst.to_u64()] = st.slots[slot.to_u64()].value.clone()
             set_slot(mut ex, mut st, slot.to_u64(), lost("a moved value"))
         }
-        .DropSlot { slot } => set_slot(mut ex, mut st, slot.to_u64(), lost("a dropped value"))
+        .DropSlot { slot } => {
+            // A projected drop is applied by ownership_update below. Clearing
+            // its root as well would incorrectly destroy live sibling fields.
+            if inst.ownership is .Some(.Drop { access, .. }) {
+                let place = compiler.access_place(access)
+                if place.root != slot || access is .Through || place.projections.any(|hop| !(hop is .Field)) {
+                    uncertain_path(mut ex, mut st, "indirect or mismatched drop")
+                    set_slot(mut ex, mut st, slot.to_u64(), lost("an indirect drop"))
+                }
+            } else { set_slot(mut ex, mut st, slot.to_u64(), lost("a dropped value")) }
+        }
+        .UnwindBegin { dst } => {
+            // The runtime's incoming mask depth is opaque. Only restoring the
+            // saved token in stack order is supported. InterruptTake remains
+            // an unsupported effect, even inside a masked region.
+            st.masks.push(dst)
+            fr.regs[dst.to_u64()] = lost("the runtime interrupt mask depth")
+        }
+        .UnwindEnd { prev } => {
+            if st.masks.try_pop() != .Some(prev) { uncertain_path(mut ex, mut st, "unmatched cleanup mask restore") }
+        }
+        .TraceFail => ()
         .CheckBounds { place, index } => {
             let n = place_len(mut ex, pr, fr, mut st, place)
             check_index(mut ex, fr, mut st, index, n)
@@ -1300,9 +1346,14 @@ priv fn witness_step(mut ex: Ex, fr: Frame, st: State, op: compiler.BirOp) {
     if !ex.probes.enabled() || ex.gap is .Some(_) { return }
     let exact = match op {
         .LoadPlace { place, .. } => place.projections.len() == 0 ||
-            (place.projections.len() == 1 && place.projections[0] is .Field && is_carry_pair(st.slots[place.root.to_u64()].value))
+            (place.projections.len() == 1 && ((place.projections[0] is .Field && scalar_record(st.slots[place.root.to_u64()].value)) ||
+                (place.projections[0] is .Variant && exact_variant(st.slots[place.root.to_u64()].value))))
         .StorePlace { place, .. } => place.projections.len() == 0
-        .ExtractField { base, .. } => is_carry_pair(fr.regs[base.to_u64()])
+        .ExtractField { base, .. } => scalar_record(fr.regs[base.to_u64()])
+        .MakeStruct { dst, .. } => scalar_record(fr.regs[dst.to_u64()])
+        .MakeEnum { dst, .. } => exact_variant(fr.regs[dst.to_u64()])
+        .ExtractEnumTag { src, .. } | .ExtractEnumField { src, .. } => exact_variant(fr.regs[src.to_u64()])
+        .UnwindBegin | .UnwindEnd | .TraceFail => return
         .TestCheck | .StrConst | .StrSlice | .StrLen => ex.probes.safety
         .Binary { op: b, .. } => ex.probes.safety || !(b is .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero | .IntRemNonZero | .ShlInRange | .ShrInRange)
         .Unary { op: u, .. } => ex.probes.safety || !(u is .IntNegNoWrap)
@@ -1327,13 +1378,15 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     let rpo = order(edges)
     let entry = State { slots: [], pc: pc.clone() }
     if rpo.len() == 0 { uncertain_path(mut ex, mut entry, "missing function body") }
-    if f.fails is .Some(_) { uncertain_path(mut ex, mut entry, "a typed failure may use the return ABI") }
+    if f.fails is .Some(_) && !failure_abi(pr) { uncertain_path(mut ex, mut entry, "unrecognized typed failure ABI") }
     if f.budget is .Some(_) || f.needs.len() != 0 || f.wired.len() != 0 || f.uses_arena {
         uncertain_path(mut ex, mut entry, "unmodelled resources or services")
     }
     if ex.probes.enabled() {
         for q in f.params {
-            if q.convention is .Inout { witness_gap(mut ex, "a mutable parameter") }
+            if q.convention is .Inout && !(node(pr.types, q.ty) is .Unit | .Bool | .Scalar) {
+                witness_gap(mut ex, "a non-scalar mutable parameter")
+            }
         }
     }
     let admitted = pc.clone()
@@ -1421,12 +1474,18 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // Capture the return operand with the state at this exit. The
             // remaining blocks may write locals but cannot change that value.
             .Return { value, origin } => {
+                if st.masks.len() != 0 { uncertain_path(mut ex, mut st, "return inside cleanup mask") }
                 if fr.safety {
                     ex.route.push(GoalSite { proc: at, block: b, inst: .None })
                     refined_return(mut ex, st, pr, b, origin, args, fr.regs[value.to_u64()])
                     if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing diagnostic frame") }
                 }
-                if st.pc != "false" { exits.push((st.clone(), fr.regs[value.to_u64()].clone())) }
+                // A caller needs the tagged result and every write on either
+                // edge. Only the root's successful-return witness excludes
+                // typed failures. Traps never reach this terminator.
+                if st.pc != "false" && (!top || result_row(f, b) == .Some(0)) {
+                    exits.push((st.clone(), fr.regs[value.to_u64()].clone()))
+                }
             }
             .Trap { kind, origin } => {
                 if !trap_guard(kind) && !(kind is .RequiresViolation | .EnsuresViolation) {

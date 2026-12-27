@@ -1,0 +1,112 @@
+namespace blood.drive;
+
+test "exit claims bind one linked signature and refresh cached reports when only the policy changes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-exits")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 127)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(ws, "src/exit.blood", """
+            namespace app;
+            pub struct Bad { code: u64 }
+            pub struct Other { index: u64 }
+            pub fn read(mode: u64, mut log: u64) -> u64 fails { Bad, Other } {
+                if mode == 0u64 { log = 7u64; fail Bad { code: 9u64 } }
+                if mode == 1u64 { fail Other { index: 2u64 } }
+                mode
+            }
+            """)
+        let flags: Vec<str> = ["proof", "--list", "--exits", "read.exits", "app.read"]
+        assert contract_inventory_run(dir, id, flags)?.code == 2
+        let before = contract_inventory_run(dir, id, ["proof", "--list", "app.read"])?
+        let inventory = std.json.decode<ContractReport>(before.text.trim())?
+        let rows = for m in inventory.scope { if m.name == "app.read" { break m.failure_rows.clone() } } else { assert false; return }
+        if rows.len() != 2 { let _ = dbg(rows); assert false; return }
+        let first_tag = for row in rows { if row.fields.contains("code") { break row.variant } } else { assert false; return }
+        let second_tag = for row in rows { if row.fields.contains("index") { break row.variant } } else { assert false; return }
+        assert first_tag != second_tag && rows[0].owner != rows[1].owner
+        let source = """
+            [Exits {
+                member: "app.read",
+                success: old(mode) >= 2,
+                errors: [
+                    Failure { variant: $first_tag, when: mode == 0, post: log == 7 && error.code == 9, writes: [log] },
+                    Failure { variant: $second_tag, when: mode == 1, post: log == old(log) && error.index == 2, writes: [] }
+                ]
+            }]
+            """
+        b2b_put(ws, "read.exits", source)
+        let first = contract_inventory_run(dir, id, flags)?
+        if first.code != 0 { let _ = dbg(first.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(first.text.trim())?
+        assert contract_reconciled(rep) && rep.exit_digest != ""
+        let d = for row in rep.defs { if row.name == "app.read" { break row.clone() } } else { assert false; return }
+        let claims = [g.operation.clone() for g in d.goals if g.mode == EXIT_POLICY && g.origin != ""]
+        assert claims.len() == 7 && claims.any(|s| s.contains("success required when"))
+        for g in d.goals { if g.mode == EXIT_POLICY { assert g.diagnostic.property == g.operation } }
+        assert claims.contains("allowed writes before failure $first_tag") && claims.contains("postcondition of failure $second_tag")
+        b2b_put(ws, "read.exits", r#"[Exits { member: "app.read", success: true, errors: [] }]"#)
+        let second = contract_inventory_run(dir, id, flags)?
+        if second.code != 0 { let _ = dbg(second.text.clone()); assert false; return }
+        let newer = std.json.decode<ContractReport>(second.text.trim())?
+        assert newer.exit_digest != rep.exit_digest && newer.snapshot != rep.snapshot && newer.manifest != rep.manifest
+        assert second.text.contains("every admitted input") && !second.text.contains("postcondition of failure")
+        b2b_put(ws, "read.exits", r#"[Exits { member: "app.read", only_errors: true, errors: [Failure { variant: 2 }] }]"#)
+        let only = contract_inventory_run(dir, id, flags)?
+        assert only.code == 0 && only.text.contains("only typed errors permitted") && only.text.contains("possible successful return")
+        for bad in [
+            r#"[Exits { member: "app.read", signature: "stale", success: true }]"#
+            r#"[Exits { member: "app.missing", success: true }]"#
+            r#"[Exits { member: "app.read", success: true }, Exits { member: "app.read", success: false }]"#
+            "[Exits { member: \"app.read\", errors: [Failure { variant: $second_tag, post: error.code == 9 }] }]"
+            r#"[Exits { member: "app.read", errors: [Failure { variant: 3 }] }]"#
+            r#"[Exits { member: "app.read", errors: [Failure { variant: 1, writes: [mode] }] }]"#
+            r#"[Exits { member: "app.read", errors: [Failure { variant: 1 }, Failure { variant: 1 }] }]"#
+            r#"[Exits { member: "app.read", errors: [], success: true, only_errors: true }]"#
+            r#"[Exits { member: "app.read", success: true, extra: true }]"#
+            r#"[Exits { member: "app.read", success: true, success: false }]"#
+        ] {
+            b2b_put(ws, "read.exits", bad)
+            let refused = contract_inventory_run(dir, id, flags)?
+            if refused.code != 2 || !refused.text.contains("invalid_exits") { let _ = dbg(bad.clone()); assert false }
+        }
+    }
+}
+
+test "an exit refutation at a return must identify that exact guard in its own member" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let g = rep.defs[0].goals[1].clone()
+    g.verdict = "refuted"
+    g.clause = "safety"
+    g.mode = EXIT_POLICY
+    g.operation = "postcondition of failure 1"
+    g.diagnostic.property = contract_property(g)
+    assert g.diagnostic.property == g.operation
+    let members = Map.new<str, u64>()
+    let guards = Map.new<str, str>()
+    members.insert("f", 0)
+    guards.insert(g.origin.clone(), "f")
+    guards.insert("sibling", "f")
+    g.failure = [ContractStep { member: "f", function: "app.f", block: 2, inst: .None,
+        operation: "return", condition: g.operation.clone(), site: .None, blocks: [0, 2], guard_id: g.origin.clone() }]
+    assert contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+    for wrong in ["", "sibling"] {
+        g.failure[0].guard_id = wrong.clone()
+        assert !contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+    }
+    g.failure[0].guard_id = g.origin.clone()
+    guards.insert(g.origin.clone(), "other")
+    assert !contract_diagnostic_valid(g, "f", members, rep.scope, guards)
+}
+
+test "the exit file is a proof-only normalized checkout path" {
+    let ok = parse_args(["proof", "--exits", "review/read.exits", "app.read"], "db", .Json)?
+    assert ok.cmd is .Profile { req } && req.mode is .Contracts { options, .. } && options.exits == "review/read.exits"
+    for bad in ["", "../above", "/outside", "./plan", "review//bad"] {
+        assert (try parse_args(["proof", "--exits", bad.clone()], "db", .Json)) is .Err
+    }
+    assert (try parse_args(["check", "--exits", "plan"], "db", .Json)) is .Err
+}

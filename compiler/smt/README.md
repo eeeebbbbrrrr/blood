@@ -25,6 +25,9 @@ or closure, copy its `id` into `blood proof --instance ID [ROOT...]` with the sa
 This selects that instance and its dependencies, including native callbacks required by the link.
 An absent ID fails the command.
 
+Use [exit policies](exits.md) with `--exits FILE` to require successful returns, restrict typed
+failures and check postconditions or writes on specific errors.
+
 ## Reading the inventory
 
 The driver walks every block of each selected, decoded BIR body before it chooses solver jobs.

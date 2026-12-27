@@ -1,0 +1,136 @@
+/// Additional proof-only claims. No promise restricts another claim's path.
+namespace blood.smt;
+
+pub struct FailurePromise {
+    variant: u32
+    permitted: Option<ExitPredicate> = .None
+    post: Option<ExitPredicate> = .None
+    /// Parameter ordinals. None is unrestricted, Some([]) permits no writes.
+    writes: Option<Vec<u32>> = .None
+}
+
+pub struct ExitPromises {
+    stamp: blood.Hash
+    success: Option<ExitPredicate> = .None
+    only_errors: bool = false
+    errors: Option<Vec<FailurePromise>> = .None
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ExitClaim {
+    Total, Conditional, ErrorsOnly
+    Permit { variant: u32 }, Post { variant: u32 }, Writes { variant: u32 }
+}
+
+pub fn ExitClaim.description(claim: ExitClaim) -> str {
+    match claim {
+        .Total => "success required for every admitted input"
+        .Conditional => "success required when the entry condition holds"
+        .ErrorsOnly => "only typed errors permitted"
+        .Permit { variant } => "permission for failure $variant"
+        .Post { variant } => "postcondition of failure $variant"
+        .Writes { variant } => "allowed writes before failure $variant"
+    }
+}
+
+priv fn ExitPromises.row(policy: ExitPromises, tag: u32) -> Option<u64> {
+    let .Some(errors) = policy.errors else { return .None }
+    for i in 0..errors.len() { if errors[i].variant == tag { return .Some(i) } }
+    .None
+}
+
+/// Use the same obligation table before encoding and while walking an exit.
+/// A missing row in a closed list denies that variant on every input.
+pub fn Proc.exit_checks(pr: Proc, block: Option<u32>) -> Vec<SafetyPoint> {
+    let .Some(policy) = pr.promises else { return [] }
+    let claims: Vec<ExitClaim> = []
+    if block is .Some(b) {
+        if policy.errors is .None { return [] }
+        let tag = result_row(pr.f, b.to_u64()) ?? return []
+        if tag == 0 { return [] }
+        claims.push(.Permit { variant: tag })
+        if policy.errors is .Some(errors) && policy.row(tag) is .Some(i) {
+            if errors[i].post is .Some { claims.push(.Post { variant: tag }) }
+            if errors[i].writes is .Some { claims.push(.Writes { variant: tag }) }
+        }
+    } else if policy.only_errors {
+        claims.push(.ErrorsOnly)
+    } else if policy.success is .Some(pred) {
+        let total = pred.code.len() == 1 && pred.code[0] is .Condition { arg } &&
+            arg.operand is .Constant { value: .Bool { t: "true" } }
+        claims.push(if total { .Total } else { .Conditional })
+    }
+    [SafetyPoint { block: block ?? 0, inst: .None, role: .Exit { claim, stamp: policy.stamp } } for claim in claims]
+}
+
+priv fn check_success(mut ex: Ex, pr: Proc, args: Vec<Val>, admitted: str, normal: str) {
+    let .Some(policy) = pr.promises else { return }
+    for point in pr.exit_checks(.None) {
+        let reach = admitted.clone()
+        let bad = "false"
+        if policy.success is .Some(pred) {
+            let required = exit_test(mut ex, pred, pr.f, args, State { slots: [], pc: "true" }, [])
+            if required is .None { witness_gap(mut ex, "missing entry value for required success") }
+            reach = both(mut ex, admitted, required ?? "false")
+            bad = both(mut ex, reach, negate(normal))
+        } else {
+            let missing = negate(ex.typed_errors)
+            bad = both(mut ex, reach, missing)
+        }
+        push_goal(mut ex, .Safety { point }, .None, .None, reach, bad, 0, ex.gap.clone())
+    }
+}
+
+/// A written flag describes the paths on which a write actually occurred.
+/// Restoring a value cannot retroactively grant permission to write it.
+priv fn record_write(mut ex: Ex, f: compiler.BirFunction, mut st: State, slot: u32, pc: str) {
+    if !ex.frames || pc == "false" { return }
+    for i in 0..f.params.len() {
+        if f.params[i].slot != slot || !(f.params[i].convention is .Inout) { continue }
+        if i >= st.written.len() { witness_gap(mut ex, "missing write history"); return }
+        st.written[i] = define_bool(mut ex, "(or ${st.written[i]} $pc)")
+    }
+}
+
+priv fn frame_test(mut ex: Ex, f: compiler.BirFunction, st: State, allowed: Vec<u32>) -> Option<str> {
+    if st.written.len() != f.params.len() { return .None }
+    let ok = "true"
+    for i in 0..f.params.len() {
+        if f.params[i].convention is .Inout && !allowed.contains(i.to_u32()) {
+            ok = both(mut ex, ok, negate(st.written[i]))
+        }
+    }
+    .Some(ok)
+}
+
+priv fn failure_test(mut ex: Ex, claim: ExitClaim, pr: Proc, args: Vec<Val>, st: State, tag: u32, payload: Vec<Val>) -> Option<str> {
+    let .Some(policy) = pr.promises else { return .None }
+    let .Some(errors) = policy.errors else { return .None }
+    let .Some(index) = policy.row(tag) else { return .Some("false") }
+    let row = errors[index]
+    match claim {
+        .Permit => if row.permitted is .Some(pred) { exit_test(mut ex, pred, pr.f, args, st, []) } else { .Some("true") }
+        .Post => if row.post is .Some(pred) { exit_test(mut ex, pred, pr.f, args, st, payload) } else { .None }
+        .Writes => if row.writes is .Some(allowed) { frame_test(mut ex, pr.f, st, allowed) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn check_failure(mut ex: Ex, pr: Proc, args: Vec<Val>, st: State, b: u64, site: Option<u32>, result: Val) {
+    if pr.promises is .None { return }
+    if result_row(pr.f, b) is .Some(row) && row != 0 {
+        let joined = "(or ${ex.typed_errors} ${st.pc})"
+        ex.typed_errors = define_bool(mut ex, joined)
+    }
+    for point in pr.exit_checks(.Some(b.to_u32())) {
+        let .Exit { claim, .. } = point.role else { continue }
+        let ok: Option<str> = .None
+        if result is .Var { alts, .. } && alts.len() == 1 && alts[0].fields.len() == 1 &&
+            result_row(pr.f, b) == .Some(alts[0].variant) && alts[0].fields[0] is .Rec { fields } {
+            ok = failure_test(mut ex, claim, pr, args, st, alts[0].variant, fields)
+        }
+        let blocked = if ok is .None { Option<str>.Some("unresolved failure state or payload") } else { st.uncertain.clone() }
+        let bad = both(mut ex, st.pc, negate(ok ?? "false"))
+        push_goal(mut ex, .Safety { point }, site, .None, st.pc, bad, 0, blocked, st.prior, .Some((point.role, .Exit)))
+    }
+}

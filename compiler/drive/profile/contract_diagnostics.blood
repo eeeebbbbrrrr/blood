@@ -89,6 +89,7 @@ priv fn contract_property(g: ContractGoal) -> str {
         "domain" => "some input satisfies every entry condition"
         "exit" => "some admitted input returns successfully"
         "safety" => {
+            if g.mode == EXIT_POLICY { return g.operation.clone() }
             if g.operation == "assertion_failed" {
                 if g.diagnostic.original is .Some(s) { return "assertion holds at ${s.text}" }
                 if g.diagnostic.site is .Some(s) { return "assertion holds at ${s.text}" }

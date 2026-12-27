@@ -139,6 +139,13 @@ test "a concrete base violation refutes but never proves an inductive postcondit
     enc.goals[0].key = "post/3"
     enc.goals[0].inexact = .Some("abstract")
     enc.goals[0].base_bad = .Some("t1")
+    let copy = enc.clone()
+    copy.goals[0].base_bad = .Some("false")
+    assert proof_answer_key([], enc) != proof_answer_key([], copy)
+    let only = enc.clone()
+    only.goals = [enc.goals[0].clone()]
+    let .Some(probe) = replay_base(only) else { assert false; return }
+    assert blood.smt.request_fits(probe) && probe.goals[0].bad == "t1" && probe.goals[0].inexact is .None
     let rows: Vec<blood.smt.Encoding> = [enc]
     let .Ok(parts) = proof_partition(mut rows) else { assert false; return }
     let .Some(plan) = parts.get_view(0) else { assert false; return }

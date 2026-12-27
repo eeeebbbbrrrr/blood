@@ -611,6 +611,13 @@ from closing. A concrete base case must still witness a successful return.
 Wrapping and truncating steps, indirect calls, open specializations and a
 loop inside the recursive body remain outside this fragment.
 
+If a failing postcondition could depend on a hypothetical recursive
+return, the verifier also asks whether it fails before any recursive
+edge. A satisfying input on this exact path refutes the postcondition.
+Absence of such an input leaves the full induction question unchanged.
+Replay lists these separate checks as `folded-base` and `unfolded-base`
+when available. The ordinary queries retain their own verdicts.
+
 ## Values and views
 
 A [finite input](finite_sequences.blood) with a logical sequence observation

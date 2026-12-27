@@ -1,0 +1,59 @@
+namespace app;
+
+/// The distance of a half-open interval, including the empty interval.
+/// The machine contract recovers the endpoint without overflow. The
+/// logical clause checks the same subtraction in mathematical integers.
+pub fn distance64(lo: u64, hi: u64) -> u64
+    requires lo <= hi
+    ensures { d => d <= hi && lo + d == hi }
+    @proof {
+        ensures { d => math.narrow<u64>(math.int(d)) == d };
+        ensures { d => lo > hi || math.int(hi - lo) == math.int(hi) - math.int(lo) };
+    }
+{ hi - lo }
+
+/// Moving the second operand across the upper bound is exact.
+pub fn add64(x: u64, y: u64) -> u64
+    requires x <= 18446744073709551615u64 - y
+    ensures { r => r >= x && r - x == y }
+    @proof {
+        ensures { r => (x <= 18446744073709551615u64 - y) == (math.int(x) + math.int(y) <= 18446744073709551615) };
+    }
+{ x + y }
+
+/// The largest input whose double still fits is the maximum divided by two.
+pub fn twice64(x: u64) -> u64
+    requires x <= 9223372036854775807u64
+    ensures { r => r >= x && r - x == x }
+    @proof {
+        ensures { r => (x <= 9223372036854775807u64) == (math.int(x) + math.int(x) <= 18446744073709551615) };
+    }
+{ x + x }
+
+/// A valid bit position selects exactly one bit, including the top bit.
+pub fn power64(k: u64) -> u64
+    requires k < 64u64
+    ensures { p => p > 0 && (p & (p - 1)) == 0 && (p >> k) == 1 }
+{ 1u64 << k }
+
+/// A valid count prevents the trap. The headroom bound prevents lost bits.
+pub fn shift64(x: u64, k: u64) -> u64
+    requires k < 64u64 && x <= (18446744073709551615u64 >> k)
+    ensures { r => (r >> k) == x }
+{ x << k }
+
+/// A client using only the published endpoint and doubling relations.
+pub fn reserve64(lo: u64, hi: u64) -> u64
+    requires lo <= hi && hi - lo <= 9223372036854775807u64
+    ensures { r => r / 2 == hi - lo }
+{ twice64(distance64(lo, hi)) }
+
+test "u64 distance, doubling and the last usable bit" {
+    assert distance64(18446744073709551615, 18446744073709551615) == 0
+    assert distance64(0, 18446744073709551615) == 18446744073709551615
+    assert reserve64(9223372036854775808, 18446744073709551615) == 18446744073709551614
+    assert twice64(9223372036854775807) == 18446744073709551614
+    assert add64(18446744073709551614, 1) == 18446744073709551615
+    assert power64(0) == 1 && power64(63) == 9223372036854775808
+    assert shift64(0, 63) == 0 && shift64(1, 63) == 9223372036854775808
+}

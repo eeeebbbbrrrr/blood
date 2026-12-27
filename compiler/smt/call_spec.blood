@@ -1,0 +1,160 @@
+/// Closed, scalar signature expressions. Parameters are numbered in
+/// declaration order. Each postcondition gets the same one extra level
+/// for this call's saved result. No resolution by spelling occurs here.
+namespace blood.smt;
+
+priv enum SpecOp {
+    Argument { index: u64 }
+    Result
+    Constant { raw: u64 }
+    Literal { high: i64, low: u64 }
+    Unary { op: std.meta.UnOp, operand: u64 }
+    Binary { op: std.meta.BinOp, lhs: u64, rhs: u64 }
+}
+
+priv struct SpecTerm { priv sort: LogicalSort, priv op: SpecOp }
+
+/// A binding is reusable across invocations. It contains neither body
+/// operations nor the values of any particular caller's arguments.
+pub struct CallSpec {
+    priv params: Vec<LogicalSort>
+    priv result: LogicalSort
+    priv terms: Vec<SpecTerm> = []
+    priv entry: Vec<u64> = []
+    priv success: Vec<u64> = []
+    priv errors: Vec<Vec<LogicalSort>> = []
+}
+
+priv fn spec_sort(pr: Proc, at: u32) -> Option<LogicalSort> {
+    if at.to_u64() >= pr.types.len() { return .None }
+    match pr.types[at.to_u64()] {
+        .Bool => .Some(.Bool)
+        .Unit => .Some(.Unit)
+        .Scalar { scalar } => {
+            let s = machine_sort(scalar)
+            if wire_sort(s) is .None { return .None }
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+priv fn literal_sort(v: std.meta.Literal) -> Option<LogicalSort> {
+    match v {
+        .Bool => .Some(.Bool)
+        .I8 => .Some(.Machine { bits: 8, signed: true })
+        .I16 => .Some(.Machine { bits: 16, signed: true })
+        .I32 => .Some(.Machine { bits: 32, signed: true })
+        .I64 => .Some(.Machine { bits: 64, signed: true })
+        .U8 => .Some(.Machine { bits: 8, signed: false })
+        .U16 => .Some(.Machine { bits: 16, signed: false })
+        .U32 => .Some(.Machine { bits: 32, signed: false })
+        .U64 => .Some(.Machine { bits: 64, signed: false })
+        _ => .None
+    }
+}
+
+priv fn spec_literal(v: std.meta.Literal, e: std.meta.Expr) -> Option<SpecTerm> {
+    if v is .Int { high, low } { return .Some(SpecTerm { sort: .Unsupported, op: .Literal { high, low } }) }
+    let sort = literal_sort(v)?
+    let raw = try { blood.check.literal_bits(v, blood.check.site(e))? } catch { _ => return .None }
+    if sort is .Machine { bits, .. } && bits < 64 { raw = raw & ((1u64 << bits) - 1) }
+    .Some(SpecTerm { sort, op: .Constant { raw } })
+}
+
+priv fn spec_coerce(mut term: SpecTerm, sort: LogicalSort, e: std.meta.Expr) -> bool {
+    if term.sort == sort { return !(sort is .Unsupported) }
+    let .Literal { low, high } = term.op else { return false }
+    let .Machine { bits, signed } = sort else { return false }
+    let sign = if signed { blood.check.IntSign.Signed } else { blood.check.IntSign.Unsigned }
+    let fits = try { blood.check.fits_integer(high, low, sign, bits.to_u8(), blood.check.site(e))? } catch { _ => false }
+    if !fits { return false }
+    let raw = if bits == 64 { low } else { low & ((1u64 << bits) - 1) }
+    term.sort = sort
+    term.op = .Constant { raw }
+    true
+}
+
+priv fn spec_binary(mut spec: CallSpec, op: std.meta.BinOp, lhs: u64, rhs: u64, e: std.meta.Expr) -> Option<SpecTerm> {
+    let a = spec.terms[lhs].sort
+    let b = spec.terms[rhs].sort
+    let sort = if a is .Unsupported { b } else { a }
+    if !spec_coerce(mut spec.terms[lhs], sort, e) || !spec_coerce(mut spec.terms[rhs], sort, e) { return .None }
+    let result: LogicalSort = match op {
+        .Eq | .Ne if sort is .Bool | .Machine => .Bool
+        .Lt | .Le | .Gt | .Ge if sort is .Machine => .Bool
+        .And | .Or if sort is .Bool => .Bool
+        .Add | .Sub | .Mul | .Div | .Rem if sort is .Machine => sort
+        _ => return .None
+    }
+    .Some(SpecTerm { sort: result, op: .Binary { op, lhs, rhs } })
+}
+
+priv fn spec_term(mut spec: CallSpec, d: blood.Def, e: std.meta.Expr, post: bool, depth: u64) -> Option<u64> {
+    if e.id >= d.exprs.len() || depth >= 64 || spec.terms.len() >= 4096 { return .None }
+    let term: SpecTerm = match d.exprs[e.id] {
+        .Param { index } if index.to_u64() < spec.params.len() =>
+            SpecTerm { sort: spec.params[index.to_u64()], op: .Argument { index: index.to_u64() } }
+        .Local { name } if post && name == blood.codec.expr_local_name(spec.params.len()) =>
+            SpecTerm { sort: spec.result, op: .Result }
+        .Lit { lit } => spec_literal(lit, e)?
+        .Unary { op, operand } => {
+            let at = spec_term(mut spec, d, operand, post, depth + 1)?
+            let sort = spec.terms[at].sort
+            if !((op is .Not && sort is .Bool) || (op is .Neg && sort is .Machine { signed: true, .. })) { return .None }
+            SpecTerm { sort, op: .Unary { op, operand: at } }
+        }
+        .Binary { op, lhs, rhs } => {
+            let a = spec_term(mut spec, d, lhs, post, depth + 1)?
+            let b = spec_term(mut spec, d, rhs, post, depth + 1)?
+            spec_binary(mut spec, op, a, b, e)?
+        }
+        _ => return .None
+    }
+    let index = spec.terms.len()
+    if index >= 4096 { return .None }
+    spec.terms.push(move term)
+    .Some(index)
+}
+
+/// The declaration must come from an authenticated publication. Widths
+/// are those of the validated linked specialization, never the host.
+pub fn call_spec(pr: Proc, d: blood.Def, errors: Vec<Vec<ExitField>> = []) -> Option<CallSpec> {
+    let .Fn { func } = d.kind else { return .None }
+    if func.params.len() != pr.f.params.len() { return .None }
+    let params: Vec<LogicalSort> = []
+    for p in pr.f.params { params.push(spec_sort(pr, p.ty)?) }
+    let ret = if pr.f.fails is .Some(decl) {
+        if !failure_abi(pr) { return .None }
+        decl.variants[0].fields[0].ty
+    } else { pr.f.return_type }
+    let spec = CallSpec { params: move params, result: spec_sort(pr, ret)? }
+    if pr.f.fails is .Some(decl) {
+        if errors.len() + 1 != decl.variants.len() { return .None }
+    } else if errors.len() != 0 { return .None }
+    for fields in errors {
+        let row: Vec<LogicalSort> = []
+        for field in fields {
+            let sort: LogicalSort = match field.ty {
+                .Unit => LogicalSort.Unit
+                .Bool => .Bool
+                .Scalar { scalar } => machine_sort(scalar)
+                _ => return .None
+            }
+            if sort is .Unsupported { return .None }
+            row.push(sort)
+        }
+        spec.errors.push(move row)
+    }
+    for e in func.pre {
+        let root = spec_term(mut spec, d, e, false, 0)?
+        if !(spec.terms[root].sort is .Bool) { return .None }
+        spec.entry.push(root)
+    }
+    for e in func.post {
+        let root = spec_term(mut spec, d, e, true, 0)?
+        if !(spec.terms[root].sort is .Bool) { return .None }
+        spec.success.push(root)
+    }
+    .Some(move spec)
+}

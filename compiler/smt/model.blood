@@ -30,6 +30,7 @@ pub enum Rewrites { Fold, Audit, Raw }
 @derive(Copy)
 pub struct Feasibility {
     /// Capture outgoing branch choices only for explicit model minimization.
+    pub modular: bool = false
     pub observe_edges: bool = false
     pub rewrites: Rewrites = .Fold
     pub domain: bool = false
@@ -42,6 +43,7 @@ pub struct Feasibility {
 /// A closed function body and the tables its ids index.
 pub struct Proc {
     name: str
+    pub contract: Option<CallSpec> = .None
     pub laws: Refinements = Refinements {}
     pub promises: Option<ExitPromises> = .None
     f: compiler.BirFunction

@@ -1,0 +1,113 @@
+/// Evaluate the published formula in a single invocation. Reuse machine
+/// operations and the same definedness checks as body lowering.
+namespace blood.smt;
+
+priv struct Invocation {
+    priv actual: Vec<Val>
+    priv result: Val
+}
+
+priv fn formula_compare(op: std.meta.BinOp) -> Option<compiler.BirBinOp> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn formula_binary(mut ex: Ex, fr: Frame, mut st: State, op: std.meta.BinOp,
+                       a: str, b: str, sort: LogicalSort) -> Option<Val> {
+    if formula_compare(op) is .Some(cmp) {
+        let signed = sort is .Machine { signed: true, .. }
+        return .Some(compare(mut ex, cmp, a, b, signed))
+    }
+    let .Machine { bits, signed } = sort else { return .None }
+    let v = match op {
+        .Add => arith(mut ex, fr, mut st, "bvadd", a, b, bits, signed, true)
+        .Sub => arith(mut ex, fr, mut st, "bvsub", a, b, bits, signed, true)
+        .Mul => arith(mut ex, fr, mut st, "bvmul", a, b, bits, signed, true)
+        .Div => divide(mut ex, fr, mut st, if signed { "bvsdiv" } else { "bvudiv" }, a, b, bits, signed, true)
+        .Rem => divide(mut ex, fr, mut st, if signed { "bvsrem" } else { "bvurem" }, a, b, bits, signed, true)
+        _ => return .None
+    }
+    .Some(move v)
+}
+
+priv fn formula(mut ex: Ex, fr: Frame, mut st: State, spec: CallSpec, env: Invocation, i: u64) -> Option<Val> {
+    let term = spec.terms[i]
+    match term.op {
+        .Argument { index } => .Some(env.actual[index].clone())
+        .Result => .Some(env.result.clone())
+        .Literal => .None
+        .Constant { raw } => match term.sort {
+            .Bool => .Some(.Bool { t: if raw == 0 { "false" } else { "true" } })
+            .Machine { bits, signed } => .Some(.Int { bits, signed, t: bv(raw, bits) })
+            _ => .None
+        }
+        .Unary { op, operand } => {
+            let v = formula(mut ex, fr, mut st, spec, env, operand)?
+            let x = term_value(mut ex, v, term.sort)?
+            if op is .Not { return .Some(.Bool { t: negate(x) }) }
+            let .Machine { bits, signed } = term.sort else { return .None }
+            .Some(arith(mut ex, fr, mut st, "bvsub", bv(0, bits), x, bits, signed, true, .Neg))
+        }
+        .Binary { op, lhs, rhs } => {
+            let sort = spec.terms[lhs].sort
+            let x = formula(mut ex, fr, mut st, spec, env, lhs)?
+            let a = term_value(mut ex, x, sort)?
+            if op is .And | .Or {
+                // A trap in the right operand only removes paths on which it ran.
+                let take = if op is .And { a.clone() } else { negate(a) }
+                let skip = both(mut ex, st.pc, negate(take))
+                st.pc = both(mut ex, st.pc, take)
+                let y = formula(mut ex, fr, mut st, spec, env, rhs)?
+                let b = term_value(mut ex, y, .Bool)?
+                st.pc = define_bool(mut ex, "(or $skip ${st.pc})")
+                let logic = if op is .And { "and" } else { "or" }
+                return .Some(.Bool { t: define_bool(mut ex, "($logic $a $b)") })
+            }
+            let y = formula(mut ex, fr, mut st, spec, env, rhs)?
+            let b = term_value(mut ex, y, sort)?
+            formula_binary(mut ex, fr, mut st, op, a, b, sort)
+        }
+    }
+}
+
+priv fn call_domain(mut ex: Ex, pr: Proc, spec: CallSpec, env: Invocation, pc: str, blame: Blame) -> Option<str> {
+    let (pre, post) = clause_order(pr.f)?
+    if pre.len() != spec.entry.len() || post.len() != spec.success.len() { return .None }
+    let fr = Frame { regs: [], blame: .Some(blame.clone()) }
+    let st = State { slots: [], pc: pc.clone() }
+    for i in 0..pre.len() {
+        let trap = pre[i].to_u64()
+        let .Trap { origin, .. } = pr.f.blocks[trap].term else { return .None }
+        let first = ex.goals.len()
+        let v = formula(mut ex, fr, mut st, spec, env, spec.entry[i])?
+        // The header identifies the clause, not a lowered arithmetic
+        // instruction in it. Never report the caller's Call as its guard.
+        for g in first..ex.goals.len() { ex.goals[g].route.clear() }
+        let cond = term_value(mut ex, v, .Bool)?
+        let bad = both(mut ex, st.pc, negate(cond))
+        ex.route.push(GoalSite { proc: blame.at, block: trap, inst: .None })
+        push_goal(mut ex, .Requires { callee: blame.callee.clone() }, blame.site,
+                  .Some((blame.at, origin)), st.pc, bad, trap)
+        if (try ex.route.pop()) is .Err { term_fault(mut ex, "missing contract diagnostic frame") }
+        st.pc = both(mut ex, st.pc, cond)
+    }
+    .Some(move st.pc)
+}
+
+priv fn call_success(mut ex: Ex, spec: CallSpec, env: Invocation, pc: str) -> Option<str> {
+    let fr = Frame { regs: [], blame: .None }
+    let st = State { slots: [], pc: pc.clone() }
+    for root in spec.success {
+        let v = formula(mut ex, fr, mut st, spec, env, root)?
+        let cond = term_value(mut ex, v, .Bool)?
+        st.pc = both(mut ex, st.pc, cond)
+    }
+    .Some(move st.pc)
+}

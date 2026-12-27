@@ -1,0 +1,87 @@
+namespace blood.smt;
+
+priv fn modular_pair() -> Program {
+    let root = et_fn(2, 0, 2, [2, 2, 2, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1),
+            .Call { dst: 2, callee: 0, args: [.ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read }] },
+            et_bin(3, 2, .Eq, 2, 0)], et_branch(3, 1, 2))
+        et_block(1, [], .Return { value: 2, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(9) })
+    ])
+    let callee = et_proc("difference", et_callee(false), [])
+    let u = LogicalSort.Machine { bits: 8, signed: false }
+    callee.contract = .Some(CallSpec { params: [u, u], result: u, entry: [2], terms: [
+        SpecTerm { sort: u, op: .Argument { index: 0 } }
+        SpecTerm { sort: u, op: .Argument { index: 1 } }
+        SpecTerm { sort: .Bool, op: .Binary { op: .Le, lhs: 1, rhs: 0 } }
+    ] })
+    Program { procs: [et_proc("root", root, [.Some(1)]), move callee] }
+}
+
+test "failure and success may observe a changed owned slot but never copy it back" {
+    let pr = et_proc("owned", et_fn(2, 0, 2, [], []), [])
+    pr.f.params[0].convention = .Move
+    let u = LogicalSort.Machine { bits: 8, signed: false }
+    let spec = CallSpec { params: [u, u], result: u, errors: [[u]] }
+    let arg = Val.Int { t: "(_ bv5 8)", bits: 8, signed: false }
+    for row in 0..2 {
+        let ex = Ex {}
+        let .Some((st, _)) = call_row(mut ex, pr, spec, [arg.clone(), arg.clone()], "true", bv(row, 32), row)
+            else { assert false; return }
+        assert st.slots[0].value != arg && st.slots[1].value == arg
+        assert st.written == ["false", "false"]
+    }
+}
+
+test "a modular call checks its domain while hiding the body from an ordinary caller" {
+    let p = modular_pair()
+    let mode = Feasibility { modular: true }
+    let enc = encode(p, 0, et_params(), mode)
+    assert validate(enc) is .Ok && enc.goals.len() == 2
+    assert enc.goals[0].kind is .Requires && enc.goals[0].clause == .Some((1, .Some(5)))
+    let path = enc.goals[0].route
+    assert path.len() == 2 && path[0].proc == 0 && path[0].inst is .Some && path[1].proc == 1 && path[1].inst is .None
+    assert enc.goals[1].kind is .Ensures && enc.goals[1].inexact == .Some(ABSTRACT_EXIT)
+    assert !enc.text.contains("bvsub") && enc.text.contains("(declare-const u")
+    // Return the first argument instead, leaving the signature unchanged.
+    p.procs[1].f.blocks[1].insts.clear()
+    p.procs[1].f.blocks[1].term = .Return { value: 0, origin: .None }
+    let changed = encode(p, 0, et_params(), mode)
+    assert changed.text == enc.text && changed.goals[1].bad == enc.goals[1].bad
+    // A concrete feasibility probe may witness a return. It cannot
+    // justify the equality through the extra relation it observes.
+    let observed = encode(p, 0, et_params(), Feasibility { modular: true, normal_exit: true, safety: true })
+    assert validate(observed) is .Ok
+    let post = safety_row(observed, ensures_key(2))
+    assert post.inexact == .Some(ABSTRACT_EXIT) && post.bad == enc.goals[1].bad
+    let exit_goal = safety_row(observed, "exit")
+    assert exit_goal.blocked is .None && exit_goal.reach != "false"
+}
+
+test "unavailable signatures cannot trigger a silent expansion" {
+    let p = modular_pair()
+    p.procs[1].contract = .None
+    let enc = encode(p, 0, et_params(), Feasibility { modular: true })
+    assert validate(enc) is .Ok && enc.goals.len() == 2
+    assert !enc.text.contains("bvsub")
+    assert enc.goals[0].blocked is .Some && enc.goals[1].blocked is .Some
+}
+
+test "a short circuit guards the evaluation of a published divisor" {
+    let u = LogicalSort.Machine { bits: 8, signed: false }
+    let spec = CallSpec { params: [u], result: u, terms: [
+        SpecTerm { sort: u, op: .Argument { index: 0 } }
+        SpecTerm { sort: u, op: .Constant { raw: 0 } }
+        SpecTerm { sort: .Bool, op: .Binary { op: .Ne, lhs: 0, rhs: 1 } }
+        SpecTerm { sort: u, op: .Binary { op: .Div, lhs: 0, rhs: 0 } }
+        SpecTerm { sort: .Bool, op: .Binary { op: .Gt, lhs: 3, rhs: 1 } }
+        SpecTerm { sort: .Bool, op: .Binary { op: .And, lhs: 2, rhs: 4 } }
+    ] }
+    let env = Invocation { actual: [.Int { t: "(_ bv0 8)", bits: 8, signed: false }], result: .Unit }
+    let fr = Frame { regs: [], blame: .Some(Blame { callee: "g", at: 1, site: .None }) }
+    let st = State { slots: [], pc: "true" }
+    let ex = Ex { probes: Feasibility { normal_exit: true } }
+    let value = formula(mut ex, fr, mut st, spec, env, 5)
+    assert value == .Some(.Bool { t: "false" })
+    assert ex.goals.len() == 1 && ex.goals[0].bad == "false" && st.pc == "true"
+}

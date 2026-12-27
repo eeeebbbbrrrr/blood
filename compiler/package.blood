@@ -20,7 +20,6 @@ Package {
         Batch { name: "derive-ir", marks: [.Test, .Leaf], include: ["compiler/derive/ir_tests.blood"] }
         Batch { name: "intrinsics", include: ["compiler/ir/intrinsics.blood"] }
         Batch { name: "prove-bir", include: ["compiler/prove/*.blood"], exclude: ["compiler/prove/*_tests.blood"] }
-        Batch { name: "smt", include: ["compiler/smt/*.blood"], exclude: ["compiler/smt/*_tests.blood"] }
         Batch { name: "cfg", include: ["compiler/cfg/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "own", include: ["compiler/own/*.blood"], exclude: ["compiler/own/*_tests.blood", "compiler/own/*_spec.blood"] }
         Batch { name: "foreign", include: ["compiler/check/foreign*.blood"], exclude: ["compiler/*_tests.blood"] }
@@ -33,6 +32,7 @@ Package {
         Batch { name: "print", include: ["compiler/print/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "resolve", include: ["compiler/resolve/*.blood"], exclude: ["compiler/resolve/resolve_fixture_tests.blood", "compiler/*_tests.blood", "compiler/*_spec.blood"] }
         Batch { name: "check", marks: [.Group], include: ["compiler/check/*.blood"], exclude: ["compiler/check/sig*.blood", "compiler/check/foreign*.blood", "compiler/*_tests.blood"] }
+        Batch { name: "smt", include: ["compiler/smt/*.blood"], exclude: ["compiler/smt/*_tests.blood"] }
         Batch { name: "link-wire", include: ["compiler/link/module.blood", "compiler/link/bir_frames.blood"] }
         Batch { name: "link", include: ["compiler/link/*.blood"], exclude: ["compiler/link/merge_env_tests.blood", "compiler/*_spec.blood", "compiler/link/function_tests.blood", "compiler/link/module.blood", "compiler/link/module_tests.blood", "compiler/link/bir_frames.blood", "compiler/link/nominal_pipeline_tests.blood", "compiler/link/frames_read_tests.blood", "compiler/link/plan_unit.blood", "compiler/*_tests.blood"] }
         Batch { name: "link-plan", include: ["compiler/link/plan_unit.blood"] }

@@ -7,7 +7,7 @@
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
-priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v9"
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v10"
 
 /// The most functions one store keeps answers for. The latest run's come first.
 priv const PROOF_CACHE_MAX: u64 = 65536
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v18"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v19"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8

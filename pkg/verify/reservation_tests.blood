@@ -1,0 +1,30 @@
+namespace verify
+
+/// Concrete traces check arithmetic boundaries separately from induction.
+test "reservation traces conserve a full-width balance at both extremes" {
+    for cap in [0u64, 1u64, 2u64, 0xffffffffffffffffu64] {
+        let free = 99u64
+        let held = reservation_initial(cap, mut free)
+        assert !held && free == cap
+        for request in [true, true, false, false, true, false, true, true, false] {
+            held = reservation_step(cap, mut free, held, request)
+            assert held == (request && cap != 0)
+            assert free == (if held { cap - 1 } else { cap })
+            assert reservation_safe(cap, free, held)
+        }
+    }
+}
+
+test "a free count bound alone admits an unreachable refund" {
+    let cap = 1u64
+    let free = 1u64
+    let held = true
+    assert free <= cap && held && free != cap - 1
+    assert free + 1 > cap
+    // A real checkout provides a reachable witness for a lost refund.
+    let empty = reservation_initial(cap, mut free)
+    let active = reservation_step(cap, mut free, empty, true)
+    assert free == 0 && active
+    assert !reservation_step(cap, mut free, active, false)
+    assert free == cap
+}

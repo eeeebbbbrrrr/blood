@@ -143,6 +143,37 @@ shrink and replay options. In the [counter example](binary_tests.blood), one-bit
 pass. Exhaustive refinement catches an extra action after two requests. A longer
 sample shrinks to `[false, false, true]` and replays from the recorded tape.
 
+### Induction over arbitrary execution length
+
+[Reservation](reservation.blood) checks a protocol for one client using a fixed
+`u64` capacity and balance. It checks an unbounded number of transitions over
+that bounded state width. From the compiler workspace, run the three targets
+together with an absolute solver path.
+
+```sh
+blood proof --strict --solver "$Z3" verify.reservation_initial verify.reservation_step verify.reservation_safe
+```
+
+Initialization establishes a full balance and an empty hand. The actual checkout
+or refund must preserve the invariant for either request. Its returned flag and
+updated balance are the state for the next call. The third target proves the
+balance never exceeds capacity for every state satisfying that invariant. All
+three targets must pass for the same predicate, source, arithmetic and target.
+The initial flag is always false, so the guarded subtraction for a held unit is
+unreachable in the initialization postcondition.
+
+The client has either the full balance or exactly one unit less while holding
+the reservation. Checkout requires an available unit. Refund requires a held unit,
+so adding it back fits even at maximum capacity. Other requests leave the state
+unchanged. Assume checked arithmetic, no outside mutation, and constant capacity
+throughout a run. A client can hold its reservation forever. No progress premise
+or liveness conclusion follows from this safety proof.
+
+The bound alone admits a full balance with a unit already checked out. Refunding
+from that state violates the bound, although no real checkout can enter that state.
+The [trace tests](reservation_tests.blood) distinguish an induction failure of
+that kind from a lost refund after a valid checkout.
+
 ## Examples
 
 ### Exhaustive check, liveness, refinement, and mutation gate

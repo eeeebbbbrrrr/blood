@@ -254,3 +254,63 @@ test "typed failures can bypass only the success clauses in a linked body" {
     p.procs[0].f.blocks[4].term = .Trap { kind: .RequiresViolation, origin: .Some(7) }
     assert clause_order(p.procs[0].f) is .None
 }
+
+/// Join success with exactly one of two errors. The handler for tag 2
+/// always divides by zero, so its presence must affect both guard and exit.
+priv fn sparse_dispatch(error: u32, default_two: bool) -> Program {
+    let explicit = if default_two { 1u32 } else { 2u32 }
+    let fallback = if default_two { 6u32 } else { 5u32 }
+    let f = et_fn(1, 1, 1, [1, 4, 4, 4, 2, 1, 1, 1, 2, 2], [
+        et_block(0, [et_load(0, 0)], et_branch(0, 1, 2))
+        et_block(1, [.MakeEnum { dst: 1, enum_hash: 0, variant_idx: 0, fields: [0] }, et_store(1, 1)], .Jump { target: 3 })
+        et_block(2, [.MakeEnum { dst: 2, enum_hash: 0, variant_idx: error, fields: [0] }, et_store(1, 2)], .Jump { target: 3 })
+        et_block(3, [et_load(3, 1), .ExtractEnumTag { dst: 4, enum_hash: 0, src: 3 }],
+            .Switch { discr: 4, discr_ty: .U8, cases: [
+                compiler.BirSwitchCase { case: 0, block: 4 }
+                compiler.BirSwitchCase { case: explicit.to_u64(), block: 4 + explicit }
+            ], default_bb: fallback })
+        et_block(4, [.ExtractEnumField { dst: 5, enum_hash: 0, variant_idx: 0, field_idx: 0, src: 3 }], .Return { value: 5, origin: .None })
+        et_block(5, [.ExtractEnumField { dst: 6, enum_hash: 0, variant_idx: 1, field_idx: 0, src: 3 }], .Return { value: 6, origin: .None })
+        et_block(6, [
+            .ExtractEnumField { dst: 7, enum_hash: 0, variant_idx: 2, field_idx: 0, src: 3 }
+            .Const { dst: 8, value: .Scalar { scalar: .U8, bits: 0 } }
+            et_bin(9, 2, .IntDivChecked, 8, 8)
+        ], .Return { value: 7, origin: .None })
+    ])
+    f.slots[1].ty = 4
+    let pr = et_proc("dispatch", f, [])
+    pr.types.push(.Enum { def: 0 })
+    Program { procs: [move pr] }
+}
+
+test "a sparse symbolic result retains the guard in both explicit and default handlers" {
+    for default_two in [false, true] { for error in [1u32, 2] {
+        let enc = encode(sparse_dispatch(error, default_two), 0, et_params(), Feasibility { normal_exit: true, safety: true })
+        assert enc.goals.len() == 2 && validate(enc) is .Ok
+        let guard = safety_row(enc, "op/6/2/binary")
+        let exit = safety_row(enc, "exit")
+        assert guard.blocked is .None && exit.blocked is .None
+        for flag in [0u64, 1] {
+            let trap = flag == 0 && error == 2
+            assert ev_holds(enc, [flag], guard.reach) == trap
+            assert ev_holds(enc, [flag], guard.bad) == trap
+            assert ev_holds(enc, [flag], exit.reach) != trap
+        }
+    } }
+}
+
+test "only immediate constructed tags justify pruning and tag sets use the switch width" {
+    let block = et_block(0, [.ExtractEnumTag { dst: 1, enum_hash: 0, src: 0 }], .Jump { target: 0 })
+    let q = probe([.Enum { def: 0 }], [4, 2], [])
+    q.fr.regs[1] = .Int { t: "tag", bits: 8, signed: false }
+    q.fr.regs[0] = object(mut q.ex, "input", false)
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+    q.fr.regs[0] = lost("unknown result")
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+    q.fr.regs[0] = .Var { tag: "choice", alts: [Alt { variant: 257, fields: [] }, Alt { variant: 1, fields: [] }] }
+    let tags = switch_tags(block, q.fr, 1, 8)
+    assert tags.len() == 1 && tags.contains(1) && switch_bits(257, 64) == 257
+    assert switch_tags(block, q.fr, 1, 16).len() == 0
+    block.insts.push(et_inst(.Copy { dst: 1, src: 1 }))
+    assert switch_tags(block, q.fr, 1, 8).len() == 0
+}

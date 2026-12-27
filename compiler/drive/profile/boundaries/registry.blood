@@ -52,7 +52,7 @@ priv fn boundary_opaque(kind: str, symbol: str, target: str) -> BoundaryModel {
 
 priv fn boundary_foreign(sig: compiler.CSignature, target: str) -> BoundaryModel {
     let row = boundary_opaque("ffi", if sig.symbol == "" { "indirect" } else { sig.symbol }, target)
-    row.dependencies.push(blood.digest("blood.proof.abi.v1", blood_core.packed(sig)).hex())
+    row.dependencies.push(blood.digest("blood.proof.abi.v2", blood_core.packed((sig.clone(), boundary_profile(target)))).hex())
     if sig.params.any(|p| !(p is .Int | .Float | .TargetInt | .StructVal)) {
         row.pointers = "unvalidated foreign lifetime and address"
     }
@@ -137,7 +137,6 @@ priv fn boundary_storage(op: compiler.BirOp, mut row: BoundaryModel) {
                 row.mutation = "exclusive destination"
             }
             if op is .StrSlice { row.effects = "checked UTF-8 boundaries and exact substring" }
-            if op is .LoadLe | .StoreLe { row.effects = "unaligned little-endian byte access" }
             if op is .BufSlice { writable: true, .. } { row.mutation = "exclusive subview" }
             if op is .BufPush | .BufGrowU8 {
                 row.effects = "growth succeeds and preserves the initialized prefix"

@@ -57,7 +57,7 @@ priv fn boundary_valid(row: BoundaryModel, target: str) -> bool {
             authority: "trusted", target: target.clone(), implementation: row.implementation.clone(),
             effects: platform_law(fact) }
     }
-    row.authority == "modeled" && row.symbol != "target_linux"
+    row.authority == "modeled" && row.symbol != "target_linux" && boundary_word_valid(row)
 }
 
 priv fn boundary_inventory(m: ContractMember, target: str) -> bool {

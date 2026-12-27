@@ -41,7 +41,8 @@ priv fn boundary_operation(prog: blood.query.ClosedBundle, pr: blood.smt.Proc, o
         return .Some(boundary_opaque("intrinsic", symbol, target))
     }
     boundary_storage(op, mut row)
-    if image == blood.zero_hash() || !boundary_runtime(prog, boundary_bits(op, glue), mut row) {
+    if !boundary_word(op, mut row) || image == blood.zero_hash() ||
+        !boundary_runtime(prog, boundary_bits(op, glue), mut row) {
         return .Some(boundary_opaque("intrinsic", symbol, target))
     }
     .Some(move row)

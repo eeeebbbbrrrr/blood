@@ -1,0 +1,111 @@
+namespace blood.drive;
+
+priv fn sv_orders(a: Solver, b: Solver) -> Vec<Vec<Solver>> {
+    [[a.clone(), b.clone()], [b.clone(), a.clone()]]
+}
+
+test "equal questions in separate batches cannot cache the first of two contradictory answers" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-duplicate")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let solver = sv_solver(dir, "changes", "echo '@bad 0'; if [ -f '$dir/asked' ]; then echo sat; else touch '$dir/asked'; echo unsat; fi; echo '@all'; echo sat; echo \"$$end\"")
+        let c = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let encs = [sv_ask_bad() for _ in 0..2]
+        let hit = proof_answers(c, [solver.clone()], dir, encs, 1)
+        assert hit is .Err(why) && why.contains("duplicate batches") && why.contains("violation")
+        assert !std.sys.Fs.exists("$dir/answers")?
+        std.sys.Fs.remove("$dir/asked")?
+        assert solver_answers([solver], dir, encs, 1) is .Err(why) && why.contains("duplicate batches")
+        let same = sv_solver(dir, "same", "echo '@bad 0'; echo unsat; echo '@all'; echo sat; echo \"$$end\"")
+        assert proof_answers(c, [same], dir, encs, 1) is .Ok(values) && values.len() == 2 && values.all(|v| v[0] is .Proved)
+        assert proof_cache_rows(c).len() == 1
+    }
+}
+
+priv fn sv_ask_bad() -> blood.smt.Encoding {
+    let enc = sv_enc()
+    enc.goals[0].bad = "(not true)"
+    enc
+}
+
+test "opposite answers to a violation quarantine the batch in either backend order" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-conflict")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let a = sv_solver(dir, "yes", "echo '@bad 0'; echo sat; echo '@all'; echo sat; echo \"$$end\"")
+        let b = sv_solver(dir, "no", "echo '@bad 0'; echo unsat; echo '@all'; echo sat; echo \"$$end\"")
+        for width in [1u64, 2u64] {
+            for pair in sv_orders(a, b) {
+                let result = proof_answers(cache, pair, dir, [sv_ask_bad()], width)
+                assert result is .Err(why) && why.contains("solver disagreement") && why.contains("violation")
+                assert !std.sys.Fs.exists("$dir/answers")?
+            }
+        }
+    }
+}
+
+test "disagreement about aggregate reachability survives an incomplete follow-up" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-aggregate")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let enc = sv_enc()
+        enc.goals.push(sv_enc().goals[0].clone())
+        let a = sv_solver(dir, "all", SV_PROVED)
+        let b = sv_solver(dir, "some", "echo '@all'; echo unsat; echo \"$$end\"")
+        for pair in sv_orders(a, b) {
+            let result = solver_answers(pair, dir, [enc.clone()], 1)
+            assert result is .Err(why) && why.contains("aggregate reachability")
+        }
+    }
+}
+
+test "individual reachability disagrees even when aggregate queries both return unknown" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-reach-conflict")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let initial = "if grep -q '@all' \"$$1\"; then echo '@all'; echo unknown; else echo '@reach 0'"
+        let a = sv_solver(dir, "live", "$initial; echo sat; fi; echo \"$$end\"")
+        let b = sv_solver(dir, "dead", "$initial; echo unsat; fi; echo \"$$end\"")
+        for pair in sv_orders(a, b) {
+            let result = solver_answers(pair, dir, [sv_enc()], 2)
+            assert result is .Err(why) && why.contains("reachability")
+        }
+    }
+}
+
+test "a single backend cannot contradict an initial violation answer on retry" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-retry-conflict")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let s = sv_solver(dir, "changes", "if grep -q '@all' \"$$1\"; then echo '@bad 0'; echo unsat; echo '@all'; echo unknown; elif grep -q '@bad' \"$$1\"; then echo '@bad 0'; echo sat; echo '@reach 0'; echo sat; else echo '@reach 0'; echo unknown; fi; echo \"$$end\"")
+        let result = solver_answers([s], dir, [sv_ask_bad()], 1)
+        assert result is .Err(why) && why.contains("disagreement") && why.contains("initial unsat") && why.contains("retry sat")
+        let impossible = sv_solver(dir, "impossible", "echo '@bad 0'; echo sat; echo '@all'; echo unsat; echo \"$$end\"")
+        assert solver_answers([impossible], dir, [sv_ask_bad()], 1) is .Err(why) && why.contains("reachability")
+    }
+}
+
+test "an unresolved timeout remains distinct from a valid unknown and writes no cache" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-timeout")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let slow = sv_solver(dir, "slow", "exec sleep 30")
+        let result = proof_answers(cache, [slow], dir, [sv_enc()], 1)
+        assert result is .Ok(values) && values[0][0] is .Open
+        assert proof_cache_rows(cache).len() == 0
+        let pids = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of())
+        assert pids.lines().len() == 2
+        for line in pids.lines() {
+            let pid = std.num.parse_u64(line.trim())?
+            assert try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
+        }
+    }
+}

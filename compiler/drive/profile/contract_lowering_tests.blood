@@ -66,7 +66,8 @@ test "concrete generic identity calls preserve inputs and lifted contracts keep 
                 assert enc.inputs.len() == 2 && enc.inputs[0].vague && enc.inputs[1].vague
                 assert g.inexact is .Some(_) && g.bad != "false"
                 let isolated = blood.smt.Encoding { goals: clauses, ..enc.clone() }
-                assert blood.smt.verdicts(isolated, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+                let stamp = blood.smt.end_marker(blood.smt.script(isolated, [])) ?? { assert false; return }
+                assert blood.smt.verdicts(isolated, "@bad 0\nsat\n@all\nsat\n$stamp\n")[0] is .Unknown
                 closures += 1
             } else {
                 assert wrappers.insert(name.clone())

@@ -89,6 +89,7 @@ test "a precondition trap belongs to the immediate caller but a body trap only e
             .RequiresTrap { callee } => { assert callee == "divide" && g.site is .Some(7); "trap" }
             .Requires { callee } => { assert callee == "divide" && g.clause is .Some((1, .Some(5))); "requires" }
             .Ensures => "ensures"
+            .Domain | .NormalExit | .CallEntry => { assert false; "unexpected probe" }
         }
         assert kinds.insert(kind.clone())
         for x in 0u64..12 { for y in 0u64..12 {

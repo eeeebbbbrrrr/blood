@@ -13,6 +13,8 @@ pub struct ContractMember {
     coverage: str = "excluded"
     expected: u64 = 0
     reason: str = ""
+    /// An extra premise outside the scalar BIR guarantee. Strict runs refuse it.
+    limitation: str = ""
     signature: str = ""
     body: str = ""
     dependencies: Vec<str> = []
@@ -26,6 +28,17 @@ priv fn contract_node_id(node: blood.query.CloseNode) -> str {
             "def-${id.hi}-${id.lo}"
         }
         .Inst { memo } => "inst-${memo.hex()}"
+    }
+}
+
+/// A declaration is informational only when there is no code to check. Keep
+/// method bodies, initializers, predicates and unfamiliar forms as missing work.
+priv fn contract_declaration(kind: blood.DefKind) -> bool {
+    match kind {
+        .Struct { fields, .. } => fields.all(|f| f.default is .None)
+        .Enum { variants, .. } => variants.all(|v| v.fields.all(|f| f.default is .None))
+        .Trait | .Service => !kind.owns_method_bodies()
+        _ => false
     }
 }
 
@@ -117,12 +130,19 @@ priv fn contract_scope(
         if graph.lookup(node) is .Some(gi) {
             let summary = inputs.graph[gi].summary
             if at is .Some(ri) && summary.id != inputs.units[ri].id { return .Err("mismatched proof unit ${item.id}") }
-            if native.contains(summary.id) { item.premises.push("native callback") }
+            if native.contains(summary.id) {
+                item.premises.push("native callback")
+                item.limitation = "native callback boundary"
+            }
             for edge in summary.callees {
                 let child: blood.query.CloseNode = match edge {
                     .Concrete { def } => .Member { def }
                     .Inst { req } => .Inst { memo: req.memo }
-                    .Runtime { sym } => { item.premises.push("runtime $sym"); continue }
+                    .Runtime { sym } => {
+                        item.premises.push("runtime $sym")
+                        item.limitation = "unverified runtime dependency"
+                        continue
+                    }
                 }
                 item.dependencies.push(contract_node_id(child))
                 queue.push(child)

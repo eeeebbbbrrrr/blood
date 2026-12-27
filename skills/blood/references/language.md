@@ -195,8 +195,13 @@ Use `--target TRIPLE` to override `BLOOD_NATIVE_TARGET` or the host target.
 The inventory starts at linked BIR. Each member's `expected` count includes safety and domain
 checks. Match `defs` by member ID. Checks in list mode are `unchecked`. A solve keeps unsupported
 obligations visible as `unknown`. An `ensures` verdict alone does not establish overflow safety.
-Remove `--list` to check clauses, optionally choosing
-solvers with `--solver NAME,...`. `blood profile --prove` inspects the compiler's own BIR checks.
+Remove `--list` to check clauses, optionally choosing solvers with `--solver NAME,...`.
+By default, a counterexample exits 1 and unresolved obligations stay visible. Use
+`blood proof --strict [ROOT...]` to require a fresh, complete result for the selected scalar
+BIR and all dependencies. Unresolved guards, skipped work, extra premises, empty input domains
+and absence of successful returns also exit 1 in strict mode. A configuration error or an
+unrecovered solver failure exits 2. Listing and strict mode are mutually exclusive.
+Runtime checks remain in place. `blood profile --prove` inspects the compiler's own BIR checks.
 
 Tuples are `(a, b)`; read fields with `.0`/`.1` or `match p { (a, b) => .. }`.
 

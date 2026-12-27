@@ -1,0 +1,47 @@
+/// Decide once for the structured report, the terminal and clients consuming the exit status.
+/// Strict success is a claim about this linked BIR snapshot under its stated premises.
+namespace blood.drive;
+
+/// Allowed terminal outcomes by obligation. An unanswered guard cannot inherit a
+/// successful clause verdict. The existential probes have different failure meanings.
+priv fn contract_terminal(g: ContractGoal) -> bool {
+    if g.verdict == "unchecked" || g.verdict == "unknown" { return true }
+    match g.clause {
+        "requires" | "ensures" => g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "refuted"
+        "requires-safety" => g.verdict == "unreachable" || g.verdict == "refuted"
+        "domain" => g.verdict == "proved" || g.verdict == "empty-domain"
+        "exit" => g.verdict == "proved" || g.verdict == "no-exit"
+        _ => false
+    }
+}
+
+/// Preconditions restrict the domain. Only a separate witness of successful return
+/// permits strict acceptance of a dead branch. A structurally trivial scalar body
+/// has neither a contract nor any guard, extra premise, loop or non-returning path.
+priv fn contract_success(rep: ContractReport) -> bool {
+    if rep.refuted != 0 { return false }
+    if !rep.strict { return true }
+    if rep.listed || rep.skipped != 0 || rep.unchecked != 0 || rep.unknown != 0 ||
+        rep.empty_domains != 0 || rep.no_exits != 0 || rep.expected != rep.proved + rep.unreachable { return false }
+    let root = false
+    let absent = blood.zero_hash().hex()
+    for m in rep.scope {
+        if m.kind == "declaration" && m.root && m.coverage == "excluded" { continue }
+        if m.limitation != "" || m.kind == "closure" || m.coverage == "excluded" || m.coverage == "unsupported" { return false }
+        if m.signature == "" || m.body == "" || m.signature == absent || m.body == absent { return false }
+        if m.expected == 0 && m.coverage != "trivial" { return false }
+        if m.root { root = true }
+    }
+    if !root { return false }
+    for d in rep.defs {
+        if !d.goals.any(|g| g.clause == "exit" && g.verdict == "proved") { return false }
+    }
+    true
+}
+
+/// Configuration errors and a broken inventory are command failures, not violations.
+priv fn contract_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let result = qv2_b2b_refusal("proof", kind, message, fmt)
+    result.code = 2
+    result
+}

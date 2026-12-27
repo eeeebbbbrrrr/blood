@@ -2,7 +2,7 @@
 
 > Status: normative — invariants and rationale only; inspect live definitions with `blood map compiler/smt --sig --deps` and `blood show`.
 
-See [Verification claims and evidence](verification.md) for the limits of current advice and the proposed strict policy.
+See [Verification claims and evidence](verification.md) for the limits of the current BIR checks.
 
 `blood proof [ROOT...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
 any input. `compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood`) and reads the
@@ -45,6 +45,32 @@ The fingerprint detects accidental omissions, including the loss of a member wit
 Its IDs are local to this snapshot and target. It cannot guarantee that earlier lowering
 preserved source obligations or authenticate a stored verdict.
 
+## Choosing an exit policy
+
+Use `blood proof --strict [ROOT...]` for a fresh check of the entire linked scope. Listing
+and strict mode are mutually exclusive. The default advisory run still shows unresolved work.
+The JSON fields `strict`, `listed` and `ok` correspond to the selected mode and the process status.
+
+| Result | Advisory exit | Strict exit |
+|---|---:|---:|
+| Complete evidence, including a justified dead branch or a trivial scalar body | 0 | 0 |
+| Refuted contract | 1 | 1 |
+| Missing work, additional trust, abstraction, unresolved guard or timeout | 0 | 1 |
+| Empty input domain or no possible successful return | 0 | 1 |
+| Invalid configuration, damaged report or unrecovered solver error | 2 | 2 |
+
+An input witness must pass all ordered entry clauses. A separate exit witness must reach a
+successful return. A witness establishes possibility only. An uninhabited domain and a missing
+normal exit have separate counts and verdicts. Strict mode accepts neither as an exception.
+Calling an unreachable branch dead requires evidence that the enclosing function can return.
+A call that is never entered also cannot trap while evaluating its preconditions. For reached
+calls, precondition evaluation safety can still be unresolved.
+
+Strict success covers the recorded obligations under the stated scalar BIR premises. The driver
+trusts the front end, typed scalar ownership bookkeeping, lowering and solver. External services,
+native boundaries and non-scalar state can prevent strict acceptance even without clauses.
+Arithmetic guards have no independent solver discharge yet. No mode removes a runtime check.
+
 ## Invariants and trust boundaries
 
 - **Advice, not a guard.** No check is removed and no build reads a verdict.
@@ -54,7 +80,7 @@ preserved source obligations or authenticate a stored verdict.
   second gets what that leaves open. The rest goes to all of them at once: the first definite answer
   wins and the others are killed. So one wrong solver is enough for a wrong verdict. `--solver A,B`
   picks them.
-- **Settled answers are kept.** `proof_cache.blood` keeps a function's verdicts in the store, under
+- **Strict runs bypass the answer and report caches.** For advisory runs `proof_cache.blood` keeps a function's verdicts in the store, under
   everything its solvers are told, the solvers themselves and the compiler. A question that ran out of
   time is not kept. A finished report is keyed by the sources, library, settings, target, selected
   exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
@@ -64,11 +90,12 @@ preserved source obligations or authenticate a stored verdict.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
   value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
   with the reason, never as `refuted`. An op the encoder has no rule for may write every local.
-- **Only a clean `unsat` proves.** Match each solver reply to the exact ordered questions and
+- **A universal claim needs a clean `unsat` for its violation.** Match each solver reply to the exact ordered questions and
   closing marker of its script before joining a follow-up. Check the process outcome and validate
   every requested model value against its symbol and width. The expected missing-model error after
   `unsat` is allowed only when we requested a model. A timeout, unexpected error or malformed reply
-  leaves work open for retry. If no solver settles it, report `unknown` and leave it out of the cache.
+  leaves work open for retry. A timeout or solver `unknown` stays unresolved and uncached. A
+  broken protocol or failed tool without recovery is a command error.
   A violation that folds to `false` still needs a reachability answer.
 - **A proof must be reached.** A check no input reaches is `unreachable`, because a contradictory
   `requires` would otherwise prove anything. One question asks for an input that reaches all of a

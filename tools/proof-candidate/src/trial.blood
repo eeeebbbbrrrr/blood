@@ -1,0 +1,138 @@
+/// A trusted operator approves this entire challenge, including the solver,
+/// executable paths, proof policy, oracle, benchmark and reference source.
+/// The proposer supplies one regular file, never a workspace or command.
+namespace proof_candidate;
+
+priv struct Rejected { priv why: str }
+
+@derive(std.Json)
+priv struct Challenge {
+    priv version: u64
+    priv compiler: str
+    priv solver: str
+    priv std_store: str
+    priv manifest: str
+    priv reference: str
+    priv oracle: str
+    priv corpus: str
+    priv policy: str
+}
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 262_144u64)?
+    std.bytes.Bytes.into_str(move raw) ?? fail Rejected { why: "invalid UTF-8 in $path" }
+}
+
+priv fn stage(c: Challenge, root: str, kernel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448u32)?
+    std.sys.Fs.create_dir("$root/src")?
+    std.sys.write_text("$root/package.blood", c.manifest)?
+    std.sys.write_text("$root/src/kernel.blood", kernel)?
+    std.sys.write_text("$root/src/oracle_tests.blood", c.oracle)?
+    std.sys.write_text("$root/src/measure.blood", c.corpus)?
+    std.sys.write_text("$root/reviewed.json", c.policy)?
+}
+
+priv fn check_inputs(c: Challenge, root: str, kernel: str) needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    if read_input("$root/package.blood")? != c.manifest ||
+        read_input("$root/src/kernel.blood")? != kernel ||
+        read_input("$root/src/oracle_tests.blood")? != c.oracle ||
+        read_input("$root/src/measure.blood")? != c.corpus ||
+        read_input("$root/reviewed.json")? != c.policy {
+        fail Rejected { why: "inputs changed in $root" }
+    }
+}
+
+@derive(Copy)
+priv enum Step { Review, Proof, Oracle, Measure }
+
+priv fn invoke(c: Challenge, work: str, kernel: str, step: Step) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected }
+{
+    check_inputs(c, work, kernel)?
+    let cmd = std.sys.command(c.compiler)
+    std.sys.in_dir(mut cmd, work)
+    cmd.env = .Some([
+        "HOME=$work", "XDG_CACHE_HOME=$work/cache", "BLOOD_STD_STORE=${c.std_store}",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "BLOOD_JOBS=1",
+        "BLOOD_TOOLCHAIN=local", "BLOOD_NO_VERDICT_CACHE=1", "NO_COLOR=1",
+    ])
+    std.sys.timeout(mut cmd, 240_000_000_000u64)
+    for arg in ["--db", "$work/db", "--json"] { std.sys.arg(mut cmd, arg) }
+    let name = match step {
+        .Review | .Proof => {
+            std.sys.arg(mut cmd, "proof")
+            if step is .Review {
+                std.sys.arg(mut cmd, "--review")
+                std.sys.arg(mut cmd, "strict")
+            } else {
+                std.sys.arg(mut cmd, "--compare")
+                std.sys.arg(mut cmd, "reviewed.json")
+                std.sys.arg(mut cmd, "--strict")
+            }
+            std.sys.arg(mut cmd, "--solver")
+            std.sys.arg(mut cmd, c.solver)
+            std.sys.arg(mut cmd, "app.last_common")
+            if step is .Review { "review" } else { "proof" }
+        }
+        .Oracle => {
+            std.sys.arg(mut cmd, "test")
+            std.sys.arg(mut cmd, "src/oracle_tests.blood")
+            "oracle"
+        }
+        .Measure => {
+            std.sys.arg(mut cmd, "bench")
+            std.sys.arg(mut cmd, "app.measure")
+            "bench"
+        }
+    }
+    std.sys.write_text("$work/$name.argv.json", std.json.encode(cmd.args))?
+    let result = std.sys.Process.run_status(cmd)?
+    std.sys.write_text("$work/$name.json", result.stdout)?
+    std.sys.write_text("$work/$name.stderr", result.stderr)?
+    let status = match result.status {
+        .Code { code } => "$code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown"
+    }
+    std.sys.write_text("$work/$name.status", if result.timed_out { "timeout" } else { status })?
+    check_inputs(c, work, kernel)?
+    if result.timed_out || !(result.status is .Code { code: 0 }) {
+        fail Rejected { why: "failed $name in $work" }
+    }
+    move result.stdout
+}
+
+@derive(std.Json, Copy)
+priv struct Timing {
+    priv reference_ns: f64
+    priv proposal_ns: f64
+    priv reference_over_proposal: f64
+}
+
+/// No benchmark process is launched until both programs have discharged
+/// the exact same reviewed policy and passed the protected test.
+priv fn trial(c: Challenge, proposal: str, output: str) -> Timing
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected }
+{
+    let policy = std.json.decode<Policy>(c.policy) ?? fail Rejected { why: "invalid proof policy" }
+    if c.version != 1 || policy.purpose != "proof-policy" || policy.version != 1 || !permitted_body(c.reference, proposal) {
+        fail Rejected { why: "supply a version 1 challenge and edit only the scalar body" }
+    }
+    let reference = "$output/reference"
+    let candidate = "$output/proposal"
+    stage(c, reference, c.reference)?
+    stage(c, candidate, proposal)?
+    let context = verified(invoke(c, reference, c.reference, .Proof)?, policy.checksum)
+        ?? fail Rejected { why: "incomplete reference proof" }
+    if verified(invoke(c, candidate, proposal, .Proof)?, policy.checksum) != .Some(context) {
+        fail Rejected { why: "incomplete proposal proof or changed proof environment" }
+    }
+    if !exercised(invoke(c, reference, c.reference, .Oracle)?) || !exercised(invoke(c, candidate, proposal, .Oracle)?) {
+        fail Rejected { why: "incomplete oracle evidence" }
+    }
+    let a = measured(invoke(c, reference, c.reference, .Measure)?) ?? fail Rejected { why: "invalid reference timing" }
+    let b = measured(invoke(c, candidate, proposal, .Measure)?) ?? fail Rejected { why: "invalid proposal timing" }
+    check_inputs(c, reference, c.reference)?
+    Timing { reference_ns: a, proposal_ns: b, reference_over_proposal: a / b }
+}

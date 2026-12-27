@@ -1,0 +1,70 @@
+/// Prepare a challenge for review or evaluate one scalar implementation.
+namespace proof_candidate;
+
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(help: "Prepare a challenge from trusted inputs for separate review")
+    priv prepare: bool
+    @cli.Command(help: "Trusted example directory during preparation, otherwise one proposed kernel file")
+    priv source: str
+    @cli.Command(help: "Fresh private output directory")
+    priv out: str
+    @cli.Command(default: "", help: "Approved challenge JSON for a trial")
+    priv reviewed: str
+    @cli.Command(default: "", help: "Compiler executable for preparation")
+    priv compiler: str
+    @cli.Command(default: "", help: "Z3 executable for preparation")
+    priv solver: str
+    @cli.Command(default: "", help: "Sealed standard library for preparation")
+    priv store: str
+}
+
+priv fn prepare(opts: Options, output: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected }
+{
+    if opts.reviewed != "" || opts.compiler == "" || opts.solver == "" || opts.store == "" {
+        fail Rejected { why: "use --compiler, --solver and --store for preparation" }
+    }
+    let root = opts.source
+    let c = Challenge {
+        version: 1, compiler: std.sys.Fs.resolve(opts.compiler)?, solver: std.sys.Fs.resolve(opts.solver)?,
+        std_store: std.sys.Fs.resolve(opts.store)?, manifest: read_input("$root/package.blood")?,
+        reference: read_input("$root/src/kernel.blood")?, oracle: read_input("$root/src/oracle_tests.blood")?,
+        corpus: read_input("$root/src/measure.blood")?, policy: "",
+    }
+    let work = "$output/inventory"
+    stage(c, work, c.reference)?
+    let policy = invoke(c, work, c.reference, .Review)?
+    if policy == "" { fail Rejected { why: "empty proof policy" } }
+    c.policy = move policy
+    std.sys.write_text("$output/challenge.json", std.json.encode(c))?
+}
+
+priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Rejected } {
+    if opts.source == "" || opts.out == "" { fail Rejected { why: "expected --source and --out" } }
+    std.sys.Fs.create_dir_mode(opts.out, 448u32)?
+    let output = std.sys.Fs.resolve(opts.out)?
+    if opts.prepare { prepare(opts, output)?; return }
+    if opts.reviewed == "" || opts.compiler != "" || opts.solver != "" || opts.store != "" {
+        fail Rejected { why: "a trial requires --reviewed and takes every tool path from that challenge" }
+    }
+    let approved = read_input(opts.reviewed)?
+    let c = std.json.decode<Challenge>(approved) ?? fail Rejected { why: "invalid challenge" }
+    std.sys.write_text("$output/approved.json", approved)?
+    let result = trial(c, read_input(opts.source)?, output)?
+    std.sys.write_text("$output/timing.json", std.json.encode(result))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        cli.run_as<Options>("proof-candidate", "", |opts: Options| -> u8 {
+            try {
+                run(opts)?
+                0u8
+            } catch {
+                Rejected { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("I/O failure at $path ($kind)"); 2u8 }
+            }
+        })
+    }
+}

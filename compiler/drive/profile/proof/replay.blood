@@ -8,6 +8,10 @@ priv struct ReplayQuery {
     verdict: str
     request: str
     script: str
+    request_bytes: u64
+    arithmetic: blood.smt.ReplayArithmetic
+    timing: ReplayTiming = ReplayTiming {}
+    guidance: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -26,7 +30,62 @@ priv struct ReplayReport {
     script_bytes: u64 = SOLVER_SCRIPT_BYTES
     seed_policy: str = "explicit Z3 seeds in flags, backend defaults otherwise"
     queries: Vec<ReplayQuery>
+    /// Collected once per owner walk, before reducing to a single question.
+    folded_owner: blood.smt.ExpansionWork
+    unfolded_owner: blood.smt.ExpansionWork
+    comparison: str
     agrees: bool
+}
+
+/// Compare like questions. A concrete prefix query cannot establish the
+/// universal result, and the rewrite check has its own expected polarity.
+priv fn replay_comparison(queries: Vec<ReplayQuery>) -> str {
+    let left = queries[0].verdict
+    let right = queries[1].verdict
+    if left != right && left != "unknown" && right != "unknown" { return "suspended" }
+    let timed_out = false
+    let audit_open = false
+    let base: Option<str> = .None
+    for q in queries {
+        if q.verdict == "unknown" && q.timing.timeouts != 0 { timed_out = true }
+        if q.variant == "equivalence" {
+            if q.verdict == "unknown" { audit_open = true }
+            else if q.verdict != "proved" { return "suspended" }
+        }
+        if (q.variant == "folded-base" || q.variant == "unfolded-base") && q.verdict != "unknown" {
+            if base is .Some(v) && v != q.verdict { return "suspended" }
+            base = .Some(q.verdict.clone())
+        }
+    }
+    if base is .Some("refuted") {
+        // Match proof_rejoin. A concrete failure also contradicts a claim
+        // that the universal postcondition's check cannot be reached.
+        if left == "proved" || right == "proved" || left == "unreachable" || right == "unreachable" { return "suspended" }
+        return "base-counterexample"
+    }
+    if left != right { return "variable-coverage" }
+    if left == "unknown" || audit_open {
+        return if timed_out { "inconclusive-timeout" } else { "inconclusive" }
+    }
+    if left == "refuted" { "matching-counterexample" } else { "agreement" }
+}
+
+priv fn replay_guidance(work: blood.smt.ExpansionWork, arithmetic: blood.smt.ReplayArithmetic,
+                        timeouts: u64) -> Vec<str> {
+    let hints: Vec<str> = []
+    if work.predicate_instances > 1 {
+        hints.push("Inspect finite predicates in this function. A proved partition must cover every case and preserve definedness.")
+    }
+    if work.repeated_spec_calls != 0 {
+        hints.push("Check repeated spec calls in this function for identical arguments and evaluation guards.")
+    }
+    if arithmetic.symbolic_products != 0 {
+        hints.push("Both operands of a product depend on symbols. Prove bounds or factor out a checked arithmetic lemma.")
+    }
+    if timeouts > 0 {
+        hints.push("A backend timed out. Repeat this selector with --timeout-ms or another trusted solver and compare the request hashes.")
+    }
+    hints
 }
 
 /// Keep every declaration and assumption needed by the selected predicates.
@@ -75,7 +134,8 @@ priv fn replay_base(enc: blood.smt.Encoding) -> Option<blood.smt.Encoding> {
 }
 
 priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs: Vec<blood.smt.Encoding>,
-                   compiler_id: blood.Hash) -> Result<ReplayReport, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+                   compiler_id: blood.Hash, deadline_ms: u64) -> Result<ReplayReport, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if deadline_ms == 0 || deadline_ms > SOLVER_MAX_MS { return .Err("invalid replay deadline") }
     if encs[0].difference is .Some {
         let audit = blood.smt.replacement_query(encs[0])
         encs.push(move audit)
@@ -94,43 +154,50 @@ priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs
         let script = blood.smt.script(encs[i], [0])
         let request = blood.smt.end_marker(script) ?? return .Err("unavailable single-goal request")
         let variant = variants[i].clone()
-        queries.push(ReplayQuery { variant, script, request, verdict: "unknown" })
+        let arithmetic = blood.smt.replay_arithmetic(script)
+        let request_bytes = script.len()
+        queries.push(ReplayQuery { variant, script, request, request_bytes, arithmetic, verdict: "unknown" })
     }
     let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
     let metrics = ProofMetrics {}
+    let charges = SolverCharges { replay_ms: deadline_ms }
     let scratch = try { blood.drive_core.scratch_work_dir("blood-replay")? } catch {
         blood.drive_core.IoFailed { .. } => return .Err("cannot create replay scratch directory")
     }
     let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
-        solver_run(solvers, dir, encs, 1, mut metrics, true)
+        solver_schedule(solvers, dir, encs, 1, mut metrics, true, mut charges)
     } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve replay directory") }
     if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove replay scratch directory") }
     let answers = match result { .Ok(a) => move a, .Err(why) => return .Err(why) }
     if replay_tools(solvers) != .Some(tools.clone()) { return .Err("solver changed during replay") }
     if solver_cancelled() { return .Err("proof cancelled") }
-    if answers.len() != queries.len() { return .Err("missing replay response") }
+    if answers.len() != queries.len() || charges.timings.len() != queries.len() { return .Err("missing replay response") }
     for i in 0..answers.len() {
         if answers[i].len() != 1 { return .Err("unexpected replay answer count") }
         queries[i].verdict = replay_status(answers[i][0], encs[i].goals[0])
+        queries[i].timing = charges.timings[i]
+        let owner = if queries[i].variant.starts_with("unfolded") { encs[1].expansion } else { encs[0].expansion }
+        let guidance = replay_guidance(owner, queries[i].arithmetic, charges.timings[i].timeouts)
+        queries[i].guidance = move guidance
     }
-    let agrees = queries[0].verdict != "unknown" && queries[0].verdict == queries[1].verdict &&
-                 (encs[0].difference is .None || queries[2].verdict == "proved") &&
-                 !queries.any(|q| (q.variant == "folded-base" || q.variant == "unfolded-base") && q.verdict == "refuted")
+    let comparison = replay_comparison(queries)
+    let agrees = comparison == "agreement" || comparison == "matching-counterexample"
     .Ok(ReplayReport {
         theory: if encs[0].mathematical { "BV+Int" } else { "QF_BV" },
         manifest: rep.manifest.clone(), goal: id.clone(), target: rep.target.clone(),
         compiler_id: compiler_id.hex(), tool_digests: move tools, tools: metrics.solvers.clone(),
-        queries: move queries, agrees,
+        queries: move queries, comparison, agrees, deadline_ms,
+        folded_owner: encs[0].expansion, unfolded_owner: encs[1].expansion,
     })
 }
 
 priv fn render_proof_replay(id: str, rep: ContractReport, folded: Vec<ContractJob>, raw: Vec<ContractJob>,
-                            selected: Result<Vec<Solver>, str>, compiler_id: blood.Hash) -> blood.diag.Rendered
+                            selected: Result<Vec<Solver>, str>, compiler_id: blood.Hash, deadline_ms: u64 = SOLVER_RETRY_MS) -> blood.diag.Rendered
     needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Ok(solvers) = selected else { return contract_error("solver_unavailable", "select a solver for replay", .Json) }
     let a = replay_one(id, rep, folded) ?? return contract_error("invalid_scope", "unique replayable goal required", .Json)
     let b = replay_one(id, rep, raw) ?? return contract_error("invalid_scope", "unfolded goal unavailable", .Json)
-    match replay_run(id, rep, solvers, [a, b], compiler_id) {
+    match replay_run(id, rep, solvers, [a, b], compiler_id, deadline_ms) {
         .Err(why) => contract_error("replay_failed", why, .Json)
         .Ok(row) => {
             let passed = row.agrees && (row.queries[0].verdict == "proved" || row.queries[0].verdict == "unreachable")

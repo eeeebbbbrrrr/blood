@@ -1,0 +1,141 @@
+namespace blood.drive;
+
+test "single origin callback resolution rejects cycles and more than one reaching definition" {
+    let handles: Vec<bool> = [true, true, true, false]
+    let defs = Vec.filled(handles.len(), CallbackValue.Missing)
+    assert callback_record(mut defs, handles, 0, .Source { block: 1, inst: 4 })
+    assert !callback_record(mut defs, handles, 0, .Source { block: 2, inst: 5 })
+    assert !callback_record(mut defs, handles, 3, .Copy { value: 0 })
+    assert !callback_record(mut defs, handles, 1, .Copy { value: 3 })
+    assert callback_record(mut defs, handles, 1, .Copy { value: 0 })
+    assert callback_creation(defs, 1) == .Some((1u64, 4u64))
+    assert callback_record(mut defs, handles, 2, .Copy { value: 2 })
+    assert callback_creation(defs, 2) is .None
+}
+
+test "a spare closure register does not introduce another target but a returned or defined handle does" {
+    let f = contract_missing_body()
+    let handles: Vec<bool> = [false, true, true]
+    let make = compiler.BirInst { origin: .None, body_start: 0, body_len: 0,
+        op: .MakeStackFn { dst: 1, code: 0, captures: [] } }
+    f.reg_types = [0, 1, 1]
+    f.blocks.push(compiler.BirBlock { id: 0, label: "entry", insts: [make.clone()],
+        term: .Return { value: 0, origin: .None }, loop_origin: .None })
+    assert relay_register(f, handles) == .Some(1u32)
+    f.blocks[0].term = .Return { value: 2, origin: .None }
+    assert relay_register(f, handles) is .None
+    f.blocks[0].term = .Return { value: 0, origin: .None }
+    make.op = .MakeStackFn { dst: 2, code: 0, captures: [] }
+    f.blocks[0].insts.push(move make)
+    assert relay_register(f, handles) is .None
+}
+
+test "known fn values preserve lifted goals and mutable actuals without assuming external callback behavior" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "callback-proof")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        // A heap fn value pulls BufGlue as well as Flush at link time.
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        assert staged_std_source("fn runtime", dir, SEC_VIEW_STD) == 0u8
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 241 }, "")?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub fn stored(x: u8) -> u8 ensures { r => r == x } {
+                let f: fn(u8) -> u8 = |n| n
+                f(x)
+            }
+            pub fn nested(x: u8) -> u8 {
+                let f: fn(u8) -> u8 = |n| n + 1u8
+                f(x)
+            }
+            pub fn changed(x: u8) -> u8 ensures { r => r == 0 } {
+                let f: fn(mut u8) -> u8 = |n| { n = 0u8; n }
+                let y = x
+                let _ = f(mut y)
+                y
+            }
+            pub fn external(x: u8, f: fn(u8) -> u8) -> u8 { f(x) }
+            pub fn choose(x: u8, b: bool) -> u8 {
+                let f: fn(u8) -> u8 = if b { |n| n } else { |n| 0u8 }
+                f(x)
+            }
+            pub fn apply(x: u8, f: |u8| -> u8) -> u8 { f(x) }
+            pub fn capture(x: u8, b: u8) -> u8 ensures { r => r == b } {
+                let y = x
+                let _ = apply(b, |n| { y = n; n })
+                y
+            }
+            """)
+        let out = contract_inventory_run(dir, id, ["proof", "--list", "app.stored", "app.changed", "app.nested", "app.capture"])?
+        if out.code != 0 { let _ = dbg(out.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(out.text.trim())?
+        assert rep.scope.len() == 9
+        for m in rep.scope {
+            if !contract_function(m) || m.limitation != "" {
+                let _ = dbg("${m.name} ${m.kind} (${m.interface_status}) ${m.reason} ${m.limitation}")
+            }
+        }
+        for m in rep.scope {
+            assert contract_function(m) && m.limitation == ""
+            if m.kind == "closure" {
+                assert m.callback is .Some && m.interface_status == "callback"
+                if m.name == "app.nested" {
+                    assert rep.defs.any(|d| d.id == m.id && d.goals.any(|g| g.operation == "int_add"))
+                }
+            } else {
+                assert m.callback_sites.len() == 1 && m.calls.len() == 1
+                if m.name == "app.apply" { assert m.relay is .Some(relay) && relay.mutable && !m.root }
+            }
+        }
+        let unresolved = contract_inventory_run(dir, id, ["proof", "--list", "app.external", "app.choose", "app.apply", "app.capture"])?
+        assert unresolved.code == 0
+        let gaps = std.json.decode<ContractReport>(unresolved.text.trim())?
+        for m in gaps.scope {
+            if m.root { assert m.limitation != "" && m.relay is .None && m.callback_sites.len() == 0 }
+        }
+
+        // The midpoint comparison can fail and its error is forwarded.
+        // Neither a scalar success law nor an omitted callback is sufficient.
+        b2b_put("$dir/ws", "src/search.blood", """
+            namespace app;
+            pub struct Bad { pub index: u8 }
+            pub fn lower<T>(a: T, b: T, k: T, less: |T, T| -> bool fails E) -> u8 fails E {
+                if less(a, k)? { if less(b, k)? { 2u8 } else { 1u8 } } else { 0u8 }
+            }
+            pub fn search(a: u16, b: u16, k: u16) -> u8 fails { Bad } {
+                lower(a, b, k, |x, y| { if x == 9 { fail Bad { index: 0 } }; x < y })?
+            }
+            """)
+        let search = contract_inventory_run(dir, id, ["proof", "--list", "app.search"])?
+        if search.code != 0 { let _ = dbg(search.text.clone()); assert false; return }
+        let partial = std.json.decode<ContractReport>(search.text.trim())?
+        assert partial.scope.any(|m| m.kind == "specialization" && m.name == "app.lower" && m.limitation != "")
+        assert partial.scope.any(|m| m.kind == "closure" && m.name == "app.search" &&
+            m.callback is .None && m.limitation != "")
+        assert partial.scope.any(|m| m.root && m.limitation != "")
+    }
+}
+
+test "task packet snapshots cannot become live place reads in a callback or relay" {
+    let f = contract_missing_body()
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let make = compiler.BirInst { origin: .None, body_start: 0, body_len: 0,
+        op: .MakeStackFn { dst: 1, code: 0, captures: [.ByPlace { place, convention: .Read }] } }
+    f.reg_types = [0, 1]
+    f.blocks.push(compiler.BirBlock { id: 0, label: "entry", insts: [make],
+        term: .Return { value: 0, origin: .None }, loop_origin: .None })
+    let pr = blood.smt.Proc { name: "app.snapshot", f, refs: [], callees: [],
+        types: [.Unit, .Closure { params: [], ret: 0 }, .Scalar { scalar: .U8 }] }
+    assert !callback_borrows(pr)
+    pr.types[1] = .Closure { params: [], ret: 2 }
+    assert callback_borrows(pr)
+    pr.types[1] = .Closure { params: [], ret: 9 }
+    assert !callback_borrows(pr)
+    pr.f.reg_types = []
+    assert !callback_borrows(pr)
+}

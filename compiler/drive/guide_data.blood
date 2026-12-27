@@ -663,10 +663,9 @@ See also: `blood guide std`, `blood map --sig 'verify.*'`.
 
 priv const GUIDE_DOC_PROOF: str = r#"# Contract verification
 
-Use `blood proof --list` to see which checks a change affects. Use
-`blood proof --strict` to require fresh evidence for the selected code and
-its linked dependencies. Ordinary `blood check`, `blood test` and `blood build`
-need no SMT solver. Runtime checks stay in place in every mode.
+`blood proof --list` shows scope. `blood proof --strict` requires fresh evidence
+for selected code and linked dependencies. `blood check`, `blood test` and
+`blood build` need no solver. Runtime checks stay in place.
 
 ## Prepare an offline toolchain
 
@@ -719,6 +718,10 @@ Its strict run deliberately exits 1.
 blood proof --solver "$Z3" app.weak_half
 blood proof --strict --solver "$Z3" app.weak_half
 ```
+
+`--timeout-ms` sets 1–30,000 ms per attempt. Use the same value for `--review strict`
+and `--strict --compare FILE`. Batches default to 1,000 ms and retries to 5,000.
+Timeouts leave claims open.
 
 | Outcome | Advisory | Strict |
 |---|---|---|
@@ -791,10 +794,9 @@ PINS
 )
 ```
 
-Archive the file at the printed path with the exit status. Local toolchain selection
-prevents switching to a different compiler. In a compiler checkout,
-`blood test compiler/prove/*_tests.blood` exercises the deterministic
-verifier without Z3. Run live solver integration separately.
+Save the report and exit status. Local selection keeps the compiler fixed.
+`blood test compiler/prove/*_tests.blood` tests the deterministic verifier
+without Z3. Run solver integration separately.
 "#
 
 priv const GUIDE_DOC_UI: str = r#"# Native UI and Terminal UI

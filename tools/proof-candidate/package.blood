@@ -1,0 +1,5 @@
+Package {
+    name: "proof_candidate"
+    src: "src"
+    entry: "proof_candidate.main"
+}

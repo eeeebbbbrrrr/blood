@@ -7,6 +7,8 @@ test "a failed, open or missing rewrite check cannot publish a settled answer" {
     assert proof_audited(rows, 1, [[.Proved], [.Refuted { inputs: [] }]]) is .Err(_)
     assert proof_audited(rows, 1, [[.Proved], [.Unreachable]]) is .Err(_)
     assert proof_audited(rows, 1, [[.Proved], [.Open]]) is .Ok(r) && r[0][0] is .Unknown
+    assert proof_audited(rows, 1, [[.Open], [.Open]]) is .Ok(r) && r[0][0] is .Open
+    assert proof_audited(rows, 1, [[.Unknown { why: "blocked" }], [.Open]]) is .Ok(r) && r[0][0] is .Unknown
     assert proof_audited(rows, 1, [[.Proved]]) is .Err(_)
     rows[1].goals[0].bad = "true"
     assert proof_audited(rows, 1, [[.Proved], [.Proved]]) is .Err(_)

@@ -29,7 +29,11 @@ priv fn proof_audited(encs: Vec<blood.smt.Encoding>, original: u64, answers: Vec
             next += 1
             if status is .Refuted | .Unreachable { return .Err("inconsistent rewrite evidence for batch $i") }
             if !(status is .Proved) {
-                accepted.push([blood.smt.Verdict.Unknown { why: "unresolved rewrite equivalence" } for _ in all])
+                // An expired goal remains a timeout when its equivalence
+                // check also expires. Never promote another result on that
+                // basis or attribute a timeout to a blocked goal.
+                let withheld = blood.smt.Verdict.Unknown { why: "unresolved rewrite equivalence" }
+                accepted.push([if v is .Open { blood.smt.Verdict.Open } else { withheld.clone() } for v in all])
                 continue
             }
         }

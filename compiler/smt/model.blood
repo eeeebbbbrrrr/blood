@@ -34,6 +34,8 @@ pub enum Rewrites { Fold, Audit, Raw }
 /// separate reachability checks at calls with preconditions.
 @derive(Copy)
 pub struct Feasibility {
+    /// Count work for a selected replay. No bearing on the logical question.
+    pub profile_expansion: bool = false
     /// Capture outgoing branch choices only for explicit model minimization.
     pub modular: bool = false
     pub observe_edges: bool = false
@@ -52,6 +54,9 @@ pub struct Proc {
     /// never supplies a default operating system to the symbolic walk.
     pub platform: Option<PlatformFact> = .None
     pub service: Option<ServiceContract> = .None
+    /// A pinned scalar closure has no public result contract. Its local
+    /// caller must execute the exact selected body to obtain a result.
+    pub callback: bool = false
     /// None is an unknown footprint, including for unspecialized signatures.
     pub loan: Option<blood.ProofLoan> = .None
     pub ghosts: Vec<blood.codec.ProofAttachment> = []
@@ -207,8 +212,19 @@ pub struct Goal {
     pub base_bad: Option<str> = .None
 }
 
+/// Counts for the whole encoded owner, before selecting a goal or slicing
+/// away unused definitions. The backend receives no quantified terms.
+@derive(Copy, std.Json)
+pub struct ExpansionWork {
+    pub binder_instances: u64 = 0
+    pub predicate_instances: u64 = 0
+    pub spec_calls: u64 = 0
+    pub repeated_spec_calls: u64 = 0
+}
+
 /// Everything one function needs from a solver run.
 pub struct Encoding {
+    pub expansion: ExpansionWork = ExpansionWork {}
     /// Explicit opt-in to a second validated grammar. Runtime inputs retain
     /// their fixed widths. Logical integer variables are derived terms.
     pub mathematical: bool = false

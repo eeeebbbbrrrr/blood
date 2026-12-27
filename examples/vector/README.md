@@ -26,9 +26,14 @@ outside this model.
 ## A bounded filter
 
 ```sh
-blood proof --strict app.filter app.observe
+blood proof --strict --timeout-ms 30000 app.filter app.observe
 blood proof --strict app.selected app.advance app.remainder
 ```
+
+The rank check can exceed the default five-second retry limit. The
+first command allows 30 seconds per solver attempt, including checks
+of the scalar fallback. Use the same bound for `--review strict` if
+you compare against a saved policy. A timeout leaves the claim open.
 
 The [filter](src/filter.blood) owns a 17-byte input and an active
 length from 0 through 17. It keeps bytes strictly below a threshold.

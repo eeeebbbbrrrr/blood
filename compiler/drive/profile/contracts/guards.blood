@@ -135,7 +135,7 @@ priv struct GuardGroup {
     priv offsets: Vec<u64> = []
 }
 
-priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Vec<Option<u64>> {
+priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Option<Vec<Option<u64>>> {
     let routes = proof.routes
     let before = proof.before
     let groups = Map.new<u64, u64>()
@@ -146,7 +146,7 @@ priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Vec<Option<u64>> {
     for run in proof.runs {
         let by_hop = Map.new<u32, u64>()
         for j in run.offsets {
-            if j >= before.len() { continue }
+            if j >= before.len() { return .None }
             let .Index { hop, .. } = before[j].role else { continue }
             if !by_hop.contains(hop) {
                 by_hop.insert(hop, rows.len())
@@ -167,7 +167,7 @@ priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Vec<Option<u64>> {
             rows[index].candidates.push(i)
             continue
         }
-        let eligible = [j for j in proof.runs[r.run].offsets if j < before.len() && guard_compatible(r.site.source, before[j])]
+        let eligible = [j for j in proof.runs[r.run].offsets if guard_compatible(r.site.source, before[j])]
         if eligible.len() == 0 { continue }
         let first = eligible[0]
         if groups.lookup(first) is .Some(index) {
@@ -187,7 +187,7 @@ priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Vec<Option<u64>> {
         if row.candidates.len() != row.offsets.len() || row.offsets.any(|j| uses[j] != 1) { continue }
         for k in 0..row.candidates.len() { out[row.candidates[k]] = .Some(row.offsets[k]) }
     }
-    out
+    .Some(move out)
 }
 
 priv fn guard_attach(mut d: ContractDef, point: ContractPoint, ids: Map<str, u64>,
@@ -239,7 +239,12 @@ priv fn guard_reconcile(
         guard_gap(mut d, point, mut row, "expanded guard inventory mismatch")
         out.push(move row)
     }
-    let pairs = guard_pairs(proof)
+    let pairs = guard_pairs(proof) ?? {
+        let row = ContractGuard {}
+        guard_gap(mut d, point, mut row, "invalid guard position offset")
+        out.push(move row)
+        Vec.filled(raw.len(), Option<u64>.None)
+    }
     let seen: Set<str> = []
     let matched = Vec.filled(final.len(), false)
     for i in 0..raw.len() {

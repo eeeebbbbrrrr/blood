@@ -1360,6 +1360,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--cache" { return ["proof", flag.clone(), "read", "app.main"] }
         if flag == "--reproduce" || flag == "--exits" { return ["--json", "proof", flag.clone(), "case.json", "app.main"] }
         let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        if flag == "--timeout-ms" { return ["--json", "proof", "--replay", "$digest/goal", flag.clone(), "50", "app.main"] }
         if flag == "--no-wrap" { return ["proof", flag.clone(), digest, "app.main"] }
         if flag == "--explain" || flag == "--replay" || flag == "--minimize" {
             return ["--json", "proof", flag.clone(), "$digest/goal", "app.main"]

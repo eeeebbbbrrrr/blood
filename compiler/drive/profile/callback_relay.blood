@@ -1,0 +1,272 @@
+/// A borrowed closure argument can carry one scalar address through a
+/// helper. The helper must be a dependency of one call site, never an API
+/// root. This makes its specialized proof conditional on the named caller.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct CallbackRelay {
+    pub parent: str
+    pub target: str
+    pub parameter: u64
+    pub mutable: bool
+    pub digest: str
+}
+
+priv struct RelayPlan {
+    priv at: u64
+    priv child: u64
+    priv parameter: u64
+    priv handle: u32
+    priv handles: Vec<bool>
+    priv stage: Option<u32>
+    priv captured: compiler.BirTypeNode
+    priv mode: compiler.ParamConvention
+    priv site: CallbackSite
+    priv call: compiler.BirOp
+    priv edges: Vec<CallbackEdge>
+}
+
+/// Exclude shared providers, roots, callback parameters with other uses,
+/// effects and refinements that the specialized header cannot preserve.
+priv fn relay_signature(sig: blood.Sig, pr: blood.smt.Proc, index: u64, provider: blood.smt.Proc) -> bool {
+    let .Fn { params, ret, needs, fails: errors, has_requires, forwards_fails, .. } = sig.node else { return false }
+    if sig.generics.len() != 0 || errors.len() != 0 || forwards_fails || needs.len() != 0 || has_requires ||
+        params.len() != pr.f.params.len() || index >= params.len() || pr.f.fails is .Some ||
+        pr.f.needs.len() != 0 || pr.f.wired.len() != 0 || pr.f.call_caps.len() != 0 ||
+        !callback_type(pr, sig, ret, pr.f.return_type) { return false }
+    for j in 0..params.len() {
+        let p = pr.f.params[j]
+        if blood.binder_convention(params[j].binder) != p.convention { return false }
+        if j != index {
+            if !callback_type(pr, sig, params[j].ty, p.ty) { return false }
+            continue
+        }
+        if !(p.convention is .Read) || !callback_handle(pr, p.ty) { return false }
+        let ty = blood.Ordinal.index(params[j].ty)
+        if ty >= sig.types.nodes.len() { return false }
+        let .Closure { params: args, ret: result, forwards_fails: false } = sig.types.nodes[ty] else { return false }
+        if args.len() + 1 != provider.f.params.len() || !callback_type(provider, sig, result, provider.f.return_type) { return false }
+        for n in 0..args.len() {
+            let formal = provider.f.params[n]
+            if blood.binder_convention(args[n].binder) != formal.convention ||
+                !callback_type(provider, sig, args[n].ty, formal.ty) { return false }
+        }
+    }
+    true
+}
+
+/// The helper only loads its parameter to invoke it. A write to that
+/// slot, a second function slot or a forwarded callback invalidates the plan.
+priv fn relay_edges(pr: blood.smt.Proc, parameter: u64, mode: compiler.ParamConvention) -> Option<Vec<CallbackEdge>> {
+    let f = pr.f
+    let form = f.params[parameter]
+    let edges: Vec<CallbackEdge> = []
+    let code = pr.callees.len().to_u32()
+    for slot in f.slots {
+        if slot.id != form.slot && callback_handle(pr, slot.ty) { return .None }
+    }
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        if block.loop_origin is .Some { return .None }
+        for i in 0..block.insts.len() {
+            let op = block.insts[i].op
+            match op {
+                .LoadPlace { dst, place } if place.root == form.slot => {
+                    if place.projections.len() != 0 || i + 1 >= block.insts.len() ||
+                        !(block.insts[i + 1].op is .CallFn { callee, .. } && callee == dst) { return .None }
+                }
+                .CallFn { dst, callee, args } => {
+                    if i == 0 || !(block.insts[i - 1].op is .LoadPlace { dst: r, place } &&
+                        r == callee && place.root == form.slot) { return .None }
+                    for arg in args {
+                        if arg is .ByPlace { place, .. } && (place.root == form.slot || place.projections.len() != 0) { return .None }
+                        if arg is .ByValue { reg, .. } && callback_handle(pr, f.reg_types[reg.to_u64()]) { return .None }
+                    }
+                    let actual = args.clone()
+                    actual.push(.ByPlace { place: compiler.BirPlace { root: form.slot, projections: [] }, convention: mode })
+                    let site = CallbackSite { block: b, inst: i, creation_block: b, creation_inst: i - 1, arguments: args.len(),
+                        captures: [form.slot], mutable: if mode is .Inout { [form.slot] } else { [] } }
+                    edges.push(CallbackEdge { site, call: .Call { dst, callee: code, args: move actual } })
+                }
+                .Call | .CCall | .MakeFn | .MakeStackFn => return .None
+                _ => {
+                    let use = compiler.local_operands(op)
+                    if use.slots.contains(form.slot) || use.places.any(|p| p.root == form.slot) ||
+                        use.reads.any(|r| callback_handle(pr, f.reg_types[r.to_u64()])) ||
+                        use.defs.any(|r| callback_handle(pr, f.reg_types[r.to_u64()])) { return .None }
+                }
+            }
+        }
+    }
+    if edges.len() == 0 { return .None }
+    .Some(move edges)
+}
+
+/// The writer reserves register types for staged arguments, including
+/// registers it never emits. Only an actual stack closure can supply the
+/// relay. Reject uses in control flow or ownership independently of calls.
+priv fn relay_register(f: compiler.BirFunction, handles: Vec<bool>) -> Option<u32> {
+    let handle: Option<u32> = .None
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        reads.clear()
+        compiler.BirIds.push_reads(block.term, mut reads)
+        for inst in block.insts {
+            compiler.BirIds.push_reads(inst.ownership, mut reads)
+            let .MakeStackFn { dst, .. } = inst.op else { continue }
+            if handle is .Some || !handles[dst.to_u64()] { return .None }
+            handle = .Some(dst)
+        }
+        if reads.any(|r| handles[r.to_u64()]) { return .None }
+    }
+    handle
+}
+
+priv fn relay_plan(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, p: blood.smt.Program,
+    rep: ContractReport, parent: u64, incoming: Vec<u64>) -> Option<RelayPlan> {
+    let caller = p.procs[parent]
+    if !callback_borrows(caller) { return .None }
+    let f = caller.f
+    let handles = [callback_handle(caller, ty) for ty in f.reg_types]
+    let reg = relay_register(f, handles)?
+    if callback_handle(caller, f.return_type) { return .None }
+    // A borrowed closure currently crosses the call ABI by place. Allow
+    // only the compiler's temporary with one write and one direct use.
+    let stage: Option<u32> = .None
+    for slot in f.slots {
+        if !callback_handle(caller, slot.ty) { continue }
+        if stage is .Some || !(slot.kind is .Temp) || !(slot.ownership is .Ordinary) { return .None }
+        stage = .Some(slot.id)
+    }
+    let stored = false
+    let made: Option<(u64, u64)> = .None
+    let used: Option<(u64, u64)> = .None
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].loop_origin is .Some { return .None }
+        for i in 0..f.blocks[b].insts.len() {
+            let op = f.blocks[b].insts[i].op
+            let ids = compiler.local_operands(op)
+            if ids.defs.any(|r| r != reg && handles[r.to_u64()]) ||
+                ids.reads.any(|r| r != reg && handles[r.to_u64()]) { return .None }
+            if ids.defs.contains(reg) {
+                if made is .Some || !(op is .MakeStackFn) { return .None }
+                made = .Some((b, i))
+            }
+            let by_place = stage is .Some(slot) && (ids.slots.contains(slot) || ids.places.any(|p| p.root == slot))
+            if op is .StorePlace { place, src } && stage == .Some(place.root) {
+                if stored || src != reg || place.projections.len() != 0 { return .None }
+                stored = true
+            } else if ids.reads.contains(reg) || by_place {
+                if used is .Some || !(op is .Call) { return .None }
+                used = .Some((b, i))
+            }
+        }
+    }
+    let (creation_block, creation_inst) = made?
+    let (block, inst) = used?
+    if stored != (stage is .Some) { return .None }
+    let .MakeStackFn { code, captures, .. } = f.blocks[creation_block].insts[creation_inst].op else { return .None }
+    let .Call { dst, callee, args } = f.blocks[block].insts[inst].op else { return .None }
+    if code.to_u64() >= caller.callees.len() || callee.to_u64() >= caller.callees.len() || captures.len() != 1 { return .None }
+    let .ByPlace { place, convention: mode } = captures[0] else { return .None }
+    if place.projections.len() != 0 || mode is .Move { return .None }
+    let at = caller.callees[callee.to_u64()]?
+    let child = caller.callees[code.to_u64()]?
+    if at >= units.len() || child >= units.len() || parent == at || child == at || incoming[at] != 1 { return .None }
+    let u = units[at]
+    let m = rep.scope[u.member]
+    let .Some(src) = m.source else { return .None }
+    let .Some(cb) = rep.scope[units[child].member].callback else { return .None }
+    if cb.parent != rep.scope[units[parent].member].id || m.root || m.limitation != "" || m.kind != "function" ||
+        src.pre.len() != 0 || src.post.len() != 0 || src.logical.len() != 0 || src.failures.len() != 0 ||
+        src.cleanups.len() != 0 || src.calls.len() == 0 { return .None }
+    let target = p.procs[child]
+    let relay = p.procs[at]
+    if target.f.params.len() == 0 || !target.callback || args.len() != relay.f.params.len() { return .None }
+    let slot = f.slots[place.root.to_u64()]
+    let captured = target.f.params[target.f.params.len() - 1]
+    if captured.convention != mode || !callback_same(caller, slot.ty, target, captured.ty) { return .None }
+    let selected: Option<u64> = .None
+    let actual = args.clone()
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg: r, convention } if r == reg => {
+                if stage is .Some || !(convention is .Read) { return .None }
+            }
+            .ByPlace { place: dst, convention } if stage == .Some(dst.root) => {
+                if dst.projections.len() != 0 || !(convention is .Read) { return .None }
+            }
+            _ => continue
+        }
+        if selected is .Some { return .None }
+        selected = .Some(i)
+        actual[i] = captures[0].clone()
+    }
+    let parameter = selected?
+    let row = contract_signature_row(prog, u)?
+    if row.to_u64() >= prog.sigs.sig_count() || !blood.smt.scalar_inout(caller, actual) ||
+        !relay_signature(prog.sigs.sig_view(row.to_u64()), relay, parameter, target) { return .None }
+    let edges = relay_edges(relay, parameter, mode)?
+    let site = CallbackSite { block, inst, creation_block, creation_inst, arguments: args.len(),
+        captures: [place.root], mutable: if mode is .Inout { [place.root] } else { [] } }
+    .Some(RelayPlan { at, child, parameter, handle: reg, handles: move handles, stage, captured: caller.types[slot.ty.to_u64()].clone(), mode,
+        site, call: .Call { dst, callee, args: move actual }, edges })
+}
+
+priv fn callback_relays(prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, mut bodies: ContractBodies,
+    mut rep: ContractReport) {
+    let incoming = Vec.filled(units.len(), 0u64)
+    for pr in bodies.program.procs {
+        for block in pr.f.blocks {
+            for inst in block.insts {
+                let code = match inst.op {
+                    .MakeFn { code, .. } | .MakeStackFn { code, .. } => code
+                    .Call { callee, .. } => callee
+                    _ => continue
+                }
+                if code.to_u64() < pr.callees.len() && pr.callees[code.to_u64()] is .Some(at) && at < units.len() {
+                    incoming[at] += 1
+                }
+            }
+        }
+    }
+    for i in 0..units.len() {
+        let .Some(plan) = relay_plan(prog, units, bodies.program, rep, i, incoming) else { continue }
+        let index = units[plan.at].member
+        let parent = rep.scope[units[i].member].id.clone()
+        let child = rep.scope[units[plan.child].member]
+        let .Some(cb) = child.callback else { continue }
+        let raw = blood_core.packed(plan.site)
+        bind.Pack.pack(cb.digest, mut raw.items)
+        bind.Pack.pack(parent, mut raw.items)
+        bind.Pack.pack(plan.parameter, mut raw.items)
+        bind.Pack.pack(rep.scope[index].body, mut raw.items)
+        let digest = blood.digest("blood.proof.callback-relay.v1", raw).hex()
+        rep.scope[index].relay = .Some(CallbackRelay { parent, target: child.id.clone(), parameter: plan.parameter,
+            mutable: plan.mode is .Inout, digest })
+        rep.scope[index].callback_sites = [edge.site.clone() for edge in plan.edges]
+        rep.scope[units[i].member].callback_sites = [plan.site.clone()]
+        let maker = plan.site
+        let unit = bodies.program.procs[i].types.len().to_u32()
+        bodies.program.procs[i].types.push(.Unit)
+        for j in 0..plan.handles.len() {
+            if plan.handles[j] { bodies.program.procs[i].f.reg_types[j] = unit }
+        }
+        if plan.stage is .Some(s) { bodies.program.procs[i].f.slots[s.to_u64()].ty = unit }
+        bodies.program.procs[i].f.blocks[maker.creation_block].insts[maker.creation_inst].op = .Const { dst: plan.handle, value: .Unit }
+        bodies.program.procs[i].f.blocks[maker.block].insts[maker.inst].op = move plan.call
+        let at = plan.at
+        let ty = bodies.program.procs[at].f.params[plan.parameter].ty.to_u64()
+        let n = bodies.program.procs[at].f.params.len()
+        bodies.program.procs[at].types[ty] = move plan.captured
+        bodies.program.procs[at].f.params[plan.parameter].convention = plan.mode
+        bodies.program.procs[at].refs.push(.Some(prog.units[units[plan.child].ui].content))
+        bodies.program.procs[at].callees.push(.Some(plan.child))
+        bodies.program.procs[at].laws = blood.smt.Refinements { params: [blood.smt.ParamRule.Any for _ in 0..n] }
+        bodies.program.procs[at].callback = true
+        bodies.program.procs[at].loan = .None
+        for edge in move plan.edges {
+            bodies.program.procs[at].f.blocks[edge.site.block].insts[edge.site.inst].op = move edge.call
+        }
+    }
+}

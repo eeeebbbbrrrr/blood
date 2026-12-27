@@ -1,0 +1,51 @@
+namespace app;
+
+/// Both implementations below use identical arithmetic. Only their promises differ.
+pub fn midpoint(lo: u32, hi: u32) -> u32
+    requires lo < hi
+    ensures { m => lo <= m && m < hi }
+{ lo + (hi - lo) / 2 }
+
+pub fn shrink(lo: u32, hi: u32, right: bool) -> u32
+    requires lo < hi
+    ensures { width => width < hi - lo }
+{
+    let m = midpoint(lo, hi)
+    if right { hi - (m + 1) } else { m - lo }
+}
+
+/// Either central choice is allowed for an even width.
+pub fn balanced(lo: u32, hi: u32) -> u32
+    requires lo < hi
+    ensures { m => lo <= m && m < hi }
+    ensures { m => m - lo <= (hi - lo) / 2 && hi - m - 1 <= (hi - lo) / 2 }
+{ lo + (hi - lo) / 2 }
+
+pub fn half(lo: u32, hi: u32, right: bool) -> u32
+    requires lo < hi
+    ensures { width => width <= (hi - lo) / 2 }
+{
+    let m = balanced(lo, hi)
+    if right { hi - (m + 1) } else { m - lo }
+}
+
+/// This claim is true for the current body but does not follow from the range alone.
+pub fn weak_half(lo: u32, hi: u32, right: bool) -> u32
+    requires lo < hi
+    ensures { width => width <= (hi - lo) / 2 }
+{
+    let m = midpoint(lo, hi)
+    if right { hi - (m + 1) } else { m - lo }
+}
+
+test "singleton odd even and maximal intervals" {
+    for right in [false, true] {
+        assert shrink(0, 1, right) == 0
+        assert half(4294967294, 4294967295, right) == 0
+        assert half(1, 6, right) == 2
+        assert half(0, 4294967295, right) == 2147483647
+        assert weak_half(3, 7, right) == half(3, 7, right)
+    }
+    assert half(3, 7, false) == 2
+    assert half(3, 7, true) == 1
+}

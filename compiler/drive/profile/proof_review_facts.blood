@@ -1,0 +1,157 @@
+/// Project the validated declarations and frozen scope, never prior verdicts.
+/// A change outside our readable subset remains visible through typed digests.
+namespace blood.drive;
+
+priv fn review_digest(bytes: Vec<u8>) -> str { blood.digest("blood.proof.review-fact.v1", bytes).hex() }
+
+/// A template or unsupported declaration has no checked scalar header. Pin
+/// the complete form and its resolution instead of guessing which edits matter.
+priv fn review_opaque(mut rows: Vec<ReviewFact>, owner: blood_core.DefId, input: blood.query.MemberInput) {
+    let id = contract_node_id(.Member { def: blood.query.as_lineage(owner) })
+    review_fact(mut rows, id, "visibility", "form", if input.visibility is .Public { "public" } else { "private" })
+    review_fact(mut rows, id, "realm", "form", "${blood.realm_byte(input.trust)}")
+    review_fact(mut rows, id, "opaque-form", "", review_digest(blood_core.packed((input.form.stem, input.targets.clone()))))
+}
+
+/// Human-readable scalar fragments are explanatory. The validated interface
+/// also commits to full typed clauses, selected implementations and constants.
+priv fn review_expression(d: blood.Def, e: std.meta.Expr, depth: u64 = 0) -> Option<str> {
+    if depth >= 24 || e.id >= d.exprs.len() { return .None }
+    match d.exprs[e.id] {
+        .Param { index } => .Some("arg$index")
+        .Local { name } => .Some(name.clone())
+        .Lit { lit: .Str } => .None
+        .Lit { lit } => .Some(blood.print.literal_text(lit) ?? return .None)
+        .Unary { op, operand } => {
+            let inner = review_expression(d, operand, depth + 1)?
+            .Some("${blood.pratt_unop_spelling(op)}($inner)")
+        }
+        .Binary { op, lhs, rhs } => {
+            let a = review_expression(d, lhs, depth + 1)?
+            let b = review_expression(d, rhs, depth + 1)?
+            .Some("($a ${blood.pratt_binop_spelling(op)} $b)")
+        }
+        _ => .None
+    }
+}
+
+priv fn review_clauses(mut rows: Vec<ReviewFact>, id: str, d: blood.Def, facet: str, terms: Vec<std.meta.Expr>, n: u64) {
+    let locals = if facet == "ensures" { n + 1 } else { n }
+    for i in 0..terms.len() {
+        let text = review_expression(d, terms[i]) ?? "opaque"
+        review_fact(mut rows, id, facet, "$i", text)
+        let bytes: Vec<u8> = []
+        // A fragment can depend on the enclosing definition. In that case
+        // rely on its full interface digest and label the missing projection.
+        let encoded: Option<()> = try blood.codec.put_expr_in_scope(d, terms[i], mut bytes, n, locals)
+        review_fact(mut rows, id, "predicate", "$facet/$i", if encoded is .Some { review_digest(bytes) } else { "interface-only" })
+    }
+}
+
+priv fn review_publication(mut rows: Vec<ReviewFact>, m: ContractMember, publication: blood.query.ProofPublication) {
+    let id = m.id
+    review_fact(mut rows, id, "interface", "", publication.digest().hex())
+    match publication.result {
+        .Unavailable(gap) => {
+            let reason = match gap {
+                .NotFunction => "not-function"
+                .Unsupported => "unsupported"
+                .Inaccessible => "inaccessible"
+                .Unchecked => "unchecked"
+                .Incompatible => "incompatible"
+            }
+            review_fact(mut rows, id, "publication", "", reason)
+            review_fact(mut rows, id, "opaque-body", "", m.body)
+        }
+        .Missing(p) | .Declared(p) => {
+            review_fact(mut rows, id, "publication", "", if publication.result is .Missing { "missing" } else { "declared" })
+            review_fact(mut rows, id, "visibility", "", if p.exported { "public" } else { "private" })
+            let q = p.promises
+            review_fact(mut rows, id, "realm", "", "${q.realm}")
+            review_fact(mut rows, id, "termination", "", if q.termination is .Required { "required" } else { "unspecified" })
+            for i in q.may_write { review_fact(mut rows, id, "write", "arg$i", "allowed") }
+            for i in q.consumes { review_fact(mut rows, id, "consume", "arg$i", "consumed") }
+            for i in 0..q.premises.len() { review_fact(mut rows, id, "premise", "declaration/$i", q.premises[i].hex()) }
+            for i in 0..q.needs.len() { review_fact(mut rows, id, "service", "$i", review_digest(blood_core.packed(q.needs[i]))) }
+            for i in 0..q.failures.len() { review_fact(mut rows, id, "failure", "$i", review_digest(blood_core.packed(q.failures[i]))) }
+            if q.forwards_failures { review_fact(mut rows, id, "forward-failure", "", "allowed") }
+            for i in 0..p.dependencies.len() {
+                let dep = p.dependencies[i]
+                review_fact(mut rows, id, "dependency", "spec/$i", "def-${dep.id.hi}-${dep.id.lo} ${review_digest(blood_core.packed(dep))}")
+            }
+            if p.header() is .Some(d) && d.kind is .Fn { func } {
+                review_clauses(mut rows, id, d, "requires", func.pre, p.params.len())
+                review_clauses(mut rows, id, d, "ensures", func.post, p.params.len())
+            } else { review_fact(mut rows, id, "skip", "declaration", "unavailable typed header") }
+        }
+    }
+}
+
+priv fn review_exits(mut rows: Vec<ReviewFact>, id: str, policy: blood.smt.ExitPromises) {
+    review_fact(mut rows, id, "exit-policy", "", policy.semantic_stamp().hex())
+    if policy.only_errors { review_fact(mut rows, id, "exit", "", "errors-only") }
+    if policy.success is .Some { review_fact(mut rows, id, "exit", "success", "required under predicate") }
+    let .Some(errors) = policy.errors else { return }
+    review_fact(mut rows, id, "failure-default", "", "closed")
+    for row in errors {
+        let key = "error/${row.variant}"
+        review_fact(mut rows, id, "allowed-failure", key, if row.permitted is .Some { "conditional" } else { "always" })
+        if row.post is .Some { review_fact(mut rows, id, "error-post", key, "required") }
+        if row.writes is .Some(writes) {
+            review_fact(mut rows, id, "write-default", key, "closed")
+            for i in writes { review_fact(mut rows, id, "write", "$key/arg$i", "allowed") }
+        }
+    }
+}
+
+priv fn review_member(mut rows: Vec<ReviewFact>, m: ContractMember) {
+    let id = m.id
+    review_fact(mut rows, id, "member", "", "${m.package} ${m.kind} ${m.name}")
+    if m.root { review_fact(mut rows, id, "root", "", "selected") }
+    review_fact(mut rows, id, "coverage", "", m.coverage)
+    if m.reason != "" { review_fact(mut rows, id, "skip", "", m.reason) }
+    if m.limitation != "" { review_fact(mut rows, id, "limitation", "", m.limitation) }
+    if m.signature != "" { review_fact(mut rows, id, "signature", "", m.signature) }
+    if m.body != "" && (m.kind != "function" || m.coverage == "unsupported" || m.reason != "") {
+        review_fact(mut rows, id, "unclassified-implementation", "", m.body)
+    }
+    if m.source is .Some(s) { review_fact(mut rows, id, "overflow", "", s.overflow) }
+    if m.interface_status != "" {
+        review_fact(mut rows, id, "call-interface", "", "${m.interface_status} ${m.interface_digest}")
+    }
+    for i in 0..m.failure_rows.len() { review_fact(mut rows, id, "failure-row", "$i", std.json.encode(m.failure_rows[i])) }
+    for i in 0..m.premises.len() { review_fact(mut rows, id, "premise", "linked/$i", m.premises[i]) }
+    for i in 0..m.dependencies.len() { review_fact(mut rows, id, "dependency", "linked/$i", m.dependencies[i]) }
+    for i in 0..m.calls.len() {
+        let c = m.calls[i]
+        review_fact(mut rows, id, "call", "$i", "${c.target} ${c.promise}")
+    }
+}
+
+priv fn review_inventory(mut rows: Vec<ReviewFact>, r: ProofReviewRequest, rep: ContractReport) {
+    for row in r.opaque { rows.push(row.clone()) }
+    review_fact(mut rows, "", "requirement", "", r.requirement)
+    review_fact(mut rows, "", "target", "", rep.target)
+    review_fact(mut rows, "", "instance", "", rep.instance)
+    review_fact(mut rows, "", "selection", "", if r.explicit { "explicit" } else { "discovery" })
+    review_fact(mut rows, "", "limits", "", review_digest(blood_core.packed(ProofResources {})))
+    let policy = ProofPolicy { target: rep.target.clone(), ptr_width: r.width, modular: rep.interface_set != "" }
+    review_fact(mut rows, "", "model", "QF_BV", review_digest(blood_core.packed(policy)))
+    for i in 0..r.targets.len() { review_fact(mut rows, "", "selector", "$i", r.targets[i]) }
+    for i in 0..r.tools.len() {
+        let info = solver_usage(r.tools[i])
+        review_fact(mut rows, "", "solver", "$i", "${info.name} ${r.identities[i]} ${std.json.encode(info.flags)}")
+    }
+    for i in 0..rep.premises.len() { review_fact(mut rows, "", "premise", "$i", rep.premises[i]) }
+    for origin in rep.no_wrap { review_fact(mut rows, "", "no-wrap", origin, "required") }
+    for m in rep.scope { review_member(mut rows, m) }
+    for d in rep.defs {
+        let seen = Map.new<str, u64>()
+        for g in d.goals {
+            let key = g.diagnostic.key
+            let rank = seen.lookup(key) ?? 0u64
+            seen.insert(key.clone(), rank + 1)
+            review_fact(mut rows, d.id, "goal", "$key/$rank", "${g.clause} ${g.operation} ${g.mode} ${g.callee_id}")
+        }
+    }
+}

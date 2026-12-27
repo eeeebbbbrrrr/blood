@@ -1,0 +1,122 @@
+/// A receipt describes one observed result and grants no authority to
+/// reproduce it. The proof runner never takes a saved result as input.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProofTool {
+    pub name: str
+    pub flags: Vec<str>
+    pub digest: str
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ProofRunReceipt {
+    pub version: u64 = 1
+    pub source: str
+    pub snapshot: str
+    pub manifest: str
+    pub compiler_id: str
+    pub target: str
+    pub options: str
+    pub model: str
+    pub resources: str
+    pub solvers: Vec<ProofTool>
+    pub policy: str = ""
+    pub policy_file: str = ""
+    pub checksum: str = ""
+}
+
+priv fn proof_status(rep: ContractReport) -> str {
+    if rep.listed { return "inventory" }
+    if rep.refuted != 0 { return "counterexample" }
+    if !rep.ok || rep.unknown != 0 || rep.unchecked != 0 || rep.skipped != 0 ||
+        rep.empty_domains != 0 || rep.no_exits != 0 || rep.scope.any(|m| m.coverage == "unsupported") {
+        return "unresolved"
+    }
+    if rep.strict { return "verified" }
+    if rep.discharge.any(|d| !d.closed) || rep.scope.any(|m| m.limitation != "") { return "conditional" }
+    "advisory"
+}
+
+/// The report's manifest covers declarations, premises and expected
+/// questions. Include the observed answers and outstanding dependencies
+/// separately. Elapsed time and scheduler decisions are observations only.
+priv fn proof_run_receipt_checksum(rep: ContractReport, receipt: ProofRunReceipt) -> str {
+    let raw = blood_core.packed(receipt)
+    bind.Pack.pack(rep.status, mut raw.items)
+    bind.Pack.pack(rep.guarantee, mut raw.items)
+    bind.Pack.pack(rep.ok, mut raw.items)
+    bind.Pack.pack(rep.defs, mut raw.items)
+    bind.Pack.pack(rep.discharge, mut raw.items)
+    blood.digest("blood.proof.receipt.v1", raw).hex()
+}
+
+priv fn proof_run_receipt(rep: ContractReport, r: ProofReviewRequest, cache: ProofCache,
+                       opts: ContractOptions, sources: blood.Hash) -> ProofRunReceipt {
+    let tools: Vec<ProofTool> = []
+    for i in 0..r.tools.len() {
+        let usage = solver_usage(r.tools[i])
+        tools.push(ProofTool { name: move usage.name, flags: move usage.flags, digest: r.identities[i].clone() })
+    }
+    let request = blood_core.packed(opts.strict)
+    bind.Pack.pack(opts.list, mut request.items)
+    bind.Pack.pack(opts.cache_mode, mut request.items)
+    bind.Pack.pack(opts.solver != "", mut request.items)
+    bind.Pack.pack(rep.targets, mut request.items)
+    bind.Pack.pack(rep.instance, mut request.items)
+    bind.Pack.pack(rep.no_wrap, mut request.items)
+    bind.Pack.pack(rep.exit_digest, mut request.items)
+    let receipt = ProofRunReceipt {
+        source: sources.hex(), snapshot: rep.snapshot.clone(), manifest: rep.manifest.clone(),
+        compiler_id: cache.compiler.hex(), target: rep.target.clone(),
+        options: blood.digest("blood.proof.options.v1", request).hex(),
+        model: review_digest(blood_core.packed(cache.policy)), resources: review_digest(blood_core.packed(cache.resources)),
+        solvers: move tools,
+    }
+    if r.baseline is .Some(b) { receipt.policy = b.checksum.clone() }
+    if r.sealed is .Some(h) { receipt.policy_file = h.hex() }
+    receipt.checksum = proof_run_receipt_checksum(rep, receipt)
+    receipt
+}
+
+/// Verify the public fields against one another and, when supplied, the
+/// exact prior observation selected by the caller. This is a comparison,
+/// never authentication or a substitute for rerunning the current build.
+priv fn proof_run_receipt_matches(rep: ContractReport, expected: Option<ProofRunReceipt>) -> bool {
+    let .Some(r) = rep.receipt else { return expected is .None && rep.status == "" }
+    if expected is .Some(pinned) && pinned != r { return false }
+    if r.version != 1 || r.snapshot != rep.snapshot || r.manifest != rep.manifest || r.target != rep.target ||
+        rep.status != proof_status(rep) || (r.policy == "") != (r.policy_file == "") { return false }
+    let unsigned = ProofRunReceipt { checksum: "", ..r.clone() }
+    proof_run_receipt_checksum(rep, unsigned) == r.checksum
+}
+
+/// Issue only after final synchronization. Stored reports are unsigned
+/// observations and never supply a receipt on a later invocation.
+priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest, cache: ProofCache,
+                      opts: ContractOptions, sources: blood.Hash, fmt: blood.diag.RenderFormat)
+    -> blood.diag.Rendered needs { ProofInterrupt, std.os.Libc } {
+    if fmt is .Json && opts.explain == "" {
+        rep.status = proof_status(rep)
+        rep.receipt = .Some(proof_run_receipt(rep, r, cache, opts, sources))
+    }
+    let rendered = proof_render(rep, fmt, opts.explain)
+    if !proof_policy_current(root, r) { return qv2_b2b_host_fault("proof policy changed before reporting", fmt) }
+    rendered
+}
+
+/// The frontend and host own their diagnostic formats. Add a machine status
+/// only to their refusal objects, retaining the original error and contexts.
+priv fn proof_failure_status(move out: blood.diag.Rendered) -> blood.diag.Rendered {
+    let doc = std.json.decode<std.json.Value>(out.text.trim()) ?? return out
+    let .Object { keys, values } = doc else { return out }
+    let infrastructure = out.code == 2
+    for i in 0..keys.len() {
+        if keys[i] == "status" { return out }
+        if keys[i] == "error" { infrastructure = true }
+    }
+    let status = if infrastructure { "infrastructure-error" } else { "semantic-error" }
+    let obj = std.json.ObjectBuilder { keys, values }
+    obj.push("status", .Str { value: status })
+    blood.diag.Rendered.json(obj.finish(), out.code)
+}

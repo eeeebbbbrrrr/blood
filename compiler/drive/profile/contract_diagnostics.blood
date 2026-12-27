@@ -197,7 +197,7 @@ priv fn contract_diagnostic_valid(g: ContractGoal, owner: str, members: Map<str,
 
 /// A saved report can be compared to the manifest from a trusted inventory.
 /// Validating its shape does not authenticate solver outcomes.
-priv fn decode_contract_report(text: str, manifest: str = "") -> Result<ContractReport, str> {
+priv fn decode_contract_report(text: str, manifest: str = "", expected: Option<ProofRunReceipt> = .None) -> Result<ContractReport, str> {
     let rep = try {
         // The typed decoder fills declared defaults. Never let it synthesize
         // a current version or an advisory policy for an unversioned producer.
@@ -211,6 +211,7 @@ priv fn decode_contract_report(text: str, manifest: str = "") -> Result<Contract
     if !contract_reconciled(rep) || (manifest != "" && rep.manifest != manifest) ||
         !rep.scope.any(|m| m.root) || (rep.listed && rep.strict) ||
         rep.unchecked != (if rep.listed { rep.expected } else { 0 }) { return .Err("incomplete or inconsistent proof report") }
+    if !proof_run_receipt_matches(rep, expected) { return .Err("missing, inconsistent or stale run receipt") }
     .Ok(rep)
 }
 

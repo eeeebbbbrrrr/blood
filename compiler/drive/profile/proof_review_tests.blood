@@ -1,0 +1,128 @@
+namespace blood.drive;
+
+test "policy export and solving are distinct CLI modes" {
+    let record = pa(["proof", "--review", "strict", "app"])?
+    assert record.cmd is .Profile { req } && req.mode is .Contracts { options, .. }
+        && options.review == "strict" && !options.strict && !options.list
+    let run = pa(["proof", "--strict", "--compare", "reviews/policy.json", "app"])?
+    assert run.cmd is .Profile { req } && req.mode is .Contracts { options, .. }
+        && options.compare == "reviews/policy.json" && options.strict
+    let invalid: Vec<Vec<str>> = [
+        ["proof", "--review", "maybe"]
+        ["proof", "--review", "strict", "--strict"]
+        ["proof", "--review", "advisory", "--list"]
+        ["proof", "--review", "strict", "--cache", "read"]
+        ["proof", "--review", "strict", "--compare", "policy"]
+        ["proof", "--compare", "../old"]
+        ["proof", "--compare", "/old"]
+        ["proof", "--compare", "policy", "--list"]
+        ["proof", "--compare", "policy", "--reproduce", "case"]
+    ]
+    for args in invalid { assert (try pa(args)).ok() is .None }
+}
+
+test "policy decode rejects edits, noncanonical order, duplicate or missing records and alternate formats" {
+    let rows: Vec<ReviewFact> = []
+    review_fact(mut rows, "", "requirement", "", "strict")
+    review_fact(mut rows, "member", "root", "", "selected")
+    let doc = ReviewManifest { facts: rows.clone() }
+    assert review_stamp(mut doc)
+    let text = std.json.encode(doc)
+    assert review_decode("$text\n") is .Some(before) && before.facts == rows
+    let changed = doc.clone()
+    changed.facts[0].value = "advisory"
+    assert review_decode(std.json.encode(changed)) is .None
+    changed = doc.clone()
+    changed.version += 1
+    assert review_decode(std.json.encode(changed)) is .None
+    assert review_decode("{}") is .None && review_decode("$text$text") is .None
+    doc.facts.reverse()
+    assert !review_stamp(mut doc)
+    doc.facts = [rows[0].clone()]
+    assert !review_stamp(mut doc)
+    doc.facts = [rows[0].clone(), rows[1].clone(), rows[1].clone()]
+    assert !review_stamp(mut doc)
+}
+
+test "wider frames, extra errors and changed trust remain visible independently of the number of obligations" {
+    let old: Vec<ReviewFact> = []
+    let now: Vec<ReviewFact> = []
+    let p = blood.smt.ExitPromises { stamp: blood.zero_hash(), errors: .Some([
+        blood.smt.FailurePromise { variant: 1, writes: .Some([]) }
+    ]) }
+    review_exits(mut old, "app", p)
+    p.errors = .Some([
+        blood.smt.FailurePromise { variant: 1, writes: .Some([1]) }
+        blood.smt.FailurePromise { variant: 2 }
+    ])
+    review_exits(mut now, "app", p)
+    review_fact(mut old, "app", "premise", "", "pure")
+    review_fact(mut now, "app", "premise", "", "runtime callback")
+    review_fact(mut old, "app", "goal", "a", "ensures")
+    review_fact(mut now, "app", "goal", "b", "unsupported")
+    review_fact(mut now, "app", "skip", "", "missing unit")
+    review_fact(mut old, "", "solver", "1", "second solver")
+    review_fact(mut old, "app", "root", "", "selected")
+    review_fact(mut now, "app", "new-claim", "", "unknown implication")
+    old.sort_by(|a: ReviewFact, b: ReviewFact| -> Ordering { review_order(a, b) })
+    now.sort_by(|a: ReviewFact, b: ReviewFact| -> Ordering { review_order(a, b) })
+    let changes = review_diff(old, now)
+    assert review_diff(old, old).len() == 0
+    for reason in ["goal-removed", "new-skip", "trust-changed", "solver-removed", "root-removed",
+                   "frame-broadened", "failure-permission-added", "unclassified-change"] {
+        assert changes.any(|c| c.kind == reason)
+    }
+    let text = review_render("", "", move changes, .Compact)
+    assert text.code == 1 && text.text.contains("trust-changed") && text.text.contains("frame-broadened")
+}
+
+test "review pins the typed root promise and solver without launching it or certifying a strict result" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-review")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 161)?
+        let tool = sv_solver(dir, "probe", "exit 3")
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let name = "src/lib.blood"
+        let declaration = "pub fn choose(x: u64) -> u64 ensures { r => r >= x }"
+        b2b_put(ws, name, "namespace app;\n$declaration { x }\n")
+        let record: Vec<str> = ["proof", "--review", "strict", "--solver", tool.path.clone(), "app.choose"]
+        let baseline = contract_inventory_run(dir, id, record)?
+        assert baseline.code == 0 && !baseline.text.contains(dir) && !baseline.text.contains("\"ok\"")
+        let doc = review_decode(baseline.text) ?? fail NotFound {}
+        assert doc.facts.any(|a| a.facet == "ensures") && doc.facts.any(|a| a.facet == "visibility" && a.value == "public")
+        assert doc.facts.any(|a| a.facet == "solver" && a.value.contains("probe"))
+        b2b_put(ws, "policy.json", baseline.text)
+        let opts = ContractOptions { compare: "policy.json", strict: true, solver: tool.path.clone() }
+        let .Ok(bound) = open_proof_review(ws, ["app.choose"], opts, .Ok([tool.clone()]), .Json) else { fail NotFound {} }
+        assert proof_review_current(ws, bound)
+        let same = proof_review_response(bound, ContractReport { targets: [], ok: true }, [], .Json)
+        assert same is .Some(output) && output.code == 2
+        let fallback = contract_inventory_run(dir, id, ["proof", "--compare", "policy.json", "--solver", tool.path.clone(), "app.choose"])?
+        assert fallback.code == 1 && fallback.text.contains("strict-disabled")
+        let compare: Vec<str> = ["proof", "--strict", "--compare", "policy.json", "--solver", tool.path.clone(), "app.choose"]
+        b2b_put(ws, name, "namespace app;\n\n$declaration { 42u64 }\n")
+        let body = contract_inventory_run(dir, id, record)?
+        assert body.code == 0 && body.text == baseline.text
+        for (function, reason) in [
+            ("pub fn choose(x: u64) -> u64 ensures { r => true } { x }", "result-relaxed")
+            ("pub fn choose(x: u64) -> u64 requires false ensures { r => r >= x } { x }", "empty-domain")
+            ("priv fn choose(x: u64) -> u64 ensures { r => r >= x } { x }", "export-removed")
+            ("pub fn other(x: u64) -> u64 { x }", "target-removed")
+        ] {
+            b2b_put(ws, name, "namespace app;\n$function\n")
+            let changed = contract_inventory_run(dir, id, compare)?
+            assert changed.code == 1 && changed.text.contains("review-required") && changed.text.contains(reason)
+        }
+        assert (try std.sys.Fs.lstat("$dir/pids")).ok() is .None
+        b2b_put(ws, "policy.json", "${baseline.text}\n")
+        assert !proof_review_current(ws, bound)
+        b2b_put(ws, "policy.json", "{}")
+        let invalid = contract_inventory_run(dir, id, compare)?
+        assert invalid.code == 2 && invalid.text.contains("invalid_review")
+    }
+}

@@ -573,17 +573,11 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         }
         let all: Option<blood_core.Product> = if contracts is .Some(_) { contract_link_all(mut request, selected) } else { .None }
         if contracts is .Some(_) && solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-        // Include the actual export list and native callback permissions in the report key.
-        let report_key: Option<blood_core.ContentDigest> = if contracts is .Some(opts) {
-            proof_report_key(kept, opts, solvers, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
-        } else { .None }
-        if contracts is .Some(opts) && report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
-            && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
-            && rep.instance == opts.instance && rep.targets == targets
-            && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
-            if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-            return render_contract_report(rep, fmt)
-        }
+        // The store owner moves into the query session. Capture the checkout
+        // here, then key the report only after replaying its final evidence.
+        let report_facts: Vec<u8> = if contracts is .Some && kept.reports is .Some {
+            prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names)
+        } else { [] }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try {
             blood.query.QuerySession.inspect(move owner, request)?
@@ -621,13 +615,30 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let needed: Set<blood_core.DefName> = []
             for u in units { let _ = needed.insert(u.def.clone()) }
             if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, needed, mut sites, fmt) is .Some(error) { return error }
-            let bodies = match contract_bodies(prog, units, sites, mut contract_rep) {
+            let validated = try {
+                cs.validate_proof_units(inputs, prog, [u.ui for u in units])?
+            } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            let (evidence, verified) = match validated {
+                .Ok(value) => move value
+                .Err(why) => return contract_error("invalid_unit", why, fmt)
+            }
+            let bodies = match contract_bodies(prog, units, move verified, sites, mut contract_rep) {
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
             try { contract_sources(mut cs, units, bodies, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             contract_manifest(prog, units, bodies, sites, mut contract_rep)
             if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }
+            bind.Pack.pack(evidence, mut report_facts.items)
+            bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
+            let report_key = proof_report_key(kept, opts, solvers, report_facts)
+            if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
+                && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
+                && rep.manifest == contract_rep.manifest && rep.instance == opts.instance && rep.targets == targets
+                && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
+                if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
+                return render_contract_report(rep, fmt)
+            }
             let jobs = if opts.list { [] } else { contract_jobs(units, bodies, sites, contract_rep) }
             let settled = match contract_finish(jobs, opts, kept, solvers, mut contract_rep) {
                 .Ok(all) => all

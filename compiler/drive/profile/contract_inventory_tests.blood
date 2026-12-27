@@ -190,7 +190,8 @@ test "proof follows a missing unit's dependencies and withholds encoding when th
     prog.units.push(caller)
     prog.unit_by_hash.insert(h, 0)
     let ready = ContractUnit { member: 0, ui: 1, def: blood_core.DefName { pkg: "app", ns: "app", label: "caller" } }
-    assert contract_bodies(prog, [ready], ImportSites {}, mut rep) is .Err(why) && why.contains("outside the ready proof scope")
+    assert contract_bodies(prog, [ready.clone()], [], ImportSites {}, mut rep) is .Err(why) && why.contains("incomplete validated")
+    assert contract_bodies(prog, [ready], [contract_missing_body()], ImportSites {}, mut rep) is .Err(why) && why.contains("outside the ready proof scope")
 
     let conflict = ContractReport { ok: true, targets: ["app"], target }
     contract_exclude(mut conflict, name, .Some(blood.query.as_id(child)), ImportSites {}, "unavailable", "unresolved service requirements")

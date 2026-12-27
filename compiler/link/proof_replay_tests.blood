@@ -1,0 +1,40 @@
+namespace blood.link;
+
+priv fn replay_hash(mut lu: LinkUnit) fails { blood.Unsupported } {
+    let u = lu.unit
+    let hash = solved_hash(u.strings, u.types, u.refs, u.body, u.type_args, u.group, u.forwarded_caps)?
+    lu.unit.hash = hash
+}
+
+test "proof input checks replay no-wrap evidence without changing runtime guards" {
+    let f = unproved_fn()
+    let bad = osk_lu(osk_h(1), "app.overflow", f, [])?
+    bad.unit.types = [.Unit, .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }]
+    replay_hash(mut bad)?
+    assert replay_proof_units([bad.clone()], osk_noms(), Map.new()) is .Err
+    f.blocks[0].insts[2].op = .Binary { dst: 2, operand_ty: 3, lhs: 0, rhs: 1, op: .IntAddChecked }
+    let checked = osk_lu(bad.id, "app.overflow", f, [])?
+    checked.unit.types = bad.unit.types.clone()
+    replay_hash(mut checked)?
+    let before = blood_core.packed(checked.unit)
+    let .Ok(bodies) = replay_proof_units([checked.clone()], osk_noms(), Map.new()) else { assert false; return }
+    assert bodies.len() == 1 && bodies[0].blocks[0].insts[2].op is .Binary { op: .IntAddChecked }
+    assert blood_core.packed(checked.unit) == before
+    checked.unit.hash = bad.unit.hash
+    assert replay_proof_units([checked.clone()], osk_noms(), Map.new()) is .Err
+    checked.unit.types[3] = .View { elem: std.u32.MAX }
+    assert replay_proof_units([checked], osk_noms(), Map.new()) is .Err
+}
+
+test "proof replay resolves actual callee headers and requires complete checked frames" {
+    let callee = osk_lu(osk_h(2), "app.keep", osk_keep(), [])?
+    let caller = osk_lu(osk_h(1), "app.user", osk_user(), [callee.id])?
+    replay_hash(mut callee)?
+    replay_hash(mut caller)?
+    assert replay_proof_units([caller.clone(), callee.clone()], osk_noms(), Map.new()) is .Ok
+    assert replay_proof_units([caller.clone()], osk_noms(), Map.new()) is .Err
+    assert replay_proof_units([callee.clone(), callee.clone()], osk_noms(), Map.new()) is .Err
+    caller.unit.body.push(0)
+    replay_hash(mut caller)?
+    assert replay_proof_units([callee, caller], osk_noms(), Map.new()) is .Err
+}

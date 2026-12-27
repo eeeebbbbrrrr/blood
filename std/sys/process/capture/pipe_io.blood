@@ -568,6 +568,7 @@ priv fn pipe_close_posix_status(
     program: str,
     mut out_bytes: std.Vec<u8>,
     mut err_bytes: std.Vec<u8>,
+    limit: u64 = std.sys.MAX_CAPTURE_BYTES,
 ) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     pipe_close_poller_quiet(mut poller);
     close_write(mut stdin);
@@ -578,7 +579,7 @@ priv fn pipe_close_posix_status(
         try {
             if out_fd >= 0 { std.os.fcntl_nonblocking(out_fd, false)? };
             if err_fd >= 0 { std.os.fcntl_nonblocking(err_fd, false)? };
-            drain(mut child, program, std.sys.MAX_CAPTURE_BYTES, mut out_bytes, mut err_bytes)?;
+            drain(mut child, program, limit, mut out_bytes, mut err_bytes)?;
             .None
         } catch {
             std.os.Errno { code } => .Some(std.sys.io_of(code, program)),

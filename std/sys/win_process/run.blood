@@ -370,6 +370,7 @@ priv fn winp_drain_single_child_limited(
     limit: u64,
     mut out_bytes: Vec<u8>,
     mut err_bytes: Vec<u8>,
+    finish_reads: bool = false,
 ) fails { std.sys.IoError } {
     winp_arm_read(mut child.out_pipe, program)?
     winp_arm_read(mut child.err_pipe, program)?
@@ -386,7 +387,10 @@ priv fn winp_drain_single_child_limited(
                 child.exit_pending = false
             }
         }
-        if child.process_exited {
+        // CapturedChild has reaped the leader and closed the kill-on-close job.
+        // Wait for both EOFs under the original deadline. A final completion
+        // arriving just after a zero-time sweep could exceed the caller's cap.
+        if child.process_exited && !(finish_reads && child.reaped) {
             // Child exited! Do a 0ms non-blocking IOCP sweep to grab any already-buffered bytes
             // written right before exit, then cancel any still-open pipe held by a grandchild.
             let removed: u32 = 0
@@ -434,7 +438,7 @@ priv fn winp_drain_single_child_limited(
         // Check run budget before waiting.
         let wait_ms: u32 = match winp_budget_wait_ms(child.budget) {
             .Some(0u32) => {
-                if winp_wait_single(child.h_process, 0u32) == WINP_WAIT_OBJECT_0 {
+                if child.h_process != 0u64 && winp_wait_single(child.h_process, 0u32) == WINP_WAIT_OBJECT_0 {
                     child.process_exited = true
                     child.exit_pending = false
                     continue
@@ -502,14 +506,12 @@ priv fn winp_drain_single_child_limited(
         for i in 0u64..removed.to_u64() {
             let off: u64 = i * WINP_OV_BYTES
             let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
-            if key == 2 {
-                let exit_wait_ms = winp_budget_wait_ms(child.budget) ?? WINP_INFINITE
-                if winp_on_job_exit_within(mut child, entries_ptr, off, exit_wait_ms)
-                    is .Failed { code }
-                {
-                    if drain_err is .None {
-                        drain_err = .Some(std.sys.win_error_to_io(code, program))
-                    }
+            if key == 2u64 {
+                let msg: u32 = winp_load_u32_le(entries_ptr, off + WINP_OV_ENTRY_OFF_TRANSFERRED)
+                let ev_pid: u32 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_OVERLAPPED).to_u32()
+                if (msg == WINP_JOB_MSG_EXIT_PROCESS || msg == WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS) && ev_pid == child.pid {
+                    if child.h_process != 0u64 { let _ = winp_wait_single(child.h_process, WINP_INFINITE) }
+                    child.process_exited = true
                 }
             }
         }

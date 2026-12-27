@@ -156,11 +156,12 @@ priv fn io_step_read_stream(
     mut out: std.Vec<u8>,
     program: str,
     discard: bool,
+    limit: u64,
 ) needs { std.os.Libc } fails { std.sys.IoError } {
     if discard {
         io_drain_discard(mut poller, mut ends, mut scratch, program)?
     } else {
-        pipe_drain_sibling(mut poller, mut ends, mut scratch, mut out, program)?
+        pipe_drain_sibling(mut poller, mut ends, mut scratch, mut out, program, limit)?
     }
 }
 
@@ -271,16 +272,33 @@ priv fn io_wait_within_posix(
     program: str,
     deadline: std.Option<u64>,
     discard: bool,
+    limit: u64 = std.sys.MAX_CAPTURE_BYTES,
+    memory_bytes: u64 = 0,
 ) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if io_try_wait_posix(mut child)? is std.Option.Some { value } {
         proc_exit_waiter_close(mut exit_waiter)
         return std.Option.Some { value }
     }
+    let exit_waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut exit_waiter)
+    let sample_at = 0u64
     loop {
         let now: u64 = std.rt.monotonic_ns()
         let budget_rem: std.Option<u64> = poll_wait_ns_at(child.budget, now, program)?
         if io_scope_cancelled() {
             break std.Option.None
+        }
+        if memory_bytes != 0 && now >= sample_at && child.phase is .Spawned { pid } {
+            // Do not reuse a dead process's PID. The owner reaps here if
+            // the child exited while we were asking the OS for its RSS.
+            match captured_rss_bytes(pid.value) {
+                .Some(bytes) => if bytes > memory_bytes { fail std.sys.io_of(std.os.ENOMEM, program) }
+                .None => {
+                    if io_try_wait_posix(mut child)? is .Some(exit) { break .Some(exit) }
+                    fail std.sys.io_of(std.os.ENOSYS, program)
+                }
+            }
+            sample_at = pipe_deadline_from(now, RUN_EXIT_POLL_NS)
         }
         let call_rem: std.Option<u64> = match deadline {
             std.Option.None => std.Option.None,
@@ -308,13 +326,13 @@ priv fn io_wait_within_posix(
             )?
             if target_ready {
                 if out_fd >= 0 {
-                    io_step_read_stream(mut poller, mut child.out, mut scratch, mut out_bytes, program, discard)?
+                    io_step_read_stream(mut poller, mut child.out, mut scratch, mut out_bytes, program, discard, limit)?
                 } else {
-                    io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard)?
+                    io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard, limit)?
                 }
             }
             if sibling_ready {
-                io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard)?
+                io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard, limit)?
             }
         } else {
             let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, IO_CANCEL_SLICE_NS)

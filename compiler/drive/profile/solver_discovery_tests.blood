@@ -1,0 +1,118 @@
+namespace blood.drive;
+
+test "solver discovery respects priority and explicit lists are all or nothing" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir("/tmp", "solver-search")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/project"
+        let bin = "$dir/bin"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(bin)?
+        pstat_test_write_script("$root/z3", "project", true)?
+        pstat_test_write_script("$bin/z3", "external", true)?
+        pstat_test_write_script("$bin/cvc5", "external", true)?
+        pstat_test_write_script("$bin/yices-smt2", "external", true)?
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, bin)
+        assert !std.path.is_abs(relative)
+        assert solver_find_with("z3", root, relative) is .Err
+        assert solver_find("$relative/z3", root) is .Ok(v) && v[0].path == "$bin/z3"
+        let paths = ":.:relative:$root:$bin"
+        let .Ok(all) = solver_find_with("", root, paths) else { assert false; return }
+        assert all.len() == 3
+        assert all[0].path == "$bin/yices-smt2" && all[0].args == ["--incremental"]
+        assert all[1].path == "$bin/z3" && all[1].args == ["-memory:512"]
+        assert all[2].path == "$bin/cvc5" && all[2].args == ["--incremental", "--produce-models"]
+        let .Ok(chosen) = solver_find_with(" cvc5, z3 ", root, paths) else { assert false; return }
+        assert chosen.len() == 2 && chosen[0].path == all[2].path && chosen[1].path == all[1].path
+        assert solver_find_with("z3,none", root, paths) is .Err(msg) && msg.contains("none")
+        assert solver_find_with("", root, ":.:relative:$root") is .Err(msg) && msg.contains("no solver found")
+        assert solver_find_with("z3", "$dir/missing", paths) is .Err
+        for invalid in [" ", ",", "z3,", ",z3", "z3,,cvc5", "z3, ,cvc5", ",$root/z3", "$root/z3,"] {
+            assert solver_find_with(invalid, root, paths) is .Err
+        }
+        assert solver_find_with(pm_with_nul("$root/z3", "/fake"), root, paths) is .Err
+        assert solver_find_with("z3", root, pm_with_nul(bin, "junk")) is .Err
+    }
+}
+
+test "only an explicitly named executable may come from the project" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir("/tmp", "solver-project")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/Project"
+        let bin = "$dir/bin"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(bin)?
+        pstat_test_write_script("$root/z3", "project", true)?
+        pstat_test_write_script("$bin/tool", "external", true)?
+        std.os.symlink(root, "$dir/alias")?
+        std.os.symlink("../Project/z3", "$bin/z3")?
+        std.os.symlink("$bin/tool", "$root/outside")?
+        std.os.symlink("$root/outside", "$bin/bridge")?
+        std.os.symlink("tool", "$bin/approved")?
+        for path in [root.clone(), "$dir/alias", "$dir/project", bin.clone()] {
+            assert solver_find_with("z3", root, path) is .Err
+        }
+        assert solver_find_with("z3", "$dir/alias", root) is .Err
+        assert solver_find_with("bridge", root, bin) is .Err
+        assert solver_find_with("outside", root, root) is .Err
+        assert solver_find_with("tool", root, "$root/../bin") is .Err
+        assert solver_find_with("approved", root, bin) is .Ok(v) && v[0].path == "$bin/tool"
+        assert solver_find("$bin/z3", root) is .Ok(v) && v[0].path == "$root/z3"
+        assert solver_find("$root/./z3", root) is .Ok(v) && v[0].path == "$root/z3"
+        assert solver_find(root, root) is .Err
+        std.os.link_bytes("$root/z3", "$bin/hard")?
+        assert solver_find_with("hard", root, bin) is .Err
+    }
+}
+
+test "solver discovery checks file modes, effective execution and all ancestors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir("/tmp", "solver-permissions")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/work"
+        let bin = "$dir/tools/bin"
+        let exe = "$bin/z3"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(bin)?
+        pstat_test_write_script(exe, "external", false)?
+        assert solver_find(exe, root) is .Err
+        assert solver_find_with("z3", root, bin) is .Err
+        if std.os.current_euid() != .Some(0) {
+            git_cache_set_mode(exe, 0o601)?
+            assert solver_find(exe, root) is .Err
+            assert solver_find_with("z3", root, bin) is .Err
+        }
+        for mode in [0o775u32, 0o757u32] {
+            git_cache_set_mode(exe, mode)?
+            assert solver_find_with("z3", root, bin) is .Err
+            git_cache_set_mode(exe, 0o755)?
+            git_cache_set_mode("$dir/tools", mode)?
+            assert solver_find_with("z3", root, bin) is .Err
+            git_cache_set_mode("$dir/tools", 0o755)?
+        }
+        git_cache_set_mode(bin, 0o1777)?
+        assert solver_find_with("z3", root, bin) is .Err
+        git_cache_set_mode(bin, 0o700)?
+        assert solver_find_with("z3", root, bin) is .Ok(v) && v[0].path == exe
+    }
+}
+
+test "an explicit Windows solver path must name a native program before and after resolution" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir("/tmp", "solver-windows")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        for leaf in ["tool.BaT", "tool.cmd. ", "tool.cmd", "tool.txt", "tool", "tool.exe:stream"] {
+            pstat_test_write_script("$dir/$leaf", "fixture", true)?
+            assert solver_explicit("$dir/$leaf", .Windows) is .None
+        }
+        pstat_test_write_script("$dir/tool.ExE", "fixture", true)?
+        assert solver_explicit("$dir/tool.ExE", .Windows) is .Some(_)
+        std.os.symlink("tool.cmd", "$dir/alias.exe")?
+        assert solver_explicit("$dir/alias.exe", .Windows) is .None
+    }
+}

@@ -495,8 +495,10 @@ priv fn winp_spawn_child(
     stdin_mode: WinStdinMode,
     group: WinGroupMode,
     console: WinConsoleMode,
+    memory_bytes: u64 = 0,
 ) -> WinChild fails { std.sys.IoError } {
     validate_command(cmd)?
+    if memory_bytes != 0 && !(group is .KillTree) { fail std.sys.io(.Invalid, cmd.program) }
     if cmd.env is .Some(env_entries) {
         winp_validate_env_wtf8(env_entries, cmd.program)?
     }
@@ -787,7 +789,12 @@ priv fn winp_spawn_child(
             if want_kill_tree {
                 // JOBOBJECT_EXTENDED_LIMIT_INFORMATION = 144 bytes, LimitFlags at offset 16.
                 let lim: u64 = winp_alloc_zeroed(WINP_JOB_EXT_SIZE)?
-                winp_store_u32_le(lim, WINP_JOB_EXT_OFF_LIMIT_FLAGS, WINP_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+                let flags = WINP_JOB_LIMIT_KILL_ON_JOB_CLOSE
+                if memory_bytes != 0 {
+                    flags = flags | WINP_JOB_LIMIT_JOB_MEMORY
+                    winp_rt_store_u64(lim, WINP_JOB_EXT_OFF_JOB_MEMORY_LIMIT, memory_bytes)
+                }
+                winp_store_u32_le(lim, WINP_JOB_EXT_OFF_LIMIT_FLAGS, flags)
                 let ok: i32 = winp_set_job_info(h_job, WINP_JOB_EXTENDED_LIMIT_INFO, lim, WINP_JOB_EXT_SIZE.to_u32())
                 let e_code: u32 = if ok == 0 { winp_get_last_error() } else { 0u32 }
                 std.rt.cell_free(lim)

@@ -1,0 +1,71 @@
+namespace blood.drive;
+
+test "proof latches INT and TERM until the watcher closes" {
+    provide { std.sys.Signals.Test } {
+        for signal in [std.sys.Signal.Int, std.sys.Signal.Term] {
+            let watcher = std.sys.Signals.open([.Int, .Term])?
+            defer { std.sys.Signals.close(move watcher) ?? () }
+            provide { ProofSignals(watcher) } {
+                std.sys.Signals.Test.inject(.Hup)
+                assert !solver_cancelled()
+                std.sys.Signals.Test.inject(signal)
+                assert solver_cancelled()
+                assert std.sys.Signals.try_recv(watcher)? is .None
+                assert solver_cancelled()
+            }
+        }
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "a pending proof interrupt rejects a cached answer without starting another solver" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Signals.Test } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-interrupt")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let s = sv_solver(dir, "good", SV_PROVED)
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        provide { ProofSignals(watcher) } {
+            assert pc_runs(dir, cache, s, sv_enc()) == 1
+            std.sys.Signals.Test.inject(.Int)
+            assert proof_answers(cache, [s.clone()], dir, [sv_enc()], 1) is .Err("proof cancelled")
+            assert solver_answers([s], dir, [sv_enc()], 1) is .Err("proof cancelled")
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len() == 1
+        }
+    }
+}
+
+/// Trigger only after two independent children have actually started.
+priv layer InterruptBusyProof(path: str): ProofInterrupt needs { ProofInterrupt, std.sys.Fs, std.sys.Signals.TestControl } {
+    fn pending() -> bool {
+        if std.text.from_utf8_lossy((std.sys.Fs.read(path) ?? []).view_of()).lines().len() >= 2 {
+            std.sys.Signals.Test.inject(.Term)
+        }
+        ProofInterrupt.pending()
+    }
+}
+
+test "a proof interrupt reaps all active lanes and leaves the answer cache untouched" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Signals.Test } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-reap")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let s = sv_solver(dir, "busy", "exec sleep 30")
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        let result = provide { ProofSignals(watcher), InterruptBusyProof("$dir/pids") } {
+            proof_answers(cache, [s], dir, [sv_enc(), sv_enc(), sv_enc()], 2)
+        }
+        assert result is .Err("proof cancelled")
+        assert !std.sys.Fs.exists("$dir/answers")?
+        let pids = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of())
+        assert pids.lines().len() == 2
+        for line in pids.lines() {
+            let pid = std.num.parse_u64(line.trim())?
+            assert try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
+        }
+    }
+}

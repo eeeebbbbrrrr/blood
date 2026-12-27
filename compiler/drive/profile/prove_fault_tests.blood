@@ -583,7 +583,7 @@ test "profile --prove reuses std proofs once on a staged-catalog head" {
         let p_prof = qv2_test_profile()
         let (res, opens) = provide { PpfStore } {
             PpfGate.arm(target_names, 0u64, PpfAction.Pass, "")
-            let out = provide { PpfFaultFs } {
+            let out = provide { PpfFaultFs, NoProofSignals } {
                 profile_prove_k2(inv, ws, mut lib_profile, id, req, mut p_prof)?
             }
             (out, PpfGate.opens())

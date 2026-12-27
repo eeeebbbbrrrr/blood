@@ -487,8 +487,24 @@ fn exec_profile_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
         }
         .None => Option.None
     }
-    if req.mode is ProfileMode.Prove { .. } | ProfileMode.Contracts { .. } {
-        return profile_prove_k2(inv, root, mut lib, identity, req, mut prof)?
+    if req.mode is ProfileMode.Contracts { .. } {
+        // Open on the dispatch thread before the query workers start so
+        // they inherit the blocked signals on Linux.
+        return provide { std.sys.Signals.Live } {
+            let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch {
+                std.sys.IoError { .. } => return qv2_b2b_host_fault("cannot watch proof interrupts", fmt)
+            }
+            defer { std.sys.Signals.close(move watcher) ?? () }
+            provide { ProofSignals(watcher) } {
+                let out = profile_prove_k2(inv, root, mut lib, identity, req, mut prof)?
+                if solver_cancelled() { qv2_b2b_host_fault("proof cancelled", fmt) } else { out }
+            }
+        }
+    }
+    if req.mode is ProfileMode.Prove { .. } {
+        return provide { NoProofSignals } {
+            profile_prove_k2(inv, root, mut lib, identity, req, mut prof)?
+        }
     }
     let is_asm = req.mode is ProfileMode.Asm { .. }
     let is_samply = req.mode is ProfileMode.Samply

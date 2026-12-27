@@ -23,6 +23,7 @@ priv struct Solver { path: str, args: Vec<str> }
 /// none, and is expected to follow the script's own options.
 priv fn solver_args(program: str) -> Vec<str> {
     match std.path.file_name(program) ?? program {
+        "z3" => ["-memory:512"]
         "yices-smt2" => ["--incremental"]
         "cvc5" => ["--incremental", "--produce-models"]
         "bitwuzla" => ["--produce-models"]
@@ -30,39 +31,25 @@ priv fn solver_args(program: str) -> Vec<str> {
     }
 }
 
-/// `name` itself when it names a path, or else where `PATH` finds it.
-priv fn solver_on_path(name: str) -> Option<str> needs { std.os.Libc } {
-    if name.contains("/") || name.contains("\\") {
-        return if blood.drive_core.host_tool_is_executable(name, blood.drive_core.host_path_style()) { .Some(name.clone()) } else { .None }
-    }
-    blood.drive_core.find_host_tool(name, .Plain)
-}
-
-/// The solvers `names` lists, all of which must exist, or the installed ones of [[SOLVERS]].
-priv fn solver_find(names: str) -> Result<Vec<Solver>, str> needs { std.os.Libc } {
-    let out: Vec<Solver> = []
-    for part in std.text.split(if names == "" { SOLVERS } else { names }, ",") {
-        let name = part.trim()
-        if name == "" { continue }
-        match solver_on_path(name) {
-            .Some(path) => out.push(Solver { path: path.clone(), args: solver_args(name) })
-            .None => if names != "" { return .Err("solver `$name` not found: check the name, or use --list") }
-        }
-    }
-    if out.len() == 0 { return .Err("no solver found: install one of ${SOLVERS.replace(",", ", ")}, name another with --solver, or use --list") }
-    .Ok(out)
-}
-
+/// Solvers receive only a script path, static flags and a private working directory.
 priv fn solver_command(s: Solver, script: str, limit_ms: u64) -> std.sys.Command {
     let cmd = std.sys.command(s.path)
     for a in s.args { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, script)
+    cmd.cwd = blood.drive_core.path_parent_dir(script)
+    let env: Vec<str> = ["LANG=C", "LC_ALL=C"]
+    if std.os.target() is .Windows {
+        env.push("TEMP=${cmd.cwd}")
+        env.push("TMP=${cmd.cwd}")
+    } else {
+        env.push("PATH=/usr/bin:/bin")
+        env.push("TMPDIR=${cmd.cwd}")
+        env.push("HOME=${cmd.cwd}")
+    }
+    cmd.env = .Some(move env)
     cmd.timeout_ns = limit_ms * 1000000
     cmd
 }
-
-/// One open question and the solvers still working on it.
-priv struct SolverRace { job: u64, goal: u64, script: str, lanes: Vec<std.sys.IoChild> }
 
 /// A timed-out process supplies no evidence, even if part of its output looks complete.
 priv enum SolverReply { Timeout, Fault { why: str }, Text { text: str } }
@@ -113,22 +100,48 @@ priv fn solver_record(mut row: Vec<SolverEvidence>, enc: blood.smt.Encoding, goa
 
 /// Run one solver on the scripts. A spawn or capture failure affects this batch,
 /// but a different solver can still answer the same questions.
-priv fn solver_alone(s: Solver, dir: str, prefix: str, scripts: Vec<str>, limit_ms: u64, width: u64) -> Result<Vec<SolverReply>, str> needs { std.sys.Fs, std.sys.Process } {
-    if scripts.len() == 0 { return .Ok([]) }
-    let cmds: Vec<std.sys.Command> = []
-    for i in 0..scripts.len() {
-        let path = blood.drive_core.path_join_sep(dir, "$prefix$i.smt2")
-        try { std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
-        cmds.push(solver_command(s, path, limit_ms))
-    }
-    let outs = try { std.sys.run_batch(cmds, width)? } catch {
-        std.sys.IoError { kind, .. } => {
-            let failed = if kind is .TimedOut { SolverReply.Timeout } else { SolverReply.Fault("cannot run solver `${s.path}`") }
-            return .Ok([failed.clone() for _ in scripts])
+priv fn solver_alone(s: Solver, dir: str, prefix: str, scripts: Vec<str>, limit_ms: u64, width: u64) -> Result<Vec<SolverReply>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    if width == 0 { return .Err("no solver workers") }
+    let replies: Vec<SolverReply> = []
+    let lanes: Vec<(u64, std.sys.CapturedChild)> = []
+    let failure: Option<str> = .None
+    let bytes = 0u64
+    while failure is .None && (replies.len() < scripts.len() || lanes.len() != 0) {
+        if solver_cancelled() { failure = .Some("proof cancelled"); break }
+        let slots = width - lanes.len()
+        for _ in 0..slots {
+            if replies.len() == scripts.len() { break }
+            if solver_cancelled() { failure = .Some("proof cancelled"); break }
+            let i = replies.len()
+            let path = blood.drive_core.path_join_sep(dir, "$prefix$i.smt2")
+            if scripts[i].len() > SOLVER_SCRIPT_BYTES { failure = .Some("solver script limit exceeded"); break }
+            if (try std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))) is .Err {
+                failure = .Some("cannot write `$path`")
+                break
+            }
+            if solver_cancelled() { failure = .Some("proof cancelled"); break }
+            replies.push(.Fault("cannot run solver `${s.path}`"))
+            if (try std.sys.spawn_captured(solver_command(s, path, limit_ms), SOLVER_STREAM_BYTES, SOLVER_MEMORY_BYTES)).ok() is .Some(child) {
+                lanes.push((i, move child))
+            }
         }
+        let open: Vec<(u64, std.sys.CapturedChild)> = []
+        for (i, child) in move lanes {
+            if failure is .Some || solver_cancelled() { child.abort(); continue }
+            if !solver_poll(mut child) { open.push((i, move child)); continue }
+            let reply = solver_collect(move child, scripts[i])
+            if reply is .Text { text } {
+                bytes += text.len()
+                if bytes > SOLVER_BATCH_BYTES { failure = .Some("solver reply budget exceeded") }
+            }
+            replies[i] = move reply
+        }
+        lanes = move open
     }
-    if outs.len() != scripts.len() { return .Err("incomplete solver batch") }
-    .Ok([solver_reply(scripts[i], outs[i]) for i in 0..outs.len()])
+    for (_, child) in move lanes { child.abort() }
+    if solver_cancelled() { return .Err("proof cancelled") }
+    if failure is .Some(why) { return .Err(why.clone()) }
+    .Ok(move replies)
 }
 
 priv fn solver_remaining(row: Vec<SolverEvidence>) -> Vec<u64> {
@@ -137,7 +150,7 @@ priv fn solver_remaining(row: Vec<SolverEvidence>) -> Vec<u64> {
 
 /// The first pass asks a joint reachability question. Only the goals that still
 /// need a reachability answer depend on the follow-up process.
-priv fn solver_first(s: Solver, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut out: Vec<Vec<SolverEvidence>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+priv fn solver_first(s: Solver, dir: str, encs: Vec<blood.smt.Encoding>, width: u64, mut out: Vec<Vec<SolverEvidence>>) -> Result<(), str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     let jobs = [i for i in 0..out.len() if out[i].any(|v| solver_pending(v))]
     let scripts = [blood.smt.script(encs[i], []) for i in jobs]
     let first = match solver_alone(s, dir, "goals", scripts, SOLVER_FIRST_MS, width) {
@@ -177,8 +190,11 @@ priv fn solver_first(s: Solver, dir: str, encs: Vec<blood.smt.Encoding>, width: 
 
 /// Retry open questions. A failed attempt only becomes a tool error after all
 /// alternatives for its goal have been exhausted.
-priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     if solvers.len() == 0 { return .Err("no solver selected") }
+    if width == 0 { return .Err("no solver workers") }
+    if solver_budget(encs) is .Some(why) { return .Err(why) }
+    let workers = if width < SOLVER_WORKERS { width } else { SOLVER_WORKERS }
     let out: Vec<Vec<SolverEvidence>> = []
     for enc in encs {
         let row: Vec<SolverEvidence> = []
@@ -188,7 +204,7 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
         }
         out.push(move row)
     }
-    if solver_first(solvers[0], dir, encs, width, mut out) is .Err(why) { return .Err(why) }
+    if solver_first(solvers[0], dir, encs, workers, mut out) is .Err(why) { return .Err(why) }
     if solvers.len() > 1 {
         let open: Vec<(u64, Vec<u64>)> = []
         let rest: Vec<str> = []
@@ -198,7 +214,7 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
             rest.push(blood.smt.script(encs[i], goals))
             open.push((i, move goals))
         }
-        match solver_alone(solvers[1], dir, "open", rest, SOLVER_SECOND_MS, width) {
+        match solver_alone(solvers[1], dir, "open", rest, SOLVER_SECOND_MS, workers) {
             .Ok(more) => for k in 0..open.len() {
                 let (i, goals) = open[k]
                 solver_record(mut out[i], encs[i], goals, more[k])
@@ -208,7 +224,8 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
     }
     let left: Vec<(u64, u64)> = []
     for i in 0..out.len() { for g in solver_remaining(out[i]) { left.push((i, g)) } }
-    if solver_races(solvers, dir, encs, left, width, mut out) is .Some(why) { return .Err(why) }
+    if solver_races(solvers, dir, encs, left, workers, mut out) is .Some(why) { return .Err(why) }
+    if solver_cancelled() { return .Err("proof cancelled") }
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     for i in 0..out.len() {
         let row: Vec<blood.smt.Verdict> = []
@@ -224,70 +241,48 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
     .Ok(move answers)
 }
 
-/// A race keeps an earlier valid unknown unless a solver supplies a definite answer.
-priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, left: Vec<(u64, u64)>, width: u64, mut out: Vec<Vec<SolverEvidence>>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let next = 0u64
-    let running = 0u64
-    let races: Vec<SolverRace> = []
-    let failed: Option<str> = .None
-    // A group of its own, so ending a solver also ends whatever it started.
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
-    while failed is .None && (next < left.len() || races.len() != 0) {
-        // Start a race only when all its solvers fit, or when nothing else is running.
-        while failed is .None && next < left.len() && (running == 0 || running + solvers.len() <= width) {
-            let (job, goal) = left[next]
-            next += 1
-            let path = blood.drive_core.path_join_sep(dir, "goal$job-$goal.smt2")
-            let script = blood.smt.script(encs[job], [goal])
-            if !(try { std.sys.Fs.write(path, std.bytes.of_str(script))?; true } catch { std.sys.IoError { .. } => false }) {
-                failed = .Some("cannot write `$path`")
-                break
-            }
-            let race = SolverRace { job, goal, script: move script, lanes: [] }
-            for s in solvers {
-                if (try std.sys.spawn_io(solver_command(s, path, SOLVER_RACE_MS), options)).ok() is .Some(lane) { race.lanes.push(move lane) }
+/// Race only unresolved goals. A freed lane can start the next backend
+/// immediately, even if another attempt for the same goal is still running.
+priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, left: Vec<(u64, u64)>, width: u64, mut out: Vec<Vec<SolverEvidence>>) -> Option<str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
+    let bytes = 0u64
+    let attempts = 0u64
+    for (job, goal) in left {
+        if solver_cancelled() { return .Some("proof cancelled") }
+        let path = blood.drive_core.path_join_sep(dir, "goal$job-$goal.smt2")
+        let script = blood.smt.script(encs[job], [goal])
+        if script.len() > SOLVER_BATCH_BYTES - bytes { return .Some("solver retry budget exceeded") }
+        bytes += script.len()
+        if (try std.sys.Fs.write(path, std.bytes.of_str(script))) is .Err { return .Some("cannot write `$path`") }
+        let next = 0u64
+        let lanes: Vec<std.sys.CapturedChild> = []
+        let won = false
+        let exhausted = false
+        while !won && !exhausted && !solver_cancelled() && (next < solvers.len() || lanes.len() != 0) {
+            let slots = width - lanes.len()
+            for _ in 0..slots {
+                if next == solvers.len() || solver_cancelled() { break }
+                if attempts == SOLVER_GOALS { exhausted = true; break }
+                let s = solvers[next]
+                next += 1
+                attempts += 1
+                let cmd = solver_command(s, path, SOLVER_RACE_MS)
+                if (try std.sys.spawn_captured(cmd, SOLVER_STREAM_BYTES, SOLVER_MEMORY_BYTES)).ok() is .Some(lane) { lanes.push(move lane) }
                 else { solver_failed(mut out[job][goal], "cannot start solver `${s.path}`") }
             }
-            running += race.lanes.len()
-            races.push(move race)
-        }
-        let still: Vec<SolverRace> = []
-        running = 0
-        for race in move races {
-            let SolverRace { job, goal, script, lanes } = move race
-            let open: Vec<std.sys.IoChild> = []
-            let won = false
+            let open: Vec<std.sys.CapturedChild> = []
             for lane in move lanes {
-                if won { (move lane).abort(); continue }
-                // A failed wait needs cleanup too. Only a deadline is a normal timeout.
-                let ended: Option<bool> = try {
-                    if lane.wait_within(1000000)? is .Some(_) { .Some(true) } else { .None }
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        if !(kind is .TimedOut) { solver_failed(mut out[job][goal], "cannot wait for solver") }
-                        .Some(false)
-                    }
-                }
-                match ended {
-                    .None => open.push(move lane)
-                    .Some(false) => (move lane).abort()
-                    .Some(true) => {
-                        let reply = match try (move lane).close() {
-                            .Ok(got) => solver_reply(script, got)
-                            .Err(std.sys.IoError { kind, .. }) => if kind is .TimedOut { SolverReply.Timeout } else { SolverReply.Fault("cannot read solver reply") }
-                        }
-                        solver_record(mut out[job], encs[job], [goal], reply)
-                        won = !solver_pending(out[job][goal])
-                    }
-                }
+                if won || exhausted || solver_cancelled() { lane.abort(); continue }
+                if !solver_poll(mut lane) { open.push(move lane); continue }
+                let reply = solver_collect(move lane, script)
+                solver_record(mut out[job], encs[job], [goal], reply)
+                won = !solver_pending(out[job][goal])
             }
-            // A settled or abandoned question goes with whatever lanes it still holds.
-            let live = open.len()
-            if won || live == 0 { for lane in move open { (move lane).abort() } }
-            else { running += live; still.push(SolverRace { job, goal, script: move script, lanes: move open }) }
+            lanes = move open
         }
-        races = move still
+        for lane in move lanes { lane.abort() }
+        if (try std.sys.Fs.remove(path)) is .Err { return .Some("cannot remove solver script") }
+        if exhausted { return .Some("solver retry count exceeded") }
+        if solver_cancelled() { return .Some("proof cancelled") }
     }
-    for race in move races { for lane in move race.lanes { (move lane).abort() } }
-    failed
+    .None
 }

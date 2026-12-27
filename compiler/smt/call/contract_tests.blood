@@ -92,3 +92,27 @@ test "a short circuit guards the evaluation of a published divisor" {
     assert value == .Some(.Bool { t: "false" })
     assert ex.goals.len() == 1 && ex.goals[0].bad == "false" && st.pc == "true"
 }
+
+test "a pinned callback relay can visit its local closure under a shared block budget" {
+    let p = modular_pair()
+    let relay = et_fn(2, 0, 2, [2, 2, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1),
+            .Call { dst: 2, callee: 0, args: [.ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read }] }],
+            .Return { value: 2, origin: .None })
+    ])
+    let child = et_fn(2, 0, 2, [2], [et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })])
+    p.procs[1] = et_proc("relay", relay, [.Some(2)])
+    p.procs.push(et_proc("closure", child, []))
+    for i in 1..3 {
+        p.procs[i].callback = true
+        let spec = callback_contract(p.procs[i])
+        assert spec is .Some
+        p.procs[i].contract = move spec
+    }
+    let mode = Feasibility { modular: true, normal_exit: true, safety: true }
+    let enc = encode(p, 0, et_params(), mode)
+    assert validate(enc) is .Ok && enc.goals.any(|g| g.kind is .Ensures)
+    assert enc.goals.all(|g| g.blocked is .None)
+    p.procs[2].contract = .None
+    assert encode(p, 0, et_params(), mode).goals.any(|g| g.blocked is .Some)
+}

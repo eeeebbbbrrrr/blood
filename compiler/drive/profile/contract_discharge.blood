@@ -21,7 +21,7 @@ pub struct ContractDischarge {
 }
 
 priv fn usable_promise(m: ContractMember) -> bool {
-    (m.interface_status == "declared" || m.interface_status == "missing") &&
+    (m.interface_status == "declared" || m.interface_status == "refinement" || m.interface_status == "missing") &&
         (try blood.Hash.from_hex(m.interface_digest)).ok() is .Some(h) && h != blood.zero_hash()
 }
 

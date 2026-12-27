@@ -3,6 +3,7 @@
 /// for this call's saved result. No resolution by spelling occurs here.
 namespace blood.smt;
 
+@derive(Copy)
 priv enum SpecOp {
     Argument { index: u64 }
     Result
@@ -71,7 +72,7 @@ priv fn literal_sort(v: std.meta.Literal) -> Option<LogicalSort> {
 priv fn spec_literal(v: std.meta.Literal, e: std.meta.Expr) -> Option<SpecTerm> {
     if v is .Int { high, low } { return .Some(SpecTerm { sort: .Unsupported, op: .Literal { high, low } }) }
     let sort = literal_sort(v)?
-    let raw = try { blood.check.literal_bits(v, blood.check.site(e))? } catch { _ => return .None }
+    let raw = try { blood.check.literal_bits(v, blood.check.site(e))? } catch { blood.Unsupported { .. } => return .None }
     if sort is .Machine { bits, .. } && bits < 64 { raw = raw & ((1u64 << bits) - 1) }
     .Some(SpecTerm { sort, op: .Constant { raw } })
 }
@@ -81,7 +82,7 @@ priv fn spec_coerce(mut term: SpecTerm, sort: LogicalSort, e: std.meta.Expr) -> 
     let .Literal { low, high } = term.op else { return false }
     let .Machine { bits, signed } = sort else { return false }
     let sign = if signed { blood.check.IntSign.Signed } else { blood.check.IntSign.Unsigned }
-    let fits = try { blood.check.fits_integer(high, low, sign, bits.to_u8(), blood.check.site(e))? } catch { _ => false }
+    let fits = try { blood.check.fits_integer(high, low, sign, bits.to_u8(), blood.check.site(e))? } catch { blood.Unsupported { .. } => false }
     if !fits { return false }
     let raw = if bits == 64 { low } else { low & ((1u64 << bits) - 1) }
     term.sort = sort

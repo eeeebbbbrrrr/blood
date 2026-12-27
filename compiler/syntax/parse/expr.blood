@@ -469,6 +469,10 @@ priv fn expr_strong(mut c: ParseCursor, mut tree: Surface, constructors: bool) -
     let last_prop: bool = started_paren && peek_kind(c) is Tok.Punct { p: Punct.LParen } && tree.exprs[first.index()].kind is SurfaceExprKind.Propagate
     let chain: SurfaceExprId = loop (base: SurfaceExprId = first) {
         match peek_kind(c) {
+            Tok.Punct { p: Punct.At } if !peek_newline(c) && proof_marker(c, .LParen) => {
+                proof_actuals(mut c, mut tree, base, started_paren)?
+                continue(base)
+            },
             Tok.Punct { p: Punct.Dot } => {
                 last_prop = false
                 demoted_head = false

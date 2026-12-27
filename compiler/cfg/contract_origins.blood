@@ -42,6 +42,7 @@ pub struct ContractCleanupOrigin { pub expr: u32, pub block: BlockId, pub begin:
 /// A projection of one checked, unexpanded function. Typed indices refer to
 /// that same CFG. The owner, specialization and target belong to its caller.
 pub struct ContractOrigins {
+    pub logical: Vec<u8> = []
     pub pre: Vec<ContractClauseOrigin> = []
     pub post: Vec<ContractClauseOrigin> = []
     pub params: Vec<ContractBindingOrigin> = []
@@ -304,7 +305,7 @@ priv fn origin_extract(g: Cfg, d: blood.Def) -> ContractOrigins fails { Contract
     }
     if !same_mode { fail .Function }
     if (try g.validate_shape()) is .Err { fail .Function }
-    let out = ContractOrigins { overflow: g.header.overflow, guards: guard_candidates(g) }
+    let out = ContractOrigins { overflow: g.header.overflow, guards: guard_candidates(g), logical: func.logical.clone() }
     for i in 0..func.params.len() {
         let binder: blood.Binder = match func.params[i].binder {
             .View => .View

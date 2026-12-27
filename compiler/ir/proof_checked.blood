@@ -1,0 +1,167 @@
+/// Join a checked function to the presentation from the same resolver pass.
+/// Nothing here uses a spelling as a binding identity or a source offset as
+/// a persistent key. The caller supplies checked semantic keys for composites.
+namespace blood;
+
+priv fn proof_checked_key(g: blood.cfg.Cfg, types: Map<u64, Hash>, ty: TyId) -> Hash fails { ProofScopeGap } {
+    let i = ty.index()
+    if i >= g.types.nodes.len() { fail proof_scope_gap("invalid checked proof type") }
+    let key = match g.types.nodes[i] {
+        .Unit => proof_builtin_type("()")
+        .Bool => proof_builtin_type("bool")
+        .Int { signed, bits } => proof_builtin_type(if signed { "i${bits}" } else { "u${bits}" })
+        // The slot survives linking even if the proof mentions only the
+        // scalar parameters. This key deliberately has no logical operations.
+        .Param { index } => {
+            let material: Vec<u8> = []
+            bind.Pack.pack(g.header.hash, mut material.items)
+            bind.Pack.pack(index, mut material.items)
+            digest("blood.proof.type-parameter.v1", material.view_of())
+        }
+        .Named | .Array | .Slice | .Tuple => types.get_cloned(i) ?? zero_hash()
+        _ => zero_hash()
+    }
+    if key == zero_hash() { fail proof_scope_gap("no proof type for this checked value") }
+    key
+}
+
+priv fn proof_checked_catalog(g: blood.cfg.Cfg, types: Map<u64, Hash>) fails { ProofScopeGap } {
+    if types.len() == 0 { return }
+    let reserved = proof_scalar_keys()
+    let _ = reserved.insert(proof_math_type(false))
+    let _ = reserved.insert(proof_math_type(true))
+    for pos in 0..types.len() {
+        let i = types.keys_view()[pos]
+        let key = types.values_view()[pos]
+        if i >= g.types.nodes.len() || key == zero_hash() || reserved.contains(key) {
+            fail proof_scope_gap("invalid proof type identity")
+        }
+        match g.types.nodes[i] {
+            .Named | .Array | .Slice | .Tuple => ()
+            _ => fail proof_scope_gap("unsupported proof type mapping")
+        }
+    }
+}
+
+priv fn proof_source_span(lo: u32, hi: u32) -> u64 { (lo.to_u64() << 32u64) | hi.to_u64() }
+
+priv fn proof_source_binders(s: Surface, span: TextSpan) -> Map<u64, SurfaceExprId> fails { ProofScopeGap } {
+    let rows = Map.new<u64, SurfaceExprId>()
+    for i in 0..s.exprs.len() {
+        let at = s.exprs[i].span
+        if at.lo < span.lo || at.hi > span.hi { continue }
+        match s.exprs[i].kind {
+            .Let | .TailLoop | .For => {
+                let key = proof_source_span(at.lo, at.hi)
+                if rows.contains(key) { fail proof_scope_gap("ambiguous source binder") }
+                rows.insert(key, Ordinal.of(i))
+            }
+            _ => ()
+        }
+    }
+    rows
+}
+
+/// Slot numbers include parameters. A repeated or missing presentation
+/// binding cannot be repaired by searching for another local with that name.
+priv fn proof_local_slots(g: blood.cfg.Cfg, presented: Presentation) -> Map<u32, TyId> fails { ProofScopeGap } {
+    let slots = Map.new<u32, TyId>()
+    for local in g.locals.rows {
+        let .Some(slot) = local.pres_local else { continue }
+        if slot.to_u64() >= presented.locals.len() || slots.contains(slot) {
+            fail proof_scope_gap("invalid checked local presentation slot")
+        }
+        slots.insert(slot, local.ty)
+    }
+    slots
+}
+
+priv fn proof_binding_type(names: Vec<str>, slots: Map<u32, TyId>, slot: Option<u32>, name: str, n: u64) -> TyId fails { ProofScopeGap } {
+    let .Some(k) = slot else { fail proof_scope_gap("missing resolved binder") }
+    let i = k.to_u64()
+    if i < n || i >= names.len() || names[i] != name { fail proof_scope_gap("wrong checked binder") }
+    slots.get_cloned(k) ?? fail proof_scope_gap("unmapped checked binder")
+}
+
+priv fn proof_checked_locals(s: Surface, checked: Checked, p: blood.resolve.Presented, types: Map<u64, Hash>,
+                             mut out: ProofHostOwner) fails { ProofScopeGap } {
+    let d = checked.def
+    let budget = (d.exprs.len() + d.pats.len()) * 16 + 16384
+    let table = scoped_pres_locals(d, 512, budget) ?? fail proof_scope_gap("incomplete checked binder walk")
+    let slots = proof_local_slots(checked.cfg, p.presentation)?
+    let src = proof_source_binders(s, s.exprs[out.body.index()].span)?
+    let seen = Set.new<u64>()
+    for i in 0..d.exprs.len() {
+        let key = proof_source_span(p.expr_offsets[i], p.expr_ends[i])
+        let .Some(host) = src.get_cloned(key) else { continue }
+        if !seen.insert(key) { fail proof_scope_gap("ambiguous checked binder") }
+        let n = out.params.len()
+        match s.exprs[host.index()].kind {
+            .Let { name, .. } => {
+                if !(d.exprs[i] is .Let) { fail proof_scope_gap("missing checked let") }
+                let t = proof_binding_type(p.presentation.locals, slots, table.expr_at(i), name, n)?
+                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)? })
+            }
+            .For { pat, .. } => {
+                let .For { each } = d.exprs[i] else { fail proof_scope_gap("missing checked for") }
+                if pat.index() >= s.pats.len() { fail proof_scope_gap("missing checked for pattern") }
+                let .Name { path } = s.pats[pat.index()].kind else { continue }
+                let t = proof_binding_type(p.presentation.locals, slots, table.pat_at(each.binder.id), path, n)?
+                out.locals.push(ProofLocalType { host, ty: proof_checked_key(checked.cfg, types, t)? })
+            }
+            .TailLoop { init, .. } => {
+                let .TailLoop { inits, .. } = d.exprs[i] else { fail proof_scope_gap("missing checked loop") }
+                if init.len() != inits.len() { fail proof_scope_gap("wrong checked loop arity") }
+                for j in 0..init.len() {
+                    let t = proof_binding_type(p.presentation.locals, slots, table.binder_at(i, j), init[j].name, n)?
+                    out.locals.push(ProofLocalType { host, index: j.to_u32(), ty: proof_checked_key(checked.cfg, types, t)? })
+                }
+            }
+            _ => fail proof_scope_gap("wrong source binder")
+        }
+    }
+    if seen.len() != src.len() { fail proof_scope_gap("incomplete checked source binding map") }
+}
+
+priv fn proof_checked_at(s: Surface, body: SurfaceExprId, seat: ProofSeat, checked: Checked,
+                         p: blood.resolve.Presented, types: Map<u64, Hash>) -> ProofHostOwner fails { ProofScopeGap } {
+    let .Fn { func } = checked.def.kind else { fail proof_scope_gap("expected checked function") }
+    let .Fn { func: raw } = p.draft.def.kind else { fail proof_scope_gap("expected resolved function") }
+    let g = checked.cfg
+    if !proof_seat_valid(seat, true) || seat.body != g.header.hash || (seat.surface is .Some(id) && id != body) ||
+        body.index() >= s.exprs.len() || !(s.exprs[body.index()].kind is .Block) || (try g.validate()) is .Err {
+        fail proof_scope_gap("invalid checked function attachment")
+    }
+    let id = func.body.id
+    let count = checked.def.exprs.len()
+    let at = s.exprs[body.index()].span
+    if id != raw.body.id || id >= count || p.draft.def.exprs.len() != count || p.expr_offsets.len() != count ||
+        p.expr_ends.len() != count || p.expr_offsets[id] < at.lo || p.expr_offsets[id] > p.expr_ends[id] ||
+        p.expr_ends[id] > at.hi || (p.draft.open.len() == 0 && checked.def.stem != p.draft.def.stem) {
+        fail proof_scope_gap("unmatched checked function body")
+    }
+    let params = proof_parameters_at(s, body, .Some(p.presentation.name.clone()))?
+    if params.len() != func.params.len() || params.len() != raw.params.len() || params.len() != g.header.param_count.to_u64() ||
+        params.len() > p.presentation.locals.len() { fail proof_scope_gap("unmatched checked parameters") }
+    proof_checked_catalog(g, types)?
+    let out = ProofHostOwner { body, seat, params: [], result: proof_checked_key(g, types, g.header.ret)? }
+    for i in 0..params.len() {
+        let slot = g.locals.rows[i]
+        if slot.pres_local != .Some(i.to_u32()) || slot.binder != params[i].binder || p.presentation.locals[i] != params[i].name {
+            fail proof_scope_gap("wrong checked parameter")
+        }
+        out.params.push(proof_checked_key(g, types, slot.ty)?)
+    }
+    proof_checked_locals(s, checked, p, types, mut out)?
+    out
+}
+
+/// Only the original graph of a checked function can supply a host. A
+/// reindexed or expanded body needs a new correspondence. Composite keys
+/// use Ordinal.index(ty) in this CFG and come from the checked sort catalog.
+pub fn proof_checked_owner(tree: Surface, body: SurfaceExprId, seat: ProofSeat, checked: Checked,
+                           presented: blood.resolve.Presented, types: Map<u64, Hash> = Map.new<u64, Hash>()) -> Result<ProofHostOwner, str> {
+    try { .Ok(proof_checked_at(tree, body, seat, checked, presented, types)?) } catch {
+        ProofScopeGap { message } => .Err(move message)
+    }
+}

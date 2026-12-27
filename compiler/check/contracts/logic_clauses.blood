@@ -1,0 +1,119 @@
+/// The surface parser restricts clause positions. Binding checks apply
+/// to each clause in order, without exporting temporary result binders.
+namespace blood.check;
+
+priv fn logic_predicate(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                        id: blood.ProofTermId) fails { LogicFault } {
+    let _ = logic_term(tree, env, mut out, mut frame, id, .Some(logic_boolean()), 0)?
+}
+
+priv fn logic_frame_places(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                           places: blood.ProofFrame) fails { LogicFault } {
+    for id in places.places {
+        let word = logic_root(tree, id)?
+        let binding = logic_name(frame, word.name) ?? fail logic_fault(word.span, "unavailable frame root")
+        if !frame.names.any(|n| n.binding == binding && n.writable) { fail logic_fault(word.span, "expected a writable frame root") }
+        let _ = logic_term(tree, env, mut out, mut frame, id, .None, 0)?
+    }
+}
+
+priv fn logic_predicate_bound(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings,
+                              mut frame: LogicFrame, word: blood.ProofWord, role: blood.ProofRole, ty: LogicType,
+                              predicate: blood.ProofTermId) fails { LogicFault } {
+    let count = frame.names.len()
+    defer { frame.names.truncate(count) }
+    logic_bind(mut frame, mut out, word, role, ty)?
+    logic_predicate(tree, env, mut out, mut frame, predicate)?
+}
+
+priv fn logic_group(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                    params: Vec<blood.ProofBinder>, role: blood.ProofRole) fails { LogicFault } {
+    for p in params {
+        if frame.names.any(|v| v.word == p.word.name) { fail logic_fault(p.word.span, "duplicate parameter") }
+        let ty = logic_annotation(tree, env, mut out, p.ty, p.word.span)?
+        logic_bind(mut frame, mut out, p.word, role, ty)?
+    }
+}
+
+priv fn logic_header(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                     header: blood.ProofHeader, owner: blood.Hash, result: blood.Hash) fails { LogicFault } {
+    let seen = Set.new<blood.Hash>()
+    for c in header.clauses {
+        frame.at_start = c.kind is .Requires | .Succeeds
+        defer { frame.at_start = false }
+        match c.kind {
+            .Requires { predicate } | .Invariant { predicate } | .Succeeds { predicate } =>
+                logic_predicate(tree, env, mut out, mut frame, predicate)?
+            .Ensures { result: binder, predicate } => {
+                if binder is .Some(word) {
+                    let ty = logic_get(env, result, word.span)?
+                    logic_predicate_bound(tree, env, mut out, mut frame, word, .Result, ty, predicate)?
+                } else { logic_predicate(tree, env, mut out, mut frame, predicate)? }
+            }
+            .Ghost { params } => logic_group(tree, env, mut out, mut frame, params, .GhostParam)?
+            .Decreases { terms } => {
+                if terms.len() == 0 { fail logic_fault(c.span, "missing termination measure") }
+                for term in terms {
+                    let _ = logic_term(tree, env, mut out, mut frame, term, .Some(logic_math(true)), 0)?
+                }
+            }
+            .Modifies { frame: places } => logic_frame_places(tree, env, mut out, mut frame, places)?
+            .Fails { rows } => {
+                for row in rows {
+                    let ty = logic_annotation(tree, env, mut out, .Blood { id: row.ty }, row.span)?
+                    let errors = env.failures.get_view(owner) ?? fail logic_fault(row.span, "missing checked failure signature")
+                    if !errors.contains(ty.key) || !seen.insert(ty.key) {
+                        fail logic_fault(row.span, "unknown or duplicate failure row")
+                    }
+                    if row.guard is .Some(g) {
+                        frame.at_start = true
+                        logic_predicate(tree, env, mut out, mut frame, g)?
+                        frame.at_start = false
+                    }
+                    logic_predicate_bound(tree, env, mut out, mut frame, row.binder, .Error, ty, row.predicate)?
+                    if row.frame is .Some(places) { logic_frame_places(tree, env, mut out, mut frame, places)? }
+                }
+            }
+            .OnlyErrors => ()
+        }
+    }
+}
+
+priv fn logic_steps(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings, mut frame: LogicFrame,
+                    steps: Vec<blood.ProofStep>) fails { LogicFault } {
+    for step in steps {
+        match step.kind {
+            .Assert { predicate } => logic_predicate(tree, env, mut out, mut frame, predicate)?
+            .Apply { call } => {
+                let reference = blood.ProofRef.Plain
+                let t = logic_invoke(tree, env, mut out, mut frame, call, mut reference, true, 0)?
+                let key = blood.Ordinal.index(call).to_u32()
+                if !(t.sort is .Unit) || out.terms.contains(key) { fail logic_fault(step.span, "invalid lemma application") }
+                out.terms.insert(key, blood.ProofUse { ty: t.key, referent: reference })
+            }
+            .Ghost { word, ty, value } => {
+                if frame.names.any(|v| v.word == word.name) { fail logic_fault(word.span, "duplicate ghost name") }
+                let hint: Option<LogicType> = if ty is .Some(t) { .Some(logic_annotation(tree, env, mut out, t, word.span)?) } else { .None }
+                let actual = logic_term(tree, env, mut out, mut frame, value, hint, 0)?
+                logic_bind(mut frame, mut out, word, .Ghost, actual)?
+            }
+            .Set { word, value } => {
+                let v = logic_name(frame, word.name) ?? fail logic_fault(word.span, "unknown ghost binding")
+                if !(v.referent is .Binding { role: .Ghost, .. }) { fail logic_fault(word.span, "set may change only ghost locals") }
+                let t = logic_get(env, v.ty, word.span)?
+                let _ = logic_term(tree, env, mut out, mut frame, value, .Some(t), 0)?
+                out.binders.insert(word.span.lo, v)
+            }
+            .Snapshot { word } => {
+                if frame.snapshots.any(|s| s.word == word.name) || frame.next == std.u32.MAX {
+                    fail logic_fault(word.span, "duplicate or excessive snapshot label")
+                }
+                let label = blood.ProofUse { ty: blood.zero_hash(), referent: .Binding { role: .Snapshot, scope: frame.scope, index: frame.next } }
+                frame.next += 1
+                out.binders.insert(word.span.lo, label)
+                let saved = [v.binding for v in frame.names if v.available]
+                frame.snapshots.push(LogicSnapshot { word: word.name.clone(), label, saved: move saved })
+            }
+        }
+    }
+}

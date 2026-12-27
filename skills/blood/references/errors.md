@@ -20,6 +20,11 @@ missing `entry:`. The table follows `compiler/ir/codes.blood` in declaration ord
 The parser can report a specific code such as `unclosed_delimiter` or fall back to
 `syntax_error`. For runtime traps and CLI refusals, see [traps.md](traps.md).
 
+In a proof clause, `syntax_error` can also report a binding or type error. For
+`unavailable logical observation`, check the name at the caret. Introduce a ghost before
+its first use. Keep each result, error or quantified name inside its own predicate.
+A successful check establishes scope and types. Logical claims still need proof.
+
 | Code | Raised when | Fix |
 |---|---|---|
 | `store_error` | the store refused a read or write | retry, and report it if it repeats |

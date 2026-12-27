@@ -251,6 +251,26 @@ test "editor drift: zed and nvim query files are byte-identical to the tree-sitt
     }
 }
 
+test "editor drift: proof annotations have contextual highlights and ordinary names stay available" {
+    provide { std.os.Libc } {
+        let grammar = editor_drift_read_text(ED_GRAMMAR_JS)?
+        let proof = editor_drift_between(grammar, "proof_keyword: _ => choice(", "),")?
+        let tm = editor_drift_read_json(ED_TMLANG_JSON)?
+        let repo = tm.get("repository")?
+        let local = editor_drift_tm_match(repo, "proof-keywords")?
+        let ordinary = editor_drift_tm_match(repo, "keyword-other")?
+        for word in ["succeeds", "only_errors", "when", "modifies", "invariant", "decreases", "ghost",
+                     "set", "snapshot", "apply", "forall", "exists", "old", "math"] {
+            assert editor_drift_has_word(proof, word) && editor_drift_has_word(local, word)
+            assert !editor_drift_has_word(ordinary, word)
+        }
+        assert grammar.contains("alias($$.proof_item, $$.fn_item)") && grammar.contains("alias('@proof', $$.attribute)")
+        let _ = repo.get("proof")?
+        let plain = parse("fn old(spec: bool) -> bool { spec }")?
+        assert plain.proofs.sections.len() == 0 && plain.proofs.items.len() == 0
+    }
+}
+
 test "editor drift: required editor files exist and textmate json parses" {
     provide { std.os.Libc } {
         let required: Vec<str> = [

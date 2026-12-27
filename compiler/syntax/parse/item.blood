@@ -103,6 +103,13 @@ priv fn item_fn(mut c: ParseCursor, mut tree: Surface, move name: str, lo: u32, 
     let (needs_row, fails_row) = parse_needs_and_fails_rows(mut c, mut tree, !is_extern, forwards)?
     if at_ctx(c, ContextWord.Where) { fail parse_gap(peek_lo(c), "a function takes no `where` clause; write bounds inline on the type parameter, e.g. fn f<T: Trait>(...)") }
     let contracts: Vec<SurfaceContract> = if is_extern { [] } else { parse_contracts(mut c, mut tree)? }
+    if proof_marker(c, .LBrace) && !(owner is .File | .Impl) {
+        fail parse_gap(peek_lo(c), "a proof header requires a free function or concrete method")
+    }
+    let header = optional_proof_header(mut c, mut tree, .Function)?
+    if header is .Some(h) && h.clauses[0].kind is .Ghost { params: ghosts } {
+        proof_ghost_names(params, ghosts)?
+    }
     let extern_binding: Option<SurfaceSymbol> = if is_extern {
         match objc_binding {
             Option.Some(ob) => {
@@ -129,6 +136,7 @@ priv fn item_fn(mut c: ParseCursor, mut tree: Surface, move name: str, lo: u32, 
         SurfaceItemKind.Sig { generics, params, ret, needs_row, fails_row }
     } else {
         let body = item_block(mut c, mut tree)?
+        if move header is .Some(h) { tree.proofs.sections.push(.Header { body, header: move h }) }
         SurfaceItemKind.Fn { generics, params, ret, needs_row, fails_row, body }
     };
     SurfaceItem { name, kind, contracts, span: parsed_span(c, lo), from_clause, intrinsic, extern_binding }

@@ -1,0 +1,98 @@
+/// Convert transient term ids into a location inside one checked attachment.
+/// The result is an inventory of obligations. It grants no proof credit.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub struct LogicCondition {
+    pub node: u64
+    pub positive: bool
+}
+
+@derive(Eq)
+pub struct LogicObligation {
+    pub attachment: u64
+    pub node: u64
+    pub check: LogicCheck
+    pub guards: Vec<LogicCondition> = []
+}
+
+pub struct LogicalUnit {
+    pub proof: blood.codec.LocatedProof
+    pub obligations: Vec<LogicObligation> = []
+    /// Executable binders by checked owner, scope and slot. Scope zero
+    /// holds parameters. These source coordinates never enter proof bytes.
+    pub sources: Map<(blood.Hash, u32, u32), blood.SurfaceExprId> = Map.new()
+}
+
+priv fn logical_site(tree: blood.Surface, locations: Map<u32, (u64, u64)>, term: blood.ProofTermId,
+                     source: blood.TextSpan) -> (u64, u64) fails { LogicFault } {
+    // Parentheses have no canonical node. Find their actual operand.
+    let current = term
+    for _ in 0..128 {
+        let i = blood.Ordinal.index(current)
+        if i >= tree.proofs.terms.len() { break }
+        if locations.lookup(i.to_u32()) is .Some(site) { return site }
+        let .Group { term: child } = tree.proofs.terms[i].kind else { break }
+        current = child
+    }
+    fail logic_fault(source, "missing source for a checked proof operation")
+}
+
+priv fn logical_obligations(tree: blood.Surface, move proof: blood.codec.LocatedProof, demands: Vec<LogicDemand>,
+                            source: blood.TextSpan) -> LogicalUnit fails { LogicFault } {
+    let locations = Map.new<u32, (u64, u64)>()
+    for i in 0..proof.origins.len() {
+        for j in 0..proof.origins[i].len() {
+            let origin = proof.origins[i][j]
+            if origin.term is .Some(t) {
+                let key = blood.Ordinal.index(t).to_u32()
+                if locations.contains(key) { fail logic_fault(origin.span, "repeated proof origin") }
+                locations.insert(key, (i, j))
+            }
+        }
+    }
+    let obligations: Vec<LogicObligation> = []
+    for d in demands {
+        let (attachment, node) = logical_site(tree, locations, d.term, source)?
+        let span = proof.origins[attachment][node].span
+        let row = LogicObligation { attachment, node, check: d.check }
+        for guard in d.guards {
+            let (owner, index) = logical_site(tree, locations, guard.term, span)?
+            if owner != attachment || index >= node || proof.definition.attachments[owner].nodes[index].resolved.ty != blood.proof_builtin_type("bool") {
+                fail logic_fault(span, "invalid path condition for a partial operation")
+            }
+            row.guards.push(LogicCondition { node: index, positive: guard.positive })
+        }
+        obligations.push(move row)
+    }
+    LogicalUnit { proof: move proof, obligations: move obligations }
+}
+
+/// Rebind every reference, regardless of whether a stored definition exists.
+/// A stored record from another body or specialization cannot supply facts.
+pub fn check_logical_unit(tree: blood.Surface, owners: Vec<blood.ProofHostOwner>, declarations: Vec<blood.ProofSeat>,
+                          env: LogicCatalog, stored: Option<Vec<u8>> = .None) -> LogicalUnit fails { LogicFault } {
+    let source = tree.ns_span ?? blood.TextSpan { lo: 0, hi: 0 }
+    let inventory = match blood.proof_inventory(tree, owners, declarations) {
+        .Ok(v) => move v
+        .Err(reason) => fail logic_fault(source, reason)
+    }
+    let sources = Map.new<(blood.Hash, u32, u32), blood.SurfaceExprId>()
+    for i in 0..inventory.hosts.len() {
+        let owner = inventory.bindings.sections[i].owner
+        for value in inventory.hosts[i].visible {
+            if value.source is .Some(id) && value.binding.referent is .Binding { scope, index, .. } {
+                sources.insert((owner, scope, index), id)
+            }
+        }
+    }
+    let bound = bind_logic(tree, env, move inventory)?
+    let located = if stored is .Some(bytes) {
+        blood.codec.restore_proofs(bytes.view_of(), tree, bound.bindings) ?? fail logic_fault(source, "proof definition changed")
+    } else {
+        blood.codec.lower_proofs(tree, bound.bindings) ?? fail logic_fault(source, "invalid or excessive proof definition")
+    }
+    let unit = logical_obligations(tree, move located, bound.demands, source)?
+    unit.sources = move sources
+    unit
+}

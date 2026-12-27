@@ -1,0 +1,93 @@
+/// Local logical declarations live only in their source file. Their checked
+/// identities drive navigation even when a quantified binder shadows a formal.
+namespace blood.drive;
+
+priv struct LspProofDecl {
+    priv name: str
+    priv signature: str
+    priv docs: str
+    priv span: blood.lsp.ByteSpan
+    priv selection: blood.lsp.ByteSpan
+}
+
+priv fn lsp_proof_span(s: blood.TextSpan) -> blood.lsp.ByteSpan {
+    blood.lsp.ByteSpan.new(s.lo.to_u64(), s.hi.to_u64())
+}
+
+priv fn lsp_proof_index(mut ctx: LspNavCtx, tree: blood.Surface, text: str) -> Vec<LspProofDecl> {
+    if tree.proofs.sections.len() == 0 { return [] }
+    let unit = blood.check.logical_for_path(tree, ctx.origin.rel) ?? return []
+    let facts = unit.proof
+    let declarations = Map.new<blood.Hash, blood.lsp.ByteSpan>()
+    let names = Map.new<(blood.Hash, u32, u32), blood.lsp.ByteSpan>()
+    // Forward calls and nested binders need the completed declaration table.
+    for i in 0..facts.definition.attachments.len() {
+        let a = facts.definition.attachments[i]
+        for j in 0..a.nodes.len() {
+            let node = a.nodes[j]
+            let .Some(word) = facts.origins[i][j].word else { continue }
+            let span = lsp_proof_span(word.span)
+            match node.code {
+                .Spec | .Lemma => declarations.insert(a.seat.owner, span)
+                .Binder | .Ghost | .Snapshot | .Ensures | .ErrorPost => {
+                    if node.resolved.referent is .Binding { scope, index, .. } {
+                        names.insert((a.seat.owner, scope, index), span)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for i in 0..facts.definition.attachments.len() {
+        let a = facts.definition.attachments[i]
+        for j in 0..a.nodes.len() {
+            let node = a.nodes[j]
+            let at = facts.origins[i][j]
+            match node.resolved.referent {
+                .Spec { id } | .Lemma { id } => {
+                    let t = at.term ?? continue
+                    let .Call { path, .. } = tree.proofs.terms[blood.Ordinal.index(t)].kind else { continue }
+                    let dest = declarations.lookup(id) ?? continue
+                    let span = lsp_proof_span(tree.proofs.terms[blood.Ordinal.index(path)].span)
+                    ctx.out.push(LspNavSpan { span, target: .Local { span: dest } })
+                }
+                .Binding { role, scope, index } => {
+                    if !(node.code is .Name | .Label | .Set) { continue }
+                    let word = at.word ?? continue
+                    let key = (a.seat.owner, scope, index)
+                    let dest = if role is .Local | .Parameter {
+                        let host = unit.sources.lookup(key) ?? continue
+                        ctx.proof_binders.lookup((blood.Ordinal.index(host), index)) ?? continue
+                    } else { names.lookup(key) ?? continue }
+                    ctx.out.push(LspNavSpan { span: lsp_proof_span(word.span), target: .Local { span: dest } })
+                }
+                _ => ()
+            }
+        }
+    }
+    let docs: Vec<LspProofDecl> = []
+    for decl in tree.proofs.items {
+        let src = blood.print.proof_snippet(tree, text, decl)
+        let name = decl.name.name
+        let kind = if decl.kind is .Spec { "spec" } else { "lemma" }
+        let signature = extract_def_sig(src, blood.declared_join(decl.ns, name), kind)
+        docs.push(LspProofDecl { name: name.clone(), signature, docs: extract_def_doc_summary(src),
+            span: lsp_proof_span(decl.span), selection: lsp_proof_span(decl.name.span) })
+    }
+    docs
+}
+
+priv fn lsp_proof_hover(be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64) -> Option<blood.lsp.Hover> {
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return .None
+    if nav.proofs.len() == 0 { return .None }
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    if snap.text != doc.text { return .None }
+    let hit = lsp_doc_nav_lookup(nav, offset)
+    for d in nav.proofs {
+        let span = if d.selection.contains(offset) { d.selection }
+            else if hit is .Some(h) && h.target is .Local { span: to } && to == d.selection { h.span }
+            else { continue }
+        return blood.lsp.build_hover(d.signature, d.docs, "Proof-only declaration", .Some(span), doc.index, doc.text, be.encoding)
+    }
+    .None
+}

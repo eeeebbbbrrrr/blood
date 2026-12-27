@@ -1,0 +1,195 @@
+/// Type and effect checks for proof terms. Resolved identities, including
+/// every generic substitution, enter from the checked lexical environment.
+/// The checker never dispatches an executable operator to prove a claim.
+namespace blood.check;
+
+pub struct LogicFault { pub span: blood.TextSpan, pub reason: str }
+
+@derive(Copy, Eq)
+pub enum LogicSort {
+    Bool
+    Unit
+    Machine { bits: u8, signed: bool }
+    Integer
+    Natural
+    Nominal
+    Sequence { element: blood.Hash }
+    Inductive
+}
+
+@derive(Copy, Eq)
+pub struct LogicType { pub key: blood.Hash, pub sort: LogicSort }
+
+pub struct LogicField {
+    pub owner: blood.Hash
+    pub word: str
+    pub index: u32
+    pub ty: LogicType
+    pub accessible: bool
+}
+
+pub struct LogicCall {
+    pub name: str
+    pub id: blood.Hash
+    pub ns: str = ""
+    pub exported: bool = false
+    pub lemma: bool
+    pub params: Vec<LogicType>
+    pub result: LogicType
+    pub evidence: blood.Hash
+    pub type_args: Vec<blood.Hash> = []
+    pub accessible: bool
+    pub pure: bool
+}
+
+pub struct LogicName {
+    pub word: str
+    pub binding: blood.ProofUse
+    pub available: bool
+    pub at_entry: bool = false
+    pub writable: bool = false
+}
+
+/// Record the exact operand that guards a partial term. Proof lowering
+/// follows the same short circuit and branch conditions as this traversal.
+@derive(Copy, Eq)
+pub struct LogicGuard { pub term: blood.ProofTermId, pub positive: bool }
+
+@derive(Copy, Eq)
+pub enum LogicCheck {
+    Arithmetic
+    Index
+    Natural
+    Narrow
+    Spec
+    Lemma
+}
+
+pub struct LogicDemand {
+    pub term: blood.ProofTermId
+    pub check: LogicCheck
+    pub guards: Vec<LogicGuard>
+}
+
+/// Keys of reachable type applications are supplied by checked resolution.
+/// This also prevents an inaccessible host type from becoming visible in
+/// another module just because a proof happens to know its spelling.
+pub struct LogicCatalog {
+    pub types: Map<blood.Hash, LogicSort> = Map.new()
+    pub named: Map<u32, blood.Hash> = Map.new()
+    pub fields: Vec<LogicField> = []
+    pub calls: Vec<LogicCall> = []
+    pub owners: Map<blood.Hash, (str, bool)> = Map.new()
+    pub failures: Map<blood.Hash, Vec<blood.Hash>> = Map.new()
+    pub ghost_args: Map<u32, Vec<LogicType>> = Map.new()
+}
+
+pub struct LogicSnapshot {
+    pub word: str
+    pub label: blood.ProofUse
+    pub saved: Vec<blood.ProofUse>
+}
+
+pub struct LogicFrame {
+    pub names: Vec<LogicName> = []
+    pub scope: u32 = 0
+    pub ns: str = ""
+    pub public_claim: bool = false
+    pub next: u32 = 0
+    pub guards: Vec<LogicGuard> = []
+    pub demands: Vec<LogicDemand> = []
+    pub entry: bool = false
+    pub at_start: bool = false
+    pub capture: Option<u64> = .None
+    pub snapshots: Vec<LogicSnapshot> = []
+    pub remaining: u64 = 65536
+}
+
+priv fn logic_fault(span: blood.TextSpan, reason: str) -> LogicFault {
+    LogicFault { span, reason: reason.clone() }
+}
+
+priv fn logic_builtin(word: str) -> Option<LogicType> {
+    let sort: LogicSort = match word {
+        "bool" => .Bool
+        "()" => .Unit
+        _ => {
+            let scalar = blood.codec.scalar_spelled(word)?
+            let row = blood.codec.scalar_row(scalar)
+            if row.float { return .None }
+            .Machine { bits: row.bits, signed: row.signed }
+        }
+    }
+    .Some(LogicType { key: blood.proof_builtin_type(word), sort })
+}
+
+priv fn logic_math(natural: bool) -> LogicType {
+    LogicType { key: blood.proof_math_type(natural), sort: if natural { .Natural } else { .Integer } }
+}
+
+priv fn logic_boolean() -> LogicType { LogicType { key: blood.proof_builtin_type("bool"), sort: .Bool } }
+
+priv fn logic_number(t: LogicType) -> bool { t.sort is .Machine | .Integer | .Natural }
+
+priv fn logic_get(env: LogicCatalog, key: blood.Hash, span: blood.TextSpan) -> LogicType fails { LogicFault } {
+    if key == blood.zero_hash() { fail logic_fault(span, "missing observation type") }
+    for word in ["bool", "()", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        if key == blood.proof_builtin_type(word) && logic_builtin(word) is .Some(t) { return t }
+    }
+    if key == blood.proof_math_type(true) { return logic_math(true) }
+    if key == blood.proof_math_type(false) { return logic_math(false) }
+    let sort = env.types.lookup(key) ?? fail logic_fault(span, "unknown observation type")
+    if !(sort is .Nominal | .Sequence | .Inductive) { fail logic_fault(span, "invalid logical type identity") }
+    LogicType { key, sort }
+}
+
+priv fn logic_annotation(tree: blood.Surface, env: LogicCatalog, mut out: blood.ProofBindings,
+                         ty: blood.ProofLogicType, span: blood.TextSpan) -> LogicType fails { LogicFault } {
+    match ty {
+        .Integer => logic_math(false)
+        .Natural => logic_math(true)
+        .Blood { id } => {
+            let i = blood.Ordinal.index(id)
+            if i >= tree.types.len() { fail logic_fault(span, "missing proof type") }
+            let src = tree.types[i]
+            let value = if env.named.lookup(i.to_u32()) is .Some(key) {
+                logic_get(env, key, src.span)?
+            } else if src.kind is .Path { name, args } && args.len() == 0 {
+                logic_builtin(name) ?? fail logic_fault(src.span, "unresolved type in proof")
+            } else if src.kind is .Unit {
+                LogicType { key: blood.proof_builtin_type("()"), sort: .Unit }
+            } else { fail logic_fault(src.span, "unresolved proof type application") }
+            out.types.insert(i.to_u32(), value.key)
+            value
+        }
+    }
+}
+
+priv fn logic_name(frame: LogicFrame, name: str) -> Option<blood.ProofUse> {
+    for n in 0..frame.names.len() {
+        let item = frame.names[frame.names.len() - n - 1]
+        if item.word == name {
+            if item.binding.referent is .Binding { role: .Quantified, .. } | .Constant { return .Some(item.binding) }
+            if frame.capture is .Some(at) {
+                if at >= frame.snapshots.len() || !frame.snapshots[at].saved.contains(item.binding) { return .None }
+            } else if frame.entry || frame.at_start {
+                if !item.at_entry { return .None }
+            } else if !item.available { return .None }
+            if item.binding.referent is .Binding { role: .Snapshot, .. } { return .None }
+            return .Some(item.binding)
+        }
+    }
+    .None
+}
+
+priv fn logic_bind(mut frame: LogicFrame, mut out: blood.ProofBindings, word: blood.ProofWord,
+                   role: blood.ProofRole, ty: LogicType) fails { LogicFault } {
+    if word.name == "" || frame.next == std.u32.MAX || out.binders.contains(word.span.lo) {
+        fail logic_fault(word.span, "invalid or repeated proof binder")
+    }
+    let binding = blood.ProofUse { ty: ty.key, referent: .Binding { role, scope: frame.scope, index: frame.next } }
+    frame.next += 1
+    out.binders.insert(word.span.lo, binding)
+    frame.names.push(LogicName { word: word.name.clone(), binding, available: true,
+        at_entry: role is .Formal | .GhostParam | .Parameter })
+}

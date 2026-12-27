@@ -1,0 +1,93 @@
+namespace blood.codec;
+
+/// The root identifies the host. The ordered children of a header or step
+/// identify the observation point, including distinct entry and error facts.
+/// Examples of meaningful empty lists are fails {} and modifies().
+@derive(Eq, Copy)
+pub enum ProofCode {
+    Header, Loop, Local, Arguments, Spec, Lemma
+    Formals, ReturnType, Body, Steps
+    Requires, Ensures, Succeeds, Fails, OnlyErrors, Frame, Decreases, GhostParams, Invariant
+    Row, When, ErrorPost
+    Ghost, Set, Snapshot, Assert, Apply
+    Binder, TypeArg, Label
+    Literal, Name, Field, Index, Unary, Binary, If, Call, Forall, Exists, Old
+    Int, Nat, Len, Size, Narrow
+}
+
+/// Preorder. Arity counts direct children. Type keys and declaration identities
+/// come from resolution. Grouping, source offsets and binder spelling are absent.
+@derive(Eq)
+pub struct ProofNode {
+    pub code: ProofCode
+    pub arity: u64 = 0
+    pub resolved: blood.ProofUse = blood.ProofUse { ty: blood.zero_hash() }
+    /// Only present on Call. TypeArg children include inferred arguments.
+    pub evidence: blood.Hash = blood.zero_hash()
+    pub op: u8 = 0
+    pub literal: str = ""
+}
+
+@derive(Eq)
+pub struct ProofAttachment {
+    /// Only semantic fields survive. The temporary surface index is cleared.
+    pub seat: blood.ProofSeat
+    pub before: u64 = 0
+    pub occurrence: u32 = 0
+    pub visibility: u8 = 0
+    pub nodes: Vec<ProofNode> = []
+}
+
+@derive(Eq)
+pub struct ProofDefinition {
+    pub scopes: Vec<blood.ProofOwnerScopes>
+    pub attachments: Vec<ProofAttachment> = []
+}
+
+/// Parallel to attachments and then nodes. The first origin locates the
+/// opening marker. Keep the source tree for paths, expansion sites and names.
+pub struct ProofOrigin {
+    pub span: blood.TextSpan
+    pub word: Option<blood.ProofWord> = .None
+    pub term: Option<blood.ProofTermId> = .None
+}
+
+pub struct LocatedProof {
+    pub definition: ProofDefinition
+    pub origins: Vec<Vec<ProofOrigin>> = []
+}
+
+priv const PROOF_NODES: u64 = 65536
+priv const PROOF_DEPTH: u64 = 128
+priv const PROOF_BYTES: u64 = 8388608
+
+/// Wire order, independent of enum layout. Reserve the next version for
+/// changes to these tags, the host model or the meaning of a node.
+priv const PROOF_CODES: [ProofCode; 46] = [
+    .Header, .Loop, .Local, .Arguments, .Spec, .Lemma,
+    .Formals, .ReturnType, .Body, .Steps,
+    .Requires, .Ensures, .Succeeds, .Fails, .OnlyErrors, .Frame, .Decreases, .GhostParams, .Invariant,
+    .Row, .When, .ErrorPost,
+    .Ghost, .Set, .Snapshot, .Assert, .Apply,
+    .Binder, .TypeArg, .Label,
+    .Literal, .Name, .Field, .Index, .Unary, .Binary, .If, .Call, .Forall, .Exists, .Old,
+    .Int, .Nat, .Len, .Size, .Narrow,
+]
+
+priv const PROOF_ROLES: [blood.ProofRole; 9] = [
+    .Parameter, .Local, .Formal, .GhostParam, .Ghost, .Result, .Error, .Quantified, .Snapshot,
+]
+
+priv fn proof_role_tag(role: blood.ProofRole) -> u8 {
+    for i in 0..PROOF_ROLES.len() {
+        if PROOF_ROLES[i] == role { return i.to_u8() }
+    }
+    255
+}
+
+priv fn proof_tag(code: ProofCode) -> u8 {
+    for i in 0..PROOF_CODES.len() {
+        if PROOF_CODES[i] == code { return i.to_u8() }
+    }
+    255
+}

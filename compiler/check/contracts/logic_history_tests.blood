@@ -1,0 +1,55 @@
+namespace blood.check;
+
+test "proof origins survive expansion and specialization, including ghost obligations" {
+    let module = blood.digest("fixture", [1u8])
+    let producer = blood.digest("expander", [2u8])
+    let constructor = blood.digest("instance", [3u8])
+    let written = "fn read(x: u8) -> u8 @proof { ensures { r => r == x }; } { @proof { ghost y = x; assert y == 0 || 8u8 / y > 0; }; x }"
+    let unit = check_closed_logic(written, module)?
+    assert unit.obligations.len() == 1
+    let history = logical_history("read.blood", written, unit)?
+    let expanded = "\n\n$written"
+    let derived = check_closed_logic(expanded, module)?
+    retain_logical_origin(mut history, .Macro, producer, [], "expanded.blood", expanded, derived)?
+    let generated = expanded.replace("fn read", "fn copy_read")
+    let copied = check_closed_logic(generated, module)?
+    retain_logical_origin(mut history, .Derive, producer, [], "generated.blood", generated, copied)?
+    let wire = blood.codec.encode_proofs(copied.proof.definition)?
+    let reopened = check_closed_logic(generated, module, "", .Some(wire))?
+    let types: Vec<blood.Hash> = [blood.proof_builtin_type("u8")]
+    retain_logical_origin(mut history, .Specialize, constructor, types, "instance.blood", generated, reopened)?
+    assert history.versions.len() == 4
+    assert history.versions[0].locations[0][0].lo + 2 == history.versions[1].locations[0][0].lo
+    assert history.versions[0].definition == history.versions[1].definition
+    assert history.versions[0].source != history.versions[1].source
+    assert history.versions[2].definition == history.versions[3].definition
+    assert history.versions[3].arguments == types
+
+    let lost = generated.replace("@proof { ghost y = x; assert y == 0 || 8u8 / y > 0; };", "")
+    let fewer = check_closed_logic(lost, module)?
+    assert fewer.obligations.len() == 0
+    assert (try retain_logical_origin(mut history, .Specialize, constructor, types, "missing.blood", lost, fewer)) is .Err
+    let changed = generated.replace("8u8 / y", "9u8 / y")
+    let wrong = check_closed_logic(changed, module)?
+    assert wrong.obligations.len() == 1
+    assert (try retain_logical_origin(mut history, .Specialize, constructor, types, "changed.blood", changed, wrong)) is .Err
+    assert (try retain_logical_origin(mut history, .Specialize, constructor, [], "blank.blood", generated, copied)) is .Err
+    assert history.versions.len() == 4
+}
+
+test "multiple renamed hosts retain their own lexical scopes independently of digest order" {
+    let module = blood.digest("fixture", [9u8])
+    let producer = blood.digest("expander", [3u8])
+    let src = "fn f(x: u8) @proof { requires true; } {}\nfn g() { @proof { assert true; } }"
+    let history = logical_history("src", src, check_closed_logic(src, module)?)?
+    for name in ["copy1", "copy2", "copy3", "copy4"] {
+        let copy = src.replace("fn f", "fn $name")
+        retain_logical_origin(mut history, .Macro, producer, [], "dst", copy, check_closed_logic(copy, module)?)?
+    }
+    let changed = src.replace("x: u8", "x: bool")
+    let other = check_closed_logic(changed, module)?
+    assert (try retain_logical_origin(mut history, .Macro, producer, [], "bad", changed, other)) is .Err
+    let open = "fn f<T>(x: T) @proof { requires x == x; } {}"
+    let refused: Option<LogicalUnit> = try check_closed_logic(open, module)
+    assert refused is .None
+}

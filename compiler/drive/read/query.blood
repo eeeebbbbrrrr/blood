@@ -584,6 +584,8 @@ priv fn sig_push_space(mut out: Vec<u8>) {
 
 priv fn sig_is_modifier(s: str, lo: u64, hi: u64) -> bool {
     sig_word_eq(s, lo, hi, "priv")
+        || sig_word_eq(s, lo, hi, "spec")
+        || sig_word_eq(s, lo, hi, "lemma")
         || sig_word_eq(s, lo, hi, "copy")
         || sig_word_eq(s, lo, hi, "linear")
         || sig_word_eq(s, lo, hi, "extern")
@@ -867,7 +869,7 @@ priv fn sig_qualify_impl_target(header: str, display_name: str, target: ImplTarg
 }
 
 /// Extract a compact one-line qualified signature/header from a definition's stored source text,
-/// preserving `needs { ... }`, `from { ... }`, and `fails { ... }` clauses while stripping
+/// preserving effect rows and proof headers while stripping
 /// docs, attributes, and item bodies.
 pub fn extract_def_sig(source: str, display_name: str, kind: str) -> str {
     extract_def_sig_with(source, display_name, kind, .FromDisplay)
@@ -876,7 +878,10 @@ pub fn extract_def_sig(source: str, display_name: str, kind: str) -> str {
 priv fn extract_def_sig_with(source: str, display_name: str, kind: str, impl_target: ImplTarget) -> str {
     if kind == "test" { return "test $display_name" }
     let stop_eq = kind == "const" || kind == "bundle" || kind == "layer"
-    let n = source.len()
+    // Nested result binders, quantifiers and failure rows have braces and
+    // semicolons of their own. Only the parser knows where this header ends.
+    let proof_end = if source.contains("@proof") { blood.print.proof_signature_end(source) } else { Option<u64>.None }
+    let n = proof_end ?? source.len()
     let i = sig_skip_header_preamble(source)
     let out: Vec<u8> = []
     let paren: u64 = 0
@@ -921,7 +926,7 @@ priv fn extract_def_sig_with(source: str, display_name: str, kind: str, impl_tar
             i = i + 1
             continue
         }
-        if paren == 0 && bracket == 0 {
+        if proof_end is .None && paren == 0 && bracket == 0 {
             if b == ';' { break }
             if stop_eq && b == '=' { break }
             if b == '{' {
@@ -942,7 +947,10 @@ priv fn extract_def_sig_with(source: str, display_name: str, kind: str, impl_tar
     out.truncate(end)
     if out.len() == 0 { return "$kind $display_name" }
     let raw = try { bytes_to_utf8(out)? } catch { blood.drive_core.Corrupt { .. } => return "$kind $display_name" }
-    let named = sig_qualify_name(sig_strip_raw_idents(raw), display_name)
+    // In a proof r#old(x) calls a specification. Dropping the escape
+    // would display a reference to entry state instead.
+    let named = if proof_end is .Some { sig_qualify_name(raw, display_name) }
+        else { sig_qualify_name(sig_strip_raw_idents(raw), display_name) }
     if kind == "impl" { sig_qualify_impl_target(named, display_name, impl_target) } else { named }
 }
 

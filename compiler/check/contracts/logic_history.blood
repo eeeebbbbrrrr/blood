@@ -1,0 +1,110 @@
+/// Keep the type-checked proof clauses independent of generated code. A
+/// transformation receives its input before it emits the destination source.
+/// A successful comparison accounts for the clauses. It proves no theorem.
+namespace blood.check;
+
+@derive(Eq, Copy)
+pub enum LogicalChange { Written, Macro, Derive, Specialize }
+
+/// Each version names a concrete file, a checked definition and the operation
+/// that produced it. Each location addresses one node of that definition.
+pub struct LogicalOrigin {
+    pub change: LogicalChange
+    pub path: str
+    pub source: blood.Hash
+    pub definition: blood.Hash
+    pub producer: blood.Hash
+    pub arguments: Vec<blood.Hash> = []
+    pub locations: Vec<Vec<blood.TextSpan>> = []
+}
+
+pub struct LogicalHistory {
+    priv definition: blood.codec.ProofDefinition
+    priv obligations: Vec<LogicObligation>
+    pub versions: Vec<LogicalOrigin>
+}
+
+priv fn logical_locations(path: str, text: str, unit: LogicalUnit, kind: LogicalChange, producer: blood.Hash,
+                          arguments: Vec<blood.Hash>) -> LogicalOrigin fails { LogicFault } {
+    let at = blood.TextSpan { lo: 0, hi: 0 }
+    let v = unit.proof
+    if path == "" || v.definition.attachments.len() == 0 || v.origins.len() != v.definition.attachments.len() {
+        fail logic_fault(at, "missing checked proof origin")
+    }
+    let key = blood.codec.proof_definition_key(v.definition) ?? fail logic_fault(at, "invalid checked proof definition")
+    let out = LogicalOrigin { change: kind, path: path.clone(), source: blood.digest("blood.proof.source.v1", std.bytes.of_str(text)),
+        definition: key, producer, arguments: arguments.clone() }
+    for i in 0..v.origins.len() {
+        let spans: Vec<blood.TextSpan> = []
+        if v.origins[i].len() != v.definition.attachments[i].nodes.len() {
+            fail logic_fault(at, "missing generated proof location")
+        }
+        for node in v.origins[i] {
+            let span = node.span
+            if span.lo > span.hi || span.hi.to_u64() > text.len() { fail logic_fault(at, "invalid proof source range") }
+            spans.push(span)
+        }
+        out.locations.push(move spans)
+    }
+    move out
+}
+
+pub fn logical_history(path: str, text: str, unit: LogicalUnit) -> LogicalHistory fails { LogicFault } {
+    let origin = logical_locations(path, text, unit, .Written, blood.zero_hash(), [])?
+    LogicalHistory { definition: unit.proof.definition.clone(), obligations: unit.obligations.clone(), versions: [move origin] }
+}
+
+/// Only the checked executable identity may change on a transfer. The
+/// canonical typed terms, binding scopes, observation points, guards and
+/// obligations must survive. A specialization starts from an independently
+/// instantiated template with its selected types already applied.
+priv fn logical_transfer(before: blood.codec.ProofDefinition, after: blood.codec.ProofDefinition,
+                         at: blood.TextSpan) fails { LogicFault } {
+    if before.scopes.len() != after.scopes.len() || before.attachments.len() != after.attachments.len() {
+        fail logic_fault(at, "missing or additional generated proof section")
+    }
+    // Match owners by attachment. Renames can reorder digest-sorted rows.
+    let owners = Map.new<(blood.Hash, blood.Hash), (blood.Hash, blood.Hash)>()
+    let used = Set.new<(blood.Hash, blood.Hash)>()
+    let dest = Map.new<(blood.Hash, blood.Hash), u64>()
+    for i in 0..after.scopes.len() {
+        let row = after.scopes[i]
+        dest.insert((row.module, row.owner), i)
+    }
+    for i in 0..before.attachments.len() {
+        let a = before.attachments[i]
+        let b = after.attachments[i]
+        let old_key = (a.seat.module, a.seat.owner)
+        let new_key = (b.seat.module, b.seat.owner)
+        if owners.get_cloned(old_key) is .Some(prior) {
+            if prior != new_key { fail logic_fault(at, "split generated proof owner") }
+        } else {
+            if !used.insert(new_key) { fail logic_fault(at, "merged generated proof owners") }
+            owners.insert(old_key, new_key)
+        }
+        if a.seat.signature != b.seat.signature || a.seat.site != b.seat.site ||
+            a.seat.scope != b.seat.scope || a.before != b.before || a.occurrence != b.occurrence ||
+            a.visibility != b.visibility || a.nodes != b.nodes {
+            fail logic_fault(at, "generated clause differs from checked template")
+        }
+    }
+    for row in before.scopes {
+        let target = owners.get_cloned((row.module, row.owner)) ?? fail logic_fault(at, "missing generated proof owner")
+        let i = dest.get_cloned(target) ?? fail logic_fault(at, "missing generated proof scope")
+        if row.parents != after.scopes[i].parents { fail logic_fault(at, "generated proof scope changed") }
+    }
+}
+
+pub fn retain_logical_origin(mut history: LogicalHistory, kind: LogicalChange, producer: blood.Hash,
+                             arguments: Vec<blood.Hash>, path: str, text: str, unit: LogicalUnit) fails { LogicFault } {
+    let at = blood.TextSpan { lo: 0, hi: 0 }
+    if history.versions.len() == 0 || history.versions.len() >= 128 || kind is .Written || producer == blood.zero_hash() ||
+        arguments.any(|x| x == blood.zero_hash()) || (kind is .Specialize && arguments.len() == 0) {
+        fail logic_fault(at, "invalid proof expansion history")
+    }
+    let origin = logical_locations(path, text, unit, kind, producer, arguments)?
+    logical_transfer(history.definition, unit.proof.definition, at)?
+    if unit.obligations != history.obligations { fail logic_fault(at, "missing or altered generated obligation") }
+    history.definition = unit.proof.definition.clone()
+    history.versions.push(move origin)
+}

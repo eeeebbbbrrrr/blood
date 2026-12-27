@@ -1,0 +1,73 @@
+namespace blood.check;
+
+priv fn logical_example(src: str, env: LogicCatalog, mut frame: LogicFrame, mut out: blood.ProofBindings)
+    -> bool fails { blood.Rejected }
+{
+    let text = "pub fn f() @proof { requires $src; } {}"
+    let tree = blood.parse_proof_source(text)?
+    let .Header { header, .. } = tree.proofs.sections[0] else { return false }
+    let .Requires { predicate } = header.clauses[0].kind else { return false }
+    (try logic_term(tree, env, mut out, mut frame, predicate, .Some(logic_boolean()), 0)) is .Ok
+}
+
+priv fn proof_param(word: str, ty: str) -> LogicName {
+    let binding = blood.ProofUse { ty: blood.proof_builtin_type(ty), referent: .Binding { role: .Parameter, index: 0, scope: 0 } }
+    LogicName { word: word.clone(), binding, available: true, at_entry: true }
+}
+
+priv fn logic_accepts(src: str) -> bool fails { blood.Rejected } {
+    let frame = LogicFrame { names: [proof_param("x", "u8")] }
+    let out = blood.ProofBindings {}
+    logical_example(src, LogicCatalog {}, mut frame, mut out)?
+}
+
+test "signed minima, explicit lifts and materialized operand types in logic" {
+    for source in ["x < 255", "0 <= x", "0 <= old(x)", "1 < math.narrow<u8>(math.int(x))", "1 == if true { 1 } else { x }", "-128i8 <= -1i8", "math.int(x) >= -1", "math.nat(x) >= 0",
+                   "math.narrow<u8>(math.int(x)) == x", "if x > 0 { x < 128 } else { true }"] {
+        assert logic_accepts(source)?
+    }
+    for source in ["1 == 1", "x == -1", "x + 256 > x", "math.nat(x) == -1", "x == 0i8", "x", "x == math.int(x)",
+                   "math.int(x) << 1 == 0", "math.len(x) == 0", "math.narrow<u8>(x) == x"] {
+        assert !logic_accepts(source)?
+    }
+}
+
+test "logical binders shadow for one body, rigid variables cannot replace old formals" {
+    assert logic_accepts("(forall (x: bool) { x || !x }) && x > 0")?
+    assert logic_accepts("old(x) == x")?
+    assert !logic_accepts("forall (x: u8) { old(x) == x }")?
+    assert !logic_accepts("(exists (n: u8) { n == x }) && n == x")?
+    let frame = LogicFrame { names: [proof_param("x", "u8")] }
+    frame.names[0].available = false
+    let out = blood.ProofBindings {}
+    assert logical_example("old(x) == 0", LogicCatalog {}, mut frame, mut out)?
+    let fresh = blood.ProofBindings {}
+    assert !logical_example("x == 0", LogicCatalog {}, mut frame, mut fresh)?
+}
+
+test "logical arithmetic retains the path guarding a division or a narrowing" {
+    let frame = LogicFrame { names: [proof_param("x", "u8")] }
+    let out = blood.ProofBindings {}
+    assert logical_example("x == 0 || 24u8 / x > 0", LogicCatalog {}, mut frame, mut out)?
+    assert frame.demands.len() == 1 && frame.demands[0].check is .Arithmetic
+    assert frame.demands[0].guards.len() == 1 && !frame.demands[0].guards[0].positive
+    assert frame.guards.len() == 0
+}
+
+test "only a pure visible spec can appear where a logical value is required" {
+    let u = LogicType { key: blood.proof_builtin_type("u8"), sort: .Machine { bits: 8, signed: false } }
+    let env = LogicCatalog { calls: [LogicCall { name: "observe", id: blood.digest("example", [1u8]),
+        evidence: blood.proof_no_evidence(), lemma: false, params: [u], result: u, pure: true, accessible: true }] }
+    for i in 0..5 {
+        env.calls[0].pure = i != 1
+        env.calls[0].accessible = i != 2
+        env.calls[0].lemma = i == 3
+        if i == 4 { env.calls[0].evidence = blood.zero_hash() }
+        let frame = LogicFrame { names: [proof_param("x", "u8")] }
+        let out = blood.ProofBindings {}
+        let ok = logical_example("0 <= observe(x)", env, mut frame, mut out)?
+        assert ok == (i == 0)
+        if ok { assert out.calls.len() == 1 && frame.demands.len() == 1 && frame.demands[0].check is .Spec }
+    }
+    assert !logic_accepts("host_clock() == x")?
+}

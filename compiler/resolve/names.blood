@@ -59,17 +59,22 @@ pub fn unit_default_ns(path: str, batch: str, default_ns: str = "") -> str {
 
 /// Parse `text` from `path`, honoring `unit_default_ns(path, "", default_ns)`.
 pub fn parse_for_path(path: str, text: str, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
-    blood.parse_scoped(text, unit_default_ns(path, "", default_ns))?
+    parse_for_unit(path, "", text, default_ns)?
 }
 
 /// Parse `text` for a source unit, honoring `unit_default_ns(path, batch, default_ns)`.
 pub fn parse_for_unit(path: str, batch: str, text: str, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
-    blood.parse_scoped(text, unit_default_ns(path, batch, default_ns))?
+    let scratch = blood.parse_scratch_new()
+    parse_for_unit_with_scratch(path, batch, text, mut scratch, default_ns)?
 }
 
 /// Like [[parse_for_unit]], reusing `scratch`'s token and `Surface` buffers across files.
 pub fn parse_for_unit_with_scratch(path: str, batch: str, text: str, mut scratch: blood.ParseScratch, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
-    blood.parse_scoped_with_scratch(text, unit_default_ns(path, batch, default_ns), mut scratch)?
+    let tree = blood.parse_proof_source_with_scratch(text, unit_default_ns(path, batch, default_ns), mut scratch)?
+    if tree.proofs.sections.len() != 0 || tree.proofs.items.len() != 0 {
+        blood.check.attach_logical_unit(mut tree, path)?
+    }
+    tree
 }
 
 /// Whether `ns` claims the std or compiler bridging realm (excludes `syntax`).

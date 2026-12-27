@@ -44,6 +44,8 @@ pub struct DefBudget { copies: Option<u64>, allocs: Option<u64>, steps: Option<u
 pub const MAX_CONST_STEPS: u64 = 500000000
 pub const MAX_CONST_ALLOCS: u64 = 10000000
 pub struct DefFn {
+    /// Bound proof inventory. Excluded from executable preconditions.
+    logical: Vec<u8> = []
     type_params: Vec<TypeParam>
     budget: Option<DefBudget>
     todo: Option<str>

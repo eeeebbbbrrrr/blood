@@ -408,7 +408,7 @@ pub fn pkg_source_symbols(source: str, path: str) -> Vec<str> fails { WorkspaceF
 pub fn pkg_source_symbol_split(source: str, path: str) -> (Vec<str>, Vec<str>) fails { WorkspaceFault } {
     let out: Vec<str> = Vec.new()
     let exports: Vec<str> = Vec.new()
-    let tree = try { blood.parse(source)? } catch {
+    let tree = try { blood.parse_proof_source(source)? } catch {
         blood.Rejected { diags } => fail WorkspaceFault.Malformed { path: path.clone(), at: "ffi.symbols cannot be checked: the parser refuses this source${pkg_parse_where(source, diags)}" }
     }
     for it in tree.items { pkg_item_symbols(mut out, mut exports, tree, it) }

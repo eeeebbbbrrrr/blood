@@ -1,0 +1,356 @@
+namespace blood.codec;
+
+/// Fixed checked identities for small one-owner fixtures. Distinct source
+/// spellings can stand for the same checked binding in these tests.
+priv fn pd_key(n: u8) -> blood.Hash { blood.hash_from_bytes([n; 32]) }
+
+priv fn pd_use(role: blood.ProofRole, scope: u32 = 0) -> blood.ProofUse {
+    let ty = if role is .Snapshot { blood.zero_hash() } else { pd_key(5) }
+    blood.ProofUse { ty, referent: .Binding { role, scope, index: 0 } }
+}
+
+priv fn pd_bindings(tree: blood.Surface) -> blood.ProofBindings {
+    let owner = pd_key(1)
+    let module = pd_key(2)
+    let signature = pd_key(3)
+    let row = blood.ProofOwnerScopes { module, owner, parents: [.None, .Some(0), .Some(0)] }
+    let b = blood.ProofBindings { scopes: [row] }
+    for i in 0..tree.types.len() { b.types.insert(i.to_u32(), pd_key(5)) }
+    for item in tree.proofs.items {
+        b.declarations.push(blood.ProofSeat { module, owner, signature })
+        for p in item.params { b.binders.insert(p.word.span.lo, pd_use(.Formal)) }
+    }
+    for s in tree.proofs.sections {
+        let (id, _) = proof_source_key(s)
+        let seat = blood.ProofSeat { module, owner, signature, body: pd_key(4), site: 1, scope: 1, surface: .Some(id) }
+        match s {
+            .Header { header, .. } => {
+                seat.site = 0
+                seat.scope = 0
+                for c in header.clauses {
+                    if c.kind is .Ensures { result: .Some(w), .. } { b.binders.insert(w.span.lo, pd_use(.Result)) }
+                    if c.kind is .Fails { rows } {
+                        for r in rows { b.binders.insert(r.binder.span.lo, pd_use(.Error)) }
+                    }
+                    if c.kind is .Ghost { params } {
+                        for p in params { b.binders.insert(p.word.span.lo, pd_use(.GhostParam)) }
+                    }
+                }
+            }
+            .Local { steps, .. } => {
+                for step in steps {
+                    match step.kind {
+                        .Snapshot { word } => b.binders.insert(word.span.lo, pd_use(.Snapshot, 1))
+                        .Ghost { word, .. } | .Set { word, .. } => b.binders.insert(word.span.lo, pd_use(.Ghost, 1))
+                        _ => ()
+                    }
+                }
+            }
+            .Loop => seat.site = 2
+            .Arguments => seat.site = 3
+        }
+        b.sections.push(seat)
+    }
+    for i in 0..tree.proofs.terms.len() {
+        let node = tree.proofs.terms[i]
+        let v = blood.ProofUse { ty: pd_key(5) }
+        match node.kind {
+            .Group => continue
+            .Name { word } => {
+                v = match word.name {
+                    "result" | "r" => pd_use(.Result)
+                    "q" | "w" => pd_use(.Quantified)
+                    "g" => pd_use(.Ghost, 1)
+                    "limit" => pd_use(.GhostParam)
+                    "e" => pd_use(.Error)
+                    _ => if tree.proofs.items.len() == 0 { pd_use(.Parameter) } else { pd_use(.Formal) }
+                }
+            }
+            .Quantified { binders, .. } => {
+                for p in binders { b.binders.insert(p.word.span.lo, pd_use(.Quantified)) }
+            }
+            .Call { types, .. } => {
+                v.referent = .Spec { id: pd_key(6) }
+                b.calls.insert(i.to_u32(), blood.ProofInvocation {
+                    target: pd_key(6), types: Vec.filled(types.len(), pd_key(5)), evidence: blood.proof_no_evidence()
+                })
+            }
+            .Field => v.referent = .Field { owner: pd_key(5), index: 0 }
+            .Old { label: .Some(w), .. } => b.binders.insert(w.span.lo, pd_use(.Snapshot, 1))
+            _ => ()
+        }
+        b.terms.insert(i.to_u32(), v)
+    }
+    b
+}
+
+priv fn pd_roundtrip(d: ProofDefinition) -> Vec<u8> fails { Malformed } {
+    let bytes = encode_proofs(d)?
+    let key = proof_definition_key(d)?
+    let again = decode_proofs(bytes.view_of(), key) ?? fail Malformed { at: 0 }
+    if again != d || encode_proofs(again)? != bytes { fail Malformed { at: 0 } }
+    bytes
+}
+
+test "proof definition alpha renaming and grouping preserve bytes while names and locations change" {
+    let a = blood.parse_proof_source("fn f(x: bool) -> bool @proof { requires x; ensures { r => r }; } { x }")?
+    let b = blood.parse_proof_source("fn f(argument: bool) -> bool\n @proof { requires (argument); ensures { result => ((result)) }; } { argument }")?
+    let one = lower_proofs(a, pd_bindings(a)) ?? fail Malformed { at: 0 }
+    let two = lower_proofs(b, pd_bindings(b)) ?? fail Malformed { at: 0 }
+    assert pd_roundtrip(one.definition)? == pd_roundtrip(two.definition)?
+    assert one.origins.len() == 1 && one.origins[0].len() == 5
+    assert one.origins[0][3].word is .Some(r) && r.name == "r"
+    assert two.origins[0][3].word is .Some(r) && r.name == "result"
+    assert one.origins[0][0].span.lo != two.origins[0][0].span.lo
+    let bad = pd_bindings(a)
+    bad.terms.insert(0, pd_use(.Result))
+    assert lower_proofs(a, bad) is .None
+    bad = pd_bindings(a)
+    bad.terms.insert(1, blood.ProofUse { ty: pd_key(9), referent: pd_use(.Result).referent })
+    assert lower_proofs(a, bad) is .None
+    bad = pd_bindings(a)
+    bad.sections[0].surface = .None
+    assert lower_proofs(a, bad) is .None
+    bad = pd_bindings(a)
+    bad.sections.clear()
+    assert lower_proofs(a, bad) is .None
+}
+
+test "proof definitions bind local slot, occurrence, checked scope and dominating labels" {
+    let tree = blood.parse_proof_source("fn f(x: bool) @proof { ghost(limit: bool); requires limit; } { @proof { ghost g = limit; snapshot mark; }; @proof { set g = x; assert old[mark](x) == g; }; x; @proof { assert g; } }")?
+    let b = pd_bindings(tree)
+    let p = lower_proofs(tree, b) ?? fail Malformed { at: 0 }
+    let d = p.definition
+    let _ = pd_roundtrip(d)?
+    assert d.attachments.len() == 4 && d.attachments[0].nodes[0].code is .Header
+    assert d.attachments[1].before == 0 && d.attachments[1].occurrence == 0
+    assert d.attachments[2].before == 0 && d.attachments[2].occurrence == 1
+    assert d.attachments[3].before == 1 && d.attachments[3].occurrence == 0
+    let broken = d.clone()
+    broken.attachments[2].occurrence = 0
+    assert (try encode_proofs(broken)).ok() is .None
+    broken = d.clone()
+    broken.attachments[3].seat.scope = 2
+    assert (try encode_proofs(broken)).ok() is .None
+    broken.scopes[0].parents[2] = .Some(1)
+    assert pd_roundtrip(broken)? != pd_roundtrip(d)?
+    broken.scopes[0].parents[2] = .Some(2)
+    assert (try encode_proofs(broken)).ok() is .None
+    let self_ref = blood.parse_proof_source("fn f() { @proof { ghost g = g; } }")?
+    assert lower_proofs(self_ref, pd_bindings(self_ref)) is .None
+    let later = blood.parse_proof_source("fn f(x: bool) { @proof { assert old[mark](x); snapshot mark; } }")?
+    assert lower_proofs(later, pd_bindings(later)) is .None
+}
+
+test "proof declarations bind visibility, signature, owner and resolved calls" {
+    let src = "pub spec fn echo(x: bool) -> bool { facts.ready<bool>(x) }"
+    let tree = blood.parse_proof_source(src)?
+    let b = pd_bindings(tree)
+    let p = lower_proofs(tree, b) ?? fail Malformed { at: 0 }
+    let bytes = pd_roundtrip(p.definition)?
+    let key = proof_definition_key(p.definition)?
+    assert p.definition.attachments[0].nodes[0].code is .Spec
+    assert p.definition.attachments[0].nodes.any(|node| node.code is .TypeArg)
+    let changed = p.definition.clone()
+    changed.attachments[0].visibility = 2
+    assert pd_roundtrip(changed)? != bytes
+    changed = p.definition.clone()
+    changed.attachments[0].seat.signature = pd_key(8)
+    assert pd_roundtrip(changed)? != bytes
+    changed = p.definition.clone()
+    changed.attachments[0].seat.module = pd_key(9)
+    assert (try encode_proofs(changed)).ok() is .None
+    changed.scopes[0].module = pd_key(9)
+    let other = pd_roundtrip(changed)?
+    assert decode_proofs(other.view_of(), key) is .None
+    changed = p.definition.clone()
+    for i in 0..changed.attachments[0].nodes.len() {
+        if changed.attachments[0].nodes[i].code is .Call {
+            changed.attachments[0].nodes[i].resolved.referent = .Spec { id: pd_key(10) }
+        }
+    }
+    assert pd_roundtrip(changed)? != bytes
+    let lemma = blood.parse_proof_source("lemma fn truth() @proof { ensures true; } { apply facts.check(); }")?
+    let l = pd_bindings(lemma)
+    assert lower_proofs(lemma, l) is .None
+    for i in 0..lemma.proofs.terms.len() {
+        if lemma.proofs.terms[i].kind is .Call {
+            l.terms.insert(i.to_u32(), blood.ProofUse { ty: pd_key(8), referent: .Lemma { id: pd_key(9) } })
+            l.calls.insert(i.to_u32(), blood.ProofInvocation { target: pd_key(9), evidence: blood.proof_no_evidence() })
+        }
+    }
+    let ok = lower_proofs(lemma, l) ?? fail Malformed { at: 0 }
+    let _ = pd_roundtrip(ok.definition)?
+}
+
+test "proof error predicates, guards and quantifiers have separate binder regions" {
+    let src = "fn f(x: bool) fails { Bad } @proof { requires forall (q: bool) { q }; succeeds x; fails { Bad as e when (x) => e.flag modifies() }; } {}"
+    let tree = blood.parse_proof_source(src)?
+    let b = pd_bindings(tree)
+    let ok = lower_proofs(tree, b) ?? fail Malformed { at: 0 }
+    let _ = pd_roundtrip(ok.definition)?
+    let nodes = ok.definition.attachments[0].nodes
+    assert nodes.any(|n| n.code is .When)
+    assert nodes.any(|n| n.code is .ErrorPost)
+    assert nodes.any(|n| n.code is .Frame && n.arity == 0)
+    let alt = blood.parse_proof_source("fn f(x: bool) fails { Bad } @proof { requires exists (w: bool) { w }; succeeds x; fails { Bad as e when (x) => e.flag modifies() }; } {}")?
+    let other = lower_proofs(alt, pd_bindings(alt)) ?? fail Malformed { at: 0 }
+    assert proof_definition_key(other.definition)? != proof_definition_key(ok.definition)?
+    let early = blood.parse_proof_source("fn f() fails { Bad } @proof { fails { Bad as e when (e.flag) => true }; } {}")?
+    assert lower_proofs(early, pd_bindings(early)) is .None
+    let escaped = blood.parse_proof_source("fn f() @proof { requires forall (q: bool) { q }; requires q; } {}")?
+    assert lower_proofs(escaped, pd_bindings(escaped)) is .None
+}
+
+test "proof loop and call hosts remain distinct and every term has exactly one parent" {
+    let tree = blood.parse_proof_source("fn f(x: bool) { while ready() @proof(x) @proof { invariant true; } { break } }")?
+    let b = pd_bindings(tree)
+    let ok = lower_proofs(tree, b) ?? fail Malformed { at: 0 }
+    let _ = pd_roundtrip(ok.definition)?
+    assert ok.definition.attachments[0].nodes[0].code is .Arguments
+    assert ok.definition.attachments[1].nodes[0].code is .Loop
+    let saved = b.sections[0]
+    b.sections[0] = b.sections[1]
+    b.sections[1] = saved
+    assert lower_proofs(tree, b) is .None
+    let bad = blood.parse_proof_source("fn f() @proof { requires true && false; } {}")?
+    let bindings = pd_bindings(bad)
+    let _ = lower_proofs(bad, bindings) ?? fail Malformed { at: 0 }
+    let .Binary { op, operator, lhs, .. } = bad.proofs.terms[2].kind else { assert false; return }
+    bad.proofs.terms[2].kind = .Binary { op, operator, lhs, rhs: lhs }
+    assert lower_proofs(bad, bindings) is .None
+    bad.proofs.terms[2].kind = .Group { term: blood.Ordinal.of(2) }
+    assert lower_proofs(bad, bindings) is .None
+    bad.proofs.terms[2].kind = .Group { term: blood.Ordinal.of(99) }
+    assert lower_proofs(bad, bindings) is .None
+    bad.proofs.terms[2].kind = .Literal { spelling: "true" }
+    assert lower_proofs(bad, bindings) is .None
+}
+
+priv fn pd_reject(bytes: [u8]) -> bool {
+    // Even when the caller rekeys corrupt bytes, structural checks must run.
+    decode_proofs(bytes, blood.digest(PROOF_SIDECAR_DOMAIN, bytes)) is .None
+}
+
+test "proof wire rejects truncated, oversized, mistagged, stale and noncanonical streams" {
+    let t = blood.parse_proof_source("fn f(x: bool) @proof { requires x; } {}")?
+    let p = lower_proofs(t, pd_bindings(t)) ?? fail Malformed { at: 0 }
+    let bytes = pd_roundtrip(p.definition)?
+    for i in 0..bytes.len() { assert pd_reject(bytes.view_of()[0..i]) }
+    let tail = bytes.clone()
+    tail.push(0)
+    assert pd_reject(tail.view_of())
+    // Version, one scope row with three parents, one checked executable seat.
+    let first: u64 = 1 + 4 + 64 + 4 + 12 + 4 + 128 + 4 + 4 + 8 + 4 + 1 + 4
+    let name = first + 2 * 43
+    assert bytes[first] == 0 && bytes[name] == proof_tag(.Name)
+    assert bytes[name + 37] == 1 && bytes[name + 38] == proof_role_tag(.Parameter)
+    let corruptions: Vec<(u64, u8)> = [
+        (0, 2), (4, 255), (72, 255), (73, 0), (first - 1, 255),
+        (first, 255), (first + 1, 0), (first + 1, 2), (first + 38, 1),
+        (first + 43, proof_tag(.Loop)), (name + 37, 255), (name + 38, 255),
+        (name + 38, proof_role_tag(.Result)), (name + 39, 2), (bytes.len() - 1, 255)
+    ]
+    for (at, byte) in corruptions {
+        let failed = bytes.clone()
+        failed[at] = byte
+        assert pd_reject(failed.view_of())
+    }
+    let changed = p.definition.clone()
+    changed.attachments[0].seat.body = pd_key(8)
+    let other = pd_roundtrip(changed)?
+    assert decode_proofs(other.view_of(), proof_definition_key(p.definition)?) is .None
+    for i in 0..PROOF_CODES.len() { assert proof_tag(PROOF_CODES[i]).to_u64() == i }
+    for i in 0..PROOF_ROLES.len() { assert proof_role_tag(PROOF_ROLES[i]).to_u64() == i }
+}
+
+test "proof calls retain inferred type arguments and evidence while rejecting missing or inconsistent choices" {
+    let written = blood.parse_proof_source("spec fn identity(x: bool) -> bool { ready<bool>(x) }")?
+    let implicit = blood.parse_proof_source("spec fn identity(x: bool) -> bool { ready(x) }")?
+    let explicit = pd_bindings(written)
+    let base = lower_proofs(written, explicit) ?? fail Malformed { at: 0 }
+    let bytes = pd_roundtrip(base.definition)?
+    let selected = pd_bindings(implicit)
+    let call = (implicit.proofs.terms.len() - 1).to_u32()
+    let choice = blood.ProofInvocation { target: pd_key(6), types: [pd_key(5)], evidence: blood.proof_no_evidence() }
+    selected.calls.insert(call, choice.clone())
+    let same = lower_proofs(implicit, selected) ?? fail Malformed { at: 0 }
+    assert pd_roundtrip(same.definition)? == bytes
+    choice.evidence = pd_key(8)
+    selected.calls.insert(call, choice.clone())
+    let alternate = lower_proofs(implicit, selected) ?? fail Malformed { at: 0 }
+    assert pd_roundtrip(alternate.definition)? != bytes
+    choice.types[0] = pd_key(9)
+    selected.calls.insert(call, choice.clone())
+    let specialized = lower_proofs(implicit, selected) ?? fail Malformed { at: 0 }
+    assert pd_roundtrip(specialized.definition)? != pd_roundtrip(alternate.definition)?
+    explicit.calls.insert(call, choice.clone())
+    assert lower_proofs(written, explicit) is .None
+    choice.types.clear()
+    explicit.calls.insert(call, choice.clone())
+    assert lower_proofs(written, explicit) is .None
+    choice.target = pd_key(9)
+    selected.calls.insert(call, choice.clone())
+    assert lower_proofs(implicit, selected) is .None
+    choice.target = pd_key(6)
+    choice.evidence = blood.zero_hash()
+    selected.calls.insert(call, choice.clone())
+    assert lower_proofs(implicit, selected) is .None
+    selected.calls.clear()
+    assert lower_proofs(implicit, selected) is .None
+    let tampered = base.definition.clone()
+    for i in 0..tampered.attachments[0].nodes.len() {
+        if tampered.attachments[0].nodes[i].code is .Call { tampered.attachments[0].nodes[i].evidence = blood.zero_hash() }
+    }
+    assert (try encode_proofs(tampered)).ok() is .None
+}
+
+test "proof restoration rebinds current origins and refuses lost sections even with valid standalone bytes" {
+    let first = blood.parse_proof_source("fn f() { @proof { assert true; }; @proof { assert false; } }")?
+    let newer = blood.parse_proof_source("\nfn f() {\n @proof { assert true; };\n @proof { assert false; } }")?
+    let one = lower_proofs(first, pd_bindings(first)) ?? fail Malformed { at: 0 }
+    let bytes = pd_roundtrip(one.definition)?
+    let current = restore_proofs(bytes.view_of(), newer, pd_bindings(newer)) ?? fail Malformed { at: 0 }
+    assert current.definition == one.definition
+    assert current.origins[1][0].span.lo != one.origins[1][0].span.lo
+    let erased = one.definition.clone()
+    let _ = erased.attachments.pop()?
+    let missing = pd_roundtrip(erased)?
+    assert restore_proofs(missing.view_of(), first, pd_bindings(first)) is .None
+    let edited = blood.parse_proof_source("fn f() { @proof { assert false; }; @proof { assert true; } }")?
+    assert restore_proofs(bytes.view_of(), edited, pd_bindings(edited)) is .None
+}
+
+test "proof expression and control tags survive math lifts, narrowing, indexing, explicit frames and only_errors" {
+    let src = "fn f(xs: [u8], x: u8) fails { Bad } @proof { requires if !false { math.len(xs) > math.nat(x) } else { false }; requires math.narrow<u8>(math.int(xs[x])) == x; fails { Bad as e => true }; only_errors; modifies(); decreases(math.size(xs)); } {}"
+    let t = blood.parse_proof_source(src)?
+    let bindings = pd_bindings(t)
+    for i in 0..t.proofs.terms.len() {
+        if t.proofs.terms[i].kind is .Math { op, .. } {
+            bindings.terms.insert(i.to_u32(), blood.ProofUse { ty: blood.proof_math_type(!(op is .Int)) })
+        }
+    }
+    let p = lower_proofs(t, bindings) ?? fail Malformed { at: 0 }
+    let _ = pd_roundtrip(p.definition)?
+    let tags: Vec<ProofCode> = [.Int, .Nat, .Len, .Size, .Narrow, .If, .Unary, .Index, .OnlyErrors, .Frame, .Decreases]
+    for tag in tags { assert p.definition.attachments[0].nodes.any(|n| n.code == tag) }
+}
+
+test "proof owners keep identical binder ordinals separate and inventory input order is immaterial" {
+    let t = blood.parse_proof_source("namespace a; spec fn f(x: bool) -> bool { x }\nnamespace b; spec fn f(x: bool) -> bool { x }")?
+    let b = pd_bindings(t)
+    assert lower_proofs(t, b) is .None
+    b.declarations[1].module = pd_key(7)
+    b.declarations[1].owner = pd_key(8)
+    b.scopes.push(blood.ProofOwnerScopes { module: pd_key(7), owner: pd_key(8), parents: [.None] })
+    let baseline = lower_proofs(t, b) ?? fail Malformed { at: 0 }
+    let bytes = pd_roundtrip(baseline.definition)?
+    b.scopes.reverse()
+    let reordered = lower_proofs(t, b) ?? fail Malformed { at: 0 }
+    assert pd_roundtrip(reordered.definition)? == bytes
+    let corrupt = reordered.definition.clone()
+    corrupt.scopes.reverse()
+    assert (try encode_proofs(corrupt)).ok() is .None
+    b.declarations[1].module = pd_key(2)
+    assert lower_proofs(t, b) is .None
+}

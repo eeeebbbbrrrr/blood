@@ -20,20 +20,19 @@ priv fn contract_failure_locals(prog: blood.query.ClosedBundle, bodies: Contract
         let .Some(decl) = called.f.fails else { continue }
         if decl.variants.len() < 2 || decl.variants[0].fields.len() != 1 ||
             !contract_scalar(called, decl.variants[0].fields[0].ty) { continue }
-        let valid = true
-        for row in 1..decl.variants.len() {
+        let valid = for row in 1..decl.variants.len() {
             let v = decl.variants[row]
-            if v.fields.len() != 1 || v.fields[0].ty.to_u64() >= called.types.len() { valid = false; break }
-            let .Struct { def: err } = called.types[v.fields[0].ty.to_u64()] else { valid = false; break }
-            if err.to_u64() >= called.refs.len() { valid = false; break }
-            let .Some(h) = called.refs[err.to_u64()] else { valid = false; break }
+            if v.fields.len() != 1 || v.fields[0].ty.to_u64() >= called.types.len() { break false }
+            let .Struct { def: err } = called.types[v.fields[0].ty.to_u64()] else { break false }
+            if err.to_u64() >= called.refs.len() { break false }
+            let .Some(h) = called.refs[err.to_u64()] else { break false }
             let .Some(.Struct { fields, repr: .Default, types, linear: false, interior_mut: false, .. }) =
-                prog.nominals.get_view(blood.link.layout_id_content(h)) else { valid = false; break }
+                prog.nominals.get_view(blood.link.layout_id_content(h)) else { break false }
             if fields.any(|field| field.ty.to_u64() >= types.len() ||
                 !(types[field.ty.to_u64()] is .Unit | .Bool ||
-                  (types[field.ty.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))) { valid = false; break }
+                  (types[field.ty.to_u64()] is .Scalar { scalar } && !compiler.is_float(scalar)))) { break false }
             let _ = errors.insert(h)
-        }
+        } else { true }
         if valid { let _ = out.insert(i.to_u32()) }
     }
     if errors.len() != 0 {

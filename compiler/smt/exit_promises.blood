@@ -129,8 +129,13 @@ priv fn check_failure(mut ex: Ex, pr: Proc, args: Vec<Val>, st: State, b: u64, s
             result_row(pr.f, b) == .Some(alts[0].variant) && alts[0].fields[0] is .Rec { fields } {
             ok = failure_test(mut ex, claim, pr, args, st, alts[0].variant, fields)
         }
-        let blocked = if ok is .None { Option<str>.Some("unresolved failure state or payload") } else { st.uncertain.clone() }
-        let bad = both(mut ex, st.pc, negate(ok ?? "false"))
-        push_goal(mut ex, .Safety { point }, site, .None, st.pc, bad, 0, blocked, st.prior, .Some((point.role, .Exit)))
+        let guard = Option<(SafetyRole, GuardCondition)>.Some((point.role, .Exit))
+        if ok is .Some(predicate) {
+            let bad = both(mut ex, st.pc, negate(predicate))
+            push_goal(mut ex, .Safety { point }, site, .None, st.pc, bad, 0, st.uncertain, st.prior, guard)
+        } else {
+            push_goal(mut ex, .Safety { point }, site, .None, st.pc, st.pc, 0,
+                .Some("unresolved failure state or payload"), st.prior, guard)
+        }
     }
 }

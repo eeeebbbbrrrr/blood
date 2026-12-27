@@ -71,22 +71,91 @@ trusts the front end, typed scalar ownership bookkeeping, lowering and solver. E
 native boundaries and non-scalar state can prevent strict acceptance even without clauses.
 Arithmetic guards have no independent solver discharge yet. No mode removes a runtime check.
 
+## Choosing a solver
+
+Blood ships no solver. `blood proof` searches `PATH` in the order below and skips missing
+programs. On macOS the host tool lookup can also try `xcrun --find` after a `PATH` miss.
+Pass `--solver A,B` to use only those programs, in that order. Each entry must
+resolve for a solve. A name containing a path separator selects that executable directly.
+`--list` needs no solver. Ordinary checks, tests and builds also run without one.
+
+| Executable name | Flags before the temporary `.smt2` file | Tested version for this protocol |
+|---|---|---|
+| `yices-smt2` | `--incremental` | Unverified |
+| `bitwuzla` | `--produce-models` | Unverified |
+| `z3` | None | 4.16.0, macOS arm64 |
+| `cvc5` | `--incremental --produce-models` | Unverified |
+
+The [driver](../drive/profile/solvers.blood) selects flags by executable basename.
+Other names receive only the file path. Blood skips version negotiation. Test the
+protocol on each optional backend release before relying on it.
+
+The first solver gets a one-second deadline per function and another second for a
+reachability follow-up if needed. The second gets four seconds per remaining batch.
+For each still-open goal all selected solvers race for up to five seconds. The first
+definite answer wins. A single incorrect backend can therefore change a verdict.
+
+### Reproducing the Z3 reference
+
+Set `Z3` to the absolute path of the executable. The tested macOS arm64 binary reports
+`Z3 version 4.16.0 - 64 bit` and has SHA-256
+`edae32f9e37ea4b5bb35310d72f0e352d0dc07626cac4e9e30bc1ea9a5bc8efb`.
+Check the digest before running it. Other builds of the same version can have different
+digests. Blood trusts the executable at the supplied path and does not enforce the pin.
+
+```sh
+shasum -a 256 "$Z3"
+"$Z3" --version
+```
+
+From the repository root, use a compiler that supports `blood proof` and select only
+the pinned solver. Record the compiler version, Git revision, solver digest and JSON reports
+to compare runs against the same target and snapshot.
+
+```sh
+blood --version
+git rev-parse HEAD
+export BLOOD_STD_STORE=0
+blood load --stage-only .
+blood --json proof --list std.hi4_leading_zeros std.checked_year
+blood --json proof --strict --solver "$Z3" std.checked_year
+BLOOD_NO_VERDICT_CACHE=1 blood --json proof --solver "$Z3" std.hi4_leading_zeros
+blood --json proof --strict --solver "$Z3" std.hi4_leading_zeros
+```
+
+The reference run on `aarch64-apple-darwin` listed six obligations.
+[`checked_year`](../../std/time.blood) passed strict mode with an inhabited domain
+and a successful return. [`hi4_leading_zeros`](../../std/text/fmt.blood) had a proved
+postcondition and three unknowns covering two addition guards and the return witness.
+Its advisory run exited 0. The final command deliberately exercises strict exit 1.
+
+### Query format
+
+The [encoder](encode.blood) emits a subset of SMT-LIB 2 `QF_BV` with Boolean and
+fixed-width bit-vector terms. Inputs use `Bool` or 8, 16, 32 or 64 bits. Intermediate
+terms can reach 128 bits for overflow checks. Signedness comes from operators such
+as `bvslt` and `bvult`. The [validator](validate.blood) checks the entire encoding
+before slicing, per-function answer lookup or solver execution. It accepts declarations,
+parameterless definitions and Boolean assertions. Each symbol must be defined before
+use. Decimal bit-vector constants must fit their width even when a solver would truncate
+them. Arrays, quantifiers and floating-point terms fall outside this fragment.
+
+The [script generator](script.blood) sets `:produce-models` to `true` and uses
+`push`, `pop`, `check-sat`, `get-value` and `echo`. Backends must preserve the order
+of the `@bad`, `@all` or `@reach` markers and the final `@end`. For an unsatisfiable
+query Z3 4.16.0 can exit 1 when the next command requests a model. Blood accepts
+that specific missing-model response only in the matching request context.
+
 ## Invariants and trust boundaries
 
-- **Advice, not a guard.** No check is removed and no build reads a verdict.
-  `requires` and `ensures` stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never
-  depends on this package.
-- **Solvers race.** The first one installed gets each function's questions with a short limit, and the
-  second gets what that leaves open. The rest goes to all of them at once: the first definite answer
-  wins and the others are killed. So one wrong solver is enough for a wrong verdict. `--solver A,B`
-  picks them.
-- **Strict runs bypass the answer and report caches.** For advisory runs `proof_cache.blood` keeps a function's verdicts in the store, under
-  everything its solvers are told, the solvers themselves and the compiler. A question that ran out of
-  time is not kept. A finished report is keyed by the sources, library, settings, target, selected
+- **Runtime checks stay enabled.** Builds ignore solver verdicts. `requires` and `ensures`
+  stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never depends on this package.
+- **Strict runs bypass the answer and report caches.** For advisory runs
+  [the cache](../drive/profile/proof_cache.blood) keys answers by the question, compiler
+  identity, solver paths, flags, file sizes and change times. A timed-out question stays
+  open. A finished report also depends on the sources, library, settings, target, selected
   exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
   everything again.
-- **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
-  start one. `--list` shows the clauses without a solver.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
   value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
   with the reason, never as `refuted`. An op the encoder has no rule for may write every local.

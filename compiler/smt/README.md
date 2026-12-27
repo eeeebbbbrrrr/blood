@@ -498,8 +498,13 @@ An untrusted report is data and cannot select an executable for the driver.
 
 To investigate a slow goal, add `--timeout-ms 10000` to the replay command.
 The deadline applies per solver and query and accepts 1 to 30,000 milliseconds.
-The default is 5,000. A replay deadline cannot change ordinary verification,
-the expansion budget or the question. Compare the `request` values before
+Replay defaults to 5,000. The same option with `--strict` sets both the
+batch and individual retry deadlines, normally 1,000 and 5,000 ms.
+Each attempt has its own limit. Neither the expansion budget nor the
+question changes. Strict runs bypass both caches. Use the same limit for
+`--review strict` and a strict comparison. The JSON metrics show each
+deadline and the receipt binds the selected resources. A different
+deadline changes the reviewed policy. Compare `request` values before
 comparing results. A timeout leaves that attempt inconclusive.
 
 The replay `comparison` distinguishes `agreement`, `matching-counterexample`,

@@ -17,6 +17,7 @@ priv struct ReviewManifest {
 
 priv struct ProofReviewRequest {
     active: bool = false
+    resources: ProofResources = ProofResources {}
     requirement: str = ""
     compare: str = ""
     sealed: Option<blood.Hash> = .None
@@ -81,6 +82,13 @@ priv fn open_proof_review(root: str, targets: Vec<str>, opts: ContractOptions, s
         return .Err("review and comparison require an independent proof request")
     }
     let r = ProofReviewRequest { active, requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
+    if opts.timeout_ms != 0 && opts.replay == "" {
+        if (!opts.strict && opts.review != "strict") || opts.timeout_ms > SOLVER_MAX_MS {
+            return .Err("custom solver deadline requires strict policy")
+        }
+        r.resources.first_ms = opts.timeout_ms
+        r.resources.retry_ms = opts.timeout_ms
+    }
     if (active || (fmt is .Json && opts.explain == "" && opts.replay == "")) && selected is .Ok(tools) {
         r.identities = replay_tools(tools) ?? return .Err("cannot identify selected solver")
         r.tools = tools.clone()

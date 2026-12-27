@@ -15,8 +15,8 @@ pub struct ContractOptions {
     cache_mode: str = ""
     /// Explicitly emit and rerun one script pair. Never populated from project metadata.
     replay: str = ""
-    /// Independent diagnostic limit. Regular verification always uses its fixed policy.
-    replay_ms: u64 = SOLVER_RETRY_MS
+    /// Zero selects the standard deadlines. Only strict and replay modes can override them.
+    timeout_ms: u64 = 0
     minimize: bool = false
     /// Workspace-relative JSON from an explicit minimization run.
     reproduce: str = ""

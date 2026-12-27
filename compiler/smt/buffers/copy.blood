@@ -1,0 +1,56 @@
+/// Range transfer in element units. Both reads and writes refer to one
+/// successful entry state. Source values must be gathered before the first
+/// edit even when the destination and the source share a backing.
+namespace blood.smt;
+
+priv fn buffer_copy(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, elem: u32,
+                    mut data: SequenceWindow, domain: str, op: compiler.BirOp) -> bool {
+    let .BufCopyBytes { at, src, from, count, .. } = op else { return false }
+    let lease = data.lease.clone() ?? return false
+    let dst = Val.Window { data: data.clone() }
+    let source = dst.clone()
+    let valid = domain.clone()
+    let len = data.len.clone()
+    if src is .Some(r) {
+        let t = pr.f.reg_types[r.to_u64()]
+        if !(node(pr.types, t) is .Slice { elem: other } && other == elem) { return false }
+        source = fr.regs[r.to_u64()].clone()
+        let .Window { data: input } = source else { return false }
+        if !live_borrows(ex, source) || !concrete_window(source) || input.stride != data.stride ||
+            (input.storage ?? input.id) == lease.storage { return false }
+        len = input.len.clone()
+        let ok = sequence_domain(mut ex, mut st, pr, t, source, len)
+        valid = both(mut ex, valid, ok)
+    }
+    let i = index_bits(mut ex, fr.regs[at.to_u64()])
+    let j = index_bits(mut ex, fr.regs[from.to_u64()])
+    let n = index_bits(mut ex, fr.regs[count.to_u64()])
+    // The destination may extend an initialized prefix, but never open
+    // a gap. Reads use only live elements. Both guards precede addition.
+    let room = define_bool(mut ex, "(and (bvule $i ${data.len}) (bvule $n (bvsub ${lease.capacity} $i)))")
+    let live = define_bool(mut ex, "(and (bvule $j $len) (bvule $n (bvsub $len $j)))")
+    let spans = both(mut ex, room, live)
+    let ok = both(mut ex, valid, spans)
+    assume(mut ex, fr, mut st, ok, .Span)
+    if st.pc == "false" { return true }
+    // No dynamic-size unrolling. Bounded transfer allows symbolic base
+    // indices without approximating writes outside the copied interval.
+    let .Some((size, 64)) = fold_literal(n) else { return false }
+    if size == 0 { return true }
+    if size > MODEL_ELEMENTS || size > EDIT_BOUND - ex.edits.len() || size > ex.remaining_fields { return false }
+    ex.remaining_fields -= size
+    let before: Vec<Val> = []
+    for k in 0..size {
+        let offset = define_bv(mut ex, 64, "(bvadd $j ${bv(k, 64)})")
+        let item = sequence_item(mut ex, pr, source, elem, offset)
+        if !sequence_scalar(pr, elem, item) { return false }
+        before.push(move item)
+    }
+    for k in 0..size {
+        let offset = define_bv(mut ex, 64, "(bvadd $i ${bv(k, 64)})")
+        if !record_offset(mut ex, pr, st, ty, dst, offset, before[k]) { return false }
+    }
+    let end = define_bv(mut ex, 64, "(bvadd $i $n)")
+    let length = buffer_max(mut ex, data.len, end)
+    buffer_resize(mut ex, mut data, length)
+}

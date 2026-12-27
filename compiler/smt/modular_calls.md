@@ -80,6 +80,9 @@ local proof never discharges its provider. Strict runs bypass both proof caches.
 
 The current interface covers direct calls with supported machine integers, booleans,
 unit and scalar typed-error payloads. A checked signature without clauses supplies no
-additional logical facts. Unsupported contracts, imports, generic dispatch, projected
-mutable arguments and unmodeled services cannot earn unconditional success. The driver
-also rejects mismatched signatures and stale proof inputs.
+additional logical facts. Disjoint scalar fields support mutable copy-out when
+checked loan rows exclude overlap and escape. A framed caller must allow possible
+writes to each mutable argument, even if the final value equals its input. A possible
+write alone cannot establish a concrete counterexample. Unresolved projections,
+unsupported contracts, imports, generic dispatch and unmodeled services stay open.
+The driver also rejects mismatched signatures and stale proof inputs.

@@ -136,6 +136,26 @@ fn sample(move b: buf<u8>, n: u8) -> str { std.text(move b, std.add(std.widen(n)
     assert rows[1].kind is .Bounds { row: .BufIntoStrUnchecked }
 }
 
+test "buffer initialization, appending and shrinking each require their own storage evidence" {
+    let rows = guard_example("""
+namespace std;
+fn fill<T>(n: u64, move x: T) -> buf<T> = @intrinsic("buf_filled");
+fn append<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push");
+fn shrink<T>(mut b: buf<T>, n: u64) = @intrinsic("buf_truncate");
+namespace app;
+fn sample(n: u64) -> buf<u64> {
+    let b = std.fill(n, n)
+    std.append(mut b, n)
+    std.shrink(mut b, n)
+    b
+}
+""")?
+    assert rows.len() == 3
+    assert rows[0].kind is .Bounds { row: .BufFilled }
+    assert rows[1].kind is .Bounds { row: .BufPush }
+    assert rows[2].kind is .Bounds { row: .BufTruncate }
+}
+
 test "range, character boundary, repeat and explicit trap candidates remain separate" {
     let rows = guard_example("""
 namespace std;

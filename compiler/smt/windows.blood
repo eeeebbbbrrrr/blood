@@ -13,6 +13,7 @@ pub struct SequenceWindow {
     priv storage: Option<ValueId> = .None
     priv frozen: Option<u64> = .None
     priv writable: bool = false
+    priv lease: Option<BufferLease> = .None
 }
 
 /// Greatest allowed element count, including an empty endpoint there.
@@ -34,12 +35,19 @@ priv fn sequence_domain(mut ex: Ex, mut st: State, pr: Proc, ty: u32, v: Val, n:
     }
     let limit = bv(sequence_limit(ptr, stride), 64)
     if v is .Window { data } {
+        if !buffer_live(ex, data) {
+            uncertain_path(mut ex, mut st, "retired allocation or stale view")
+            return "true"
+        }
         if data.stride != stride || data.len != n {
             uncertain_path(mut ex, mut st, "incompatible sequence window layout")
             return "true"
         }
         let s = data.start
-        return define_bool(mut ex, "(and (bvule $s $limit) (bvule $n (bvsub $limit $s)))")
+        let span = define_bool(mut ex, "(and (bvule $s $limit) (bvule $n (bvsub $limit $s)))")
+        if data.lease is .None { return span }
+        let allocation = buffer_domain(mut ex, data)
+        return both(mut ex, span, allocation)
     }
     define_bool(mut ex, "(bvule $n $limit)")
 }
@@ -66,6 +74,11 @@ priv fn range_guard(mut ex: Ex, pr: Proc, fr: Frame, mut st: State, ty: u32, v: 
 /// Bounds come from the preceding guard or from the checked BIR proof.
 /// A proved read-only range does not need a fresh source-length input.
 priv fn sub_window(mut ex: Ex, pr: Proc, ty: u32, v: Val, a: str, b: str, readable: bool, writable: bool = false) -> Val {
+    if v is .Window { data } && !buffer_live(ex, data) { return lost("slice of a stale allocation") }
+    if v is .Window { data } && data.lease is .Some &&
+        (!readable || ex.elements_retired || item_size(pr.types, ty, ex.probes.ptr_width) != .Some(data.stride)) {
+        return lost("unavailable buffer view")
+    }
     let len = define_bv(mut ex, 64, "(bvsub $b $a)")
     if !readable || ex.elements_retired { return .Seq { len } }
     let stride = item_size(pr.types, ty, ex.probes.ptr_width) ?? return .Seq { len }
@@ -77,19 +90,27 @@ priv fn sub_window(mut ex: Ex, pr: Proc, ty: u32, v: Val, a: str, b: str, readab
             let start = define_bv(mut ex, 64, "(bvadd ${data.start} $a)")
             let editable = writable || (node(pr.types, ty) is .Slice && data.writable)
             .Window { data: SequenceWindow { id: data.id, key: data.key.clone(), start, len, stride,
-                storage: data.storage, frozen: data.frozen, writable: editable } }
+                storage: data.storage, frozen: data.frozen, writable: editable, lease: buffer_view(data) } }
         }
         _ => .Seq { len }
     }
 }
 
 priv fn join_windows(mut ex: Ex, cond: str, a: SequenceWindow, b: SequenceWindow) -> Val {
+    if a.lease != b.lease || !buffer_live(ex, a) || !buffer_live(ex, b) { return lost("incompatible allocation histories") }
+    if a.lease is .Some(lease) && lease.owner is .Some {
+        if a != b { return lost("incompatible allocation owners") }
+        return .Window { data: a.clone() }
+    }
     let len = define_bv(mut ex, 64, "(ite $cond ${a.len} ${b.len})")
     if ex.elements_retired || a.id != b.id || a.stride != b.stride || a.key != b.key ||
-        a.storage != b.storage || a.frozen != b.frozen { return .Seq { len } }
+        a.storage != b.storage || a.frozen != b.frozen {
+        if a.lease is .Some { return lost("unavailable buffer histories") }
+        return .Seq { len }
+    }
     let start = define_bv(mut ex, 64, "(ite $cond ${a.start} ${b.start})")
     .Window { data: SequenceWindow { id: a.id, key: a.key.clone(), start, len, stride: a.stride,
-        storage: a.storage, frozen: a.frozen, writable: a.writable && b.writable } }
+        storage: a.storage, frozen: a.frozen, writable: a.writable && b.writable, lease: a.lease.clone() } }
 }
 
 /// Both array literals and repeats get an identity. Repeats store only one
@@ -149,7 +170,7 @@ priv fn array_item(mut ex: Ex, id: ValueId, index: str) -> Val {
 
 /// Select a value from the same backing at the translated absolute index.
 priv fn sequence_item(mut ex: Ex, pr: Proc, v: Val, elem: u32, i: str) -> Val {
-    if ex.elements_retired { return lost("a potentially overwritten sequence element") }
+    if ex.elements_retired || !live_borrows(ex, v) { return lost("a potentially overwritten sequence element") }
     match v {
         .Obj { id, key, .. } => {
             let initial = selected_element(mut ex, pr.types, elem, id, key, i)

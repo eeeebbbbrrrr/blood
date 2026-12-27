@@ -1,11 +1,12 @@
-/// Finite executable arrays enter logic through one checked sequence model
-/// per primitive element type. Unbounded or abstract collection contents
-/// remain unresolved. No element equality is inferred from addresses.
+/// Fixed arrays use complete logical expansion. For a read-only slice,
+/// the source links point observations to the corresponding runtime reads.
+/// Operations that need the entire vector still require complete expansion.
 namespace blood.smt;
 
 priv const MODEL_ELEMENTS: u64 = 64
 
 priv struct FiniteSequence {
+    priv source: Option<ValueId> = .None
     priv ty: blood.Hash
     priv elem: blood.check.LogicType
     priv items: Vec<str>
@@ -18,6 +19,7 @@ priv struct SequenceBinding {
     priv index: u32
     priv entry: bool
     priv value: FiniteSequence
+    priv local: Option<blood.ProofUse> = .None
 }
 
 /// A fixed input needs a complete witness of every element. Only the
@@ -26,7 +28,7 @@ pub fn fixed_model_input(pr: Proc, ty: u32) -> bool {
     if ty.to_u64() >= pr.types.len() { return false }
     let .Array { elem, len } = pr.types[ty.to_u64()] else { return false }
     len.to_u64() <= MODEL_ELEMENTS && elem.to_u64() < pr.types.len() &&
-        primitive_element(pr.types, elem) is .Some && pr.logical.any(|n| n.code is .Call | .Index | .Len)
+        primitive_element(pr.types, elem) is .Some && pr.logical.any(|n| n.code is .Call | .Index | .Len | .Frame)
 }
 
 /// Materialize only unrefined fixed arrays of machine integers or booleans.
@@ -82,6 +84,9 @@ priv fn sequence_operation_at(nodes: Vec<blood.codec.ProofNode>, i: u64) -> Opti
 }
 
 priv fn bound_sequence(mut ex: Ex, pr: Proc, ty: u32, v: Val, entry: bool) -> Option<FiniteSequence> {
+    if node(pr.types, ty) is .Slice { elem } && v is .Window { data } && data.key is .Some {
+        return slice_sequence(mut ex, pr, elem, v)
+    }
     if ex.elements_retired || !concrete_window(v) { return .None }
     let (elem, count) = match node(pr.types, ty) {
         .Array { elem, len } => (elem, len.to_u64())

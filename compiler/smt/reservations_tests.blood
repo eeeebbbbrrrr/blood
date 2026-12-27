@@ -1,0 +1,80 @@
+namespace blood.smt;
+
+test "a read used as a later argument observes the receiver before the exclusive call activates" {
+    let q = sibling_probe()
+    feed(mut q, [
+        .LoadPlace { dst: 3, place: field_cell(0, 0) }
+        .Call { dst: 4, callee: 0, args: [
+            .ByPlace { place: field_cell(0, 0), convention: .Inout }
+            .ByValue { reg: 3, convention: .Read }
+        ] }
+        .LoadPlace { dst: 5, place: field_cell(0, 0) }
+    ])
+    assert q.st.uncertain is .None && q.ex.term_error is .None
+    assert q.fr.regs[4] == q.fr.regs[0] && q.fr.regs[5] != q.fr.regs[0]
+    assert q.fr.regs[5] is .Int { t, .. } && t == bv(8, 8)
+}
+
+test "a live argument borrow overlapping a reservation is not an earlier scalar read" {
+    let q = probe([.View { elem: 2 }], [2, 4], [2, 2])
+    feed(mut q, [edge_const(0, 9), et_store(0, 0), et_store(1, 0), .LendPlace { dst: 1, place: et_place(0) }])
+    for s in 0u32..2 {
+        let args: Vec<compiler.BirCallArg> = [
+            .ByPlace { place: et_place(s), convention: .Inout }
+            .ByValue { reg: 1, convention: .Read }
+        ]
+        assert reservations(q.ex, q.program.procs[0], q.st, args, q.fr.regs) == (s != 0)
+    }
+    assert !reservations(q.ex, q.program.procs[0], q.st, [
+        .ByValue { reg: 0, convention: .Move }, .ByValue { reg: 0, convention: .Read }
+    ], q.fr.regs)
+}
+
+test "a nested transfer leaves a hole until refill and a sibling swap exchanges both old values" {
+    for early in [false, true] {
+        let q = probe([.Tuple { items: [2, 2] }, .Tuple { items: [4, 2] }],
+            [2, 2, 4, 5, 2, 2, 2, 2, 2], [2, 5])
+        feed(mut q, [
+            edge_const(0, 10), edge_const(1, 20)
+            .MakeTuple { dst: 2, ty: 4, elems: [0, 1] }
+            .MakeTuple { dst: 3, ty: 5, elems: [2, 0] }, et_store(1, 3)
+        ])
+        let take = et_inst(.LoadPlace { dst: 4, place: nested_field(0) })
+        take.ownership = .Some(.Take { dst: 4, access: .Root { at: nested_field(0) } })
+        step(mut q.ex, q.program, 0, mut q.fr, mut q.st, take, false, [0])
+        assert q.fr.regs[4] == q.fr.regs[0] && !complete_value(q.st.slots[1].value)
+        if early {
+            feed(mut q, [.LoadPlace { dst: 5, place: nested_field(0) }])
+            assert q.fr.regs[5] is .Lost && q.st.uncertain is .Some
+            continue
+        }
+        feed(mut q, [
+            .LoadPlace { dst: 5, place: nested_field(1) }
+            .StorePlace { place: nested_field(0), src: 4 }
+            .SwapPlaces { a: nested_field(0), b: nested_field(1) }
+            .LoadPlace { dst: 6, place: nested_field(0) }
+            .LoadPlace { dst: 7, place: nested_field(1) }
+            .LoadPlace { dst: 8, place: nested_field(2) }
+        ])
+        assert q.fr.regs[5] == q.fr.regs[1] && complete_value(q.st.slots[1].value)
+        assert q.fr.regs[6] == q.fr.regs[1] && q.fr.regs[7] == q.fr.regs[0] && q.fr.regs[8] == q.fr.regs[0]
+        assert q.st.uncertain is .None && q.ex.term_error is .None
+        feed(mut q, [.SwapPlaces { a: nested_field(0), b: nested_field(0) }])
+        assert q.st.uncertain is .Some
+    }
+}
+
+test "a stack capture consumes its moved input and exposes an unseen mutable writer" {
+    let q = probe([.Closure { params: [], ret: 2 }], [2, 2, 4], [2, 2])
+    feed(mut q, [
+        edge_const(0, 3), edge_const(1, 5), et_store(0, 0), et_store(1, 1)
+        .MakeStackFn { dst: 2, code: 0, captures: [
+            .ByValue { reg: 0, convention: .Move }
+            .ByPlace { place: et_place(0), convention: .Inout }
+            .ByPlace { place: et_place(1), convention: .Read }
+        ] }
+    ])
+    assert q.st.uncertain is .Some && q.fr.regs[2] is .Lost
+    assert q.st.consumed.contains(0) && q.st.slots[0].escaped is .Some
+    assert q.st.slots[1].value == q.fr.regs[1] && q.st.slots[1].escaped is .None
+}

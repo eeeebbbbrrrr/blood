@@ -1,0 +1,50 @@
+namespace app;
+
+/// Count each possible byte independently of the exchange order or the
+/// six position assignments in the specification.
+priv fn middle_matches(before: [u8; 5], after: [u8; 5], median: u8) -> bool {
+    if before[0] != after[0] || before[4] != after[4] || median != after[2] ||
+        after[1] > median || median > after[3] { return false }
+    let counts: [i32; 256] = [0i32; 256]
+    for i in 1u64..4u64 {
+        counts[before[i].to_u64()] += 1i32
+        counts[after[i].to_u64()] -= 1i32
+    }
+    for i in 0u64..256u64 { if counts[i] != 0i32 { return false } }
+    true
+}
+
+priv fn check_middle(a: u8, b: u8, c: u8, left: u8, right: u8) -> bool {
+    let before: [u8; 5] = [left, a, b, c, right]
+    let after = before
+    let median = sort_middle(mut after)
+    middle_matches(before, after, median)
+}
+
+test "all triples over four keys agree with their full byte histograms" {
+    let keys: [u8; 4] = [0, 1, 254, 255]
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            for k in 0u64..4u64 { assert check_middle(keys[i], keys[j], keys[k], 255, 0) }
+        }
+    }
+}
+
+test "random middle sorts preserve counts, median and both guards" (seed: u64, mut t: std.Tape) {
+    let a = t.pick(256).to_u8()
+    let b = if t.pick(2) == 0 { a } else { t.pick(256).to_u8() }
+    let c = t.pick(256).to_u8()
+    let left = t.pick(256).to_u8()
+    let right = t.pick(256).to_u8()
+    assert check_middle(a, b, c, left, right)
+}
+
+test "ordered membership alone misses a lost duplicate" {
+    let xs: [u8; 5] = [9, 1, 1, 2, 8]
+    assert middle_matches(xs, xs, 1)
+    assert !middle_matches(xs, [9, 0, 0, 0, 8], 0)
+    assert !middle_matches(xs, [9, 1, 2, 2, 8], 2)
+    assert !middle_matches(xs, [9, 2, 1, 1, 8], 1)
+    assert !middle_matches(xs, [0, 1, 1, 2, 8], 1)
+    assert !middle_matches(xs, xs, 2)
+}

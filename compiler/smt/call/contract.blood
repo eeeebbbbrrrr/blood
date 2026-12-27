@@ -21,6 +21,7 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pref
     let probes = Feasibility { normal_exit: true, safety: true, rewrites: .Raw, ptr_width: ex.probes.ptr_width }
     let probe = Ex { probes, concrete_prefix: prefix, bindings: ex.bindings.clone(), inputs: ex.inputs.clone(),
         next_value: ex.next_value, taint: ex.taint.clone(), gap: ex.gap.clone() }
+    prefix_arrays(mut probe, ex, args)
     let exact = run(mut probe, p, at, move args, "true", .None, false, [at])
     if probe.term_error is .Some || probe.exhausted || probe.inputs.len() != ex.inputs.len() ||
         probe.text.contains("(assert ") || probe.text.len() >= REQUEST_LIMIT - ex.text.len() ||
@@ -33,7 +34,7 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pref
     if prefix && recurrence_group(p.procs[at]) is .Some && p.procs[at].logical.len() == 0 &&
         p.procs[at].logical_gap is .None { recursive_violations(mut ex, probe) }
     let reach = exact.pc.clone()
-    if prefix {
+    if prefix || p.procs[at].logical.any(|node| node.code is .Frame) {
         // This underapproximation may prove existence only. Preserve
         // logical entry restrictions in addition to the executable ones.
         for g in ex.goals {
@@ -45,7 +46,8 @@ priv fn concrete_exit(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pref
     ex.bindings = move probe.bindings
     push_goal(mut ex, .NormalExit, .None, .None, reach, "false", 0, why)
     if prefix {
-        let why = if recurrence_group(p.procs[at]) is .Some { "no successful path before the first recursive call" }
+        let why = if probe.slices.len() != 0 { "no successful prefix witnessed on zero-filled input slices" }
+                  else if recurrence_group(p.procs[at]) is .Some { "no successful path before the first recursive call" }
                   else { "no successful path before the first loop continuation" }
         ex.goals[ex.goals.len() - 1].inexact = .Some(why)
     }

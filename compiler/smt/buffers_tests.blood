@@ -1,0 +1,212 @@
+namespace blood.smt;
+
+priv fn buffer_const(dst: u32, n: u64) -> compiler.BirOp {
+    .Const { dst, value: .Scalar { scalar: .U64, bits: n } }
+}
+
+priv fn buffer_read(dst: u32, slot: u32, index: u32, bounds: compiler.Bounds = .Checked) -> compiler.BirOp {
+    .BufGet { dst, source: .Place { place: et_place(slot) }, index, take: false, bounds }
+}
+
+priv fn buffer_probe() -> Probe {
+    let q = probe([.Buf { elem: 2 }, .Scalar { scalar: .U64 }, .Slice { elem: 2 }, .Struct { def: 0 }],
+        [5, 5, 5, 5, 2, 4, 2, 6, 7, 2, 5, 4], [4, 7, 6])
+    q.ex.probes = Feasibility { safety: true, normal_exit: true }
+    q.fr.safety = true
+    q.fr.blame = .None
+    feed(mut q, [buffer_const(0, 0), buffer_const(1, 1), buffer_const(2, 2), buffer_const(3, 8), edge_const(4, 42)])
+    q
+}
+
+test "a filled vector survives reserve, append, store, pop and a final read in both engines" {
+    // Evaluate element equality and length equality as separate postconditions.
+    for predicate in [8u32, 10u32] {
+        let f = et_fn(1, 1, 2, [2, 5, 5, 5, 4, 2, 2, 2, 1, 5, 1], [
+            et_block(0, [
+                et_load(0, 0), buffer_const(1, 0), buffer_const(2, 3), buffer_const(3, 7)
+                .BufFilled { dst: 4, elem_ty: 2, elem: 0, count: 2 }, et_store(1, 4)
+                .BufGrowU8 { place: et_place(1), used: 2, new_cap: 3, bounds: .Checked }
+                .BufTruncate { place: et_place(1), len: 2 }
+                edge_const(5, 9), .BufPush { place: et_place(1), elem: 5 }
+                .BufSet { place: et_place(1), index: 1, elem: 5, bounds: .Checked, taken: false }
+                .BufPop { dst: 6, place: et_place(1), bounds: .Checked }
+                buffer_read(7, 1, 1), et_bin(8, 2, .Eq, 6, 7)
+                .BufLen { dst: 9, source: .Place { place: et_place(1) } }
+                et_bin(10, 5, .Eq, 9, 2)
+                .DropSlot { slot: 1 }
+            ], et_branch(predicate, 1, 2))
+            et_block(1, [], .Return { value: 7, origin: .None })
+            et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(1) })
+        ])
+        f.slots[0].kind = .ParamBorrow
+        f.slots[1].ty = 4
+        let pr = et_proc("filled", f.clone(), [])
+        pr.types.push(.Buf { elem: 2 })
+        pr.types.push(.Scalar { scalar: .U64 })
+        let m = edge_module(f)
+        m.types = pr.types.clone()
+        let enc = encode(Program { procs: [pr] }, 0, et_params(), Feasibility { safety: true, normal_exit: true })
+        assert request_fits(enc)
+        assert enc.goals.len() == 9
+        assert enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+        for x in [0u64, 7, 9, 255] {
+            let h = blood.eval.heap_new()
+            let observed = try {
+                blood.eval.run(m, 0, [.Bits(x)], mut h, blood.eval.Budget { max_steps: 4096 })?
+            } catch {
+                blood.eval.Gap { what } => { let _ = dbg(what.clone()); assert false; return }
+                _ => ?
+            }
+            assert observed is .Bits(9)
+            for g in enc.goals {
+                if g.kind is .NormalExit { assert ev_holds(enc, [x], g.reach) }
+                else { assert !ev_holds(enc, [x], g.bad) }
+            }
+        }
+    }
+}
+
+test "a one-slot box transfers its owner and permits emptying then reinitializing the slot" {
+    let q = buffer_probe()
+    let slot = compiler.BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 4 }] }
+    feed(mut q, [
+        .BufNew { dst: 5, elem_ty: 2 }, et_store(0, 5)
+        .BufPush { place: et_place(0), elem: 4 }
+        .TakeSlot { dst: 11, slot: 0 }
+        .MakeStruct { dst: 8, struct_hash: 0, fields: [11] }, et_store(1, 8)
+        .BufPop { dst: 6, place: slot.clone(), bounds: .Checked }
+        .BufLen { dst: 10, source: .Place { place: slot.clone() } }
+        .BufPush { place: slot.clone(), elem: 6 }
+        .BufGet { dst: 9, source: .Place { place: slot }, index: 0, take: false, bounds: .Checked }
+    ])
+    assert q.st.uncertain is .None && q.ex.term_error is .None && q.st.pc == "true"
+    assert q.fr.regs[10] == window_word(0) && q.fr.regs[9] == q.fr.regs[4]
+    assert !live_borrows(q.ex, q.fr.regs[11])
+    let owner = q.st.slots[1].value.clone()
+    feed(mut q, [.DropSlot { slot: 1 }])
+    assert !live_borrows(q.ex, owner)
+}
+
+test "replacing the backing field ends every slice of the original wrapper" {
+    let q = buffer_probe()
+    let slot = compiler.BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 4 }] }
+    feed(mut q, [
+        .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 1 }
+        .MakeStruct { dst: 8, struct_hash: 0, fields: [5] }, et_store(1, 8)
+        .BufSlice { dst: 7, place: slot.clone(), elem_ty: 2, start: 0, end: 1, writable: false, bounds: .Checked }
+    ])
+    assert live_borrows(q.ex, q.fr.regs[7])
+    feed(mut q, [
+        .BufNew { dst: 11, elem_ty: 2 }, .StorePlace { place: slot, src: 11 }
+    ])
+    assert !live_borrows(q.ex, q.fr.regs[7]) && exact_owner(q.ex, q.st.slots[1].value)
+    feed(mut q, [et_store(2, 7)])
+    assert q.st.uncertain is .Some
+}
+
+test "spare capacity never licenses a read or pop after truncation" {
+    for pop in [false, true] {
+        let q = buffer_probe()
+        feed(mut q, [
+            .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 2 }, et_store(0, 5)
+            .BufTruncate { place: et_place(0), len: 0 }
+        ])
+        if pop { feed(mut q, [.BufPop { dst: 6, place: et_place(0), bounds: .Proved }]) }
+        else { feed(mut q, [buffer_read(6, 0, 0, .Proved)]) }
+        assert q.ex.goals.len() == 3 && q.ex.goals[2].bad == "true" && q.st.pc == "false"
+    }
+    let twice = buffer_probe()
+    feed(mut twice, [.BufNew { dst: 5, elem_ty: 2 }, et_store(0, 5), .DropSlot { slot: 0 }, .DropSlot { slot: 0 }])
+    assert twice.st.uncertain is .Some
+}
+
+test "byte reserve exposes no readable spare values and cannot restore a stale slice" {
+    for trim in [false, true] {
+        let q = buffer_probe()
+        feed(mut q, [
+            .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 2 }, et_store(0, 5)
+            .BufSlice { dst: 7, place: et_place(0), elem_ty: 2, start: 0, end: 2, writable: false, bounds: .Checked }
+            .BufGrowU8 { place: et_place(0), used: 2, new_cap: 3, bounds: .Checked }
+        ])
+        if trim { feed(mut q, [.BufTruncate { place: et_place(0), len: 2 }]) }
+        feed(mut q, [buffer_read(6, 0, 1)])
+        assert (q.st.uncertain is .None) == trim
+        if trim { assert q.fr.regs[6] == q.fr.regs[4] }
+        assert !live_borrows(q.ex, q.fr.regs[7])
+        feed(mut q, [et_store(2, 7), window_read(9, 2, 0)])
+        assert q.st.uncertain is .Some
+    }
+}
+
+test "a managed buffer cannot exchange a live lease for a bare sequence length" {
+    let ex = Ex {}
+    let data = leased_bytes(mut ex)
+    let v = Val.Window { data: data.clone() }
+    let bare = Val.Seq { len: data.len.clone() }
+    let choice = input(mut ex, "choice", "Bool", 0, false, false, [])
+    assert ex.term_error is .None
+    assert join(mut ex, choice, bare, v) is .Lost && ex.term_error is .Some
+    let old = data.clone()
+    assert buffer_move(mut ex, mut data)
+    let stale = Val.Window { data: old }
+    ex.term_error = .None
+    let _ = len_of(mut ex, [.Buf { elem: 1 }, .Scalar { scalar: .U8 }], 0, stale)
+    assert ex.term_error is .Some
+}
+
+priv fn buffer_transfer(at: u32, from: u32, count: u32, src: Option<u32> = .None) -> compiler.BirOp {
+    .BufCopyBytes { place: et_place(0), at, from, count, src, bounds: .Checked }
+}
+
+test "both directions of overlapping compaction read exactly the pre-copy state" {
+    for (at, from) in [(0u32, 1u32), (1u32, 0u32), (0u32, 0u32)] {
+        let q = buffer_probe()
+        feed(mut q, [
+            .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 3 }, et_store(0, 5)
+            edge_const(6, 7), .BufSet { place: et_place(0), index: 1, elem: 6, bounds: .Checked, taken: false }
+            buffer_transfer(3, 3, 0)
+            buffer_transfer(at, from, 2)
+        ])
+        let concrete: Vec<u8> = [42, 7, 42, 42, 42, 42, 42, 42]
+        concrete.copy_within(at.to_u64(), from.to_u64(), 2)
+        assert q.st.uncertain is .None && q.ex.term_error is .None && q.st.pc == "true"
+        for i in 0u32..3 {
+            feed(mut q, [buffer_read(9, 0, i)])
+            assert q.fr.regs[9] == Val.Int { t: bv(concrete[i.to_u64()].to_u64(), 8), bits: 8, signed: false }
+        }
+        assert q.ex.edits.len() == 3
+    }
+}
+
+test "a reserved append copies a separate slice and leaves the source and live prefix intact" {
+    let q = buffer_probe()
+    q.program.procs[0].f.slots[1].ty = 4
+    feed(mut q, [
+        .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 2 }, et_store(0, 5)
+        .BufGrowU8 { place: et_place(0), used: 2, new_cap: 3, bounds: .Checked }
+        .BufTruncate { place: et_place(0), len: 2 }
+        edge_const(6, 3)
+        .BufFilled { dst: 11, elem_ty: 2, elem: 6, count: 2 }, et_store(1, 11)
+        .BufSlice { dst: 7, place: et_place(1), elem_ty: 2, start: 0, end: 2, writable: false, bounds: .Checked }
+        buffer_transfer(2, 0, 2, .Some(7))
+        .BufLen { dst: 10, source: .Place { place: et_place(0) } }
+        buffer_read(9, 0, 2)
+    ])
+    assert q.st.uncertain is .None && q.st.pc == "true"
+    assert q.fr.regs[10] == window_word(4) && q.fr.regs[9] == q.fr.regs[6]
+    assert live_borrows(q.ex, q.fr.regs[7])
+    feed(mut q, [buffer_read(9, 0, 1)])
+    assert q.fr.regs[9] == q.fr.regs[4]
+}
+
+test "a copy cannot skip initialization, read spare capacity or exceed the promised extent" {
+    for (at, from, n) in [(1u32, 0u32, 2u32), (0u32, 1u32, 2u32), (3u32, 2u32, 0u32)] {
+        let q = buffer_probe()
+        feed(mut q, [
+            .BufFilled { dst: 5, elem_ty: 2, elem: 4, count: 2 }, et_store(0, 5)
+            buffer_transfer(at, from, n)
+        ])
+        assert q.ex.goals.len() == 2 && q.ex.goals[1].bad == "true"
+        assert q.ex.edits.len() == 0 && q.st.pc == "false"
+    }
+}

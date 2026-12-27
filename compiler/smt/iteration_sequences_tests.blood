@@ -1,0 +1,73 @@
+namespace blood.smt;
+
+priv fn iteration_fixture() -> Probe {
+    let q = probe([.Array { elem: 2, len: 2 }, .Slice { elem: 2 }], [2, 4, 2, 2], [4])
+    q.ex.probes = SAFETY
+    q.ex.bindings.mathematical = true
+    feed(mut q, [edge_const(0, 9), .MakeArrayRepeat { dst: 1, elem_ty: 2, elem: 0, len: 2 },
+                 et_store(0, 1), edge_const(2, 1), edge_const(3, 17)])
+    q
+}
+
+test "fresh induction storage forgets both cells and tracks a later write to just one" {
+    let q = iteration_fixture()
+    let pr = q.program.procs[0].clone()
+    let original = bound_sequence(mut q.ex, pr, 4, q.st.slots[0].value, false).get()?
+    let arbitrary = iteration_array(mut q.ex, pr, mut q.st, 0).get()?
+    set_slot(mut q.ex, mut q.st, 0, move arbitrary)
+    let head = bound_sequence(mut q.ex, pr, 4, q.st.slots[0].value, false).get()?
+    assert head.items[0] != head.items[1] && head.items[0] != original.items[0] && head.items[1] != original.items[1]
+    assert q.ex.text.contains("(declare-const u")
+    feed(mut q, [edit_at(0, 2, 3)])
+    let after = bound_sequence(mut q.ex, pr, 4, q.st.slots[0].value, false).get()?
+    assert head.items[0] == after.items[0] && head.items[1] != after.items[1]
+    assert q.ex.term_error is .None && q.ex.edits.len() == 1
+}
+
+test "the loop predicate reads only the checked array local with the exact lexical binding" {
+    let q = iteration_fixture()
+    let pr = q.program.procs[0]
+    let ty = blood.check.logic_collection(.Sequence { element: blood.proof_builtin_type("u8") }).get()?
+    let local = blood.ProofUse { ty: ty.key, referent: .Binding { role: .Local, scope: 2, index: 9 } }
+    let nodes: Vec<blood.codec.ProofNode> = [
+        blood.codec.ProofNode { code: .Len, arity: 1, resolved: blood.ProofUse { ty: blood.proof_math_type(true) } }
+        blood.codec.ProofNode { code: .Name, resolved: local }
+    ]
+    let binders: Vec<blood.check.LoopBinding> = [blood.check.LoopBinding {
+        binding: local, local: blood.Ordinal.of<blood.LocalId>(0) }]
+    let sequences = iteration_sequences(mut q.ex, pr, binders, [], q.st).get()?
+    let n = iteration_term(mut q.ex, nodes, 0, 2, binders, [], q.st, sequences.clone()).get()?
+    assert n.value == "2" && n.valid == "true"
+    nodes[1].resolved.referent = .Binding { role: .Local, scope: 1, index: 9 }
+    assert iteration_term(mut q.ex, nodes, 0, 2, binders, [], q.st, move sequences) is .None
+    binders[0].binding.ty = blood.proof_builtin_type("u8")
+    assert iteration_sequences(mut q.ex, pr, binders, [], q.st) is .None
+}
+
+test "a slice, alias or exhausted budget cannot justify forgetting array contents" {
+    let q = iteration_fixture()
+    let pr = q.program.procs[0].clone()
+    pr.f.slots[0].ty = 5
+    assert iteration_storage(q.ex, pr, q.st, 0) is .None
+    pr.f.slots[0].ty = 4
+    assert iteration_storage(q.ex, pr, q.st, 0) is .Some
+    q.ex.remaining_fields = 1
+    assert iteration_array(mut q.ex, pr, mut q.st, 0) is .None
+    let .Window { data } = q.st.slots[0].value else { assert false; return }
+    let _ = q.ex.viewed.insert(data.storage ?? data.id)
+    assert iteration_storage(q.ex, pr, q.st, 0) is .None
+}
+
+test "the concrete prefix can observe input arrays without importing writes or iteration locals" {
+    let q = iteration_fixture()
+    let pr = q.program.procs[0].clone()
+    let backing = object(mut q.ex, "xs", false)
+    let input_array = fixed_input(mut q.ex, pr, 4, backing)
+    let .Window { data } = input_array else { assert false; return }
+    feed(mut q, [edit_at(0, 2, 3)])
+    let prefix = Ex {}
+    prefix_arrays(mut prefix, q.ex, [input_array.clone()])
+    assert q.ex.arrays.len() == 2 && q.ex.edits.len() == 1
+    assert prefix.arrays.len() == 1 && prefix.arrays.contains(data.id) && prefix.edits.len() == 0
+    assert sequence_item(mut prefix, pr, input_array, 2, bv(0, 64)) == .Int { t: "i0", bits: 8, signed: false }
+}

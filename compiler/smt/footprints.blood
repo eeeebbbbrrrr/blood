@@ -1,0 +1,60 @@
+/// An unavailable call remains a proof gap. Its authenticated ownership
+/// summary can still preserve facts for independent diagnostics downstream.
+namespace blood.smt;
+
+/// Forget all possible indices of this allocation. A previous array copy
+/// sees an earlier prefix of the history. Every live subview, at any offset,
+/// sees the new edit. Never interpret Element as index zero.
+priv fn forget_region(mut ex: Ex, pr: Proc, st: State, place: compiler.BirPlace, why: str) -> bool {
+    if place.projections.len() != 0 || ex.edits.len() >= EDIT_BOUND { return false }
+    let storage = allocation(pr, st, place.root) ?? return false
+    if st.pc != "false" { end_region(mut ex, storage) }
+    ex.edits.push(SequenceEdit { storage, guard: st.pc.clone(), index: .None, value: lost(why) })
+    true
+}
+
+/// A tuple gives us the types needed to use the normal partial-store rule.
+/// Unknown nominal layouts and indirections widen to the argument itself.
+priv fn forget_projection(mut ex: Ex, pr: Proc, mut st: State, place: compiler.BirPlace,
+    path: blood.ParamPath, why: str) -> bool {
+    let dst = place.clone()
+    let ty = compiler.place_ty(pr.f, place)
+    if path.steps.len() == 0 || path.steps.len() + dst.projections.len() > 128 { return false }
+    for step in path.steps {
+        if step is .Element { return forget_region(mut ex, pr, st, dst, why) }
+        let .Field { index } = step else { return false }
+        let .Tuple { items } = node(pr.types, ty) else { return false }
+        if index.to_u64() >= items.len() { return false }
+        ty = items[index.to_u64()]
+        dst.projections.push(.Field { field_idx: index.to_u64(), field_ty: ty })
+    }
+    if !(node(pr.types, ty) is .Unit | .Bool | .Scalar) { return false }
+    replace_place(mut ex, pr, mut st, dst, lost(why))
+    true
+}
+
+priv fn forget_arguments(mut ex: Ex, p: Program, at: u64, mut st: State,
+    target: Option<u64>, args: Vec<compiler.BirCallArg>, why: str) {
+    let pr = p.procs[at]
+    let known = target is .Some(t) && call_loan(p.procs[t], args) &&
+        p.procs[t].loan is .Some(row) && row.escapes.len() == 0 && row.result_origins.all(|x| x.len() == 0)
+    if !known { ex.elements_retired = true }
+    for i in 0..args.len() {
+        let .ByPlace { place, convention } = args[i] else {
+            if args[i] is .ByValue { convention: .Move | .Inout, .. } { ex.elements_retired = true }
+            continue
+        }
+        if convention is .Read { continue }
+        if known && convention is .Inout && target is .Some(t) && p.procs[t].loan is .Some(loan) {
+            let precise = true
+            for path in loan.changes[i] {
+                if !forget_projection(mut ex, pr, mut st, place, path, why) { precise = false; break }
+            }
+            if precise { continue }
+        }
+        if !(node(pr.types, compiler.place_ty(pr.f, place)) is .Unit | .Bool | .Scalar) {
+            ex.elements_retired = true
+        }
+        replace_place(mut ex, pr, mut st, place, lost(why))
+    }
+}

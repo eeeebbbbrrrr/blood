@@ -1,0 +1,81 @@
+namespace blood.smt;
+
+test "a reserved self reference permits a closed slice loop but an actual call does not" {
+    let f = et_fn(1, 0, 4, [4], [
+        et_block(0, [et_load(0, 0)], .Return { value: 0, origin: .None })
+    ])
+    let pr = et_proc("local", move f, [.Some(0)])
+    pr.refs.push(.Some(blood.digest("here", [1u8])))
+    pr.types.push(.Slice { elem: 2 })
+    pr.logical = [blood.codec.ProofNode { code: .Len, arity: 1 }]
+    assert !slice_model_input(pr, 4)
+    pr.induction = .Some(Induction { cuts: [], rows: [], no_wrap: [], frames: [], heads: Map.new(),
+        defs: blood.codec.ProofDefinition { scopes: [] }, headers: blood.check.LoopHeaders {} })
+    assert slice_model_input(pr, 4)
+    pr.f.params[0].convention = .Inout
+    assert !slice_model_input(pr, 4)
+    pr.f.params[0].convention = .Read
+    pr.f.blocks[0].insts.push(et_inst(.Call { dst: 0, callee: 0, args: [] }))
+    assert !slice_model_input(pr, 4)
+    pr.f.blocks[0].insts[1].op = .CallFn { dst: 0, callee: 0, args: [] }
+    assert !slice_model_input(pr, 4)
+}
+
+test "symbolic slice reads share one address relation across observations and runtime access" {
+    let q = probe([.Slice { elem: 2 }], [], [4])
+    q.ex.bindings.mathematical = true
+    let pr = q.program.procs[0]
+    let source = object(mut q.ex, "xs", false)
+    let xs = slice_input(mut q.ex, pr, 4, source)
+    let seq = bound_sequence(mut q.ex, pr, 4, xs, true).get()?
+    let id = seq.source.get()?
+    assert readable_window(q.ex, xs) && !concrete_window(xs)
+    assert q.ex.inputs.len() == 1 && q.ex.inputs[0].key == "xs.len()"
+    assert seq.items.len() == 0 && finite_equal(mut q.ex, seq, seq) is .None
+    let index = oracle_symbol(mut q.ex, "i")
+    let actual = sequence_item(mut q.ex, pr, xs, 2, index)
+    let same = slice_read(mut q.ex, id, seq.elem, index)
+    assert actual == same && actual is .Int { t, .. } && taint_of(q.ex, t) is .Some
+    let second = slice_read(mut q.ex, id, seq.elem, bv(0, 64))
+    assert second != actual && q.ex.selected.len() == 2 && q.ex.text.contains("(ite ")
+    let other = object(mut q.ex, "ys", false)
+    let ys = slice_input(mut q.ex, pr, 4, other)
+    let separate = sequence_item(mut q.ex, pr, ys, 2, index)
+    assert separate != actual && q.ex.inputs.len() == 3
+    assert q.ex.term_error is .None && validate(export_terms(q.ex)) is .Ok
+}
+
+test "a separate concrete prefix observes only its zero-filled arguments" {
+    let q = probe([.Slice { elem: 2 }], [], [4])
+    let pr = q.program.procs[0]
+    let source = object(mut q.ex, "xs", false)
+    let xs = slice_input(mut q.ex, pr, 4, source)
+    let arbitrary = sequence_item(mut q.ex, pr, xs, 2, bv(0, 64))
+    let witness = Ex { concrete_prefix: true, bindings: q.ex.bindings.clone(), inputs: q.ex.inputs.clone() }
+    prefix_arrays(mut witness, q.ex, [xs.clone()])
+    assert witness.selected.len() == 0 && witness.slices.len() == 1
+    let first = sequence_item(mut witness, pr, xs, 2, bv(0, 64))
+    assert first == .Int { t: bv(0, 8), bits: 8, signed: false } && first != arbitrary
+    assert witness.inputs.len() == 1 && !witness.text.contains("(declare-const")
+}
+
+test "changing the source, element type or writability invalidates a slice observation" {
+    let q = probe([.Slice { elem: 2 }], [], [4])
+    q.ex.bindings.mathematical = true
+    let pr = q.program.procs[0]
+    assert !slice_model_input(pr, 4)
+    let source = object(mut q.ex, "xs", false)
+    let xs = slice_input(mut q.ex, pr, 4, source)
+    let .Window { data } = xs else { assert false; return }
+    assert slice_sequence(mut q.ex, pr, 3, xs) is .None
+    let changed = data.clone()
+    changed.writable = true
+    assert !readable_window(q.ex, .Window { data: changed.clone() })
+    changed.writable = false
+    changed.start = bv(1, 64)
+    assert !readable_window(q.ex, .Window { data: move changed })
+    q.ex.edits.push(SequenceEdit { storage: data.id, guard: "true", index: .None, value: .Unit })
+    assert !readable_window(q.ex, xs) && bound_sequence(mut q.ex, pr, 4, xs, false) is .None
+    let elem = primitive_element(pr.types, 2).get()?
+    assert slice_read(mut q.ex, data.id, elem, bv(0, 64)) is .Lost
+}

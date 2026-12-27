@@ -64,3 +64,22 @@ test "initially false range keeps a partial invariant and its own entry edge" {
     let no_element: Option<(blood.Checked, Vec<u8>)> = try checked_invariant_graph(invalid)
     assert no_element is .None
 }
+
+test "a loop frame keeps its own ordinal and mutable storage binding" {
+    let src = """
+        fn f(mut n: u8) @proof { modifies(n); } {
+            while n > 0u8 @proof { invariant true; decreases(math.nat(n)); modifies(n); } {
+                n = n - 1u8
+            }
+        }
+        """
+    let (checked, raw) = checked_invariant_graph(src)?
+    let .Some(trace) = checked.loop_trace else { assert false; return }
+    let rows = loop_headers(src, checked.cfg, trace, raw).get()?
+    assert rows.permissions.len() == 1 && rows.measures.len() == 1 && rows.invariants.len() == 1
+    let site = rows.permissions[0]
+    assert site.attachment == 1 && site.ordinal == 2 && site.end == site.start + 2
+    assert site.origin == rows.invariants[0].origin && site.bindings.len() == 1
+    assert site.bindings[0].binding.referent is .Binding { role: .Parameter, scope: 0, index: 0 }
+    assert loop_headers(src.replace("modifies(n)", "modifies()"), checked.cfg, trace, raw) is .None
+}

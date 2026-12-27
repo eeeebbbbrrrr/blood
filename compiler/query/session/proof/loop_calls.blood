@@ -1,4 +1,4 @@
-/// Reconstruct the small read-only portion of the caller's environment
+/// Reconstruct the direct scalar portion of the caller's environment
 /// needed by the checked loop replay. Each row names one settled provider
 /// at this very pin. There is no provisional loan for recursive peers.
 namespace blood.query;
@@ -17,7 +17,7 @@ priv fn loop_call_inputs(mut cs: QuerySession, mut loops: ProofLoops,
         let header = cs.output_nocache(member_product(id, .Contract), .Signature)? ?? return false
         let shell = signature_row_bytes(id, header.view_of()) ?? return false
         if shell.derived_companion || shell.row.edges.len() != 0 || shell.row.def_hash != hashes[i] ||
-            !blood.check.loop_peer_signature(shell.row.sig) { return false }
+            !blood.check.loop_peer_signature(shell.row.sig, true) { return false }
         let access = member_product(id, .Access)
         let raw = cs.output_nocache(access, .ControlFlowLoan)? ?? return false
         let facts = decode_answer<BodyFactsSig>(raw.view_of()) ?? return false
@@ -27,7 +27,8 @@ priv fn loop_call_inputs(mut cs: QuerySession, mut loops: ProofLoops,
         match unit {
             .Solved(s) => if !(s.kind is .Concrete) || s.lin != lin || s.def_hash != hashes[i] ||
                 blood_core.packed(s.facts_sig) != raw { return false }
-            .Value(v) => if v.lin != lin || v.def_hash != hashes[i] { return false }
+            .Value(v) => if v.lin != lin || v.def_hash != hashes[i] ||
+                !blood.check.loop_peer_signature(shell.row.sig) { return false }
         }
         let .Some(loan) = facts.sig else { return false }
         if loan.hash != blood.own.sig_hash(loan) { return false }
@@ -41,13 +42,15 @@ priv fn loop_call_inputs(mut cs: QuerySession, mut loops: ProofLoops,
 /// The checked CFG, ownership replay and actual direct calls must all
 /// agree on slot identities. Keep the public proof graph authoritative
 /// for contracts and progress, including unproved or blocked providers.
-priv fn loop_call_env(loops: ProofLoops) -> Option<blood.Sigs> {
+priv fn loop_call_env(loops: ProofLoops, framed: bool = false) -> Option<blood.Sigs> {
     let env = blood.Sigs.empty()
     if loops.loans.len() != loops.peers.len() { return .None }
     for i in 0..loops.peers.len() {
         let p = loops.peers[i]
         let (hi, lo) = blood.slot_lineage_words(p.target)?
-        if !blood.check.loop_peer_signature(p.sig) || loops.loans[i] is .None { return .None }
+        let .Some(loan) = loops.loans[i] else { return .None }
+        if !blood.check.loop_peer_signature(p.sig, framed) || loan.hash != blood.own.sig_hash(loan) { return .None }
+        if !blood.check.loop_peer_signature(p.sig) && !loop_writer_signature(p.sig, loan) { return .None }
         let row = env.push_row(p.target, .Definition { hi, lo }, p.sig, [])
         env.slot.push(row)
     }
@@ -56,9 +59,13 @@ priv fn loop_call_env(loops: ProofLoops) -> Option<blood.Sigs> {
         if !(op is .Call) { continue }
         let .Call { callee: .Slot { slot }, conventions, type_args, evidence, args, .. } = op else { return .None }
         if slot.to_u64() >= loops.peers.len() || type_args.len() != 0 || evidence.len() != 0 ||
-            !conventions.all(|c| c is .View) || args.len() != conventions.len() { return .None }
+            args.len() != conventions.len() { return .None }
         let .Fn { params, .. } = loops.peers[slot.to_u64()].sig.node else { return .None }
         if args.len() != params.len() { return .None }
+        for i in 0..args.len() {
+            if conventions[i] != params[i].binder { return .None }
+            if conventions[i] is .Mut && !(args[i] is .Site) { return .None }
+        }
         let _ = used.insert(slot)
     }
     if used.len() != loops.peers.len() { return .None }
@@ -66,19 +73,18 @@ priv fn loop_call_env(loops: ProofLoops) -> Option<blood.Sigs> {
 }
 
 priv fn loop_calls_match(loops: ProofLoops, f: compiler.BirFunction, refs: Vec<blood.UnitRef>,
-                         linked: Vec<Option<blood.Hash>>) -> bool {
+                         linked: Vec<Option<blood.Hash>>, cuts: Vec<blood.cfg.LoopCut>, framed: Set<u32>) -> bool {
     let used = Set.new<u16>()
-    for block in f.blocks {
-        for inst in block.insts {
+    for b in 0..f.blocks.len() {
+        for inst in f.blocks[b].insts {
             let .Call { callee, args, .. } = inst.op else { continue }
             let i = callee.to_u64()
-            if i >= refs.len() || i >= linked.len() || args.any(|a| a is .ByPlace { convention: .Inout | .Move, .. }) {
-                return false
-            }
+            if i >= refs.len() || i >= linked.len() { return false }
             let .Slot { slot, type_args, evidence } = refs[i] else { return false }
             if slot.forwarded || slot.slots.len() != 1 || type_args.len() != 0 || evidence.len() != 0 { return false }
             let index = slot.slots[0].to_u64()
             if index >= loops.peers.len() { return false }
+            if !loop_actuals(f, loops.peers[index].sig, args, b.to_u32(), cuts, framed) { return false }
             let .Some((hi, lo)) = blood.slot_lineage_words(loops.peers[index].target) else { return false }
             if linked[i] != .Some(close_identity(blood_core.DefId { hi, lo })) { return false }
             let _ = used.insert(slot.slots[0])

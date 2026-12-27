@@ -114,6 +114,22 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
             .Evidence { need: .Guard }
         }
         .CheckBounds => .Evidence { need: .Guard }
+        .BufNew => proof_builtin(.BufNew)
+        .BufFilled => proof_builtin(.BufFilled)
+        .BufGet { source, take, .. } => if !take && source is .Place { proof_builtin(.BufGet) } else { .Unsupported }
+        .BufSet { taken, .. } => if !taken { proof_builtin(.BufSet) } else { .Unsupported }
+        .BufPush => proof_builtin(.BufPush)
+        .BufPop => proof_builtin(.BufPop)
+        .BufTruncate => proof_builtin(.BufTruncate)
+        .BufGrowU8 => proof_builtin(.BufGrowU8)
+        .BufCopyBytes { src, .. } => {
+            if src is .Some(reg) {
+                if reg.to_u64() >= f.reg_types.len() { return .Unsupported }
+                let ty = f.reg_types[reg.to_u64()].to_u64()
+                if ty >= types.len() || !(types[ty] is .Slice) { return .Unsupported }
+            }
+            proof_builtin(.BufCopyBytes)
+        }
         .BufLen { source, .. } => match source {
             .Place => proof_builtin(.BufLen)
             .Const => .Unsupported
@@ -155,8 +171,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .QuoteDef | .LaneBinary | .LaneSplat | .LaneGet | .MonotonicNs
         | .WallNs | .TargetLinux | .SiteHere | .ConstructRec | .TakeRec
         | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
-        | .LoadLe | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPop | .BufTruncate
-        | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufStrView | .ArenaSave | .ArenaRestore
+        | .LoadLe | .BufDropFrom | .BufStrView | .ArenaSave | .ArenaRestore
         | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn | .MakeStackFn | .CallFn | .CCall
         | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
         | .RtAlloc | .RtFree | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet

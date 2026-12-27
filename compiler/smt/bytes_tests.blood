@@ -1,0 +1,83 @@
+namespace blood.smt;
+
+priv fn octet_probe() -> Probe {
+    let q = probe([.Scalar { scalar: .U64 }, .Array { elem: 2, len: 10 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U16 }],
+                  [2, 5, 4, 4, 5, 4, 6, 7, 6], [5])
+    q.ex.probes.safety = true
+    feed(mut q, [edge_const(0, 255), .MakeArrayRepeat { dst: 1, elem_ty: 2, len: 10, elem: 0 }, et_store(0, 1)])
+    q.fr.regs[2] = window_word(1)
+    q
+}
+
+test "unaligned little-endian edits keep both adjacent bytes and use the latest version" {
+    let q = octet_probe()
+    q.fr.regs[3] = window_word(0x8877665544332211)
+    feed(mut q, [
+        .StoreLe { place: et_place(0), index: 2, value: 3, width: .U64, bounds: .Checked }
+        et_load(4, 0)
+        .LoadLe { dst: 5, is_u64: true, src: 4, index: 2, bounds: .Proved }
+    ])
+    let .Int { t, bits: 64, signed: false } = q.fr.regs[5] else { assert false; return }
+    let before = export_terms(q.ex)
+    assert ev_holds(before, [], "(= $t ${bv(0x8877665544332211, 64)})")
+    assert !ev_holds(before, [], "(= $t ${bv(0x1122334455667788, 64)})")
+    q.fr.regs[6] = .Int { t: bv(0x12345678, 32), bits: 32, signed: false }
+    q.fr.regs[7] = .Int { t: bv(0xabcd, 16), bits: 16, signed: false }
+    feed(mut q, [
+        .StoreLe { place: et_place(0), index: 2, value: 6, width: .U32, bounds: .Proved }
+        .StoreLe { place: et_place(0), index: 2, value: 7, width: .U16, bounds: .Checked }
+        et_load(4, 0)
+        .LoadLe { dst: 8, is_u64: false, src: 4, index: 2, bounds: .Checked }
+    ])
+    let .Int { t: word, bits: 32, signed: false } = q.fr.regs[8] else { assert false; return }
+    assert ev_holds(export_terms(q.ex), [], "(= $word ${bv(0x1234abcd, 32)})")
+    let bytes: Vec<u64> = [255, 0xcd, 0xab, 0x34, 0x12, 0x55, 0x66, 0x77, 0x88, 255]
+    for i in 0..bytes.len() {
+        let cell = sequence_item(mut q.ex, q.program.procs[0], q.fr.regs[4], 2, bv(i, 64))
+        let actual = as_bits(mut q.ex, cell, 8)
+        assert ev_holds(export_terms(q.ex), [], "(= $actual ${bv(bytes[i], 8)})")
+    }
+    assert q.ex.term_error is .None && !q.ex.elements_retired && validate(export_terms(q.ex)) is .Ok
+}
+
+test "a truncated word or a wrapped index cannot be hidden by a preexisting proof" {
+    for at in [2u64, 3, std.u64.MAX] {
+        let q = octet_probe()
+        q.fr.regs[2] = window_word(at)
+        q.fr.regs[3] = window_word(0)
+        feed(mut q, [.StoreLe { place: et_place(0), index: 2, value: 3, width: .U64, bounds: .Proved }])
+        assert (q.st.pc == "true") == (at == 2)
+        assert (q.ex.edits.len() == 8) == (at == 2)
+        let r = octet_probe()
+        r.fr.regs[2] = window_word(at)
+        feed(mut r, [et_load(4, 0), .LoadLe { dst: 5, is_u64: true, src: 4, index: 2, bounds: .Proved }])
+        assert (r.st.pc == "true") == (at == 2)
+    }
+}
+
+test "UTF-8 windows use byte offsets for copied strings and check both symbolic endpoints" {
+    let s = "é🌊!"
+    let q = probe([.Scalar { scalar: .U64 }, .Str], [5, 4, 4, 5, 4, 2, 5, 4], [5])
+    q.ex.probes.safety = true
+    let i = oracle_symbol(mut q.ex, "i")
+    q.fr.regs[1] = .Int { t: i, bits: 64, signed: false }
+    q.fr.regs[2] = window_word(6)
+    feed(mut q, [
+        .StrConst { dst: 0, value: s.clone() }, et_store(0, 0), et_load(6, 0)
+        .StrLen { dst: 7, src: 6 }
+        .StrSlice { dst: 3, src: 6, start: 1, end: 2, bounds: .Proved }
+        .StrLen { dst: 4, src: 3 }
+    ])
+    assert q.fr.regs[7] == window_word(7)
+    let first = export_terms(q.ex)
+    for at in 0..=8 { assert ev_holds(first, [at], q.st.pc) == (at == 0 || at == 2 || at == 6) }
+    q.fr.regs[1] = window_word(1)
+    feed(mut q, [.StrByte { dst: 5, src: 3, index: 1, bounds: .Checked }])
+    let byte = as_bits(mut q.ex, q.fr.regs[5], 8)
+    let n = as_bits(mut q.ex, q.fr.regs[4], 64)
+    let enc = export_terms(q.ex)
+    assert validate(enc) is .Ok && !ev_holds(enc, [6], q.st.pc)
+    assert ev_holds(enc, [2], q.st.pc) && ev_holds(enc, [2], "(= $n (_ bv4 64))")
+    assert ev_holds(enc, [2], "(= $byte ${bv(s.byte(3).to_u64(), 8)})")
+    assert ev_holds(enc, [0], "(= $byte ${bv(s.byte(1).to_u64(), 8)})")
+}

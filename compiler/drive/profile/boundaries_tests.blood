@@ -1,0 +1,162 @@
+namespace blood.drive;
+
+priv fn boundary_linux() -> BoundaryModel {
+    let row = BoundaryModel {
+        kind: "intrinsic", authority: "trusted", symbol: "target_linux", target: "x86_64-unknown-linux-gnu",
+        implementation: blood.digest("test-implementation", []).hex(), effects: "target_linux() = true"
+    }
+    boundary_stamp(mut row)
+    row
+}
+
+priv fn boundary_facts(m: ContractMember) -> Vec<ReviewFact> {
+    let facts: Vec<ReviewFact> = []
+    review_member(mut facts, m)
+    facts.sort_by(|a: ReviewFact, b: ReviewFact| -> Ordering { review_order(a, b) })
+    facts
+}
+
+test "review, report and proof identity bind each model to its version, target and dependencies" {
+    let model = boundary_linux()
+    let m = pk_member()
+    m.models.push(model.clone())
+    let old = boundary_facts(m)
+    let keys = pk_keys(pk_cache(), m)
+    assert boundary_inventory(m, model.target)
+    assert !boundary_inventory(m, "aarch64-apple-darwin")
+    for next in [
+        BoundaryModel { version: 2, ..model.clone() }
+        BoundaryModel { target: "aarch64-apple-darwin", effects: "target_linux() = false", ..model.clone() }
+        BoundaryModel { implementation: blood.digest("other-implementation", []).hex(), ..model.clone() }
+        BoundaryModel { dependencies: ["other-runtime"], ..model.clone() }
+    ] {
+        assert !boundary_valid(next, next.target)
+        let row = next.clone()
+        boundary_stamp(mut row)
+        let changed = ContractMember { models: [row.clone()], ..m.clone() }
+        let now = pk_keys(pk_cache(), changed)
+        assert now.universal != keys.universal && now.feasibility != keys.feasibility
+        assert review_diff(old, boundary_facts(changed)).any(|c| c.kind == "trust-changed")
+    }
+    let wrong = BoundaryModel { effects: "target_linux() = false", ..model.clone() }
+    boundary_stamp(mut wrong)
+    assert !boundary_valid(wrong, model.target)
+    m.models.push(model.clone())
+    assert !boundary_inventory(m, model.target)
+}
+
+test "a reviewed target does not authorize a foreign function with the same name or an opaque callback" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let row = boundary_linux()
+    rep.target = row.target.clone()
+    rep.scope[0].models.push(row.clone())
+    assert !contract_success(rep)
+    rep.model_review = blood.digest("reviewed-policy", []).hex()
+    assert contract_success(rep)
+    let sig = compiler.CSignature { symbol: "target_linux", kind: .Plain, ret: .Void, errno: false,
+        params: [.Slice { writable: true }, .Callback { index: 0 }], callbacks: [], variadic_from: .None }
+    let foreign = boundary_foreign(sig, rep.target)
+    assert foreign.authority == "unsupported" && foreign.kind == "ffi"
+    assert foreign.reentry.contains("callback") && foreign.mutation.contains("writes")
+    assert foreign.pointers.contains("unvalidated")
+    for op in [foreign.clone(), boundary_opaque("callback", "indirect", rep.target),
+               boundary_opaque("package", "missing", rep.target)] {
+        let failed = rep.clone()
+        failed.scope[0].models.push(op.clone())
+        assert !contract_success(failed)
+    }
+}
+
+test "a linked package requires current body evidence and independent discharge" {
+    let rep = discharge_fixture()
+    let implementation = blood.digest("provider", []).hex()
+    rep.scope[1].package = "external"
+    rep.scope[1].body = implementation.clone()
+    rep.scope[0].calls[0].witness_body = implementation.clone()
+    let row = BoundaryModel { kind: "package", symbol: rep.scope[1].name.clone(), authority: "linked",
+        target: rep.target.clone(), implementation, dependencies: ["helper", rep.interface_set.clone()] }
+    boundary_stamp(mut row)
+    rep.scope[0].models.push(move row)
+    assert boundary_inventory(rep.scope[0], rep.target)
+    assert discharge_calls(rep)[0].imports[0].status == "verified"
+    let missing = rep.clone()
+    missing.scope[1].models.push(boundary_opaque("intrinsic", "BufFilled", rep.target))
+    let discharge = discharge_calls(missing)
+    assert !discharge[0].closed && !discharge[1].closed
+    assert discharge[0].imports[0].status == "conditional"
+    rep.defs[1].goals[1].verdict = "refuted"
+    assert discharge_calls(rep)[0].imports[0].status == "conditional"
+    rep.scope[1].body = "changed"
+    assert discharge_calls(rep)[0].imports[0].status == "unsupported"
+    rep.scope[0].calls[0].witness_body = "changed"
+    assert !boundary_inventory(rep.scope[0], rep.target)
+}
+
+test "buffer lifetime glue is independent of the fill helper and does not apply to fixed arrays" {
+    let bytes = compiler.BirTypeNode.Scalar { scalar: .U8 }
+    let op = compiler.BirOp.BufNew { dst: 0, elem_ty: 0 }
+    let fixed = boundary_glue([bytes.clone(), .Array { elem: 0, len: 2 }])
+    assert fixed == 0 && boundary_bits(op, fixed) == 0
+    let glue = boundary_glue([bytes.clone(), .Buf { elem: 0 }])
+    assert boundary_bits(op, glue) == blood.link.rt_buf_flush_bits()
+    assert boundary_bits(.TargetLinux { dst: 0 }, glue) == 0
+}
+
+test "an unavailable public entry check blocks strict success" {
+    let rep = policy_case(true, "proved", "proved", "proved")
+    let f = contract_missing_body()
+    assert boundary_entry(rep.scope[0], f, true) is .None
+    let public = boundary_entry(rep.scope[0], f, false)
+    assert public is .Some(p) && p.kind == "blood" && !p.matched
+    f.export_name = .Some("exported")
+    let abi = boundary_entry(rep.scope[0], f, true)
+    assert abi is .Some(a) && a.kind == "abi" && a.symbol == "exported" && !a.matched
+    rep.scope[0].entry_boundary = move abi
+    assert !contract_success(rep)
+}
+
+test "byte operations bind live storage, access mode and the string slice runtime" {
+    let a = compiler.BirOp.StrByte { dst: 6, src: 2, index: 3, bounds: .Checked }
+    let b = compiler.BirOp.StrSlice { dst: 2, src: 2, start: 3, end: 4, bounds: .Proved }
+    let c = compiler.BirOp.LoadLe { dst: 3, src: 0, index: 3, is_u64: true, bounds: .Checked }
+    let d = compiler.BirOp.StoreLe { place: compiler.BirPlace { root: 0, projections: [] },
+        width: .U32, value: 4, index: 3, bounds: .Checked }
+    let text = boundary_glue([.Str])
+    let buf = boundary_glue([.Buf { elem: 1 }, .Scalar { scalar: .U8 }])
+    assert boundary_bits(a, text) == text && boundary_bits(b, text) != text
+    assert boundary_bits(b, text) == (text | blood.link.rt_op_bits(b))
+    assert boundary_bits(c, text) == text && boundary_bits(c, buf) == buf && boundary_bits(d, buf) == buf
+    for op in [a, b, c, d] {
+        assert boundary_intrinsic(op) == .Some(compiler.bir_op_name(op))
+        let model = BoundaryModel { authority: "modeled", kind: "intrinsic", symbol: compiler.bir_op_name(op), target: "host" }
+        boundary_storage(op, mut model)
+        assert model.pointers.contains("live storage") && model.aliasing.contains("checked loans")
+        assert (model.mutation == "exclusive destination") == (op is .StoreLe)
+    }
+}
+
+test "a reissued receipt must identify the same trusted rule, compiler and review" {
+    let image = blood.digest("test-implementation", [])
+    let cache = ProofCache { file: .None, write: false, compiler: image, policy: ProofPolicy { strict: true } }
+    let policy = blood.digest("approved-policy", []).hex()
+    let request = ProofReviewRequest { active: true, requirement: "strict", sealed: .Some(image),
+        baseline: .Some(ReviewManifest { facts: [], checksum: policy.clone() }) }
+    let rep = policy_case(true, "proved", "proved", "proved")
+    rep.model_review = policy.clone()
+    rep.target = "x86_64-unknown-linux-gnu"
+    rep.scope[0].models.push(boundary_linux())
+    rep.manifest = contract_fingerprint(rep)
+    rep.status = proof_status(rep)
+    let receipt = proof_run_receipt(rep, request, cache, ContractOptions { strict: true }, image)
+    rep.receipt = .Some(receipt.clone())
+    assert proof_run_receipt_matches(rep, .None)
+    for mismatch in [
+        ProofRunReceipt { checksum: "", compiler_id: policy.clone(), ..receipt.clone() }
+        ProofRunReceipt { checksum: "", policy: image.hex(), ..receipt.clone() }
+    ] {
+        let changed = mismatch.clone()
+        changed.checksum = proof_run_receipt_checksum(rep, changed)
+        rep.receipt = .Some(move changed)
+        assert !proof_run_receipt_matches(rep, .None)
+    }
+}

@@ -1,0 +1,22 @@
+namespace blood.smt;
+
+test "the reviewed target value uses the compilation target and an unbound target stays unknown" {
+    assert platform_fact("bogus-linux-garbage") is .None
+    for (target, linux) in [("x86_64-unknown-linux-gnu", true), ("aarch64-apple-darwin", false)] {
+        let .Some(fact) = platform_fact(target) else { assert false; return }
+        assert fact.is_linux() == linux
+        let f = et_fn(0, 0, 1, [1], [
+            et_block(0, [.TargetLinux { dst: 0 }], et_branch(0, 1, 2))
+            et_block(1, [], .Return { value: 0, origin: .None })
+            et_block(2, [], .Trap { kind: .AssertionFailed, origin: .None })
+        ])
+        let p = Program { procs: [et_proc("platform", move f, [])] }
+        let probes = Feasibility { normal_exit: true }
+        assert encode(p, 0, [], probes).goals[0].blocked is .Some
+        p.procs[0].platform = .Some(fact)
+        let enc = encode(p, 0, [], probes)
+        assert enc.goals.len() == 1 && enc.goals[0].kind is .NormalExit
+        assert enc.goals[0].blocked is .None
+        assert ev_holds(enc, [], enc.goals[0].reach) == linux
+    }
+}

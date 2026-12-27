@@ -1,0 +1,47 @@
+/// The admitted instructions have unaligned byte semantics. An instruction
+/// that requires stronger alignment needs a proof of the effective address.
+/// Do not infer alignment from the element count or from the host CPU.
+namespace blood.link;
+
+pub fn byte_profile(endian: compiler.Endian, alignment: u64) -> bool {
+    endian is .Little && alignment == 1
+}
+
+priv fn proof_reg(f: compiler.BirFunction, reg: u32) -> Option<u32> {
+    if reg.to_u64() < f.reg_types.len() { .Some(f.reg_types[reg.to_u64()]) } else { .None }
+}
+
+priv fn proof_index(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, reg: u32) -> bool {
+    proof_reg(f, reg) is .Some(t) && proof_integer(types, t) is .Some(.U8 | .U16 | .U32 | .U64)
+}
+
+priv fn proof_bytes(types: Vec<compiler.BirTypeNode>, ty: u32, text: bool) -> bool {
+    if ty.to_u64() >= types.len() { return false }
+    match types[ty.to_u64()] {
+        .Str => text
+        .Slice { elem } | .Array { elem, .. } | .Buf { elem } => proof_integer(types, elem) == .Some(.U8)
+        _ => false
+    }
+}
+
+priv fn proof_text(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, reg: u32) -> bool {
+    proof_reg(f, reg) is .Some(t) && t.to_u64() < types.len() && types[t.to_u64()] is .Str
+}
+
+priv fn byte_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> ProofRule {
+    match op {
+        .StrByte { src, dst, index, .. } if proof_text(f, types, src) && proof_index(f, types, index) &&
+            proof_reg(f, dst) is .Some(t) && proof_integer(types, t) == .Some(.U8) => proof_builtin(.StrByte)
+        .StrSlice { src, dst, start, end, .. } if proof_text(f, types, src) && proof_text(f, types, dst) &&
+            proof_index(f, types, start) && proof_index(f, types, end) => proof_builtin(.StrSlice)
+        .LoadLe { src, dst, index, is_u64, .. } if proof_index(f, types, index) &&
+            proof_reg(f, src) is .Some(base) && proof_bytes(types, base, true) &&
+            proof_reg(f, dst) is .Some(t) && proof_integer(types, t) == .Some(if is_u64 { .U64 } else { .U32 }) =>
+            proof_builtin(if is_u64 { .LoadU64Le } else { .LoadU32Le })
+        .StoreLe { place, width, value, index, .. } if proof_index(f, types, index) && place.projections.len() == 0 &&
+            place.root.to_u64() < f.slots.len() && proof_bytes(types, f.slots[place.root.to_u64()].ty, false) &&
+            proof_reg(f, value) is .Some(t) && proof_integer(types, t) == .Some(compiler.word_scalar(width)) =>
+            proof_builtin(match width { .U16 => .StoreU16Le, .U32 => .StoreU32Le, .U64 => .StoreU64Le })
+        _ => .Unsupported
+    }
+}

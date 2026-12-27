@@ -6,7 +6,7 @@ namespace blood.query;
 /// omits dependency signatures. The request digest includes them.
 pub fn proof_specialization(k: blood.link.CanonInstKey) -> Option<DevKey> {
     let .Definition { hi, lo } = k.def else { return .None }
-    if k.op is .Some || k.args.len() == 0 || k.bounds.len() != k.args.len() ||
+    if (k.op is .None && k.args.len() == 0) || k.bounds.len() != k.args.len() ||
         !blood.link.is_canonical_key(k) { return .None }
     let bytes = blood_core.packed(InstRequest { key: k.clone() })
     .Some(DevKey { id: blood_core.DefId { hi, lo }, specialization: .Some(inst_memo_of(bytes.view_of())) })

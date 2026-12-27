@@ -1,0 +1,124 @@
+/// Reviewable semantic inputs. A model is identified by its resolved
+/// operation, target and dependencies. A name alone never grants a rule.
+namespace blood.drive;
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct BoundaryModel {
+    key: str = ""
+    version: u64 = 1
+    kind: str
+    symbol: str
+    authority: str
+    target: str
+    implementation: str = ""
+    dependencies: Vec<str> = []
+    pointers: str = "none"
+    mutation: str = "none"
+    aliasing: str = "none"
+    ownership: str = "scalar values"
+    reentry: str = "none"
+    effects: str = "deterministic"
+}
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ImportDecision { key: str, status: str }
+
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct EntryBoundary {
+    kind: str
+    symbol: str
+    runtime_requires: u64
+    matched: bool
+}
+
+priv fn boundary_stamp(mut row: BoundaryModel) {
+    row.key = ""
+    row.key = blood.digest("blood.proof.model.v1", blood_core.packed(row)).hex()
+}
+
+/// Seals are checked on the bytes a report actually carries. The caller
+/// separately requires the live manifest before any evidence can be reused.
+priv fn boundary_valid(row: BoundaryModel, target: str) -> bool {
+    if row.version != 1 || row.target != target || row.symbol == "" || row.pointers == "" ||
+        row.mutation == "" || row.aliasing == "" || row.ownership == "" || row.reentry == "" || row.effects == "" {
+        return false
+    }
+    let copy = row.clone()
+    boundary_stamp(mut copy)
+    if row.key != copy.key { return false }
+    if row.authority == "unsupported" { return true }
+    let hash = (try blood.Hash.from_hex(row.implementation)).ok() ?? return false
+    if hash == blood.zero_hash() { return false }
+    if row.authority == "linked" { return row.kind == "package" && row.dependencies.len() == 2 }
+    if row.kind != "intrinsic" { return false }
+    if row.authority == "trusted" {
+        let fact = blood.smt.platform_fact(target) ?? return false
+        return row == BoundaryModel { key: row.key.clone(), kind: "intrinsic", symbol: "target_linux",
+            authority: "trusted", target: target.clone(), implementation: row.implementation.clone(),
+            effects: platform_law(fact) }
+    }
+    row.authority == "modeled" && row.symbol != "target_linux"
+}
+
+priv fn boundary_inventory(m: ContractMember, target: str) -> bool {
+    let seen = Set.new<str>()
+    for model in m.models {
+        if !boundary_valid(model, target) || !seen.insert(model.key.clone()) { return false }
+        if model.authority == "linked" && !m.calls.any(|c| c.target == model.dependencies[0] &&
+            c.promise == model.dependencies[1] && c.witness_body == model.implementation) { return false }
+    }
+    if m.entry_boundary is .Some(entry) {
+        if entry.kind != "blood" && entry.kind != "abi" { return false }
+        if entry.matched && !(m.source is .Some(s) && entry.runtime_requires == s.pre.len()) { return false }
+    }
+    true
+}
+
+/// Apply the same boundary gate to local discharge and the final status.
+/// Otherwise a closed importer could advertise a provider whose model
+/// dependency was missing, even though the complete report failed.
+priv fn boundary_permitted(m: ContractMember, review: str) -> bool {
+    if m.entry_boundary is .Some(entry) && !entry.matched { return false }
+    for model in m.models {
+        if model.authority == "trusted" {
+            let baseline = (try blood.Hash.from_hex(review)).ok() ?? return false
+            if baseline == blood.zero_hash() { return false }
+        } else if model.authority != "linked" && model.authority != "modeled" { return false }
+    }
+    true
+}
+
+/// Classify imported implementations after the graph has discharged.
+priv fn boundary_imports(rep: ContractReport, by_id: Map<str, u64>, mut rows: Vec<ContractDischarge>) {
+    for i in 0..rep.scope.len() {
+        for model in rep.scope[i].models {
+            if model.kind != "package" { continue }
+            let status = "unsupported"
+            if model.authority == "linked" && model.dependencies.len() == 2 &&
+                by_id.lookup(model.dependencies[0]) is .Some(j) {
+                let provider = rep.scope[j]
+                if provider.package != rep.scope[i].package && provider.name == model.symbol &&
+                    provider.body == model.implementation && provider.interface_digest == model.dependencies[1] &&
+                    usable_promise(provider) {
+                    status = if rows[j].closed { "verified" } else { "conditional" }
+                }
+            }
+            rows[i].imports.push(ImportDecision { key: model.key.clone(), status })
+        }
+    }
+}
+
+priv fn boundary_text(mut text: str, m: ContractMember, discharge: Vec<ContractDischarge>, pos: u64) {
+    if m.entry_boundary is .Some(entry) {
+        let checks = if entry.matched { "retained" } else { "unconfirmed" }
+        text.push("    entry  ${entry.kind} ${entry.symbol}  ${entry.runtime_requires} runtime preconditions $checks for unverified callers\n")
+    }
+    for row in m.models {
+        let status = row.authority.clone()
+        if pos < discharge.len() && row.kind == "package" {
+            for d in discharge[pos].imports { if d.key == row.key { status = d.status.clone() } }
+        }
+        text.push("    boundary  $status ${row.kind} ${row.symbol}  ${row.key}\n")
+        text.push("      ${row.effects}  writes ${row.mutation}  reentry ${row.reentry}\n")
+    }
+}

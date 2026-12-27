@@ -142,7 +142,28 @@ test "proof refreshes an imported contract without reassigning the caller and re
         b2b_put(ws, "lib/lib.blood", source.replace("n < 99", "n == n"))
         let after = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
         if before.scope.len() != 2 || after.scope.len() != 2 { assert false; return }
-        assert before.snapshot != after.snapshot && before.scope[0] == after.scope[0]
+        assert before.snapshot != after.snapshot
+        // The caller's own facts stay fixed. Its call site must import
+        // both the revised promise and the current feasibility witness.
+        let caller = before.scope[0].clone()
+        assert caller.calls.len() == 1 && after.scope[0].calls.len() == 1
+        assert caller.calls[0].target == before.scope[1].id
+        assert caller.calls[0].promise == before.scope[1].interface_digest
+        assert caller.calls[0].witness_body == before.scope[1].body
+        assert before.scope[1].interface_digest != after.scope[1].interface_digest
+        caller.calls[0].promise = after.scope[1].interface_digest.clone()
+        caller.calls[0].witness_body = after.scope[1].body.clone()
+        assert caller.models.len() == 1 && after.scope[0].models.len() == 1
+        let row = caller.models[0].clone()
+        assert row.kind == "package" && row.authority == "linked" && row.symbol == "support.input"
+        assert row.implementation == before.scope[1].body && boundary_valid(row, before.target)
+        assert row.dependencies == [before.scope[1].id.clone(), before.scope[1].interface_digest.clone()]
+        row.implementation = after.scope[1].body.clone()
+        row.dependencies[1] = after.scope[1].interface_digest.clone()
+        boundary_stamp(mut row)
+        assert row.key != caller.models[0].key
+        caller.models[0] = move row
+        assert caller == after.scope[0]
         assert before.scope[1].package == "support" && before.scope[1].file == "lib/lib.blood"
         assert before.scope[1].id == after.scope[1].id && before.scope[1].body != after.scope[1].body
         b2b_put(ws, "lib/lib.blood", source.replace("fn input", "fn renamed"))

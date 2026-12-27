@@ -1,0 +1,95 @@
+/// Byte order belongs to the operation. Each load observes a snapshot
+/// of initialized bytes, while stores edit their shared backing in order.
+/// A mask on the result can never shorten the preceding span guard.
+namespace blood.smt;
+
+priv fn byte_offset(mut ex: Ex, start: str, offset: u64) -> str {
+    if offset == 0 { return start.clone() }
+    define_bv(mut ex, 64, "(bvadd $start ${bv(offset, 64)})")
+}
+
+/// Text constants already have a byte count. Back their slices with the
+/// same immutable window as byte arrays, so copies retain the byte origin.
+priv fn text_literal(mut ex: Ex, mut st: State, value: str) -> Val {
+    let n = value.len()
+    let len = bv(n, 64)
+    if !ex.probes.safety { return .Seq { len } }
+    let bytes: [u8] = value
+    if n > sequence_limit(ex.probes.ptr_width, 1) || !std.bytes.is_valid_utf8(bytes) {
+        uncertain_path(mut ex, mut st, "invalid UTF-8 constant or target extent")
+        return .Uninit
+    }
+    if n > ex.remaining_fields { return .Seq { len } }
+    ex.remaining_fields -= n
+    let id = value_id(mut ex)
+    let items = [Val.Int { t: bv(bytes[i].to_u64(), 8), bits: 8, signed: false } for i in 0..n]
+    ex.arrays.insert(id, move items)
+    .Window { data: SequenceWindow { id, key: .None, start: bv(0, 64), len, stride: 1 } }
+}
+
+priv fn text_byte(mut ex: Ex, v: Val, at: str) -> Val {
+    if v is .Window { data } && data.key is .None && data.stride == 1 && data.lease is .None {
+        let pos = define_bv(mut ex, 64, "(bvadd ${data.start} $at)")
+        return array_item(mut ex, data.id, pos)
+    }
+    lost("unknown text bytes")
+}
+
+priv fn read_octets(mut ex: Ex, pr: Proc, fr: Frame, src: u32, index: u32, count: u64) -> Option<Vec<Val>> {
+    let shape = node(pr.types, pr.f.reg_types[src.to_u64()])
+    let base = fr.regs[src.to_u64()]
+    let start = index_bits(mut ex, fr.regs[index.to_u64()])
+    let bytes: Vec<Val> = []
+    for i in 0..count {
+        let at = byte_offset(mut ex, start, i)
+        let cell = match shape {
+            .Str => text_byte(mut ex, base, at)
+            .Array { elem, .. } | .Slice { elem } | .Buf { elem } if node(pr.types, elem) is .Scalar { scalar: .U8 } =>
+                sequence_item(mut ex, pr, base, elem, at)
+            _ => return .None
+        }
+        if !(cell is .Int { bits: 8, signed: false }) { return .None }
+        bytes.push(move cell)
+    }
+    .Some(move bytes)
+}
+
+priv fn load_le(mut ex: Ex, pr: Proc, fr: Frame, src: u32, index: u32, count: u64) -> Val {
+    if !ex.probes.safety || (count != 4 && count != 8) { return lost("unmodeled word load") }
+    let bytes = read_octets(mut ex, pr, fr, src, index, count) ?? return lost("unknown word bytes")
+    let bits = count * 8
+    let value = bv(0, bits)
+    for i in 0..count {
+        let octet = as_bits(mut ex, bytes[i], 8)
+        let word = define_bv(mut ex, bits, "((_ zero_extend ${bits - 8}) $octet)")
+        let shifted = define_bv(mut ex, bits, "(bvshl $word ${bv(i * 8, bits)})")
+        value = define_bv(mut ex, bits, "(bvor $value $shifted)")
+    }
+    .Int { t: value, bits, signed: false }
+}
+
+priv fn store_le_bytes(mut ex: Ex, value: Val, count: u64) -> Vec<Val> {
+    let .Int { bits, signed: false, t } = value else { return [] }
+    if !ex.probes.safety || (count != 2 && count != 4 && count != 8) || bits != count * 8 { return [] }
+    let bytes: Vec<Val> = []
+    for i in 0..count {
+        let part = define_bv(mut ex, 8, "((_ extract ${8 * i + 7} ${8 * i}) $t)")
+        bytes.push(.Int { t: part, bits: 8, signed: false })
+    }
+    bytes
+}
+
+/// An unknown store invalidates every surviving alias. A partial version
+/// may never be reused, even if the failure was a resource cutoff.
+priv fn record_octets(mut ex: Ex, pr: Proc, fr: Frame, st: State, place: compiler.BirPlace,
+                      index: u32, bytes: Vec<Val>) -> bool {
+    if bytes.len() == 0 || place.projections.len() != 0 { return false }
+    let ty = compiler.place_ty(pr.f, place)
+    let base = st.slots[place.root.to_u64()].value
+    let start = index_bits(mut ex, fr.regs[index.to_u64()])
+    for i in 0..bytes.len() {
+        let pos = byte_offset(mut ex, start, i)
+        if !(bytes[i] is .Int { bits: 8, signed: false }) || !record_offset(mut ex, pr, st, ty, base, pos, bytes[i]) { return false }
+    }
+    true
+}

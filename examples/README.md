@@ -34,6 +34,7 @@ its own build steps.
 | [`interval/`](interval/README.md) | Proving strict progress and a half-size bound from different midpoint contracts |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 | [`sequence/`](sequence/README.md) | Proving interval partitions, order and per-key counts with reusable contracts |
+| [`vector/`](vector/README.md) | Checking byte spans, byte order and UTF-8 boundaries |
 
 CI does not build this folder. Use the steps in each README to try it.
 

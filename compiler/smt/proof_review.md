@@ -33,6 +33,29 @@ the JSON `status`. An inventory or advisory result never authorizes a strict
 success. For an advisory policy, select `--review advisory`, then omit
 `--strict` on the comparison.
 
+## Inspecting imported behavior
+
+Each member lists its `models`. A modeled intrinsic uses the compiler's typed
+rule with the listed target and runtime dependencies. The reviewed
+`target_linux` rule is a trusted assumption. Check the target triple,
+compiler digest and Boolean law in the candidate before approving it.
+Only a matching strict comparison can use that assumption in a proof.
+The report records the policy checksum in `model_review`. An ordinary
+strict run still refuses the operation. A policy cannot supply new laws
+or give a foreign function the authority of a builtin with the same name.
+
+Package imports link to their provider by identity and promise. Inspect
+`discharge[].imports` for the status of each model key. Verified requires
+the current implementation and its dependencies to discharge. A conditional
+result still depends on the provider. Opaque packages, indirect callbacks
+and foreign calls remain unsupported. Their recorded signatures authorize
+no assumptions about memory, reentry or effects.
+
+For a public function, `entry_boundary` describes the runtime preconditions
+and whether their markers match the typed declaration. A proof of known
+callers leaves these checks in place for ordinary callers. Native exports
+also retain the checks. Their external callers remain outside strict coverage.
+
 ## Keeping the evidence
 
 Store each complete JSON report with its reviewed input, exact sources,

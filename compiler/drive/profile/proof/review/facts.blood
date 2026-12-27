@@ -108,6 +108,8 @@ priv fn review_member(mut rows: Vec<ReviewFact>, m: ContractMember) {
     let id = m.id
     review_fact(mut rows, id, "member", "", "${m.package} ${m.kind} ${m.name}")
     if m.root { review_fact(mut rows, id, "root", "", "selected") }
+    if m.entry_boundary is .Some(entry) { review_fact(mut rows, id, "model", "entry", std.json.encode(entry)) }
+    for i in 0..m.models.len() { review_fact(mut rows, id, "model", "boundary/$i", std.json.encode(m.models[i])) }
     review_fact(mut rows, id, "coverage", "", m.coverage)
     if m.reason != "" { review_fact(mut rows, id, "skip", "", m.reason) }
     if m.limitation != "" { review_fact(mut rows, id, "limitation", "", m.limitation) }

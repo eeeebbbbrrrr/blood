@@ -1,0 +1,8 @@
+namespace app;
+
+test "word loads, isolated byte reads and empty UTF-8 endpoint slices" {
+    for x in [0u64, 0x807f0000ff11ccdd, std.u64.MAX] { assert unaligned(x) == x }
+    assert little_endian() == 0x78563412u32
+    assert continuation() == 0xa9u8
+    assert empty_endpoint(true) == 0 && empty_endpoint(false) == 0
+}

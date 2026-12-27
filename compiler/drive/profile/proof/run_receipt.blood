@@ -83,10 +83,19 @@ priv fn proof_run_receipt(rep: ContractReport, r: ProofReviewRequest, cache: Pro
 /// exact prior observation selected by the caller. This is a comparison,
 /// never authentication or a substitute for rerunning the current build.
 priv fn proof_run_receipt_matches(rep: ContractReport, expected: Option<ProofRunReceipt>) -> bool {
-    let .Some(r) = rep.receipt else { return expected is .None && rep.status == "" }
+    let .Some(r) = rep.receipt else { return expected is .None && rep.status == "" && rep.model_review == "" }
     if expected is .Some(pinned) && pinned != r { return false }
     if r.version != 1 || r.snapshot != rep.snapshot || r.manifest != rep.manifest || r.target != rep.target ||
         rep.status != proof_status(rep) || (r.policy == "") != (r.policy_file == "") { return false }
+    let trusted = false
+    for m in rep.scope {
+        for model in m.models {
+            if model.authority == "trusted" { trusted = true }
+            if (model.authority == "trusted" || model.authority == "modeled") &&
+                model.implementation != r.compiler_id { return false }
+        }
+    }
+    if trusted != (rep.model_review != "") || (trusted && (!rep.strict || rep.model_review != r.policy)) { return false }
     let unsigned = ProofRunReceipt { checksum: "", ..r.clone() }
     proof_run_receipt_checksum(rep, unsigned) == r.checksum
 }

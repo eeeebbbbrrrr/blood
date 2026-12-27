@@ -99,3 +99,54 @@ test "both array kernel directions match the set oracle at capacity and dispatch
     contract_run(a.view_of(), a.view_of())
     contract_run(a.view_of(), b.view_of())
 }
+
+/// The oracle accepts order with duplicates for search. Its linear scan
+/// has no arithmetic in common with doubling or binary refinement.
+priv fn contract_partition(xs: [u16], pos: u64, key: u16, cut: u64) -> bool {
+    if pos > xs.len || cut < pos || cut > xs.len { return false }
+    for i in pos..xs.len {
+        if (xs[i] < key) != (i < cut) { return false }
+    }
+    true
+}
+
+priv fn contract_probes(xs: [u16], key: u16) {
+    assert contract_partition(xs, 0, key, lower_bound_u16(xs, key))
+    let end = xs.len + 1u64
+    for start in 0u64..end {
+        let result = advance_until_u16(xs, start, key)
+        assert contract_partition(xs, start, key, result)
+    }
+}
+
+test "ordered search isolates the first qualifying key including duplicate and end positions" {
+    let empty = Vec.with_capacity<u16>(0u64)
+    let xs: [u16; 8] = [0u16, 0u16, 3u16, 4u16, 4u16, 4u16, 9u16, 65535u16]
+    for key in [0u16, 1, 2, 3, 4, 5, 8, 9, 32768, 65534, 65535] {
+        contract_probes(empty.view_of(), key)
+        contract_probes([0u16], key)
+        contract_probes([65535u16], key)
+        contract_probes(xs, key)
+    }
+    // The executable early return alone cannot discharge the start bound.
+    assert !contract_partition(xs, 9, 3, advance_until_u16(xs, 9, 3))
+    assert !contract_partition(xs, 0, 4, 4)
+    assert !contract_partition(xs, 0, 4, 6)
+    assert contract_partition(xs, 4, 4, 4)
+}
+
+test "doubling preserves matches on both sides of a power of two" {
+    let xs = contract_stride(4096, 13, 1)
+    let keys = xs.view_of()
+    for start in [0u64, 1, 3, 4094, 4095, 4096] {
+        let span = 1u64
+        while span <= 4096u64 {
+            for i in [start + span - 1u64, start + span, start + span + 1u64] {
+                let key = if i < 4096u64 { keys[i] } else { 65535u16 }
+                assert contract_partition(keys, 0, key, lower_bound_u16(keys, key))
+                assert contract_partition(keys, start, key, advance_until_u16(keys, start, key))
+            }
+            span *= 2u64
+        }
+    }
+}

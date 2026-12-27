@@ -1,4 +1,4 @@
-/// `blood proof`: which `requires` and `ensures` clauses hold for every input. Shares target
+/// `blood proof` checks reachable contract clauses on supported paths. Shares target
 /// resolution and body decoding with `blood profile --prove`, encodes each body with `blood.smt`
 /// and asks an external solver. Nothing the compiler builds depends on the answer.
 namespace blood.drive;
@@ -10,6 +10,8 @@ pub struct ContractOptions {
     solver: str = ""
     /// List the clauses and run no solver.
     list: bool = false
+    /// Restrict the selected graph to a concrete instance listed by a prior inventory.
+    instance: str = ""
 }
 
 /// One part of an input, such as `cents` or `xs.len()`, and its value.
@@ -38,15 +40,18 @@ pub struct ContractGoal {
 }
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
-pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal> }
+pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal>, id: str = "" }
 
-/// `blood proof`'s answer. `skipped` counts functions with no closed body: generic, intrinsic, or
-/// needing services nobody provides.
+/// The complete request and its linked scope. Skipped members have an explicit reason.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
     ok: bool
     targets: Vec<str>
+    target: str = ""
+    snapshot: str = ""
+    instance: str = ""
+    scope: Vec<ContractMember> = []
     proved: u64 = 0
     refuted: u64 = 0
     unreachable: u64 = 0
@@ -124,76 +129,69 @@ priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, coun
     [blood.smt.ParamRule.Vague for _ in 0..count]
 }
 
-/// Bodies decoded so far, shared by every function proved in one run. A unit's hash covers its
-/// content and everything it calls, so the same hash is the same body in every bundle.
+/// One procedure and declaration name per ready inventory unit, in inventory order.
 priv struct ContractBodies {
     program: blood.smt.Program = blood.smt.Program { procs: [] }
-    index: Map<blood.Hash, u64> = Map.new()
-    names: Vec<Option<blood_core.DefName>> = []
-    /// Whether the entry's `callees` are filled in.
-    linked: Vec<bool> = []
+    names: Vec<blood_core.DefName> = []
 }
 
-/// The index of unit `ui`'s body, decoding it on first use.
-priv fn contract_body(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, ui: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) -> u64 {
-    let cu = prog.units[ui]
-    if bodies.index.lookup(cu.unit.id) is .Some(at) { return at }
-    let at = bodies.program.procs.len()
-    let dn = unit_names.get_cloned(cu.id)
-    let name = if dn is .Some(n) { blood.declared_join(n.ns, n.label) } else { "a generated function" }
+/// Decode a member using only the frozen inventory to bind calls. Layouts and constants
+/// share the reference table, but only units may bind to an SMT procedure.
+priv fn contract_body(prog: blood.query.ClosedBundle, u: ContractUnit, index: Map<blood.Hash, u64>) -> Result<blood.smt.Proc, str> {
+    let cu = prog.units[u.ui]
+    let name = blood.declared_join(u.def.ns, u.def.label)
     let nominals: Map<u32, blood.smt.Nominal> = Map.new()
+    let callees: Vec<Option<u64>> = []
     for ri in 0..cu.unit.refs.len() {
+        let target: Option<u64> = .None
         if cu.unit.refs[ri] is .Some(h) {
+            target = index.lookup(h)
+            if target is .None && prog.unit_by_hash.contains(h) {
+                return .Err("unit reference ${h.hex()} from `$name` is outside the ready proof scope")
+            }
             match prog.nominals.get_view(blood.link.layout_id_content(h)) {
                 .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [f.name.clone() for f in fields] })
                 .Some(.Enum { variants, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { variants: [v.name.clone() for v in variants] })
                 .None => ()
             }
         }
+        callees.push(target)
     }
     // `blood.smt` treats a body without blocks as unknown code.
     let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
         blood.Unsupported { .. } => contract_missing_body()
         std.Malformed { .. } => contract_missing_body()
     }
-    bodies.program.procs.push(blood.smt.Proc { name, f, types: cu.unit.unit.types.clone(), refs: cu.unit.refs.clone(), callees: [], nominals })
-    bodies.index.insert(cu.unit.id, at)
-    bodies.names.push(dn)
-    bodies.linked.push(false)
-    at
+    .Ok(blood.smt.Proc { name, f, types: cu.unit.unit.types.clone(), refs: cu.unit.refs.clone(), callees, nominals })
 }
 
-/// Decodes what body `at` calls directly and points its calls there.
-priv fn contract_link(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, at: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) {
-    if bodies.linked[at] { return }
-    let refs = bodies.program.procs[at].refs.clone()
-    let callees: Vec<Option<u64>> = []
-    for r in refs {
-        let target: Option<u64> = .None
-        if r is .Some(h) && prog.unit_by_hash.lookup(h) is .Some(ui) { target = .Some(contract_body(mut bodies, prog, ui, unit_names)) }
-        callees.push(target)
+/// Bind the whole inventory before collecting obligations. Preassign slots so forward
+/// calls, cycles and shared callees need no further graph traversal.
+priv fn contract_bodies(
+    prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, sites: ImportSites, mut rep: ContractReport,
+) -> Result<ContractBodies, str> {
+    let index = Map.with_capacity<blood.Hash, u64>(units.len())
+    for at in 0..units.len() {
+        let hash = prog.units[units[at].ui].content
+        if index.contains(hash) { return .Err("duplicate proof body ${hash.hex()}") }
+        index.insert(hash, at)
     }
-    bodies.program.procs[at].callees = move callees
-    bodies.linked[at] = true
-}
-
-/// Decodes everything body `root` can reach. Returns false, having decoded only its direct calls,
-/// when `root` has no `ensures` and calls nothing with a `requires`.
-priv fn contract_reach(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, root: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) -> bool {
-    contract_link(mut bodies, prog, root, unit_names)
-    let relevant = blood.smt.has_ensures(bodies.program.procs[root].f)
-    for c in bodies.program.procs[root].callees {
-        if c is .Some(t) && blood.smt.has_requires(bodies.program.procs[t].f) { relevant = true }
+    let bodies = ContractBodies {}
+    for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
+    for u in units {
+        let body = match contract_body(prog, u, index) {
+            .Ok(p) => p
+            .Err(why) => return .Err(why)
+        }
+        rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
+        if body.f.blocks.len() == 0 {
+            rep.skipped += 1
+            rep.scope[u.member].reason = "no decodable body"
+        }
+        bodies.program.procs.push(move body)
+        bodies.names.push(u.def.clone())
     }
-    if !relevant { return false }
-    let seen: Set<u64> = []
-    let work: Vec<u64> = [root]
-    while (try work.pop()).ok() is .Some(at) {
-        if !seen.insert(at) { continue }
-        contract_link(mut bodies, prog, at, unit_names)
-        for c in bodies.program.procs[at].callees { if c is .Some(t) { work.push(t) } }
-    }
-    true
+    .Ok(move bodies)
 }
 
 priv fn contract_missing_body() -> compiler.BirFunction {
@@ -204,116 +202,34 @@ priv fn contract_missing_body() -> compiler.BirFunction {
 }
 
 /// A function with contracts to prove, encoded and waiting for the solver.
-priv struct ContractJob { name: str, def: blood_core.DefName, enc: blood.smt.Encoding }
+priv struct ContractJob { member: u64, def: blood_core.DefName, enc: blood.smt.Encoding }
 
 /// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
-priv struct ContractPlan { name: str, def: blood_core.DefName, at: u64, params: Vec<blood.smt.Param> }
+priv struct ContractPlan { member: u64, def: blood_core.DefName, at: u64, params: Vec<blood.smt.Param> }
 
-/// Decodes what proving the function in unit `ui` takes, or `None` when it has no contract to
-/// prove.
+/// Plan the member's own ensures and its immediate callees' requires.
 priv fn contract_plan(
-    mut bodies: ContractBodies,
+    bodies: ContractBodies,
     prog: blood.query.ClosedBundle,
-    ui: u64,
-    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
-    name: str,
-    def: blood_core.DefName,
+    at: u64,
+    u: ContractUnit,
     ctx: Option<blood.diag.StoreSpanContext>,
     closure: bool,
 ) -> Option<ContractPlan> {
-    let at = contract_body(mut bodies, prog, ui, unit_names)
-    if !contract_reach(mut bodies, prog, at, unit_names) { return .None }
+    let body = bodies.program.procs[at]
+    if body.f.blocks.len() == 0 { return .None }
+    if !blood.smt.has_ensures(body.f) && !body.callees.any(|c| c is .Some(t) && blood.smt.has_requires(bodies.program.procs[t].f)) { return .None }
     // What a closure is called with isn't tracked: with no rules given, `encode` takes every
     // parameter as inexact, so its goals come out proved or unknown and never refuted.
-    let rules = if closure { [] } else { contract_rules(prog, prog.units[ui].content, bodies.program.procs[at].f.params.len()) }
+    let rules = if closure { [] } else { contract_rules(prog, prog.units[u.ui].content, body.f.params.len()) }
     let params: Vec<blood.smt.Param> = []
     for i in 0..rules.len() {
         let label = if ctx is .Some(c) && i < c.pres.locals.len() { c.pres.locals[i].clone() } else { "argument ${i + 1}" }
         params.push(blood.smt.Param { name: label, rule: rules[i] })
     }
-    .Some(ContractPlan { name: name.clone(), def: def.clone(), at, params })
+    .Some(ContractPlan { member: u.member, def: u.def.clone(), at, params })
 }
 
-
-/// A function the run was asked about.
-priv struct ContractRoot { name: str, def: blood_core.DefName, id: blood_core.DefId }
-
-/// Whether a unit's own body checks a `requires` (`pre`) or an `ensures` (`post`), and what it calls.
-priv struct ContractMarks { pre: bool, post: bool, calls: Vec<blood.query.DevKey> }
-
-/// Reads those of `keys` that are settled into `read`. A body that can't be decoded counts as
-/// checking both, so nothing is skipped for want of an answer.
-priv fn contract_read(mut cs: blood.query.QuerySession, keys: Set<blood.query.DevKey>, mut read: Map<blood.query.DevKey, ContractMarks>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let found: Vec<blood.query.DevKey> = []
-    let units: Vec<blood.Unit> = []
-    let calls: Vec<Vec<blood.query.DevKey>> = []
-    for key in keys.items_view() {
-        if read.contains(key) { continue }
-        let .Some(parts) = cs.instance_parts(key)? else { continue }
-        found.push(key)
-        units.push(parts.unit.clone())
-        calls.push([c for c in parts.calls])
-    }
-    let marks: Vec<(bool, bool)> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map_dynamic(units.view_of(), 16, |unit: blood.Unit| -> (bool, bool) {
-            let f = try { blood.link.unit_frame(unit)? } catch { blood.Unsupported { .. } => return (true, true), std.Malformed { .. } => return (true, true) }
-            (blood.smt.has_requires(f), blood.smt.has_ensures(f))
-        })
-    }
-    for i in 0..found.len() { read.insert(found[i], ContractMarks { pre: marks[i].0, post: marks[i].1, calls: calls[i].clone() }) }
-}
-
-/// Whether the function `id` or a closure in it has an `ensures`, or directly calls something with
-/// a `requires`. `None` when that hangs on units not in `read`, which are added to `missing`.
-priv fn contract_wanted(read: Map<blood.query.DevKey, ContractMarks>, id: blood_core.DefId, mut missing: Set<blood.query.DevKey>) -> Option<bool> {
-    let seen: Set<blood.query.DevKey> = []
-    let known = true
-    // A closure is a unit of its own, under the id of the function that holds it.
-    let work: Vec<blood.query.DevKey> = [blood.query.DevKey { id }]
-    while (try work.pop()).ok() is .Some(key) {
-        if !seen.insert(key) { continue }
-        let .Some(own) = read.get_view(key) else { missing.insert(key); known = false; continue }
-        if own.post { return .Some(true) }
-        for c in own.calls {
-            match read.get_view(c) {
-                .Some(callee) => if callee.pre { return .Some(true) }
-                .None => { missing.insert(c); known = false }
-            }
-            if c.id == id { work.push(c) }
-        }
-    }
-    if known { .Some(false) } else { .None }
-}
-
-/// The functions of `fns` with a contract to prove. Planning a link costs as much as everything the
-/// function reaches, and most functions have no contract, so this asks the checked bodies first.
-/// A function is kept whenever that gives no clear answer.
-priv fn contract_pick(mut cs: blood.query.QuerySession, fns: Vec<blood_core.DefName>, ids: Map<blood_core.DefName, blood_core.DefId>, request: blood.query.QueryRequest) -> Vec<blood_core.DefName> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
-    let keep: Vec<Option<bool>> = [.None for _ in fns]
-    let read: Map<blood.query.DevKey, ContractMarks> = Map.new()
-    let missing: Set<blood.query.DevKey> = []
-    for n in fns { if ids.lookup(n) is .Some(id) { missing.insert(blood.query.DevKey { id }) } }
-    // The functions themselves, then the generic instances and closures they name, then what those
-    // closures call. Closures nest, but a function nested deeper than this is simply kept.
-    for _ in 0..4 {
-        if missing.len() == 0 { break }
-        let products = [k.instance() for k in missing.items_view()]
-        let more = request.clone()
-        more.scope = blood.query.QueryScope.Roots(products.clone())
-        if !cs.inspect_more(products, more)? || !cs.is_clean() { return fns.clone() }
-        // What they call is often settled already, and then needs no further round.
-        while true {
-            let had = read.len()
-            contract_read(mut cs, missing, mut read)?
-            if read.len() == had { break }
-            missing = []
-            for i in 0..fns.len() {
-                if keep[i] is .None && ids.lookup(fns[i]) is .Some(id) { keep[i] = contract_wanted(read, id, mut missing) }
-            }
-        }
-    }
-    [fns[i].clone() for i in 0..fns.len() if keep[i] ?? true]
-}
 
 /// Asks for one link of all `roots`, the way a library links its exports, in place of one each.
 /// Functions share most of what they reach, so it costs about as much as the largest of them.
@@ -329,32 +245,17 @@ priv fn contract_link_all(mut request: blood.query.QueryRequest, roots: Vec<V2Ro
     .Some(roots[0].product)
 }
 
-/// Encodes every function in `wanted` that has a contract to prove, in the order given, each
-/// followed by the closures in it. `link` holds them all.
-priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product, wanted: Vec<ContractRoot>, mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) -> Vec<ContractJob> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let prog = cs.closed(link)?
-    let inputs = cs.selected_link(link)?
-    let unit_names = prof_k2_unit_names(inputs)
-    let keys: Map<blood.link.UnitId, blood.query.DevKey> = Map.with_capacity(inputs.units.len())
-    for row in inputs.units { keys.insert(row.id, row.key) }
-    for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
-    let own: Map<blood_core.DefId, u64> = Map.with_capacity(wanted.len())
-    for ui in 0..prog.units.len() {
-        if keys.lookup(prog.units[ui].id) is .Some(key) && key.specialization is .None { own.insert(key.id, ui) }
-    }
+/// Encode concrete members only after the full scope has been recorded. Keep the index of
+/// each member through the parallel map, including multiple closures from the same definition.
+priv fn contract_jobs(
+    prog: blood.query.ClosedBundle, units: Vec<ContractUnit>,
+    bodies: ContractBodies, sites: ImportSites, rep: ContractReport,
+) -> Vec<ContractJob> {
     let plans: Vec<ContractPlan> = []
-    for r in wanted {
-        // Its own unit is missing: there is no body to read.
-        let .Some(ui) = own.lookup(r.id) else { rep.skipped += 1; continue }
-        let seen: Set<u64> = []
-        let work: Vec<u64> = [ui]
-        while (try work.pop()).ok() is .Some(at) {
-            if !seen.insert(at) { continue }
-            if contract_plan(mut bodies, prog, at, unit_names, r.name, r.def, sites.context(r.def), at != ui) is .Some(plan) { plans.push(move plan) }
-            for h in prog.units[at].unit.refs {
-                if h is .Some(hash) && prog.unit_by_hash.lookup(hash) is .Some(t) && keys.lookup(prog.units[t].id) is .Some(k) && k.id == r.id { work.push(t) }
-            }
-        }
+    for at in 0..units.len() {
+        let u = units[at]
+        let closure = rep.scope[u.member].kind == "closure"
+        if contract_plan(bodies, prog, at, u, sites.context(u.def), closure) is .Some(plan) { plans.push(move plan) }
     }
     // Every body is decoded by now, and encoding one function only reads them.
     let program = bodies.program
@@ -363,20 +264,13 @@ priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product
     }
     let out: Vec<ContractJob> = []
     for i in 0..plans.len() {
-        if encoded[i].goals.len() != 0 { out.push(ContractJob { name: plans[i].name.clone(), def: plans[i].def.clone(), enc: encoded[i].clone() }) }
+        if encoded[i].goals.len() != 0 { out.push(ContractJob { member: plans[i].member, def: plans[i].def.clone(), enc: encoded[i].clone() }) }
     }
     out
 }
 
-/// The functions that declare the clauses `jobs` prove.
-priv fn contract_declarers(jobs: Vec<ContractJob>, bodies: ContractBodies) -> Set<blood_core.DefName> {
-    let out: Set<blood_core.DefName> = []
-    for j in jobs { for g in j.enc.goals { if g.clause is .Some((at, _)) && bodies.names[at] is .Some(dn) { let _ = out.insert(dn.clone()) } } }
-    out
-}
-
 /// `job`'s goals with their `answers`, or unchecked when there are none.
-priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option<Vec<blood.smt.Verdict>>, sites: ImportSites) -> ContractDef {
+priv fn contract_goals(job: ContractJob, member: ContractMember, bodies: ContractBodies, answers: Option<Vec<blood.smt.Verdict>>, sites: ImportSites) -> ContractDef {
     let file = prof_k2_site_path(sites, job.def)
     let ctx = sites.context(job.def)
     let out: Vec<ContractGoal> = []
@@ -389,7 +283,8 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option
             .RequiresTrap { callee } => ("requires", callee.clone(), true)
         }
         let goal = ContractGoal { file: path, line, col, located, clause, callee, verdict: "unchecked" }
-        if g.clause is .Some((at, expr)) && bodies.names[at] is .Some(dn) {
+        if g.clause is .Some((at, expr)) {
+            let dn = bodies.names[at]
             let (cpath, cline, ccol, found) = prove_site_loc(prof_k2_site_path(sites, dn), expr, sites.context(dn))
             if found { goal.declared = "$cpath:$cline:$ccol" }
         }
@@ -410,7 +305,7 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option
         }
         out.push(move goal)
     }
-    ContractDef { name: job.name.clone(), file, goals: move out }
+    ContractDef { name: member.name.clone(), id: member.id.clone(), file, goals: move out }
 }
 
 /// Puts every job to the solvers and adds the answers to `rep`. Returns whether all of them were
@@ -431,14 +326,10 @@ priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: I
         }
     }
     for i in 0..jobs.len() {
-        let d = contract_goals(jobs[i], bodies, if opts.list { .None } else { .Some(answers[i].clone()) }, sites)
+        let d = contract_goals(jobs[i], rep.scope[jobs[i].member], bodies, if opts.list { .None } else { .Some(answers[i].clone()) }, sites)
         if d.goals.len() == 0 { continue }
         contract_tally(mut rep, d)
-        // A function and the closures in it are one entry.
-        let last = rep.defs.len()
-        if last != 0 && rep.defs[last - 1].name == d.name && rep.defs[last - 1].file == d.file {
-            for g in d.goals { rep.defs[last - 1].goals.push(g.clone()) }
-        } else { rep.defs.push(move d) }
+        rep.defs.push(move d)
     }
     rep.ok = rep.refuted == 0
     .Ok(for a in answers { if !proof_settled(a) { break false } } else { true })
@@ -460,6 +351,13 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
     let code: u8 = if rep.ok { 0 } else { 1 }
     if fmt is .Json { return blood.diag.Rendered.json(rep, code) }
     let text = ""
+    if rep.target != "" { text.push("target ${rep.target}\n") }
+    for item in rep.scope {
+        let role = if item.root { "root" } else { "dependency" }
+        text.push("$role ${item.kind} ${item.package}:${item.name} [${item.id}]")
+        if item.reason != "" { text.push("  skipped (${item.reason})") }
+        text.push("\n")
+    }
     for d in rep.defs {
         text.push("${d.name}\n")
         for g in d.goals {
@@ -478,6 +376,6 @@ pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat)
         if rep.unreachable != 0 { text.push(", ${rep.unreachable} unreachable") }
         text.push("\n")
     }
-    if rep.skipped != 0 { text.push("skipped ${rep.skipped} functions with no closed body (generic, intrinsic, or needing services)\n") }
+    if rep.skipped != 0 { text.push("skipped ${rep.skipped} members (see scope above)\n") }
     .{ text, code }
 }

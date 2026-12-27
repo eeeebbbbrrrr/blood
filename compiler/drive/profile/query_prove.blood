@@ -1,4 +1,4 @@
-/// `blood profile --prove` BIR fact collection and proof-target filtering.
+/// Target selection for `blood proof` and BIR fact collection for `blood profile --prove`.
 namespace blood.drive;
 
 priv fn prof_k2_bucket_push(mut idx: Map<str, u64>, mut buckets: Vec<Vec<u64>>, key: str, val: u64) {
@@ -11,12 +11,16 @@ priv fn prof_k2_bucket_push(mut idx: Map<str, u64>, mut buckets: Vec<Vec<u64>>, 
     }
 }
 
-priv fn prof_k2_emit_bucket(decls: [V2Decl], bucket: [u64], mut seen: Set<blood_core.DefName>, mut out: Vec<blood_core.DefName>) -> u64 {
+/// Count matches for this selector before deduplicating across selectors.
+priv fn prof_k2_emit_bucket(decls: [V2Decl], bucket: [u64], mut seen: Set<blood_core.DefName>, mut out: Vec<blood_core.DefName>, pkg: str = "") -> u64 {
+    let hits = 0u64
     for i in bucket {
         let dn = decls[i].name
+        if pkg != "" && dn.pkg != pkg { continue }
+        hits += 1
         if seen.insert(dn.clone()) { out.push(dn.clone()) }
     }
-    bucket.len()
+    hits
 }
 
 /// Resolves every `--prove` target in order in a single indexed pass over `decls`: exact file
@@ -24,13 +28,15 @@ priv fn prof_k2_emit_bucket(decls: [V2Decl], bucket: [u64], mut seen: Set<blood_
 /// verbatim definition name (`pub` preferred over `priv`), normalized package name
 /// (`qv2_target_package_norm`, failing closed when the package has zero declarations), then
 /// normalized definition name. Deduplicates across targets and returns `Err(raw)` on the first
-/// target matching zero definitions.
+/// target matching zero definitions. For contracts an exact symbol must select a single
+/// declaration across both visibilities. `pkg:ns.symbol` restricts that search to one package.
 priv fn prof_k2_prove_targets(
     root: str,
     observed: Map<str, blood_core.ContentDigest>,
     program: blood.drive_core.PkgProgram,
     decls: [V2Decl],
     targets: [str],
+    contracts: bool = false,
 ) -> Result<Vec<blood_core.DefName>, str> {
     let path_idx = Map.new<str, u64>()
     let path_buckets: Vec<Vec<u64>> = []
@@ -50,8 +56,8 @@ priv fn prof_k2_prove_targets(
         if d.name.pkg != "" {
             prof_k2_bucket_push(mut pkg_idx, mut pkg_buckets, d.name.pkg, i)
         }
-        let full = blood.declared_join(d.name.ns, d.name.label)
-        if blood.ingest.vis_is_private(d.store_name) {
+        let full = if contracts { query_def_display_name(d.name) } else { blood.declared_join(d.name.ns, d.name.label) }
+        if !contracts && blood.ingest.vis_is_private(d.store_name) {
             prof_k2_bucket_push(mut priv_idx, mut priv_buckets, full, i)
         } else {
             prof_k2_bucket_push(mut pub_idx, mut pub_buckets, full, i)
@@ -69,7 +75,14 @@ priv fn prof_k2_prove_targets(
             if hits == 0u64 { return Result<Vec<blood_core.DefName>, str>.Err(raw.clone()) }
             continue
         }
-        if raw.ends_with(".blood") {
+        // A quoted test name may itself contain a colon. Preserve a verbatim match.
+        let pkg = ""
+        let symbol = raw.clone()
+        if contracts && !pub_idx.contains(raw) && find_sub_bytes(raw, ":") is .Some(at) && at != 0 {
+            pkg = raw[0..at].clone()
+            symbol = raw[at + 1..raw.len()].clone()
+        }
+        if raw.ends_with(".blood") && pkg == "" && !(contracts && pub_idx.contains(raw)) {
             return Result<Vec<blood_core.DefName>, str>.Err(raw.clone())
         }
         let explicit_dir = raw == "." || raw.ends_with("/") || raw.ends_with("\\")
@@ -100,9 +113,9 @@ priv fn prof_k2_prove_targets(
             if hits == 0u64 { return Result<Vec<blood_core.DefName>, str>.Err(raw.clone()) }
             continue
         }
-        let hits = match pub_idx.lookup(raw) {
-            .Some(bi) => prof_k2_emit_bucket(decls, pub_buckets[bi].view_of(), mut seen, mut out)
-            .None => match priv_idx.lookup(raw) {
+        let hits = match pub_idx.lookup(symbol) {
+            .Some(bi) => prof_k2_emit_bucket(decls, pub_buckets[bi].view_of(), mut seen, mut out, pkg)
+            .None => match priv_idx.lookup(symbol) {
                 .Some(bi) => prof_k2_emit_bucket(decls, priv_buckets[bi].view_of(), mut seen, mut out)
                 .None => 0u64
             }
@@ -118,10 +131,10 @@ priv fn prof_k2_prove_targets(
             }
         }
         if hits == 0 {
-            let lookup = normalize_raw_ident_path(raw)
-            if lookup != raw {
+            let lookup = normalize_raw_ident_path(symbol)
+            if lookup != symbol {
                 hits = match pub_idx.lookup(lookup) {
-                    .Some(bi) => prof_k2_emit_bucket(decls, pub_buckets[bi].view_of(), mut seen, mut out)
+                    .Some(bi) => prof_k2_emit_bucket(decls, pub_buckets[bi].view_of(), mut seen, mut out, pkg)
                     .None => match priv_idx.lookup(lookup) {
                         .Some(bi) => prof_k2_emit_bucket(decls, priv_buckets[bi].view_of(), mut seen, mut out)
                         .None => 0
@@ -130,6 +143,7 @@ priv fn prof_k2_prove_targets(
             }
         }
         if hits == 0 { return .Err(raw.clone()) }
+        if contracts && hits > 1 { return .Err("ambiguous:$raw") }
     }
     Result<Vec<blood_core.DefName>, str>.Ok(out)
 }
@@ -320,6 +334,9 @@ priv fn prof_k2_report_facts(owner: blood.store_v2.Session, request: blood.query
 /// inlined while fewer traps are emitted; `--static` counts the emitted ones.
 priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ProfileRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
+    if req.mode is .Contracts { .. } && qv2_unknown_target_refusal(qv2_target_triple(inv.cmd)) is .Some(why) {
+        return qv2_b2b_refusal("proof", "invalid_target", why, fmt)
+    }
     let targets = profile_prove_targets(req)
     if targets.len() == 0u64 {
         return prof_k2_error("not_found", "prove: no target specified", fmt)
@@ -371,20 +388,21 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     for i in 0u64..program.files.len() {
         observed.insert_str_view(program.files[i].path, zero)
     }
-    let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), targets.view_of()) {
+    let contracts: Option<ContractOptions> = if req.mode is ProfileMode.Contracts { options, .. } { .Some(options.clone()) } else { .None }
+    let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), targets.view_of(), contracts is .Some(_)) {
         .Ok(value) => value
+        .Err(miss) if contracts is .Some(_) && miss.starts_with("ambiguous:") => return qv2_b2b_refusal("proof", "ambiguous_target", "ambiguous proof target ${miss[10..miss.len()]}, qualify it with its package", fmt)
         .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { qv2_b2b_refusal("proof", "not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
     }
-    let _ = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
+    let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
         .Ok(v) => v
         .Err(e) => return e
     }
-    // An unchanged run already has its report.
     let kept = proof_cache(inv.db, inv.frozen, identity.image)
-    let report_key: Option<blood_core.ContentDigest> = if req.mode is ProfileMode.Contracts { options, .. } {
-        proof_report_key(kept, options, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
-    } else { .None }
-    if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep) { return render_contract_report(rep, fmt) }
+    let contract_rep = ContractReport {
+        ok: true, targets: targets.clone(), target: triple,
+        snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
+    }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
     // Reading every file's source costs as much as the rest of a small run, so read only what the
     // report quotes, once that is known.
@@ -416,12 +434,21 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let skipped_fns = 0u64
     let cold = 0u64
     for n in names {
-        if test_names.contains(n) { cold += 1u64; continue }
-        let .Some(id) = id_by_name.lookup(n) else { cold += 1u64; continue }
+        if test_names.contains(n) {
+            if contracts is .Some(_) { contract_exclude(mut contract_rep, n, id_by_name.lookup(n), sites, "test", "test harness required") }
+            cold += 1; continue
+        }
+        let .Some(id) = id_by_name.lookup(n) else {
+            if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .None, sites, "unavailable", "no binding") }
+            cold += 1; continue
+        }
         let input = match qv2_member_form_result(mut owner, n, id) {
             .Ok(value) => value
             .Err(err) => {
-                if err == "missing form" { cold += 1u64; continue }
+                if err == "missing form" {
+                    if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "unavailable", "missing source form") }
+                    cold += 1; continue
+                }
                 return qv2_b2b_host_fault(err, fmt)
             }
         }
@@ -431,9 +458,19 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             blood.Unsupported { .. } => Option<blood.Def>.None
             blood.drive_core.Corrupt { .. } => return qv2_b2b_qfault(blood.query.QueryFault.Invalid, fmt)
         }
-        let .Some(def) = def_opt else { cold += 1u64; continue }
-        let blood.DefKind.Fn { func } = def.kind else { cold += 1u64; continue }
+        let .Some(def) = def_opt else {
+            if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "unsupported", "unsupported source form") }
+            cold += 1; continue
+        }
+        let blood.DefKind.Fn { func } = def.kind else {
+            if contracts is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "declaration", "non-function declaration") }
+            cold += 1; continue
+        }
         if func.intrinsic is .Some(_) || func.type_params.len() != 0u64 {
+            if contracts is .Some(_) {
+                if func.intrinsic is .Some(_) { contract_exclude(mut contract_rep, n, .Some(id), sites, "intrinsic", "intrinsic has no source body") }
+                else { contract_exclude(mut contract_rep, n, .Some(id), sites, "template", "requires a concrete specialization") }
+            }
             skipped_fns += 1u64
             continue
         }
@@ -464,9 +501,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, prof_k2_refused(mut cls_cs), mut sites, fmt) is .Some(error) { return error }
             return prof_k2_prove_verdict(mut cls_cs, sites, edits_len, cls_req, fmt)
         }
-        // Reuse attached proofs (and the worker count set by `QueryStd.proofs`) for the link
-        // inspect below: `fns` is populated only here, `qv2_b2b_roots` changes only `request.scope`
-        // within `.Roots(_)`, and `std_question` normalizes every `.Roots(_)` to `.Roots([])`.
+        // For rooted queries, `std_question` normalizes the roots, exports, FFI grants and
+        // callbacks. The later link can reuse these std proofs and their worker count.
         request.workers = cls_req.workers
         request.proofs = move cls_req.proofs
         for c in move candidates {
@@ -475,10 +511,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 continue
             }
             let open = try { prof_k2_access_open(mut cls_cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-            if open is .Some(false) { fns.push(move c.name) } else { skipped_fns += 1u64 }
-        }
-        if req.mode is ProfileMode.Contracts { .. } {
-            fns = try { contract_pick(mut cls_cs, fns, id_by_name, request)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            if open is .Some(false) { fns.push(move c.name) } else {
+                if contracts is .Some(_) { contract_exclude(mut contract_rep, c.name, .Some(c.id), sites, "unavailable", "unresolved service requirements") }
+                skipped_fns += 1
+            }
         }
     }
     // Keep the exact resolved package, namespace, and label for every root. A same-named
@@ -490,8 +526,6 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let proved = 0u64; let checked = 0u64
     let loop_proved = 0u64; let loop_checked = 0u64
     let defs: Vec<ProveDef> = []
-    let contracts: Option<ContractOptions> = if req.mode is ProfileMode.Contracts { options, .. } { .Some(options.clone()) } else { .None }
-    let contract_rep = ContractReport { ok: true, targets: targets.clone(), skipped: skipped_fns }
     let sym_labels = Map.new<str, (str, str)>()
     if fn_set.len() != 0u64 {
         request.parameters.insert(
@@ -508,11 +542,17 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             "",
             fmt,
             takes_tests,
+            contracts is .Some(_),
         ) {
             .Ok(value) => value
             .Err(error) => return error
         }
         let all: Option<blood_core.Product> = if contracts is .Some(_) { contract_link_all(mut request, selected) } else { .None }
+        // Include the actual export list and native callback permissions in the report key.
+        let report_key: Option<blood_core.ContentDigest> = if contracts is .Some(opts) {
+            proof_report_key(kept, opts, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
+        } else { .None }
+        if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep) { return render_contract_report(rep, fmt) }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try {
             blood.query.QuerySession.inspect(move owner, request)?
@@ -540,15 +580,20 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         }
         if contracts is .Some(opts) {
             let .Some(link) = all else { return qv2_b2b_host_fault("proof: cannot link the functions to prove", fmt) }
-            let wanted: Vec<ContractRoot> = []
-            for r in selected {
-                let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
-                let .Some(dn) = name_by_id.get_view(rid) else { continue }
-                if fn_set.contains(dn) { wanted.push(ContractRoot { name: r.name.clone(), def: dn.to_owned(), id: rid }) }
+            let inputs = try { cs.selected_link(link)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            let prog = try { cs.closed(link)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            let units = match contract_scope(inputs, prog, sites, mut contract_rep) {
+                .Ok(found) => found.clone()
+                .Err(why) => return qv2_b2b_refusal("proof", "invalid_scope", why, fmt)
             }
-            let bodies = ContractBodies {}
-            let jobs = try { contract_jobs(mut cs, link, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-            if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, contract_declarers(jobs, bodies), mut sites, fmt) is .Some(error) { return error }
+            let needed: Set<blood_core.DefName> = []
+            for u in units { let _ = needed.insert(u.def.clone()) }
+            if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, needed, mut sites, fmt) is .Some(error) { return error }
+            let bodies = match contract_bodies(prog, units, sites, mut contract_rep) {
+                .Ok(value) => value
+                .Err(why) => return qv2_b2b_refusal("proof", "invalid_scope", why, fmt)
+            }
+            let jobs = contract_jobs(prog, units, bodies, sites, contract_rep)
             let settled = match contract_finish(jobs, bodies, sites, opts, kept, mut contract_rep) {
                 .Ok(all) => all
                 .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
@@ -592,7 +637,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             defs.push(ProveDef { name: r.name.clone(), file, proved: def_proved, checked: def_checked, sites: move sites_out })
         }
     }
-    if contracts is .Some(_) { return render_contract_report(contract_rep, fmt) }
+    if contracts is .Some(_) {
+        if contract_rep.instance != "" { return qv2_b2b_refusal("proof", "invalid_scope", "no concrete instance in the selected scope", fmt) }
+        return render_contract_report(contract_rep, fmt)
+    }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None
     let pd_total: Option<u64> = Option<u64>.None

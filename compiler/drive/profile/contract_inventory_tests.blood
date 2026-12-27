@@ -1,0 +1,198 @@
+namespace blood.drive;
+
+priv fn contract_inventory_seed(dir: str, revision: u64) -> blood.emit.BinaryIdentity
+    needs { std.os.Libc } fails { blood.emit.EmitFault } {
+    bp_unsetenv("BLOOD_CACHE_DIR")
+    blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+    blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+    assert staged_std_source("contract inventory std seed", dir, "namespace std;\npub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n") == 0u8
+    blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: revision }, "")?
+}
+
+/// Keep one workspace and cache across selectors, including the instance read from a prior report.
+priv fn contract_inventory_run(dir: str, id: blood.emit.BinaryIdentity, args: Vec<str>) -> blood.diag.Rendered
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { CliError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let inv = parse_args(args, "$dir/db", .Json)?
+    let .Profile { req } = inv.cmd.clone() else { fail CliError.UnknownCommand { verb: "proof" } }
+    let disk = blood.drive_core.system_disk()
+    let lib = staged_open_std("contract inventory std", mut disk, dir, id)
+    let prof = qv2_test_profile()
+    profile_prove_k2(inv, "$dir/ws", mut lib, id, req, mut prof)?
+}
+
+test "proof inventory keeps transitive functions and selects one concrete generic or closure by reported ID" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-inventory")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 99)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            pub fn echo<T>(move x: T) -> T { x }
+            pub fn leaf(n: u64) -> u64 { n + 1 }
+            pub fn step(n: u64) -> u64 { leaf(n) }
+            pub fn run(n: u64) -> u64 ensures { r => r > n } { echo(step(n)) }
+            pub fn flag(b: bool) -> bool { echo(b) }
+            pub fn apply(n: u64, f: |u64| -> u64) -> u64 { f(n) }
+            pub fn hidden(b: u64) -> u64 { apply(b, |n: u64| -> u64 { n + b }) }
+            """)
+
+        let pkg = contract_inventory_run(dir, id, ["proof", "--list", "app"])?
+        let named = contract_inventory_run(dir, id, ["proof", "--list", "app.run", "app.flag", "app.echo", "app.leaf", "app.step", "app.hidden", "app.apply"])?
+        assert pkg.code == 0 && named.code == 0
+        let all = std.json.decode<ContractReport>(pkg.text.trim())?
+        let explicit = std.json.decode<ContractReport>(named.text.trim())?
+        assert all.snapshot == explicit.snapshot && all.target == explicit.target
+        assert all.scope.len() == explicit.scope.len()
+        for member in all.scope { assert explicit.scope.contains(member) }
+
+        let run = contract_inventory_run(dir, id, ["proof", "--list", "app.run"])?
+        assert run.code == 0
+        let cone = std.json.decode<ContractReport>(run.text.trim())?
+        let leaves = [m.id.clone() for m in cone.scope if m.name == "app.leaf" && !m.root && m.reason == ""]
+        assert leaves.len() == 1
+        assert cone.scope.any(|m| m.name == "app.step" && m.dependencies == leaves)
+        assert !cone.defs.any(|d| d.name == "app.leaf")
+
+        let specs = [m.id.clone() for m in all.scope if m.kind == "specialization" && m.name == "app.echo"]
+        let closures = [m.id.clone() for m in all.scope if m.kind == "closure" && m.name == "app.hidden"]
+        if specs.len() != 2 || closures.len() != 1 { assert false; return }
+        assert specs[0] != specs[1]
+        for wanted in [specs[0].clone(), closures[0].clone()] {
+            let picked = contract_inventory_run(dir, id, ["proof", "--list", "--instance", wanted.clone(), "app"])?
+            assert picked.code == 0
+            let one = std.json.decode<ContractReport>(picked.text.trim())?
+            let roots = [m.id.clone() for m in one.scope if m.root && m.reason == ""]
+            assert one.instance == wanted && roots == [wanted.clone()]
+            assert !one.scope.any(|m| m.id == specs[1])
+        }
+        let missing = contract_inventory_run(dir, id, ["proof", "--list", "--instance", "inst-missing", "app"])?
+        assert missing.code != 0 && missing.text.contains("invalid_scope") && missing.text.contains("inst-missing")
+
+        // A generic declaration has no link stage to reject an invalid host override.
+        let host = bp_save_env(["BLOOD_NATIVE_TARGET"])
+        defer { bp_restore_env(host) }
+        blood.drive_core.host_setenv("BLOOD_NATIVE_TARGET", "unknown-platform")
+        let bad = contract_inventory_run(dir, id, ["proof", "--list", "app.echo"])?
+        assert bad.code != 0 && bad.text.contains("invalid_target") && bad.text.contains("unknown-platform")
+        let override = contract_inventory_run(dir, id, ["proof", "--list", "--target", "wasm32", "app.echo"])?
+        assert override.code == 0 && std.json.decode<ContractReport>(override.text.trim())?.target == "wasm32-unknown-unknown"
+    }
+}
+
+test "proof keeps native callback dependencies on one instance and refuses incompatible package grants" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-native")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 100)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "workspace.blood", r#"Workspace { members: ["hosted", "other", "standalone"] }"#)
+        b2b_put(ws, "hosted/package.blood", r#"Package { name: "hosted", ffi: Ffi { symbols: ["bridge"], common: Link { libs: ["shim"] } } }"#)
+        b2b_put(ws, "hosted/entry.blood", """
+            namespace hosted;
+            @c_fn("bridge") priv fn bridge() -> u32 { helper(1u32) }
+            priv fn helper(x: u32) -> u32 { x }
+            pub fn echo<T>(move x: T) -> T { x }
+            pub fn run(x: u32) -> u32 { echo(x) }
+            """)
+        b2b_put(ws, "other/package.blood", r#"Package { name: "other" }"#)
+        b2b_put(ws, "other/entry.blood", "namespace other;\npub fn run(x: u32) -> u32 { x }\n")
+        b2b_put(ws, "standalone/package.blood", r#"Package { name: "standalone", ffi: Ffi { symbols: [] } }"#)
+        b2b_put(ws, "standalone/entry.blood", "namespace standalone;\npub fn run(x: u32) -> u32 { x }\n")
+        for second in ["hosted.run", "standalone.run"] {
+            let bad = contract_inventory_run(dir, id, ["proof", "--list", "other.run", second.clone()])?
+            assert bad.code != 0 && bad.text.contains("invalid_scope") && bad.text.contains("separately")
+        }
+        let source = contract_inventory_run(dir, id, ["proof", "--list", "hosted.run"])?
+        assert source.code == 0
+        let report = std.json.decode<ContractReport>(source.text.trim())?
+        let specs = [m.id.clone() for m in report.scope if m.kind == "specialization"]
+        if specs.len() != 1 { assert false; return }
+        let selected = contract_inventory_run(dir, id, ["proof", "--list", "--instance", specs[0].clone(), "hosted.run"])?
+        assert selected.code == 0
+        let one = std.json.decode<ContractReport>(selected.text.trim())?
+        assert one.scope.any(|m| m.root && m.id == specs[0])
+        assert one.scope.any(|m| !m.root && m.name == "hosted.bridge" && m.premises.contains("native callback"))
+        assert one.scope.any(|m| !m.root && m.name == "hosted.helper" && m.reason == "")
+        assert !one.scope.any(|m| m.name == "hosted.run")
+    }
+}
+
+test "proof refreshes an imported contract without reassigning the caller and rejects a missing import" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-import")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 101)?
+        let ws = "$dir/ws"
+        b2b_put(ws, "workspace.blood", r#"Workspace { members: ["app", "lib"] }"#)
+        b2b_put(ws, "app/package.blood", r#"Package { name: "front", deps: [Dep { name: "support" }] }"#)
+        b2b_put(ws, "app/entry.blood", "namespace front;\npub fn run(n: u64) -> u64 { support.input(n) }\n")
+        b2b_put(ws, "lib/package.blood", r#"Package { name: "support" }"#)
+        let source = "namespace support;\npub fn input(n: u64) -> u64 requires n < 99 { n / 2 }\n"
+        b2b_put(ws, "lib/lib.blood", source)
+        let args: Vec<str> = ["proof", "--list", "front.run"]
+        let before = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        b2b_put(ws, "lib/lib.blood", source.replace("n < 99", "n == n"))
+        let after = std.json.decode<ContractReport>(contract_inventory_run(dir, id, args)?.text.trim())?
+        if before.scope.len() != 2 || after.scope.len() != 2 { assert false; return }
+        assert before.snapshot != after.snapshot && before.scope[0] == after.scope[0]
+        assert before.scope[1].package == "support" && before.scope[1].file == "lib/lib.blood"
+        assert before.scope[1].id == after.scope[1].id && before.scope[1].body != after.scope[1].body
+        b2b_put(ws, "lib/lib.blood", source.replace("fn input", "fn renamed"))
+        let missing = contract_inventory_run(dir, id, args)?
+        assert missing.code != 0 && missing.text.contains("unbound_name")
+    }
+}
+
+test "proof follows a missing unit's dependencies and withholds encoding when the summary is absent" {
+    let target = "x86_64-unknown-linux-gnu"
+    let root = blood.ingest.Lineage { hi: 7, lo: 1 }
+    let child = blood.ingest.Lineage { hi: 7, lo: 2 }
+    let h = blood.Hash { a: 2, b: 0, c: 0, d: 0 }
+    let caller = prof_test_final_unit(blood.zero_hash(), compiler.public_symbol("app:app.caller"), .Plain)?
+    let callee = prof_test_final_unit(h, compiler.public_symbol("app:app.callee"), .Plain)?
+    let child_unit = callee.id
+    let name = blood_core.DefName { pkg: "app", ns: "app", label: "callee" }
+    let row = blood.query.DevRow {
+        id: callee.id, key: blood.query.DevKey { id: blood.query.as_id(child) }, name: name.clone(),
+        owner: "app", memo: h, stamp: h, signature: h, process: false, counted: false,
+    }
+    let summary = blood.query.UnitSummary {
+        id: caller.id, bucket: 0, unit_digest: blood.zero_hash(), abi: .None, failure: .None,
+        flags: blood.query.UnitFlags { bits: 0 }, callees: [.Concrete { def: child }], consts: [], layouts: [],
+    }
+    let inputs = blood.query.LinkInputs {
+        request: blood.query.LinkRequest { roots: .Main { entry: root }, target: target.clone(), exports: [root] },
+        units: [row], graph: [blood.query.ClosedNodeEntry { node: .Member { def: root }, summary }], cones: [],
+    }
+    let prog = blood.query.ClosedBundle {
+        target: target.clone(), entry: .Exports { exports: [] }, units: [callee],
+        unit_by_id: Map.new(), unit_by_hash: Map.new(), consts: [], const_by_id: Map.new(),
+        nominals: Map.new(), nominal_order: [], runtime: [], rt_by_name: Map.new(), sigs: blood.Sigs.empty(), def_rows: Map.new(),
+    }
+    prog.unit_by_id.insert(child_unit, 0)
+    let rep = ContractReport { ok: true, targets: ["app.caller"], target: target.clone() }
+    assert contract_scope(inputs, prog, ImportSites {}, mut rep) is .Ok(units) && units.len() == 0
+    if rep.scope.len() != 2 { assert false; return }
+    assert rep.skipped == 2 && rep.scope[0].reason == "no unit for dependency"
+    assert rep.scope[0].dependencies == [rep.scope[1].id.clone()]
+    assert rep.scope[1].reason == "missing dependency summary" && !rep.scope[1].root
+
+    // Even a reference from an otherwise ready body cannot recover the excluded callee.
+    caller.unit.refs = [.Some(h)]
+    prog.units.push(caller)
+    prog.unit_by_hash.insert(h, 0)
+    let ready = ContractUnit { member: 0, ui: 1, def: blood_core.DefName { pkg: "app", ns: "app", label: "caller" } }
+    assert contract_bodies(prog, [ready], ImportSites {}, mut rep) is .Err(why) && why.contains("outside the ready proof scope")
+
+    let conflict = ContractReport { ok: true, targets: ["app"], target }
+    contract_exclude(mut conflict, name, .Some(blood.query.as_id(child)), ImportSites {}, "unavailable", "unresolved service requirements")
+    assert contract_scope(inputs, prog, ImportSites {}, mut conflict) is .Err(why) && why.contains("excluded proof member")
+}

@@ -2,8 +2,8 @@
 /// changes. The key holds everything the solvers are told about one function, which solvers they are,
 /// and the compiler that reads their answers. The function's name and place are left out, so moving
 /// it keeps its answers. Only settled questions are kept: one that ran out of time is asked again.
-/// Finished reports are kept too, under all they were made from, so an unchanged run reads no
-/// function at all. `--frozen` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
+/// Finished reports are kept too, so an unchanged run can skip encoding and solver calls.
+/// `--frozen` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
@@ -15,7 +15,7 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
 
-priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v1"
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v2"
 
 /// The most reports one store keeps. The latest come first.
 priv const PROOF_REPORT_MAX: u64 = 8
@@ -118,6 +118,7 @@ priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, facts: Vec<u8
     }
     let raw = proof_cache_tools(cache, solvers) ?? return .None
     bind.Pack.pack(opts.list, mut raw.items)
+    bind.Pack.pack(opts.instance, mut raw.items)
     bind.Pack.pack(facts, mut raw.items)
     .Some(blood_core.digest(PROOF_REPORT_TAG, raw))
 }

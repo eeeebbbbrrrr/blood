@@ -1,0 +1,43 @@
+namespace blood.drive;
+
+test "proof rejects ambiguous symbols even after earlier selections and raw identifier normalization" {
+    let program = blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    let a = qv2_held("shared.test", "run")
+    let b = qv2_born("shared.test", "run")
+    b.name.pkg = "second"
+    let decls: Vec<V2Decl> = [a.clone(), b.clone()]
+    assert prof_k2_prove_targets(".", observed, program, decls, ["shared.test.run"], true) is .Err("ambiguous:shared.test.run")
+    assert prof_k2_prove_targets(".", observed, program, decls, ["app:shared.test.run", "shared.r#test.run"], true) is .Err("ambiguous:shared.r#test.run")
+    assert prof_k2_prove_targets(".", observed, program, decls, ["second:shared.r#test.run"], true) is .Ok(rows) && rows.len() == 1 && rows[0] == b.name
+    assert prof_k2_prove_targets(".", observed, program, decls, ["other:shared.test.run"], true) is .Err("other:shared.test.run")
+    // Profiling still takes every matching public definition.
+    assert prof_k2_prove_targets(".", observed, program, decls, ["shared.test.run"]) is .Ok(rows) && rows.len() == 2
+}
+
+test "proof includes private candidates when a public definition has the same name" {
+    let program = blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    let a = qv2_held("shared", "run")
+    let b = qv2_born_priv("shared", "run")
+    b.name.pkg = "second"
+    let decls: Vec<V2Decl> = [a.clone(), b.clone()]
+    assert prof_k2_prove_targets(".", observed, program, decls, ["shared.run"], true) is .Err("ambiguous:shared.run")
+    assert prof_k2_prove_targets(".", observed, program, decls, ["second:shared.run"], true) is .Ok(rows) && rows.len() == 1 && rows[0] == b.name
+    assert prof_k2_prove_targets(".", observed, program, decls, ["shared.run"]) is .Ok(rows) && rows.len() == 1 && rows[0] == a.name
+}
+
+test "proof keeps tests visible by exact name, file or package and deduplicates overlapping selectors" {
+    let program = blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+    program.names.insert(blood.PackageId { hi: 0, lo: 1 }, "app")
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    let t = V2Decl { path: "tests.blood", is_test: true, ..qv2_held("suite", "input: empty") }
+    observed.insert(t.path.clone(), blood.query.as_digest(blood.zero_hash()))
+    let decls: Vec<V2Decl> = [t.clone(), qv2_born("suite", "run")]
+    for raw in ["tests.blood", "suite.input: empty", "app:suite.input: empty"] {
+        assert prof_k2_prove_targets(".", observed, program, decls, [raw.clone()], true) is .Ok(rows) && rows.len() == 1 && rows[0] == t.name
+    }
+    let pkg = prof_k2_prove_targets(".", observed, program, decls, ["app"], true)
+    let explicit = prof_k2_prove_targets(".", observed, program, decls, ["tests.blood", "suite.run", "suite.input: empty"], true)
+    assert pkg is .Ok(all) && all.len() == 2 && explicit is .Ok(rows) && rows == all
+}

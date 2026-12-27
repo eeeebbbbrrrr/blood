@@ -87,7 +87,8 @@ fn close_key(p: blood_core.Product) -> DevKey fails { blood_core.ReadFault } {
     DevKey { id, specialization: p.specialization }
 }
 
-fn close_node(key: DevKey) -> CloseNode {
+/// Address an instance using the same key as the link's closed dependency graph.
+pub fn close_node(key: DevKey) -> CloseNode {
     if key.specialization is .Some(memo) { return .Inst { memo: inst_hash_word(memo) } }
     .Member { def: as_lineage(key.id) }
 }

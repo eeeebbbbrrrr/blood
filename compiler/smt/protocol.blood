@@ -171,7 +171,7 @@ priv fn values_at(text: str, mut pos: u64, inputs: Vec<Input>, status: SatStatus
     row.model = .Missing
     let start = pos
     let line = next_line(text, mut pos) ?? return .None
-    if status != .Sat && missing_model(line, scan.code, at, column) {
+    if missing_model(line, scan.code, at, column, status) {
         scan.errors += 1
         return .Some([])
     }

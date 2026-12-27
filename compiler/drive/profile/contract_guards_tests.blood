@@ -1,0 +1,79 @@
+namespace blood.drive;
+
+/// One instruction with two available index registers and a two-dimensional string array.
+priv fn guard_fixture(move op: compiler.BirOp, move ownership: Option<compiler.OwnershipOp>) -> Vec<ContractGoal> {
+    let f = contract_missing_body()
+    f.slots.push(compiler.BirSlot { id: 0, name: "a", ty: 3, kind: .Local })
+    f.reg_types = [0, 0, 1, 1, 4, 4, 4]
+    let pr = blood.smt.Proc {
+        name: "f", f, refs: [], callees: [],
+        types: [.Scalar { scalar: .U64 }, .Str, .Array { elem: 1, len: 3 }, .Array { elem: 2, len: 2 }, .Simd { lane: .I16, width: 8 }],
+    }
+    let inst = compiler.BirInst { op, ownership, origin: .None, body_start: 0, body_len: 0 }
+    let d = ContractDef { id: "f", name: "f", file: "a.blood", goals: [] }
+    let p = ContractPoint { file: "a.blood", line: 4, col: 6, located: true }
+    contract_guards(mut d, p, "op/1/2", pr, inst)
+    for g in d.goals {
+        assert g.verdict == "unchecked" && g.located && g.line == 4 && g.col == 6
+        assert g.id.starts_with("f/op/1/2/")
+    }
+    d.goals
+}
+
+test "a projected drop inventories every index and records the lost update" {
+    let place = compiler.BirPlace { root: 0, projections: [
+        .Index { index: 0, elem_ty: 2, bounds: .Checked }
+        .Index { index: 1, elem_ty: 1, bounds: .IndexMax { max: 7 } }
+    ] }
+    let accesses: Vec<compiler.BirMem> = [.Root { at: place.clone() }, .Through { at: place.clone(), loan: 0, path: [] }]
+    for access in accesses {
+        let goals = guard_fixture(.DropSlot { slot: 0 }, .Some(.Drop { access: access.clone(), flag: .None, reuse: .None }))
+        assert goals.len() == 3
+        assert goals.any(|g| g.clause == "unsupported" && g.operation == "projected drop")
+        assert goals.any(|g| g.clause == "safety" && g.id.ends_with("/index/0/0") && g.mode == "checked")
+        assert goals.any(|g| g.clause == "safety" && g.id.ends_with("/index/0/1") && g.mode == "index <= 7")
+    }
+    let root = compiler.BirPlace { root: 0, projections: [] }
+    let plain = guard_fixture(.DropSlot { slot: 0 }, .Some(.Drop { access: .Root { at: root }, flag: .None, reuse: .None }))
+    assert plain.len() == 0
+    // Reads carry the projections on both rows. Only one guard per index is needed.
+    let read = guard_fixture(.LoadPlace { dst: 2, place: place.clone() }, .Some(.Copy { dst: 2, access: .Root { at: place } }))
+    assert read.len() == 2 && read.all(|g| g.clause == "safety" && g.operation == "Index")
+}
+
+test "a proved string range can still split a UTF-8 character at either endpoint" {
+    let modes: Vec<compiler.Bounds> = [.Checked, .IndexMax { max: 2 }, .Proved]
+    for bounds in modes {
+        let op = compiler.BirOp.StrSlice { dst: 3, src: 2, start: 0, end: 1, bounds }
+        let goals = guard_fixture(op.clone(), .None)
+        assert goals.len() == 2
+        assert goals.any(|g| g.clause == "safety" && g.operation == "StrSlice" && g.mode == contract_bounds(bounds))
+        assert goals.any(|g| g.clause == "safety" && g.operation == "utf8_boundary" && g.mode == "checked")
+        for (lo, hi) in [(0u64, 1u64), (1, 2), (0, 2)] {
+            let h = blood.eval.heap_new()
+            let f = blood.eval.eval_frame_with([.Bits(lo), .Bits(hi), .Str { s: "é" }, .Unit], [], 0, 0)
+            let split = try {
+                blood.eval.seq_step(op, mut f, mut h)?
+                false
+            } catch { blood.eval.Trap { kind: .Utf8Boundary } => true, _ => ? }
+            assert split == (lo == 1 || hi == 1)
+        }
+    }
+}
+
+test "lane arithmetic has safety obligations even when the vector result is unsupported" {
+    let pairs: Vec<(compiler.BirBinOp, compiler.BirBinOp, str)> = [
+        (.IntAddChecked, .IntAddNoWrap, "int_add"), (.IntSubChecked, .IntSubNoWrap, "int_sub")
+        (.IntMulChecked, .IntMulNoWrap, "int_mul"), (.IntDivChecked, .IntDivNonZero, "int_div")
+        (.IntRemChecked, .IntRemNonZero, "int_rem"), (.ShlChecked, .ShlInRange, "shl")
+        (.ShrChecked, .ShrInRange, "shr")
+    ]
+    for (checked, proved, name) in pairs {
+        for (op, mode) in [(checked, "checked"), (proved, "BIR proved")] {
+            let goals = guard_fixture(.LaneBinary { dst: 6, ty: 4, op, lhs: 4, rhs: 5 }, .None)
+            assert goals.len() == 1
+            assert goals[0].clause == "safety" && goals[0].operation == name && goals[0].mode == mode
+        }
+    }
+    assert guard_fixture(.LaneBinary { dst: 6, ty: 4, op: .IntAddWrap, lhs: 4, rhs: 5 }, .None).len() == 0
+}

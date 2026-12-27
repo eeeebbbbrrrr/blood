@@ -108,13 +108,11 @@ priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest
 /// The frontend and host own their diagnostic formats. Add a machine status
 /// only to their refusal objects, retaining the original error and contexts.
 priv fn proof_failure_status(move out: blood.diag.Rendered) -> blood.diag.Rendered {
-    let raw = std.bytes.of_str(out.text)
-    let c = std.json.Cursor.new(raw.view_of())
-    if (try c.get_field("status")).ok() is .Some(.Some(_)) { return out }
     let doc = std.json.decode<std.json.Value>(out.text.trim()) ?? return out
     let .Object { keys, values } = doc else { return out }
+    if keys.contains("status") { return out }
+    let status = if out.code == 2 || keys.contains("error") { "infrastructure-error" } else { "semantic-error" }
     let obj = std.json.ObjectBuilder { keys, values }
-    let status = if out.code == 2 || (try c.get_field("error")).ok() is .Some(.Some(_)) { "infrastructure-error" } else { "semantic-error" }
     obj.push("status", .Str { value: status })
     blood.diag.Rendered.json(obj.finish(), out.code)
 }

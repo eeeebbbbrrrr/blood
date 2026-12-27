@@ -1,0 +1,64 @@
+namespace blood.drive;
+
+test "proof status distinguishes witnesses, incomplete work, disproved claims and infrastructure failures" {
+    assert proof_status(policy_case(true, "proved", "proved", "proved")) == "verified"
+    assert proof_status(policy_case(false, "proved", "proved", "proved")) == "advisory"
+    assert proof_status(policy_case(true, "proved", "refuted", "proved")) == "counterexample"
+    assert proof_status(policy_case(false, "proved", "unknown", "proved")) == "unresolved"
+    assert proof_status(policy_case(true, "empty-domain", "unreachable", "no-exit")) == "unresolved"
+    let fault = proof_failure_status(qv2_b2b_host_fault("solver failed", .Json))
+    assert fault.code == 2 && fault.text.contains("infrastructure-error") && fault.text.contains("host_refused")
+    let semantic = proof_failure_status(blood.diag.Rendered { code: 1, text: "{\"ok\":false,\"issues\":[]}" })
+    assert semantic.code == 1 && semantic.text.contains("semantic-error") && semantic.text.contains("issues")
+    let change = proof_failure_status(review_render("a", "b", [], .Json))
+    assert change.code == 1 && change.text.contains("review-required") && !change.text.contains("semantic-error")
+}
+
+test "a receipt binds the exact build and conditional evidence and cannot substitute an earlier result" {
+    let source = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let image = blood.Hash { a: 5, b: 6, c: 7, d: 8 }
+    let cache = ProofCache { file: .None, write: false, compiler: image, policy: ProofPolicy { strict: true } }
+    let request = ProofReviewRequest {
+        tools: [Solver { path: "/private/dir/probe", args: ["--test"] }], identities: [image.hex()]
+    }
+    let opts = ContractOptions { strict: true, solver: "/private/dir/probe" }
+    let rep = policy_case(true, "proved", "proved", "proved")
+    rep.snapshot = source.hex()
+    rep.target = "aarch64-apple-darwin"
+    rep.manifest = contract_fingerprint(rep)
+    rep.status = proof_status(rep)
+    let receipt = proof_run_receipt(rep, request, cache, opts, source)
+    rep.receipt = .Some(receipt.clone())
+    let text = std.json.encode(rep)
+    assert !text.contains("/private") && text.contains("probe")
+    assert decode_contract_report(text, rep.manifest, .Some(receipt.clone())) is .Ok
+    for field in ["source", "compiler", "manifest", "target", "options", "model", "resources", "solver", "flags"] {
+        let stale = receipt.clone()
+        match field {
+            "source" => stale.source = image.hex()
+            "compiler" => stale.compiler_id = source.hex()
+            "manifest" => stale.manifest = source.hex()
+            "target" => stale.target = "wasm32"
+            "options" => stale.options = image.hex()
+            "model" => stale.model = image.hex()
+            "resources" => stale.resources = image.hex()
+            "solver" => stale.solvers[0].digest = source.hex()
+            _ => stale.solvers[0].flags = []
+        }
+        let forged = ContractReport { receipt: .Some(stale.clone()), ..rep.clone() }
+        assert decode_contract_report(std.json.encode(forged)) is .Err
+        assert decode_contract_report(text, rep.manifest, .Some(stale.clone())) is .Err
+    }
+    let changed = rep.clone()
+    changed.status = "advisory"
+    assert !proof_run_receipt_matches(changed, .None)
+    changed = rep.clone()
+    changed.discharge = [ContractDischarge { member: "f", conditional: true, feasible: true, closed: false }]
+    assert !proof_run_receipt_matches(changed, .None)
+    changed = rep.clone()
+    changed.receipt = .None
+    assert !proof_run_receipt_matches(changed, .Some(receipt.clone()))
+    let other = proof_run_receipt(rep, request, cache, opts, image)
+    assert other.checksum != receipt.checksum
+    assert decode_contract_report(text, rep.manifest, .Some(other)) is .Err
+}

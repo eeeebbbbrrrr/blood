@@ -1,0 +1,147 @@
+/// A review is an unsigned policy input. Equality allows an ordinary run to
+/// proceed. Neither a policy nor its checksum supplies any solver evidence.
+namespace blood.drive;
+
+priv const REVIEW_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(std.Eq, std.Json)
+priv struct ReviewFact { member: str, facet: str, slot: str, value: str }
+
+@derive(std.Json)
+priv struct ReviewManifest {
+    purpose: str = "proof-policy"
+    version: u64 = 1
+    facts: Vec<ReviewFact>
+    checksum: str = ""
+}
+
+priv struct ProofReviewRequest {
+    active: bool = false
+    requirement: str = ""
+    compare: str = ""
+    sealed: Option<blood.Hash> = .None
+    baseline: Option<ReviewManifest> = .None
+    explicit: bool = false
+    tools: Vec<Solver> = []
+    identities: Vec<str> = []
+    targets: Vec<str> = []
+    opaque: Vec<ReviewFact> = []
+    width: compiler.PtrWidth = .B64
+}
+
+priv fn review_fact(mut facts: Vec<ReviewFact>, member: str, facet: str, slot: str, value: str) {
+    facts.push(ReviewFact { member: member.clone(), facet: facet.clone(), slot: slot.clone(), value: value.clone() })
+}
+
+priv fn review_order(a: ReviewFact, b: ReviewFact) -> Ordering {
+    if a.member != b.member { return a.member.cmp(b.member) }
+    if a.facet != b.facet { return a.facet.cmp(b.facet) }
+    a.slot.cmp(b.slot)
+}
+
+priv fn review_stamp(mut doc: ReviewManifest) -> bool {
+    let requirement = false
+    let roots = false
+    for i in 0..doc.facts.len() {
+        let a = doc.facts[i]
+        if a.facet == "" || (i > 0 && !(review_order(doc.facts[i - 1], a) is .Less)) { return false }
+        if a.member == "" && a.facet == "requirement" && a.slot == "" {
+            requirement = a.value == "strict" || a.value == "advisory"
+        }
+        if a.member != "" && a.facet == "root" && a.value == "selected" { roots = true }
+    }
+    if !requirement || !roots { return false }
+    doc.checksum = ""
+    let text = std.json.encode(doc)
+    if text.len() + 65 > REVIEW_BYTES { return false }
+    doc.checksum = blood.digest("blood.proof.review.v1", std.bytes.of_str(text)).hex()
+    true
+}
+
+priv fn review_decode(text: str) -> Option<ReviewManifest> {
+    if text.len() > REVIEW_BYTES { return .None }
+    let doc = std.json.decode<ReviewManifest>(text) ?? return .None
+    if doc.purpose != "proof-policy" || doc.version != 1 || doc.checksum.len() != 64 ||
+        !review_stamp(mut doc) || std.json.encode(doc) != text.trim() { return .None }
+    .Some(move doc)
+}
+
+priv fn review_read(root: str, path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if path.trim() == "" || checkout_rel_fault(path) is .Some { return .None }
+    match checkout_read_under(root, path, .Some(REVIEW_BYTES)) {
+        .Bytes { bytes } => .Some(move bytes)
+        _ => .None
+    }
+}
+
+priv fn open_proof_review(root: str, targets: Vec<str>, opts: ContractOptions, selected: Result<Vec<Solver>, str>,
+                          fmt: blood.diag.RenderFormat) -> Result<ProofReviewRequest, str> needs { std.os.Libc, std.sys.Fs } {
+    let active = opts.review != "" || opts.compare != ""
+    if active && (opts.list || opts.explain != "" || opts.minimize || opts.replay != "" || opts.reproduce != "") {
+        return .Err("review and comparison require an independent proof request")
+    }
+    let r = ProofReviewRequest { active, requirement: if opts.strict { "strict" } else { "advisory" }, explicit: opts.solver != "" }
+    if (active || (fmt is .Json && opts.explain == "" && opts.replay == "")) && selected is .Ok(tools) {
+        r.identities = replay_tools(tools) ?? return .Err("cannot identify selected solver")
+        r.tools = tools.clone()
+    }
+    if !active { return .Ok(move r) }
+    if opts.review != "" {
+        if !(fmt is .Json) || opts.strict || opts.compare != "" || opts.cache_mode != "" ||
+            (opts.review != "strict" && opts.review != "advisory") {
+            return .Err("use --json proof --review strict or advisory without another proof mode")
+        }
+        r.requirement = opts.review.clone()
+    } else {
+        let bytes = review_read(root, opts.compare) ?? return .Err("cannot read the workspace proof policy")
+        r.compare = opts.compare.clone()
+        r.sealed = .Some(blood.digest("blood.proof.review-file.v1", bytes))
+        let text = std.text.from_utf8(bytes) ?? return .Err("expected a UTF-8 proof policy")
+        let doc = review_decode(text) ?? return .Err("invalid, edited or incompatible proof policy")
+        r.baseline = .Some(move doc)
+    }
+    for target in targets {
+        let rel = qv2_target(root, target)
+        if std.path.is_abs_in(std.path.host_flavor(), rel) || rel.starts_with("../") { return .Err("use workspace-relative proof targets") }
+        r.targets.push(move rel)
+    }
+    .Ok(move r)
+}
+
+priv fn proof_review_current(root: str, r: ProofReviewRequest) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if r.tools.len() != 0 && replay_tools(r.tools) != .Some(r.identities.clone()) { return false }
+    proof_policy_current(root, r)
+}
+
+priv fn proof_policy_current(root: str, r: ProofReviewRequest) -> bool needs { std.os.Libc } {
+    if r.sealed is .Some(expected) {
+        let bytes = review_read(root, r.compare) ?? return false
+        if blood.digest("blood.proof.review-file.v1", bytes) != expected { return false }
+    }
+    true
+}
+
+priv fn proof_review_response(r: ProofReviewRequest, rep: ContractReport, move rows: Vec<ReviewFact>,
+                              fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> {
+    review_inventory(mut rows, r, rep)
+    rows.sort_by(|a: ReviewFact, b: ReviewFact| -> Ordering { review_order(a, b) })
+    let doc = ReviewManifest { facts: move rows }
+    if !review_stamp(mut doc) { return .Some(contract_error("invalid_review", "empty, duplicate or oversized proof policy", fmt)) }
+    let .Some(old) = r.baseline else { return .Some(blood.diag.Rendered.json(doc, 0)) }
+    if old.facts == doc.facts { return .None }
+    .Some(review_render(old.checksum, doc.checksum, review_diff(old.facts, doc.facts), fmt))
+}
+
+priv fn review_missing(r: ProofReviewRequest, root: str, miss: str, fmt: blood.diag.RenderFormat)
+    -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
+    let .Some(old) = r.baseline else { return contract_error("not_found", "missing proof target", fmt) }
+    let selector = qv2_target(root, miss)
+    let was_selected = old.facts.any(|f| f.facet == "selector" && f.value == selector)
+    let change = ReviewChange { member: "", facet: "selector", slot: "",
+        kind: if was_selected { "target-removed" } else { "target-not-found" },
+        before: if was_selected { .Some(selector.clone()) } else { .None },
+        after: if was_selected { .None } else { .Some(selector.clone()) } }
+    let rendered = review_render(old.checksum, "", [change], fmt)
+    if !proof_review_current(root, r) { return qv2_b2b_host_fault("proof policy changed during comparison", fmt) }
+    rendered
+}

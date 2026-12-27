@@ -6,7 +6,7 @@ priv struct ContractCallBinding { digest: blood.Hash, status: str }
 
 /// Members are keyed by inventory index, including when exclusions made
 /// the index of a ready body differ from its position in the report.
-priv struct ContractBindings { digest: blood.Hash, members: Map<u64, ContractCallBinding> }
+priv struct ContractBindings { digest: blood.Hash, members: Map<u64, ContractCallBinding>, policy: Vec<ReviewFact> = [] }
 
 priv fn contract_call_id(sigs: blood.Sigs, row: u32) -> Option<blood_core.DefId> {
     let i = row.to_u64()
@@ -139,16 +139,19 @@ priv fn contract_call_targets(units: Vec<ContractUnit>, bodies: ContractBodies) 
 priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle,
     units: Vec<ContractUnit>, mut bodies: ContractBodies, rep: ContractReport,
     move owner: blood.store_v2.Session, request: blood.query.QueryRequest,
+    collect: bool = false,
 ) -> Result<ContractBindings, str> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
     if units.len() != bodies.program.procs.len() { return .Err("incomplete call inventory") }
     let members = Map.new<u64, ContractCallBinding>()
     let evidence: Vec<u8> = []
     let targets = contract_call_targets(units, bodies)
+    let policy: Vec<ReviewFact> = []
     let selected: Vec<(u64, u32, blood_core.DefId, bool)> = []
     let products: Vec<blood_core.Product> = []
     for i in 0..units.len() {
         bodies.program.procs[i].contract = .None
-        let .Some(external) = targets.lookup(i) else { continue }
+        if !collect && !targets.contains(i) { continue }
+        let external = targets.lookup(i) ?? false
         let u = units[i]
         if u.ui >= prog.units.len() || u.member >= rep.scope.len() { return .Err("invalid call target") }
         let m = rep.scope[u.member]
@@ -176,6 +179,10 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
             let u = units[i]
             let m = rep.scope[u.member]
             let publication = declarations.proof_interface(id)?
+            if collect {
+                review_publication(mut policy, m, publication)
+                if !targets.contains(i) { continue }
+            }
             let pr = bodies.program.procs[i]
             if !external && publication.owner == id && prog.sigs.sig_view(row.to_u64()).node is .Refined &&
                 contract_signature(prog.sigs, .Some(row), pr.f) && m.signature != "" &&
@@ -200,5 +207,5 @@ priv fn contract_bind_calls(mut cs: blood.query.QuerySession, prog: blood.query.
             members.insert(u.member, ContractCallBinding { digest, status })
         }
     }
-    .Ok(ContractBindings { digest: blood.digest("blood.proof.calls.v1", evidence), members })
+    .Ok(ContractBindings { digest: blood.digest("blood.proof.calls.v1", evidence), members, policy })
 }

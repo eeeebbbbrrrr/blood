@@ -6,7 +6,7 @@ namespace blood.drive;
 /// How `blood proof` runs, apart from its targets.
 pub struct ContractOptions {
     /// The solvers to run, separated by commas: SMT-LIB 2 programs that take a script path, the
-    /// fastest first. Empty means whichever of [[SOLVERS]] are installed.
+    /// in preference order. Empty selects the installed programs in [[SOLVERS]].
     solver: str = ""
     /// List the full inventory without encoding or starting a solver.
     list: bool = false
@@ -303,7 +303,7 @@ priv fn contract_answer(mut goal: ContractGoal, answer: blood.smt.Verdict, guard
             goal.inputs = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in inputs]
         }
         .Unknown { why } => { goal.verdict = "unknown"; goal.note = why.clone() }
-        .Open => { goal.verdict = "unknown"; goal.note = "no solver returned a usable answer" }
+        .Open => { goal.verdict = "unknown"; goal.note = "solver deadline expired" }
     }
 }
 

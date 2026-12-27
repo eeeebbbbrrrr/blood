@@ -139,19 +139,24 @@ The [driver](../drive/profile/solvers.blood) selects flags by executable basenam
 Other names receive only the file path. Blood skips version negotiation. Test the
 protocol on each optional backend release before relying on it.
 
-The first solver gets a one-second deadline per function and another second for a
-reachability follow-up if needed. The second gets four seconds per remaining batch.
-Each remaining goal gets a race with up to five seconds per attempt. The first
-definite answer wins, so a single incorrect backend can change a verdict. At most
-eight workers run at once, further limited by the requested Blood job count. A free
-slot admits the next solver. A completed race cancels its outstanding processes.
+Every selected solver receives each initial request, with one second per process
+and a separate second for any necessary reachability follow-up. For a goal still
+open after these replies, each solver receives a single-goal retry with up to
+five seconds. Blood waits for all selected attempts before accepting a result.
+At most eight workers run at once, further limited by the Blood job count.
+
+A definite reply can resolve a timeout, an unknown or a failed attempt. If the
+validated answers disagree about violation or reachability, Blood reports the
+conflict and refuses the batch. No answer or report is saved for that attempt.
+When several solvers supply consistent counterexamples, the earliest solver
+in selection order supplies the displayed model. One backend can still be
+wrong even if no other solver contradicts it.
 
 Solvers run with a private working directory, null stdin, a small replacement
-environment, and separate 4 MiB limits for stdout and stderr. A truncated reply
-cannot settle a goal. Blood checks the estimated size before building queries,
-allowing 16 MiB per script, 64 MiB per batch and 65,536 goals. Each pass can
-retain up to 64 MiB of reply text. The final retries share a 64 MiB script budget
-and a maximum of 65,536 launch attempts. Deadlines still apply to every process.
+environment and separate 4 MiB limits for stdout and stderr. A truncated reply
+cannot settle a goal. Blood limits scripts to 16 MiB and batches to 65,536 goals.
+The initial requests, follow-ups and retries together can use 64 MiB of scripts,
+64 MiB of reply text and 65,536 launches.
 
 The Z3 command sets its own memory limit. The driver also requests a 512 MiB
 child budget. On macOS and Linux this uses resident memory samples of the solver
@@ -211,7 +216,10 @@ them. Arrays, quantifiers and floating-point terms fall outside this fragment.
 
 The [script generator](script.blood) sets `:produce-models` to `true` and uses
 `push`, `pop`, `check-sat`, `get-value` and `echo`. Backends must preserve the order
-of the `@bad`, `@all` or `@reach` markers and the final `@end`. For an unsatisfiable
+of the `@bad`, `@all` or `@reach` markers and echo the final `@end` marker
+with its request digest. This digest covers the exact script prefix, including
+a stamp for the goal identities and the full unsliced question. The [response
+parser](protocol.blood) validates the whole transcript. For an unsatisfiable
 query Z3 4.16.0 can exit 1 when the next command requests a model. Blood accepts
 that specific missing-model response only in the matching request context.
 
@@ -221,8 +229,8 @@ that specific missing-model response only in the matching request context.
   stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never depends on this package.
 - **Strict runs bypass the answer and report caches.** For advisory runs
   [the cache](../drive/profile/proof_cache.blood) keys answers by the question, compiler
-  identity, solver paths, flags, file sizes and change times. A timed-out question stays
-  open. A finished report also depends on the sources, library, settings, target, selected
+  identity, solver paths, flags, file sizes and change times. Timeouts and unknown replies remain
+  uncached. A finished report also depends on the sources, library, settings, target, selected
   exports and instance, so an unchanged run can skip encoding. `BLOOD_NO_VERDICT_CACHE=1` asks
   everything again.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any

@@ -2,11 +2,11 @@
 /// invalidates the attempt. No prefix of a truncated answer is evidence.
 namespace blood.drive;
 
-priv const SOLVER_SCRIPT_BYTES: u64 = 16 * 1024 * 1024
+priv const SOLVER_SCRIPT_BYTES: u64 = blood.smt.REQUEST_LIMIT
 priv const SOLVER_BATCH_BYTES: u64 = 64 * 1024 * 1024
 priv const SOLVER_MEMORY_BYTES: u64 = 512 * 1024 * 1024
-priv const SOLVER_STREAM_BYTES: u64 = 4 * 1024 * 1024
-priv const SOLVER_GOALS: u64 = 65536
+priv const SOLVER_STREAM_BYTES: u64 = blood.smt.RESPONSE_LIMIT
+priv const SOLVER_GOALS: u64 = blood.smt.QUESTION_LIMIT
 priv const SOLVER_WORKERS: u64 = 8
 
 /// Only the CLI contract proof owns a watcher. Other profile modes and
@@ -44,7 +44,7 @@ priv fn solver_budget(encs: Vec<blood.smt.Encoding>) -> Option<str> needs { Proo
     let goals = 0u64
     for enc in encs {
         if solver_cancelled() { return .Some("proof cancelled") }
-        if enc.text.len() > SOLVER_SCRIPT_BYTES || enc.inputs.len() > SOLVER_SCRIPT_BYTES ||
+        if enc.text.len() > SOLVER_SCRIPT_BYTES || enc.inputs.len() > SOLVER_GOALS ||
             enc.goals.len() > SOLVER_GOALS - goals { return .Some("solver query limit exceeded") }
         goals += enc.goals.len()
         let bytes = enc.text.len() + 128
@@ -67,9 +67,9 @@ priv fn solver_poll(mut child: std.sys.CapturedChild) -> bool needs { std.sys.Pr
     !((try child.wait_within(1000000)) is .Ok(.None))
 }
 
-priv fn solver_collect(move child: std.sys.CapturedChild, script: str) -> SolverReply needs { std.sys.Process } {
+priv fn solver_collect(move child: std.sys.CapturedChild) -> SolverReply needs { std.sys.Process } {
     match try child.close() {
-        .Ok(got) => solver_reply(script, got)
+        .Ok(got) => solver_reply(got)
         .Err(std.sys.IoError { kind, .. }) => match kind {
             .TimedOut => .Timeout
             .Other { code } if code == std.os.ENOMEM => .Fault("solver memory budget exceeded")

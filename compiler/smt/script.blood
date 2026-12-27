@@ -20,11 +20,32 @@ priv fn shown(enc: Encoding, g: Goal) -> Vec<Input> {
     [enc.inputs[i].clone() for i in 0..g.known if !enc.inputs[i].vague]
 }
 
-/// Wraps `questions` with the options and the part of the encoding they depend on. It sets no time
-/// limit, which every solver spells its own way: the caller stops the process.
+/// Bind the echo to both the emitted bytes and the unsliced question. Two
+/// obligations with identical formulas still have distinct source identities.
+priv fn question_stamp(enc: Encoding) -> str {
+    let raw: Vec<u8> = []
+    question(enc, mut raw)
+    blood.digest("blood.smt.question.v1", raw).hex()
+}
+
+priv fn request_end(prefix: str) -> str {
+    let hash = blood.digest("blood.smt.request.v1", std.bytes.of_str(prefix))
+    "@end ${hash.hex()}"
+}
+
 priv fn asking(enc: Encoding, questions: str) -> str {
-    let out = "$questions(echo \"@end\")\n"
-    "(set-option :produce-models true)\n(set-logic QF_BV)\n${sliced(enc.text, out)}$out"
+    let prefix = "(set-option :produce-models true)\n(set-logic QF_BV)\n; question ${question_stamp(enc)}\n${sliced(enc.text, questions)}$questions"
+    if prefix.len() > REQUEST_LIMIT - 80 { return "" }
+    "$prefix(echo \"${request_end(prefix)}\")\n"
+}
+
+/// Return the exact expected echo after checking the trailer against the request.
+pub fn end_marker(request: str) -> Option<str> {
+    if request.len() <= 79 || request.len() > REQUEST_LIMIT { return .None }
+    let start = request.len() - 79
+    let marker = request_end(request[0..start])
+    if request[start..request.len()] != "(echo \"$marker\")\n" { return .None }
+    .Some(marker)
 }
 
 priv fn ask_reach(i: u64, g: Goal) -> str { "(echo \"@reach $i\")\n(push 1)\n(assert ${g.reach})\n(check-sat)\n(pop 1)\n" }
@@ -32,10 +53,11 @@ priv fn ask_reach(i: u64, g: Goal) -> str { "(echo \"@reach $i\")\n(push 1)\n(as
 /// A script that asks, for each goal that can be asked, whether a violation is reachable, with the
 /// input that reaches it. A violation that folded to `false` needs no question. It then asks
 /// whether one input reaches every check: most functions have one, and it answers for all of them.
-/// [[unreached]] names the goals left when there is none.
+/// [[ValidatedResponse.pending]] names the goals left when there is none.
 ///
 /// With `only`, it asks about those goals alone, each with its own question about being reached.
 pub fn script(enc: Encoding, only: Vec<u64>) -> str {
+    if !request_fits(enc, only) { return "" }
     let out = ""
     let all = ""
     for i in if only.len() == 0 { [i for i in 0..enc.goals.len()] } else { only.clone() } {
@@ -54,8 +76,9 @@ pub fn script(enc: Encoding, only: Vec<u64>) -> str {
     asking(enc, out)
 }
 
-/// A script that asks whether each of `goals` is reached. Its answer goes after the one it completes.
+/// Follow-up questions are answered and validated separately with [[checked_reaches]].
 pub fn reaches(enc: Encoding, goals: Vec<u64>) -> str {
+    if goals.len() == 0 || !request_fits(enc, goals) { return "" }
     let out = ""
     for i in goals { out.push(ask_reach(i, enc.goals[i])) }
     asking(enc, out)
@@ -83,15 +106,19 @@ priv fn model_value(text: str, mut at: u64, bits: u64) -> Option<u64> {
         if model_token(text, mut at) != "_" { return .None }
         let raw = model_token(text, mut at)
         let digits = raw.strip_prefix("bv") ?? return .None
-        let n = std.num.parse_u64(digits) ?? return .None
-        if digits != "$n" || (bits < 64 && n >= (1u64 << bits)) { return .None }
+        let n = decimal(digits) ?? return .None
+        if bits < 64 && n >= (1u64 << bits) { return .None }
         if model_token(text, mut at) != "$bits" || model_token(text, mut at) != ")" { return .None }
         return .Some(n)
     }
     let radix: u8 = if t.starts_with("#x") && bits % 4 == 0 && t.len() == 2 + bits / 4 { 16 }
         else if t.starts_with("#b") && t.len() == 2 + bits { 2 }
         else { return .None }
-    if t.byte(2) == '+' { return .None }
+    for j in 2..t.len() {
+        let c = t.byte(j)
+        if c == '0' || c == '1' { continue }
+        if radix != 16 || !((c >= '2' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return .None }
+    }
     let n = std.num.parse_u64_radix(t[2..t.len()], radix) ?? return .None
     .Some(n)
 }
@@ -106,7 +133,7 @@ priv fn show_value(v: Input, n: u64) -> str {
 
 /// Read exactly one pair per requested symbol. Solvers can reorder the pairs, but diagnostics
 /// follow the order of the inputs.
-priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
+priv fn model(inputs: Vec<Input>, text: str, mut filter_work: u64) -> Option<Vec<(str, str)>> {
     let at: u64 = 0
     if model_token(text, mut at) != "(" { return .None }
     let pending: Map<str, u64> = Map.with_capacity(inputs.len())
@@ -123,9 +150,11 @@ priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
     let out: Vec<(str, str)> = []
     // Payloads of the variants an enum input does not hold.
     let absent: Vec<str> = []
+    let keys = 0u64
     for i in 0..inputs.len() {
         let v = inputs[i]
         let n = values[i]
+        keys += v.key.len() + 1
         if v.names.len() != 0 {
             if n >= v.names.len() || !v.key.ends_with(TAG_SUFFIX) { return .None }
             let owner = v.key[0..v.key.len() - TAG_SUFFIX.len()]
@@ -133,6 +162,9 @@ priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
         }
         out.push((v.key.clone(), show_value(v, n)))
     }
+    // Bound all variant-prefix comparisons across the entire response.
+    filter_work += absent.len() * keys
+    if filter_work > REQUEST_LIMIT { return .None }
     out = [kv.clone() for kv in out if !(for a in absent { if kv.0.starts_with(a) { break true } } else { false })]
     .Some(out)
 }
@@ -143,127 +175,18 @@ priv fn bare(line: str) -> str {
     if l.len() > 1 && l.starts_with("\"") && l.ends_with("\"") { l[1..l.len() - 1].clone() } else { l.clone() }
 }
 
-/// Match one generated script to one reply before joining any follow-up. Only the driver
-/// knows which subset it requested. Solvers may preserve the quotes on echoed markers.
-pub fn reply_matches(script: str, answer: str) -> bool {
-    let expected: Vec<str> = []
-    for line in script.lines() {
-        let rest = line.strip_prefix("(echo \"") ?? continue
-        if !rest.starts_with("@") || !rest.ends_with("\")") { return false }
-        expected.push(rest[0..rest.len() - 2].clone())
-    }
-    let count = expected.len()
-    if count == 0 || expected[count - 1] != "@end" { return false }
-    let next: u64 = 0
-    for line in answer.lines() {
-        let mark = bare(line)
-        if mark == "" { continue }
-        if next == count { return false }
-        if !mark.starts_with("@") { continue }
-        if mark != expected[next] { return false }
-        next += 1
-    }
-    next == count
-}
-
-priv fn missing_model(line: str) -> bool {
-    if line == "(error \"the context is unsatisfiable\")" || line == "(error \"model is not available\")" { return true }
+priv fn missing_model(line: str, code: u8) -> bool {
+    if line == "(error \"the context is unsatisfiable\")" || line == "(error \"model is not available\")" { return code == 0 }
     // Accept a Z3 location, never arbitrary text or a second error on the same line.
+    if line.len() > 128 { return false }
     let rest = line.strip_prefix("(error \"line ") ?? return false
     let location = std.text.strip_suffix(rest, ": model is not available\")") ?? return false
     let parts = std.text.split(location, " column ")
     if parts.len() != 1 && parts.len() != 2 { return false }
-    for part in parts {
-        let n = std.num.parse_u64(part) ?? return false
-        if part != "$n" { return false }
-    }
+    if code == 1 && parts.len() != 2 { return false }
+    for part in parts { if decimal(part) is .None { return false } }
+    if parts[0] == "0" { return false }
     true
-}
-
-priv struct GoalAnswer { bad: str = "", reach: str = "", inputs: Vec<(str, str)> = [] }
-
-/// Read complete replies before trusting any one section. A batch ends in @all and may be
-/// followed by a second, separately terminated reply to [[reaches]]. A subset instead has
-/// individual @reach questions in the first reply.
-priv fn read_answers(enc: Encoding, answer: str) -> Option<Vec<GoalAnswer>> {
-    let rows: Vec<GoalAnswer> = [GoalAnswer {} for _ in 0..enc.goals.len()]
-    let lines: Vec<str> = [line.trim() for line in answer.lines() if line.trim() != ""]
-    let pos: u64 = 0
-    let all = ""
-    let ended = false
-    let followup = false
-    while pos < lines.len() {
-        let mark = bare(lines[pos])
-        pos += 1
-        if mark == "@end" {
-            if ended { return .None }
-            ended = true
-            continue
-        }
-        if ended {
-            if followup || all == "" || all == "sat" { return .None }
-            followup = true
-            ended = false
-        }
-        if (all != "" && !followup) || pos == lines.len() { return .None }
-        let status = lines[pos]
-        pos += 1
-        if status != "sat" && status != "unsat" && status != "unknown" { return .None }
-        if mark == "@all" && !followup {
-            for row in rows { if row.reach != "" { return .None } }
-            all = status.clone()
-            continue
-        }
-        let bad = mark.starts_with("@bad ")
-        if !bad && !mark.starts_with("@reach ") { return .None }
-        let start: u64 = if bad { 5 } else { 7 }
-        let i = std.num.parse_u64(mark[start..mark.len()]) ?? return .None
-        if i >= rows.len() || enc.goals[i].blocked is .Some(_) { return .None }
-        if !bad {
-            if mark != "@reach $i" || rows[i].reach != "" { return .None }
-            rows[i].reach = status.clone()
-            continue
-        }
-        if followup || mark != "@bad $i" || rows[i].bad != "" || rows[i].reach != "" || enc.goals[i].bad == "false" { return .None }
-        rows[i].bad = status.clone()
-        // get-value follows the status unconditionally when there are visible inputs.
-        // After unknown, validate any candidate model but never treat it as a witness.
-        let inputs = shown(enc, enc.goals[i])
-        if inputs.len() == 0 { continue }
-        if status != "sat" && pos < lines.len() && missing_model(lines[pos]) {
-            pos += 1
-        } else if status == "sat" || (status == "unknown" && pos < lines.len() && lines[pos].starts_with("(")) {
-            let text = ""
-            while pos < lines.len() && !bare(lines[pos]).starts_with("@") {
-                text.push(lines[pos])
-                text.push("\n")
-                pos += 1
-            }
-            let values = model(inputs, text) ?? return .None
-            if status == "sat" { rows[i].inputs = move values }
-        }
-    }
-    if !ended { return .None }
-    let asked: u64 = 0
-    let reached = false
-    for i in 0..rows.len() {
-        if enc.goals[i].blocked is .Some(_) { continue }
-        asked += 1
-        if enc.goals[i].bad == "false" { rows[i].bad = "unsat" }
-        if all != "" && rows[i].bad == "" { return .None }
-        if all == "sat" { rows[i].reach = "sat" }
-        if rows[i].bad == "sat" && rows[i].reach == "unsat" { return .None }
-        if rows[i].bad == "sat" || rows[i].reach == "sat" { reached = true }
-    }
-    // For a single check the joint question is identical to its own reachability.
-    if asked == 1 && reached && all == "unsat" { return .None }
-    .Some(rows)
-}
-
-/// The goals `answer` shows can't be violated without saying whether they are reached.
-pub fn unreached(enc: Encoding, answer: str) -> Vec<u64> {
-    let .Some(rows) = read_answers(enc, answer) else { return [] }
-    [i for i in 0..rows.len() if rows[i].bad == "unsat" && rows[i].reach == ""]
 }
 
 /// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the
@@ -273,6 +196,18 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
     bind.Pack.pack(enc.inputs, mut out.items)
     bind.Pack.pack(enc.goals.len(), mut out.items)
     for g in enc.goals {
+        let (role, callee) = match g.kind {
+            .Ensures => ("ensures", "")
+            .Domain => ("domain", "")
+            .NormalExit => ("exit", "")
+            .Requires { callee } => ("requires", callee.clone())
+            .RequiresTrap { callee } => ("evaluation", callee.clone())
+            .CallEntry { callee } => ("entry", callee.clone())
+        }
+        bind.Pack.pack((role, callee), mut out.items)
+        bind.Pack.pack(g.key, mut out.items)
+        bind.Pack.pack(g.site, mut out.items)
+        bind.Pack.pack(g.clause, mut out.items)
         bind.Pack.pack(g.known, mut out.items)
         bind.Pack.pack(g.reach, mut out.items)
         bind.Pack.pack(g.bad, mut out.items)
@@ -281,38 +216,11 @@ pub fn question(enc: Encoding, mut out: Vec<u8>) {
     }
 }
 
-/// A malformed reply is a protocol error. A well-formed unknown leaves the goal open.
-/// The caller checks the requested marker sequence with [[reply_matches]] first.
-pub fn checked_verdicts(enc: Encoding, answer: str) -> Option<Vec<Verdict>> {
-    let rows = read_answers(enc, answer) ?? return .None
-    .Some(row_verdicts(enc, rows))
-}
-
-/// Initial verdicts when no process has answered, or the verdicts after a reply.
-/// Without a usable reply only blocked goals have known reasons.
+/// Initial verdicts or one complete full-batch response. Callers with process
+/// status or a selection must use [[checked_response]] directly.
 pub fn verdicts(enc: Encoding, answer: str = "") -> Vec<Verdict> {
-    if answer == "" { return row_verdicts(enc, []) }
-    row_verdicts(enc, read_answers(enc, answer) ?? [])
-}
-
-priv fn row_verdicts(enc: Encoding, rows: Vec<GoalAnswer>) -> Vec<Verdict> {
-    let out: Vec<Verdict> = []
-    for i in 0..enc.goals.len() {
-        let g = enc.goals[i]
-        if g.blocked is .Some(why) { out.push(.Unknown { why: why.clone() }); continue }
-        if rows.len() == 0 { out.push(.Open); continue }
-        out.push(match rows[i].bad {
-            "unsat" => match rows[i].reach {
-                "unsat" => Verdict.Unreachable
-                "sat" => .Proved
-                _ => .Open
-            }
-            "sat" => {
-                if g.inexact is .Some(why) { .Unknown { why: "it depends on ${why}" } }
-                else { .Refuted { inputs: rows[i].inputs.clone() } }
-            }
-            _ => .Open
-        })
+    if answer != "" && checked_response(enc, [], answer, 0) is .Some(response) {
+        return [r.verdict.clone() for r in response.rows]
     }
-    out
+    [initial_verdict(g) for g in enc.goals]
 }

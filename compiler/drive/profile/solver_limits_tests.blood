@@ -50,7 +50,7 @@ test "oversized solver replies are never cached even after a plausible final mar
     }
 }
 
-test "one slot serializes the retry group and a solver inherits no checkout secrets" {
+test "one slot serializes the selected backends and a solver inherits no checkout secrets" {
     if std.os.target() is .Windows { return }
     provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-workers")?)?
@@ -66,8 +66,8 @@ test "one slot serializes the retry group and a solver inherits no checkout secr
         let result = solver_answers([a, b, good], dir, [sv_enc()], 1)
         assert result is .Ok(all) && all[0][0] is .Proved
         assert !std.sys.Fs.exists("$dir/overlap")?
-        // First pass, separate reachability, fallback, then three retry lanes.
-        assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len() == 6
-        assert !std.sys.Fs.exists("$dir/goal0-0.smt2")?
+        // All three initial requests plus two reachability follow-ups.
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len() == 5
+        assert !std.sys.Fs.exists("$dir/solver0.smt2")?
     }
 }

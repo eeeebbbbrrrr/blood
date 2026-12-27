@@ -1,0 +1,111 @@
+/// A status belongs to one assertion, independently of the verdict that a
+/// solver can establish for the whole goal. Keep even partial observations
+/// so a later follow-up, retry or different backend cannot contradict one.
+namespace blood.drive;
+
+@derive(Copy)
+priv struct SolverClaim {
+    priv sat: bool
+    priv backend: u64
+    priv retry: bool
+}
+
+priv struct SolverEvidence {
+    priv bad: Option<SolverClaim> = .None
+    priv reach: Option<SolverClaim> = .None
+    priv value: blood.smt.Verdict = .Open
+    priv backend: Option<u64> = .None
+    priv unknown: bool = false
+    priv fault: Option<str> = .None
+}
+
+priv struct SolverBatch {
+    priv goals: Vec<SolverEvidence>
+    priv aggregate: Option<SolverClaim> = .None
+}
+
+/// A whole function, a reachability follow-up bound to its first reply, or
+/// a single-goal retry. Only active lanes hold validated follow-up state.
+priv struct SolverRequest {
+    priv batch: u64
+    priv backend: u64
+    priv goal: Option<u64>
+    priv previous: Option<blood.smt.ValidatedResponse> = .None
+}
+
+priv fn solver_origin(c: SolverClaim) -> str {
+    let phase = if c.retry { "retry" } else { "initial" }
+    let status = if c.sat { "sat" } else { "unsat" }
+    "backend ${c.backend + 1} $phase $status"
+}
+
+priv fn solver_claim(mut prior: Option<SolverClaim>, status: Option<blood.smt.SatStatus>, req: SolverRequest) -> Option<str> {
+    let .Some(value) = status else { return .None }
+    if value is .Unknown { return .None }
+    let next = SolverClaim { sat: value is .Sat, backend: req.backend, retry: req.goal is .Some }
+    if prior is .Some(first) {
+        if first.sat != next.sat { return .Some("${solver_origin(first)} vs ${solver_origin(next)}") }
+    } else { prior = .Some(next) }
+    .None
+}
+
+/// Count only validated answers for this goal. A reachable violation also
+/// witnesses reachability, even if the separate reach check was inconclusive.
+priv fn solver_observe(mut state: SolverEvidence, e: blood.smt.QueryEvidence, req: SolverRequest) -> Option<str> {
+    if solver_claim(mut state.bad, e.bad, req) is .Some(why) { return .Some("violation $why") }
+    if solver_claim(mut state.reach, e.reach, req) is .Some(why) { return .Some("reachability $why") }
+    if e.bad is .Some(.Sat) && solver_claim(mut state.reach, .Some(.Sat), req) is .Some(why) {
+        return .Some("reachability $why")
+    }
+    if e.verdict is .Open {
+        if e.bad is .Some(.Unknown) || e.reach is .Some(.Unknown) { state.unknown = true }
+    } else if state.backend is .None || (state.backend is .Some(i) && req.backend < i) {
+        // Prefer a consistent solver's model by selection order, independent
+        // of the order in which processes completed.
+        state.value = e.verdict.clone()
+        state.backend = .Some(req.backend)
+    }
+    .None
+}
+
+priv fn solver_fault(mut batch: SolverBatch, req: SolverRequest, why: str) {
+    let goals: Vec<u64> = if req.previous is .Some(first) { first.pending() }
+        else if req.goal is .Some(g) { [g] }
+        else { [i for i in 0..batch.goals.len()] }
+    for i in goals {
+        if batch.goals[i].fault is .None { batch.goals[i].fault = .Some(why.clone()) }
+    }
+}
+
+/// A malformed continuation invalidates only the outstanding reachability
+/// questions. The original reply remains independent evidence for conflicts.
+priv fn solver_record(mut batch: SolverBatch, enc: blood.smt.Encoding, req: SolverRequest, reply: SolverReply, mut follow: Vec<SolverRequest>) -> Option<str> {
+    let response = match reply {
+        .Timeout => return .None
+        .Fault { why } => { solver_fault(mut batch, req, why); return .None }
+        .Text { text, code } => if req.previous is .Some(first) {
+            blood.smt.checked_reaches(enc, first, text, code)
+        } else {
+            let only: Vec<u64> = if req.goal is .Some(g) { [g] } else { [] }
+            blood.smt.checked_response(enc, only, text, code)
+        }
+    }
+    let .Some(answer) = move response else {
+        solver_fault(mut batch, req, "incomplete or malformed solver reply")
+        return .None
+    }
+    if solver_claim(mut batch.aggregate, answer.aggregate(), req) is .Some(why) {
+        return .Some("solver disagreement on aggregate reachability (batch ${req.batch}, $why)")
+    }
+    let goals: Vec<u64> = if req.goal is .Some(g) { [g] } else { [i for i in 0..batch.goals.len()] }
+    for g in goals {
+        if enc.goals[g].blocked is .Some { continue }
+        if solver_observe(mut batch.goals[g], answer.evidence(g), req) is .Some(why) {
+            return .Some("solver disagreement (batch ${req.batch}, goal $g, $why)")
+        }
+    }
+    if req.previous is .None && req.goal is .None && answer.pending().len() != 0 {
+        follow.push(SolverRequest { batch: req.batch, backend: req.backend, goal: .None, previous: .Some(move answer) })
+    }
+    .None
+}

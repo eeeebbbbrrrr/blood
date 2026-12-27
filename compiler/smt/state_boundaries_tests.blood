@@ -255,7 +255,7 @@ test "unknown buffer lengths taint the guard without assuming the pre-resize len
         assert taint_of(q.ex, q.st.pc) is .Some(_)
         assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
         let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
-        assert verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+        assert st_verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
     }
 }
 
@@ -362,6 +362,11 @@ test "unknown offsets and lengths taint lane and word checks" {
     for c in span_cases(.Checked) { for offset in [true, false] {
         if !offset && c.op is .LaneGet | .LaneOp { kind: .Alignr, .. } { continue }
         let q = span_probe(c)
+        // The VM oracle uses x and y. Give the solver a closed term for
+        // the known side without introducing any further source of taint.
+        q.fr.regs[0] = .Seq { len: "(_ bv16 64)" }
+        q.st.slots[0] = .Seq { len: "(_ bv16 64)" }
+        q.fr.regs[1] = .Int { t: "(_ bv1 64)", bits: 64, signed: false }
         if offset { q.fr.regs[1] = lost("unknown index") }
         else if c.result == 0 { q.st.slots[0] = lost("unknown slot length") }
         else { q.fr.regs[0] = lost("unknown register length") }
@@ -369,7 +374,7 @@ test "unknown offsets and lengths taint lane and word checks" {
         assert taint_of(q.ex, q.st.pc) is .Some(_)
         assert q.ex.goals.len() == 1 && q.ex.goals[0].inexact is .Some(_)
         let enc = Encoding { text: q.ex.text.clone(), inputs: [], goals: q.ex.goals.clone() }
-        assert verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
+        assert st_verdicts(enc, "@bad 0\nsat\n@all\nsat\n@end\n")[0] is .Unknown
     } }
 }
 

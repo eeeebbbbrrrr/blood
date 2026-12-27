@@ -36,7 +36,7 @@ test "call depth and block limits forget the result without discarding the retur
             assert g.inexact is .None && g.bad == "false"
         } else {
             assert g.inexact is .Some(why) && why.contains("leaf") && g.bad != "false"
-            assert verdicts(enc, "@bad 0\nsat\n((i0 #x00))\n@all\nsat\n@end\n")[0] is .Unknown
+            assert st_verdicts(enc, "@bad 0\nsat\n((i0 #x00))\n@all\nsat\n@end\n")[0] is .Unknown
         }
     }
 }

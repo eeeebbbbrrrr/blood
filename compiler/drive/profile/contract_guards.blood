@@ -132,14 +132,39 @@ priv struct GuardGroup {
     priv offsets: Vec<u64> = []
 }
 
-priv fn guard_pairs(routes: Vec<blood.link.GuardRoute>, before: Vec<blood.link.GuardFact>) -> Vec<Option<u64>> {
+priv fn guard_pairs(proof: blood.link.GuardReceipt) -> Vec<Option<u64>> {
+    let routes = proof.routes
+    let before = proof.before
     let groups = Map.new<u64, u64>()
     let rows: Vec<GuardGroup> = []
     let uses = Vec.filled(before.len(), 0u64)
+    // Bucket every projection once, even when many operands share a hop.
+    let hops: Vec<Map<u32, u64>> = []
+    for run in proof.runs {
+        let by_hop = Map.new<u32, u64>()
+        for j in run.offsets {
+            if j >= before.len() { continue }
+            let .Index { hop, .. } = before[j].role else { continue }
+            if !by_hop.contains(hop) {
+                by_hop.insert(hop, rows.len())
+                rows.push(GuardGroup {})
+            }
+            if by_hop.lookup(hop) is .Some(index) { rows[index].offsets.push(j) }
+        }
+        hops.push(move by_hop)
+    }
     for i in 0..routes.len() {
         let r = routes[i]
-        if r.site.source.kind is .Call || r.gap != "" || r.site.block is .None { continue }
-        let eligible = [j for j in r.offsets if j < before.len() && guard_compatible(r.site.source, before[j])]
+        if r.run >= proof.runs.len() || proof.runs[r.run].gap != "" || r.site.block is .None { continue }
+        if r.site.source.kind is .Index {
+            let .Some(index) = hops[r.run].lookup(r.site.source.hop) else { continue }
+            if rows[index].candidates.len() == 0 {
+                for j in rows[index].offsets { uses[j] += 1 }
+            }
+            rows[index].candidates.push(i)
+            continue
+        }
+        let eligible = [j for j in proof.runs[r.run].offsets if j < before.len() && guard_compatible(r.site.source, before[j])]
         if eligible.len() == 0 { continue }
         let first = eligible[0]
         if groups.lookup(first) is .Some(index) {
@@ -203,12 +228,16 @@ priv fn guard_reconcile(
             }
         }
     }
-    let pairs = guard_pairs(raw, before)
+    if proof.inventory != blood.link.guard_inventory(raw) {
+        let row = ContractGuard {}
+        guard_gap(mut d, point, mut row, "expanded guard inventory mismatch")
+        out.push(move row)
+    }
+    let pairs = guard_pairs(proof)
     let seen: Set<str> = []
     let matched = Vec.filled(final.len(), false)
     for i in 0..raw.len() {
         let r = raw[i]
-        if r.site.source.kind is .Call { continue }
         let row = contract_guard_row(owner, r.site, out.len())
         let key = blood_core.packed(r.site.source)
         bind.Pack.pack(r.site.path, mut key.items)
@@ -216,8 +245,10 @@ priv fn guard_reconcile(
         let root = r.site.path.len() == 0 && member.source is .Some
         if !seen.insert(move occurrence) || (root && !pending.remove(typed_guard_id(r.site.source))) {
             guard_gap(mut d, point, mut row, "duplicate or foreign typed guard")
-        } else if r.gap != "" {
-            guard_gap(mut d, point, mut row, r.gap)
+        } else if r.run >= proof.runs.len() || r.site.source.kind is .Call {
+            guard_gap(mut d, point, mut row, "invalid guard route")
+        } else if proof.runs[r.run].gap != "" {
+            guard_gap(mut d, point, mut row, proof.runs[r.run].gap)
         } else if pairs[i] is .Some(j) && j < final.len() && !matched[j] {
             matched[j] = true
             guard_attach(mut d, point, ids, mut row, before[j], final[j])

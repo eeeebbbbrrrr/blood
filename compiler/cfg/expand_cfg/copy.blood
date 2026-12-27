@@ -844,7 +844,7 @@ priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Opti
     let extra = c.extra_caps.clone()
     let calls = c.block_calls.clone()
     if calls.len() == 0 {
-        d.g.guard_copies = .Some(move d.guards)
+        x_seal_guards(mut d.g, move d.inventory, move d.guards)
         seal_owned(mut d.g, move d.blocks, d.uses)
         return (d.g, extra)
     }

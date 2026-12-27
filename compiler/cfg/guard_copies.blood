@@ -15,6 +15,8 @@ pub struct GuardFrame {
     pub copy: u32 = 0
 }
 
+pub fn GuardTally.new() -> GuardTally { GuardTally {} }
+
 /// An empty path names the graph itself. A missing destination block records
 /// a dropped occurrence. A live terminator has a block and no operation.
 @derive(Eq, bind.Pack)
@@ -31,7 +33,41 @@ pub fn guard_copies(g: Cfg) -> Vec<GuardCopy> {
     [GuardCopy { source: s, block: .Some(s.block), op: s.op } for s in guard_candidates(g)]
 }
 
+/// Count original occurrences and their complete call paths. A destination
+/// changes when a block splits or disappears, and is deliberately excluded.
+pub struct GuardTally {
+    priv bytes: Vec<u8> = []
+    priv count: u64 = 0
+    priv invalid: bool = false
+}
+
+pub fn GuardTally.add(mut t: GuardTally, row: GuardCopy) {
+    if row.source.kind is .Call { return }
+    bind.Pack.pack(row.source, mut t.bytes.items)
+    bind.Pack.pack(row.path, mut t.bytes.items)
+    t.count += 1
+}
+
+pub fn GuardTally.finish(move t: GuardTally) -> blood.Hash {
+    if t.invalid { return blood.zero_hash() }
+    bind.Pack.pack(t.count, mut t.bytes.items)
+    blood.digest("blood.proof.copies.v1", t.bytes)
+}
+
+priv fn guard_intact(g: Cfg) -> bool {
+    let .Some(rows) = g.guard_copies else { return g.guard_inventory is .None }
+    let t = GuardTally {}
+    for row in rows { t.add(row) }
+    g.guard_inventory == .Some(t.finish())
+}
+
+priv fn x_seal_guards(mut g: Cfg, move tally: GuardTally, move rows: Vec<GuardCopy>) {
+    g.guard_inventory = .Some(tally.finish())
+    g.guard_copies = .Some(move rows)
+}
+
 priv fn x_guard_add(mut d: XG, move row: GuardCopy) {
+    d.inventory.add(row)
     if row.source.kind is .Call && row.op is .Some(i) {
         d.calls.insert(blood.Ordinal.of(i.to_u64()), d.guards.len())
     }
@@ -51,6 +87,7 @@ priv fn x_guard_path(d: XG, call: OpId, def: blood.Hash, closure: Option<u32>, m
 /// Partial copies add occurrences only for the selected unwind blocks.
 /// The complete copy already recorded any previously dropped candidates.
 priv fn x_copy_guards(mut d: XG, src: Cfg, m: XMap, c: XCopied, keep: Vec<bool>, partial: bool) fails { ExpandCfgStop } {
+    if !guard_intact(src) { d.inventory.invalid = true }
     for row in move guard_copies(src) {
         if row.block is .Some(b) {
             let i = b.to_u64()

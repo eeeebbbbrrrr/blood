@@ -343,6 +343,8 @@ pub struct Cfg {
     suppressed_calls: Vec<OpId> = []
     /// Source guards and calls retained across inline expansion, including dropped sites.
     pub guard_copies: Option<Vec<GuardCopy>> = .None
+    /// Independently collected at insertion, before any remapping or emission.
+    pub guard_inventory: Option<blood.Hash> = .None
 }
 
 /// A site's acquisition op supplies its source span; held-site releases belong to activation.

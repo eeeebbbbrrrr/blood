@@ -31,6 +31,13 @@ pub struct GuardFact {
 @derive(bind.Pack)
 pub struct GuardRoute {
     pub site: blood.cfg.GuardCopy
+    pub run: u64
+}
+
+/// All operands of one operation share its emitted positions. A chain of
+/// indexed projections therefore costs one list, irrespective of its depth.
+@derive(bind.Pack)
+pub struct GuardRun {
     pub offsets: Vec<u64> = []
     pub gap: str = ""
 }
@@ -38,6 +45,8 @@ pub struct GuardRoute {
 @derive(bind.Pack)
 pub struct GuardReceipt {
     pub routes: Vec<GuardRoute>
+    pub runs: Vec<GuardRun>
+    pub inventory: blood.Hash
     pub before: Vec<GuardFact>
     pub unit: blood.Hash
 }
@@ -150,18 +159,42 @@ priv fn guard_position(block: u32, inst: Option<u32>) -> u64 {
     (block.to_u64() << 32) | (inst ?? std.u32.MAX).to_u64()
 }
 
-priv fn guard_routes(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, before: Vec<GuardFact>) -> Vec<GuardRoute> {
+/// Recompute from the decoded routes, independently of the expansion tally.
+pub fn guard_inventory(routes: Vec<GuardRoute>) -> blood.Hash {
+    let tally = blood.cfg.GuardTally.new()
+    for r in routes { tally.add(r.site) }
+    tally.finish()
+}
+
+priv fn guard_seal(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, move before: Vec<GuardFact>, unit: blood.Hash) -> Vec<u8> {
     let starts = Map.new<u64, u64>()
     for i in 0..before.len() {
         let f = before[i]
         let pos = guard_position(f.block, f.inst)
         if !starts.contains(pos) { starts.insert(pos, i) }
     }
-    let out: Vec<GuardRoute> = []
-    for copy in move blood.cfg.guard_copies(g) {
-        let row = GuardRoute { site: move copy }
-        if row.site.block is .Some(block) {
-            for w in move emission.positions(block, row.site.op) {
+    let runs: Vec<GuardRun> = []
+    let groups = Map.new<u64, u64>()
+    let routes: Vec<GuardRoute> = []
+    let copies = blood.cfg.guard_copies(g)
+    let inventory = if g.guard_copies is .Some {
+        g.guard_inventory ?? blood.zero_hash()
+    } else if g.guard_inventory is .Some { blood.zero_hash() } else {
+        let tally = blood.cfg.GuardTally.new()
+        for site in copies { tally.add(site) }
+        tally.finish()
+    }
+    for site in move copies {
+        if site.source.kind is .Call { continue }
+        let row = GuardRun {}
+        if site.block is .Some(block) {
+            let key = guard_position(block, site.op)
+            if groups.lookup(key) is .Some(run) {
+                routes.push(GuardRoute { site: move site, run })
+                continue
+            }
+            groups.insert(key, runs.len())
+            for w in move emission.positions(block, site.op) {
                 match move w {
                     .Emitted { block: b, inst } => {
                         let .Some(first) = starts.lookup(guard_position(b, inst)) else { continue }
@@ -174,14 +207,10 @@ priv fn guard_routes(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, before
                 }
             }
         } else { row.gap = "removed during CFG expansion" }
-        out.push(move row)
+        routes.push(GuardRoute { site: move site, run: runs.len() })
+        runs.push(move row)
     }
-    out
-}
-
-priv fn guard_seal(g: blood.cfg.Cfg, emission: blood.cfg.GuardEmission, move before: Vec<GuardFact>, unit: blood.Hash) -> Vec<u8> {
-    let routes = guard_routes(g, emission, before)
-    let bytes = blood_core.packed(GuardReceipt { routes, before, unit })
+    let bytes = blood_core.packed(GuardReceipt { routes, runs, inventory, before, unit })
     let digest = blood.digest("blood.proof.guards.v1", bytes)
     bind.Pack.pack(digest, mut bytes.items)
     bytes

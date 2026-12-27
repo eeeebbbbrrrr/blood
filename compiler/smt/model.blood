@@ -109,6 +109,38 @@ pub fn ensures_key(block: u64) -> str { "post/$block" }
 pub fn requires_key(block: u64, inst: u64, clause_block: u64) -> str { "pre/$block/$inst/$clause_block" }
 pub fn evaluation_key(block: u64, inst: u64) -> str { "eval/$block/$inst" }
 
+/// A single instruction can fail several independent checks, such as
+/// signed division by zero and division of the minimum by negative one.
+@derive(Copy, Eq)
+pub enum GuardCondition {
+    Index
+    Projection { hop: u64 }
+    Span
+    Fits { bits: u64, signed: bool }
+    Nonzero
+    SignedDivision { bits: u64 }
+    Division { bits: u64 }
+    Shift { bits: u64 }
+    Align
+    Slice
+    Utf8
+    TestCheck
+    Trap
+}
+
+/// The dynamic call stack at a potential violation. A missing instruction
+/// identifies the block's terminating trap. These coordinates are diagnostic
+/// only and never affect the formula or the answer.
+@derive(Eq)
+pub struct GoalSite {
+    pub proc: u64
+    pub block: u64
+    pub inst: Option<u64>
+    /// Keep the guard's manifest role and its exact test together even in a
+    /// helper where it contributes to a caller's evaluation-safety goal.
+    pub guard: Option<(SafetyRole, GuardCondition)> = .None
+}
+
 /// A violation to rule out, or a feasibility probe. For probes `bad` is false and `reach`
 /// is the condition to witness. Proved means inhabited, Unreachable means empty.
 pub struct Goal {
@@ -121,6 +153,7 @@ pub struct Goal {
     site: Option<u32>
     /// For a callee's `requires`: its index in `Program.procs`, and the clause's expression there.
     clause: Option<(u64, Option<u32>)> = .None
+    pub route: Vec<GoalSite> = []
     /// How many of `Encoding.inputs` the function had read by this point. Later ones can't matter.
     known: u64
     reach: str

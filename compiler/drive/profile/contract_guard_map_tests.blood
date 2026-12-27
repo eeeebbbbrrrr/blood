@@ -186,7 +186,7 @@ test "a missing source row leaves a nontrivial obligation even when no checked i
     let .Some(source) = m.source else { assert false; return }
     let route = guard_example_route(9, 0)
     m.source = .Some(ContractSource { guards: [typed_guard_id(route.site.source)], ..source.clone() })
-    let p = ContractPoint { file: "app.blood", line: 1, col: 1, located: true }
+    let p = ContractPoint { file: m.file.clone(), line: 1, col: 1, located: true }
     let d = ContractDef { name: "app.f", file: p.file.clone(), goals: [], id: "f" }
     let receipt = guard_example_receipt([], [])
     let rows = guard_reconcile(mut d, m, p, receipt, [])

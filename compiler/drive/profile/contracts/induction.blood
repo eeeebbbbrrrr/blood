@@ -1,0 +1,38 @@
+/// Bind the canonical clause inventory to the same checked body and exact
+/// BIR used by the manifest. Missing correspondence leaves every loop open.
+namespace blood.drive;
+
+priv fn contract_induction(mut pr: blood.smt.Proc, ctx: Option<blood.diag.StoreSpanContext>, ns: str,
+                           loops: blood.query.ProofLoops, raw: Vec<u8>, solved: blood.Hash) -> Option<bool> {
+    pr.logical_gap = .Some("missing or invalid loop source context")
+    let source = ctx?
+    let start = source.smap.prefix_bytes.to_u64()
+    if start > source.item_text.len() || !std.text.is_char_boundary(source.item_text, start) { return .None }
+    let text = source.item_text[start..source.item_text.len()]
+    pr.logical_gap = .Some("loop edges do not match the selected scalar body")
+    let cuts = blood.query.proof_loop_cuts(loops, pr.f, solved, pr.refs)?
+    pr.logical_gap = .Some("cannot bind loop clauses to the selected typed graph")
+    let headers = blood.check.loop_headers(text, loops.cfg, loops.trace, raw, ns, loops.peers)?
+    pr.logical_gap = .Some("unmodeled loop frame, control flow or logical header")
+    blood.smt.load_induction(mut pr, raw.view_of(), move cuts, move headers)
+}
+
+priv fn contract_loop_goals(mut d: ContractDef, point: ContractPoint, key: str, plan: blood.smt.Induction, index: u64) -> bool {
+    for row in plan.rows {
+        if row.index != index { continue }
+        let phases: Vec<(str, str)> = []
+        let entry = if row.measure { "loop measure defined and bounded at entry" } else { "loop invariant initialization and definedness" }
+        phases.push(("entry", entry))
+        if row.measure { phases.push(("head", "loop measure defined and bounded at an arbitrary iteration")) }
+        for j in 0..plan.cuts[row.cut].back.len() {
+            let task = if row.measure { "strict loop measure decrease" } else { "loop invariant preservation and definedness" }
+            phases.push(("back/$j", "$task on continuation ${j + 1}"))
+        }
+        for (phase, label) in phases {
+            contract_expect(mut d, point, "logical/$index/$phase", .Ensures, label)
+            d.goals[d.goals.len() - 1].origin = contract_origin(key, "logical/$phase", "", .Some(index))
+        }
+        return true
+    }
+    false
+}

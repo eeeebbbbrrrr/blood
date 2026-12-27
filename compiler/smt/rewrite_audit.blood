@@ -39,7 +39,7 @@ pub fn replacement_query(enc: Encoding) -> Encoding {
     }
     let check = Goal { key: "audit/replacements", kind: .Ensures, site: .None, known: enc.inputs.len(),
                        reach: "true", bad: enc.difference.clone() ?? "invalid" }
-    Encoding { text, inputs: enc.inputs.clone(), goals: [check], term_error: enc.term_error.clone() }
+    Encoding { mathematical: enc.mathematical, text, inputs: enc.inputs.clone(), goals: [check], term_error: enc.term_error.clone() }
 }
 
 /// A safety or truth goal reduced to false still gets a violation query.

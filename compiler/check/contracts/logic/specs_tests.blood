@@ -1,0 +1,162 @@
+namespace blood.check;
+
+priv fn spec_library(text: str, env: LogicCatalog = LogicCatalog {}, reveals: Vec<SpecReveal> = [])
+    -> SpecBook fails { blood.Rejected, LogicFault }
+{
+    let tree = blood.parse_proof_source(text)?
+    check_spec_library(tree, blood.digest("library", [7u8]), env, reveals)?
+}
+
+priv fn spec_refused(text: str, env: LogicCatalog = LogicCatalog {}, reveals: Vec<SpecReveal> = [])
+    -> bool fails { blood.Rejected }
+{
+    try { let _ = spec_library(text, env, reveals)?; false } catch { LogicFault { .. } => true, _ => ? }
+}
+
+test "only a lemma body can replay a named snapshot of one of its own ghosts" {
+    let src = "lemma fn prior(x: bool) @proof { ensures true; } { ghost b = x; snapshot saved; set b = !b; assert old[saved](b) == x; }"
+    let book = spec_library(src)?
+    let rows = check_lemmas(book.checked_unit())?
+    assert rows.len() == 1 && rows[0].status is .Established && rows[0].admitted == 2
+    let broken = spec_library(src.replace("== x", "!= x"))?
+    assert check_lemmas(broken.checked_unit())?[0].status is .Refuted
+    assert spec_refused(src.replace("old[saved](b)", "old[saved](x)"))?
+    assert spec_refused(src.replace("old[saved](b)", "old(x)"))?
+    assert spec_refused("lemma fn prior(x: bool) @proof { ensures old(x) == x; } {}")?
+    assert spec_refused("spec fn remember(x: bool) -> bool { old(x) }")?
+}
+
+test "ordered intersection and permutation are reusable proof declarations" {
+    let env = LogicCatalog {}
+    let byte = blood.proof_builtin_type("u8")
+    let _ = install_logic_model(mut env, "Octets", .Sequence { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Counts", .Multiset { element: byte }).get()?
+    let order = "spec fn ordered(xs: Octets) -> bool { forall (i: math.nat, j: math.nat) { !(i < math.len(xs)) || !(j < math.len(xs)) || !(i < j) || xs[i] < xs[j] } }"
+    let perm = "spec fn permutation(a: Octets, b: Octets) -> bool { Counts.equals(Octets.as_multiset(a), Octets.as_multiset(b)) }"
+    let common = "spec fn intersection(a: Octets, b: Octets, c: Octets) -> bool { ordered(c) && (forall (x: u8) { Octets.contains(c, x) == (Octets.contains(a, x) && Octets.contains(b, x)) }) }"
+    let book = spec_library("$order\n$perm\n$common", env)?
+    let entry = book.entry(2).get()?
+    assert entry.calls.len() == 1 && entry.calls[0].statement == book.entry(0).get()?.statement
+    assert entry.calls[0].definition is .None && book.entry(1).get()?.calls.len() == 0
+    assert spec_refused("spec fn bad(xs: Octets, ys: Octets, i: math.nat) -> bool { i >= math.len(ys) || xs[i] == 0 }", env)?
+    assert spec_refused("spec fn bad(xs: Octets, i: math.nat) -> bool { i <= math.len(xs) && Octets.at(xs, i) == 0 }", env)?
+    assert spec_refused("spec fn bad(xs: Octets, i: math.nat) -> bool { i < math.len(xs) && (forall (i: math.nat) { xs[i] > 0 }) }", env)?
+}
+
+test "only the checked payload, key and slice bounds justify partial model operations" {
+    let env = LogicCatalog {}
+    let byte = blood.proof_builtin_type("u8")
+    let _ = install_logic_model(mut env, "Choice", .Optional { element: byte }).get()?
+    let _ = install_logic_model(mut env, "Index", .FiniteMap { index: byte, value: byte }).get()?
+    let _ = install_logic_model(mut env, "Octets", .Sequence { element: byte }).get()?
+    let _ = spec_library("spec fn read(x: Choice) -> bool { Choice.present(x) && Choice.payload(x) == 5 }", env)?
+    let _ = spec_library("spec fn find(m: Index, k: u8) -> bool { !Index.contains(m, k) || Index.lookup(m, k) == k }", env)?
+    let _ = spec_library("spec fn part(xs: Octets, a: math.nat, b: math.nat) -> Octets @proof { requires a <= b && b <= math.len(xs); } { Octets.slice(xs, a, b) }", env)?
+    assert spec_refused("spec fn read(x: Choice) -> bool { !Choice.present(x) && Choice.payload(x) == 5 }", env)?
+    assert spec_refused("spec fn find(m: Index, k: u8, j: u8) -> bool { Index.contains(m, j) && Index.lookup(m, k) == k }", env)?
+    assert spec_refused("spec fn part(xs: Octets, a: math.nat, b: math.nat) -> Octets @proof { requires b <= math.len(xs); } { Octets.slice(xs, a, b) }", env)?
+}
+
+test "callers must establish earlier requirements after exact formal substitution" {
+    let ratio = "spec fn ratio(x: math.int, y: math.int) -> math.int @proof { requires y != 0; } { x / y }"
+    let caller = "spec fn caller(a: math.int, b: math.int) -> math.int @proof { requires a != 0; }"
+    let book = spec_library("$ratio\n$caller { ratio(b, a) }")?
+    assert book.entry(1).get()?.calls[0].actuals.len() == 2
+    assert spec_refused("$ratio\n$caller { ratio(a, b) }")?
+    assert spec_refused("$ratio\nspec fn caller(a: math.int) -> math.int { ratio(a, a) }")?
+    assert spec_refused("spec fn q(x: math.int) -> math.int @proof { requires 1 / x > 0; requires x != 0; } { x }")?
+    assert spec_refused("spec fn q(x: math.int) -> math.int @proof { ensures { r => x != 0 }; } { 1 / x }")?
+    let _ = spec_library("spec fn q(x: math.int) -> math.int @proof { requires x != 0; requires 1 / x > 0; } { x }")?
+}
+
+test "arithmetic has no unchecked exception even for machine remainder and natural subtraction" {
+    let _ = spec_library("spec fn q(x: math.int) -> math.int { if x == 0 { 0 } else { 1 / x } }")?
+    let _ = spec_library("spec fn diff(x: math.nat, y: math.nat) -> math.nat { if y > x { 0 } else { x - y } }")?
+    let _ = spec_library("spec fn q() -> u8 { math.narrow<u8>(math.nat(255)) }")?
+    let _ = spec_library("spec fn q(x: i8, y: i8) -> i8 @proof { requires y > 0; } { x % y }")?
+    for source in [
+        "spec fn q(x: math.int) -> math.int { if x == 0 { 1 / x } else { 0 } }",
+        "spec fn q(x: i8, y: i8) -> i8 @proof { requires y != 0; } { x % y }",
+        "spec fn q(x: math.nat, y: math.nat) -> math.nat { x - y }",
+        "spec fn q(x: u8) -> u8 { x + 1 }",
+        "spec fn q() -> u8 { math.narrow<u8>(math.nat(256)) }",
+        "spec fn q() -> i8 { -128i8 / -1i8 }",
+    ] { assert spec_refused(source)? }
+}
+
+test "dependency validation refuses ordinary and unverified external helpers and every kind of cycle" {
+    for pure in [false, true] {
+        let env = LogicCatalog { calls: [LogicCall { name: "unknown_helper", id: blood.digest("input", [1u8]),
+            evidence: blood.proof_no_evidence(), lemma: false, params: [], result: logic_boolean(), pure, accessible: true }] }
+        assert spec_refused("spec fn p() -> bool { unknown_helper() }", env)?
+    }
+    for text in [
+        "fn f() -> bool { true }\nspec fn p() -> bool { f() }",
+        "spec fn p() -> bool { p() }",
+        "spec fn p() -> bool { true || q() }\nspec fn q() -> bool { p() }",
+        "spec fn p() -> bool @proof { ensures { r => q() }; } { true }\nspec fn q() -> bool { p() }",
+        "lemma fn a() @proof { ensures false; } { apply b(); }\nlemma fn b() @proof { ensures false; } { apply a(); }",
+    ] { assert spec_refused(text)? }
+    let pending = spec_library("lemma fn a() @proof { ensures false; } { assert false; }")?
+    assert pending.entry(0).get()?.obligations.len() == 2
+}
+
+priv fn spec_request(book: SpecBook) -> SpecReveal fails { std.NotFound } {
+    let caller = book.entry(1).get()?
+    let call = caller.calls[0]
+    SpecReveal { caller: caller.owner, node: call.node, target: call.target }
+}
+
+test "an opaque dependency ignores private body edits but observes changed promises" {
+    let inner = "priv spec fn inner(x: u8) -> u8"
+    let outer = "spec fn outer(x: u8) -> u8 { inner(x) }"
+    let before = "$inner { x }\n$outer"
+    let after = "$inner { if x > 1 { x } else { 0 } }\n$outer"
+    let a = spec_library(before)?
+    let b = spec_library(after)?
+    let c = spec_library("$inner @proof { ensures { r => true }; } { x }\n$outer")?
+    assert a.entry(0).get()?.implementation != b.entry(0).get()?.implementation
+    assert a.entry(0).get()?.statement == b.entry(0).get()?.statement
+    assert a.entry(1).get()? == b.entry(1).get()?
+    assert a.entry(1).get()?.implementation != c.entry(1).get()?.implementation
+    let r = spec_request(a)?
+    assert a.equation(r.caller, r.node) is .None
+    let x = spec_library(before, LogicCatalog {}, [r])?
+    let y = spec_library(after, LogicCatalog {}, [r])?
+    assert x.entry(1).get()?.implementation != y.entry(1).get()?.implementation
+    let equation = x.equation(r.caller, r.node).get()?
+    assert equation.owner == r.target && equation.key == x.entry(0).get()?.implementation
+    assert equation.formals.len() == 1 && equation.actuals.len() == 1
+    assert equation.body.len() == 1 && equation.body[0].resolved == equation.formals[0]
+    assert spec_refused(before, LogicCatalog {}, [r, r])?
+    let bad = r
+    bad.node += 1
+    assert spec_refused(before, LogicCatalog {}, [bad])?
+}
+
+test "a reveal cannot target a different namespace, a statement or a lemma" {
+    for src in [
+        "namespace a;\npub spec fn p() -> bool { true }\nnamespace b;\nspec fn q() -> bool { a.p() }",
+        "spec fn p() -> bool { true }\nspec fn q() -> bool @proof { requires p(); } { true }",
+        "lemma fn a() @proof { ensures true; } {}\nlemma fn b() @proof { ensures true; } { apply a(); }",
+    ] {
+        let plain = spec_library(src)?
+        let reveal = spec_request(plain)?
+        assert spec_refused(src, LogicCatalog {}, [reveal])?
+    }
+}
+
+test "erased quantifiers introduce no runtime loop or executable proof definition" {
+    let ordinary = "fn identity(x: u8) -> u8 { x }"
+    let logical = "spec fn reflexive() -> bool { forall (n: math.nat) { n == n } }\nfn identity(x: u8) -> u8 @proof { requires reflexive(); ensures { r => forall (m: math.int) { m == m } }; } { x }"
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let plain = blood.parse_proof_source(ordinary)?
+    let tree = blood.parse_proof_source(logical)?
+    assert tree.items.len() == 1 && tree.proofs.items.len() == 1
+    let p = blood.resolve.resolve_presented(plain, 0, names)?
+    let q = blood.resolve.resolve_presented(tree, 0, names)?
+    let a = check_draft(p.draft, blood.Sigs.empty())?
+    let b = check_draft(q.draft, blood.Sigs.empty())?
+    assert a.cfg.ops.rows.len() == b.cfg.ops.rows.len() && a.cfg.blocks.rows.len() == b.cfg.blocks.rows.len()
+    for block in b.cfg.blocks.rows { assert !(block.term is .Branch) }
+}

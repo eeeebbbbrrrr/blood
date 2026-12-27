@@ -158,5 +158,5 @@ priv fn proof_resolve<R: blood_core.Reads>(mut ctx: R, core: CheckCore, input: M
             .Err(gap) => return .Unavailable(gap)
         }
     }
-    if p.requires_count == 0 && p.ensures_count == 0 { .Missing(p) } else { .Declared(p) }
+    if proof_declared(d) { .Declared(p) } else { .Missing(p) }
 }

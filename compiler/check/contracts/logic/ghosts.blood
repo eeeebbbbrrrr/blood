@@ -1,0 +1,83 @@
+/// Which version a checked name denotes. A call's actuals use the state
+/// after evaluating the executable arguments. An explicit old() inside an
+/// actual still selects the caller's entry. A quantified index is rigid.
+namespace blood.check;
+
+@derive(Copy, Eq)
+pub enum GhostMoment {
+    Entry
+    Current
+    Call { site: u32 }
+    Label { attachment: u64, node: u64 }
+    Rigid
+}
+
+priv struct GhostPlan {
+    priv checked: blood.Hash = blood.zero_hash()
+    priv reads: Map<(u64, u64), GhostMoment> = Map.new()
+    priv captures: Map<(u64, u64), Vec<blood.ProofUse>> = Map.new()
+}
+
+pub fn LogicalUnit.ghost_moment(unit: LogicalUnit, attachment: u64, node: u64) -> Option<GhostMoment> {
+    unit.observations.reads.lookup((attachment, node))
+}
+
+priv struct GhostScan {
+    priv labels: Map<(blood.Hash, u32, u32), GhostMoment> = Map.new()
+    priv plan: GhostPlan = GhostPlan {}
+}
+
+/// The codec has checked arities, lexical dominance and the depth limit.
+/// Key a label by its checked owner and lexical identity. Names and source
+/// offsets disappear from the definition and must never identify storage.
+priv fn ghost_walk(unit: LogicalUnit, mut scan: GhostScan, a: u64, i: u64, at: GhostMoment) -> u64 fails { LogicFault } {
+    let section = unit.proof.definition.attachments[a]
+    let n = section.nodes[i]
+    let span = unit.proof.origins[a][i].span
+    let point = at
+    match n.code {
+        .Snapshot => {
+            let .Binding { role: .Snapshot, scope, index } = n.resolved.referent else {
+                fail logic_fault(span, "missing checked snapshot label")
+            }
+            scan.labels.insert((section.seat.owner, scope, index), .Label { attachment: a, node: i })
+        }
+        .Arguments => point = .Call { site: section.seat.site }
+        .Requires | .Succeeds | .When => point = .Entry
+        .Frame | .Decreases => if !(section.nodes[0].code is .Loop) { point = .Entry }
+        .Old => {
+            point = .Entry
+            if n.arity == 2 {
+                let label = section.nodes[i + 1]
+                let .Binding { role: .Snapshot, scope, index } = label.resolved.referent else {
+                    fail logic_fault(span, "invalid saved observation")
+                }
+                let key = (section.seat.owner, scope, index)
+                point = scan.labels.lookup(key) ?? fail logic_fault(span, "missing preceding snapshot")
+            }
+        }
+        .Name => {
+            if n.resolved.referent is .Binding { role: .Quantified, .. } | .Constant {
+                point = .Rigid
+            } else if point is .Label { attachment, node } {
+                // Save only the selected slots. A label with no readers
+                // need not copy the entire state of its activation.
+                scan.plan.captures.push_entry((attachment, node), n.resolved)
+            }
+            scan.plan.reads.insert((a, i), point)
+        }
+        _ => ()
+    }
+    let next = i + 1
+    for _ in 0..n.arity { next = ghost_walk(unit, mut scan, a, next, point)? }
+    next
+}
+
+priv fn ghost_plan(unit: LogicalUnit) -> GhostPlan fails { LogicFault } {
+    let scan = GhostScan {}
+    scan.plan.checked = unit.numeric_key
+    for a in 0..unit.proof.definition.attachments.len() {
+        let _ = ghost_walk(unit, mut scan, a, 0, .Current)?
+    }
+    move scan.plan
+}

@@ -1,0 +1,86 @@
+/// Measure values are immutable mathematical terms in the current walk.
+/// The caller proves validity on incoming edges and on every continuation,
+/// then strict descent from the arbitrary header to the continuing state.
+namespace blood.smt;
+
+priv struct MeasureValue {
+    priv valid: str
+    priv values: Vec<str>
+}
+
+priv fn measure_value(mut ex: Ex, measure: blood.check.LoopMeasure, nodes: Vec<blood.codec.ProofNode>,
+                      args: Vec<Val>, st: State) -> Option<MeasureValue> {
+    if !ex.bindings.mathematical || measure.components.len() == 0 { return .None }
+    let next = measure.components[0].start
+    if next == 0 || next >= nodes.len() || !(nodes[next - 1].code is .Decreases) ||
+        nodes[next - 1].arity != measure.components.len() { return .None }
+    let valid = "true"
+    let values: Vec<str> = []
+    for part in measure.components {
+        if part.start != next || part.start >= part.end || part.end > nodes.len() ||
+            nodes[part.start].resolved.ty != blood.proof_math_type(true) { return .None }
+        let term = iteration_term(mut ex, nodes, part.start, part.end, part.bindings, args, st)?
+        if !(term.ty is .Natural) { return .None }
+        let bounded = integer_range(mut ex, .Natural, term.value)
+        valid = both(mut ex, valid, term.valid)
+        valid = both(mut ex, valid, bounded)
+        values.push(move term.value)
+        next = part.end
+    }
+    if ex.exhausted || ex.term_error is .Some { return .None }
+    .Some(MeasureValue { valid, values })
+}
+
+/// Fold right so the first differing component alone decides the order.
+/// An equal tuple, including on a continue after cleanup, never descends.
+priv fn measure_descends(mut ex: Ex, before: MeasureValue, after: MeasureValue) -> Option<str> {
+    let n = before.values.len()
+    if !ex.bindings.mathematical || n == 0 || n != after.values.len() { return .None }
+    let strict = "false"
+    for offset in 0..n {
+        let i = n - 1 - offset
+        let a = before.values[i]
+        let b = after.values[i]
+        strict = define_bool(mut ex, "(ite (= $a $b) $strict (< $b $a))")
+    }
+    if ex.exhausted || ex.term_error is .Some { return .None }
+    .Some(move strict)
+}
+
+/// Return the additional safety sites for the measured loops in BIR order.
+/// Merge these into the root safety walk. Its obligations must be proved
+/// separately, since the machine transition itself always remains modular.
+/// The source head can be renumbered by emission. Match its stable origin.
+pub fn measure_no_wrap(f: compiler.BirFunction, cuts: Vec<blood.cfg.LoopCut>,
+                       measures: Vec<blood.check.LoopMeasure>) -> Option<Vec<(u64, u64)>> {
+    if measures.len() == 0 { return .Some([]) }
+    if !blood.cfg.loop_coverage(f, cuts) { return .None }
+    let wanted = Set.new<u32>()
+    for m in measures {
+        if m.components.len() == 0 || !wanted.insert(m.origin) { return .None }
+    }
+    let covered = Set.new<u32>()
+    let members = Vec.filled(f.blocks.len(), false)
+    for cut in cuts {
+        if !wanted.contains(cut.origin) { continue }
+        if !covered.insert(cut.origin) { return .None }
+        for b in cut.members { members[b.to_u64()] = true }
+    }
+    if covered.len() != wanted.len() { return .None }
+    let sites: Vec<(u64, u64)> = []
+    for b in 0..members.len() {
+        if !members[b] { continue }
+        let block = f.blocks[b]
+        for i in 0..block.insts.len() {
+            match block.insts[i].op {
+                .Binary { op: .IntAddWrap | .IntSubWrap | .IntMulWrap, .. }
+                | .Unary { op: .IntNegWrap, .. } => sites.push((b, i))
+                // No stronger safety predicate for these conversions yet.
+                .Binary { op: .ShlWrap | .ShrWrap, .. } | .CarryArith
+                | .Cast { kind: .IntTrunc | .Bitcast, .. } => return .None
+                _ => {}
+            }
+        }
+    }
+    .Some(move sites)
+}

@@ -1,0 +1,66 @@
+/// A strictly positive, finite constructor model. A None field is a
+/// recursive child of this declaration. Some carries an ordinary payload
+/// type, which contributes nothing to the number of constructors.
+namespace blood.check;
+
+pub struct InductiveCase {
+    pub tag: u64
+    pub fields: Vec<Option<blood.Hash>> = []
+}
+
+pub fn ModelLayout.ty(layout: ModelLayout) -> LogicType { layout.ty }
+
+/// Bind the recursion markers before substituting the resulting type key.
+/// Requiring a base constructor rules out declarations with no finite value.
+/// As for products, only typed fields of the selected tag can be installed.
+priv fn logic_inductive(owner: blood.Hash, cases: Vec<InductiveCase>) -> Option<ModelLayout> {
+    if owner == blood.zero_hash() { return .None }
+    let labels = Set.new<u64>()
+    let base = false
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(owner, mut bytes.items)
+    bind.Pack.pack(cases.len(), mut bytes.items)
+    for c in cases {
+        if !labels.insert(c.tag) { return .None }
+        bind.Pack.pack(c.tag, mut bytes.items)
+        bind.Pack.pack(c.fields.len(), mut bytes.items)
+        let leaf = true
+        for field in c.fields {
+            if field is .None { leaf = false }
+            if field == .Some(blood.zero_hash()) { return .None }
+            bind.Pack.pack(field, mut bytes.items)
+        }
+        if leaf { base = true }
+    }
+    if !base { return .None }
+    let key = blood.digest("blood.model.inductive.v1", bytes.view_of())
+    let rows: Vec<ModelCase> = []
+    for c in cases {
+        let row = ModelCase { tag: .Some(c.tag) }
+        for field in c.fields {
+            if field == .Some(key) { return .None }
+            row.fields.push(field ?? key)
+        }
+        rows.push(move row)
+    }
+    .Some(ModelLayout { ty: LogicType { key, sort: .Inductive }, cases: move rows })
+}
+
+/// Size counts occurrences, including both children of a fork with two
+/// equal subtrees. Exhaustion is an unavailable measure, never zero.
+priv fn constructor_size(x: LogicModel, depth: u64, mut budget: u64) -> Option<std.bigint.BigInt> {
+    if !(x.ty.sort is .Inductive) || depth >= 128 || budget == 0 { return .None }
+    let .Ordered { tag: .Some(_), fields } = x.data else { return .None }
+    budget -= 1
+    let total = std.bigint.BigInt.one()
+    for child in fields {
+        if child.ty == x.ty {
+            let sub = constructor_size(child, depth + 1, mut budget)?
+            total = total.add(sub)
+        } else {
+            if budget == 0 { return .None }
+            budget -= 1
+        }
+    }
+    .Some(move total)
+}

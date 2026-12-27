@@ -38,6 +38,54 @@ test "proof steps survive ordinary source ingestion, definition round trips and 
     assert plain.items[0].logical.len() == 0 && plain.proofs.sections.len() == 0
 }
 
+priv fn projected_logical(raw: str) -> str fails { blood.Rejected } {
+    let tree = blood.resolve.parse_for_path("claim.blood", raw)?
+    logical_interface(tree.items[0].logical)
+}
+
+test "only reachable public specifications and header ghost binders change the projected contract" {
+    let text = """
+        pub spec fn positive(x: u8) -> bool { x > 0 }
+        pub spec fn ok(x: u8) -> bool { positive(x) }
+        lemma fn unused() @proof { ensures true; } { assert true; }
+        pub fn keep(x: u8) -> u8 @proof {
+            ghost(y: u8);
+            requires y == x;
+            ensures { r => ok(r) };
+        } { @proof { ghost tmp = y; }; x }
+        """
+    let tree = blood.resolve.parse_for_path("claim.blood", text)?
+    let raw = tree.items[0].logical
+    let key = logical_interface(raw)
+    assert key != "" && key != "invalid"
+    let .Some(projected) = blood.codec.ProofHeaderProjection.checked(raw.view_of()) else { assert false; return }
+    assert projected.key() == key
+    let wire = projected.into_wire()
+    let d = blood.codec.function_proofs(wire.view_of())?
+    assert d.attachments.len() == 1 && d.attachments[0].nodes[1].code is .GhostParams
+    let .Some(restored) = blood.codec.ProofHeaderProjection.published(move wire) else { assert false; return }
+    assert restored.key() == key
+    assert projected_logical(text.replace("ensures true", "ensures false"))? == key
+    assert projected_logical(text.replace("ghost tmp = y", "ghost tmp = x"))? == key
+    assert projected_logical(text.replace("x > 0", "x > 1"))? != key
+    assert projected_logical(text.replace("y == x", "y < x"))? != key
+    assert projected_logical(text.replace("pub spec fn positive", "priv spec fn positive"))? == "invalid"
+    assert projected_logical("fn local() { @proof { assert true; } }")? == ""
+    assert (try blood.resolve.parse_for_path("claim.blood", "fn f() @proof { ensures true; } {}")) is .Err
+}
+
+test "a stale or unbound specification dependency cannot be projected as an empty promise" {
+    let text = "pub spec fn f() -> bool { true }\npub fn run() @proof { requires f(); } {}"
+    let tree = blood.resolve.parse_for_path("claim.blood", text)?
+    let proof = blood.codec.function_proofs(tree.items[0].logical.view_of())?
+    let call = proof.attachments[1].nodes[2].clone()
+    assert call.code is .Call
+    proof.attachments[0].nodes[4] = call.clone()
+    assert logical_interface(blood.codec.encode_proofs(proof)?) == "invalid"
+    proof.attachments[1].nodes[2].resolved.referent = .Spec { id: blood.digest("missing", [1u8]) }
+    assert logical_interface(blood.codec.encode_proofs(proof)?) == "invalid"
+}
+
 test "proof-only bindings confer no executable privileges or escape into the program" {
     for src in [
         "fn a() @proof { requires 4; } {}",

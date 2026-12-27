@@ -10,6 +10,7 @@ priv fn contract_terminal(g: ContractGoal) -> bool {
         "requires" | "ensures" | "safety" | "requires-safety" => g.verdict == "proved" || g.verdict == "unreachable" || g.verdict == "refuted"
         "domain" => g.verdict == "proved" || g.verdict == "empty-domain"
         "exit" => g.verdict == "proved" || g.verdict == "no-exit"
+        "lemma" => g.verdict == "proved" || g.verdict == "refuted"
         _ => false
     }
 }
@@ -23,6 +24,7 @@ priv fn contract_success(rep: ContractReport) -> bool {
     if rep.interface_set != "" {
         if rep.discharge.len() != rep.scope.len() || rep.discharge.any(|row| !row.closed) { return false }
     } else if rep.scope.any(|m| m.calls.len() != 0) { return false }
+    if !progress_requirements(rep) { return false }
     if rep.listed || rep.skipped != 0 || rep.unchecked != 0 || rep.unknown != 0 ||
         rep.empty_domains != 0 || rep.no_exits != 0 || rep.expected != rep.proved + rep.unreachable { return false }
     let root = false

@@ -1,0 +1,52 @@
+namespace blood.check;
+
+test "a merge measure keeps the ordered cursor bindings and both continuing edges" {
+    let src = """
+        fn f(n: u64) {
+            loop (left: u64 = 0u64, right: u64 = 0u64) @proof {
+                invariant left <= n;
+                invariant right <= n;
+                decreases(math.nat(n) - math.nat(left), math.nat(n) - math.nat(right));
+            } {
+                if left >= n { break }
+                if right >= n { break }
+                if left < right { continue(left + 1u64, right) }
+                continue(left, right + 1u64)
+            }
+        }
+        """
+    let (checked, raw) = checked_invariant_graph(src)?
+    let trace = checked.loop_trace.get()?
+    let rows = loop_headers(src, checked.cfg, trace, raw).get()?
+    assert trace.sites.len() == 1 && trace.sites[0].back.len() == 2
+    assert rows.invariants.len() == 2 && rows.measures.len() == 1
+    let m = rows.measures[0]
+    assert m.attachment == 0 && m.ordinal == 2 && m.components.len() == 2
+    assert m.head == trace.sites[0].head && m.origin == rows.invariants[0].origin
+    assert m.components[0].end == m.components[1].start
+    for i in 0..m.components.len() {
+        let part = m.components[i]
+        assert part.bindings.len() == 2 && part.bindings[0].local == blood.Ordinal.of<blood.LocalId>(0)
+        assert part.bindings[0].binding.referent is .Binding { role: .Parameter, .. }
+        assert part.bindings[1].local == trace.sites[0].state[i]
+        assert part.bindings[1].binding.referent is .Binding { role: .Local, .. }
+    }
+    assert loop_headers(src.replace("math.nat(right)", "math.nat(left)"), checked.cfg, trace, raw) is .None
+    assert loop_headers(src.replace("right + 1u64", "right"), checked.cfg, trace, raw) is .None
+}
+
+test "a natural measure can stand alone but a machine word cannot substitute for it" {
+    let src = "fn f(n: u64) { loop (i: u64 = n) @proof { decreases(math.nat(i)); } { if i == 0u64 { break }; continue(i - 1u64) } }"
+    let (checked, raw) = checked_invariant_graph(src)?
+    let trace = checked.loop_trace.get()?
+    let rows = loop_headers(src, checked.cfg, trace, raw).get()?
+    assert rows.invariants.len() == 0 && rows.measures.len() == 1
+    assert rows.measures[0].components.len() == 1
+    assert rows.measures[0].components[0].bindings[0].local == trace.sites[0].state[0]
+    let invalid: Option<(blood.Checked, Vec<u8>)> = try checked_invariant_graph(src.replace("math.nat(i)", "i"))
+    assert invalid is .None
+    let nodes = blood.codec.function_proofs(raw.view_of())?.attachments[0].nodes
+    assert nodes[1].code is .Decreases
+    assert nodes[2].resolved.ty == blood.proof_math_type(true)
+    assert rows.measures[0].components[0].start == 2 && rows.measures[0].components[0].end == nodes.len()
+}

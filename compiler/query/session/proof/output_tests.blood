@@ -54,6 +54,53 @@ test "a proof read records only the publication and refuses an absent, damaged o
     }
 }
 
+test "logical headers invalidate public calls independently of executable bodies, local proofs and runtime signatures" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lr_init_store(IMAGE_WRITER, IMAGE_BRANCH)?
+            let src = """
+                pub fn keep(x: u8) -> u8 @proof {
+                    requires x > 0;
+                    ensures { r => forall (b: bool) { !b || r == x } };
+                } { @proof { assert true; }; x }
+                """
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let product = proof_product(id)
+            let sig = member_product(id, .Contract)
+            let request = cutoff_request()
+            request.scope = .Workspace([product])
+            let first = real_check(src, request)?
+            defer first.close()
+            assert first.is_clean()
+            let original = first.proof_interface(id)?
+            let .Declared(p) = original.result else { assert false; return }
+            assert p.requires_count == 0 && p.ensures_count == 0
+            let .Some(d) = p.header() else { assert false; return }
+            let .Fn { func } = d.kind else { assert false; return }
+            let projected = blood.codec.function_proofs(func.logical.view_of())?
+            assert projected.attachments.len() == 1 && projected.scopes[0].parents.len() == 1
+            assert projected.attachments[0].nodes.any(|n| n.code is .Forall)
+            assert projected.attachments[0].nodes.any(|n| n.code is .Ensures && n.resolved.referent is .Binding { role: .Result, .. })
+            let .Some(signature) = first.output_digest(sig, .Signature)? else { assert false; return }
+            let replay = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, request)?
+            defer replay.close()
+            assert replay.is_clean() && replay.proof_interface(id)?.digest() == original.digest()
+            let body = src.replace("; x }", "; let copy = x; copy }")
+            let implementation = real_check(body, request)?
+            defer implementation.close()
+            assert implementation.is_clean() && implementation.proof_interface(id)?.digest() == original.digest()
+            let local = body.replace("assert true", "assert false")
+            let changed = real_check(local, request)?
+            defer changed.close()
+            assert changed.is_clean() && changed.proof_interface(id)?.digest() == original.digest()
+            let promise = real_check(local.replace("x > 0", "x > 1"), request)?
+            defer promise.close()
+            assert promise.is_clean() && promise.proof_interface(id)?.digest() != original.digest()
+            assert promise.output_digest(sig, .Signature)? == .Some(signature)
+        }
+    }
+}
+
 test "ordinary checks skip proof products while ensures edits change only the public proof among signatures" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {

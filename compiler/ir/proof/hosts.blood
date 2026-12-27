@@ -19,6 +19,8 @@ pub struct ProofLocalType {
     pub host: SurfaceExprId
     pub index: u32 = 0
     pub ty: Hash
+    /// Present only on a checked graph. Never part of the proof wire.
+    pub local: Option<LocalId> = .None
 }
 
 /// One checked executable function or concrete method. The base seat has
@@ -43,6 +45,7 @@ pub struct ProofVisible {
     pub mode: Binder
     pub entry: bool
     pub available: bool
+    pub local: Option<LocalId> = .None
 }
 
 /// The ordered host environment for one section. A header's result type

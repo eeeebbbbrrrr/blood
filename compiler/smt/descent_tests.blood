@@ -1,0 +1,108 @@
+namespace blood.smt;
+
+/// For these small nonnegative constants the integer order agrees with
+/// unsigned byte order. Replay the checked definitions in the independent
+/// machine evaluator, preserving operand order, equalities and branching.
+priv fn descent_trial(before: Vec<str>, after: Vec<str>) -> bool fails { std.NotFound } {
+    let ex = Ex {}
+    ex.bindings.mathematical = true
+    let first = MeasureValue { values: before.clone(), valid: "true" }
+    let last = MeasureValue { values: after.clone(), valid: "true" }
+    let strict = measure_descends(mut ex, first, last).get()?
+    let e = export_terms(ex)
+    assert e.mathematical && validate(e) is .Ok
+    let text = ""
+    for line in e.text.lines() {
+        let words = ev_tokens(line)
+        if words.len() == 0 { continue }
+        for j in 0..words.len() {
+            if j > 0 && words[j] != ")" && words[j - 1] != "(" { text.push(" ") }
+            let numeric: Option<u64> = try std.num.parse_u64(words[j])
+            if words[j] == "<" { text.push("bvult") }
+            else if numeric is .Some(x) {
+                assert x < 256
+                text.push("(_ bv$x 8)")
+            } else { text.push(words[j]) }
+        }
+        text.push("\n")
+    }
+    e.text = move text
+    ev_holds(e, [], strict)
+}
+
+test "strict lexicographic progress compares the first changed component and requires no halving" {
+    assert descent_trial(["9", "4"], ["8", "4"])?
+    assert descent_trial(["9", "4"], ["9", "3"])?
+    assert descent_trial(["9", "4"], ["8", "255"])?
+    assert descent_trial(["9", "4", "1"], ["9", "4", "0"])?
+    assert !descent_trial(["9", "4"], ["10", "0"])?
+    assert !descent_trial(["9", "4"], ["9", "4"])?
+    assert !descent_trial(["0"], ["255"])?
+    let ex = Ex {}
+    ex.bindings.mathematical = true
+    let empty = MeasureValue { values: [], valid: "true" }
+    let one = MeasureValue { values: ["1"], valid: "true" }
+    assert measure_descends(mut ex, empty, empty) is .None
+    assert measure_descends(mut ex, one, empty) is .None
+    ex.bindings.mathematical = false
+    assert measure_descends(mut ex, one, one) is .None
+}
+
+priv fn descent_measure() -> blood.check.LoopMeasure {
+    blood.check.LoopMeasure { head: blood.Ordinal.of<blood.cfg.BlockId>(19), origin: 4, attachment: 0, ordinal: 0,
+        components: [blood.check.MeasurePart { start: 2, end: 4 }] }
+}
+
+test "natural conversion reads the continuing slot after cleanup and preserves its lower bound" {
+    let ex = Ex {}
+    ex.bindings.mathematical = true
+    let local = blood.ProofUse { ty: blood.proof_builtin_type("i8"), referent: .Binding { role: .Local, scope: 1, index: 8 } }
+    let nodes: Vec<blood.codec.ProofNode> = [
+        blood.codec.ProofNode { code: .Loop, arity: 1 }
+        blood.codec.ProofNode { code: .Decreases, arity: 1 }
+        blood.codec.ProofNode { code: .Nat, arity: 1, resolved: blood.ProofUse { ty: blood.proof_math_type(true) } }
+        blood.codec.ProofNode { code: .Name, resolved: local }
+    ]
+    let measure = descent_measure()
+    measure.components[0].bindings = [blood.check.LoopBinding { binding: local, local: blood.Ordinal.of<blood.LocalId>(0) }]
+    let start = slot_value(mut ex, .Int { t: bv(1, 8), bits: 8, signed: true })
+    let st = State { slots: [start], pc: "true" }
+    let head = measure_value(mut ex, measure, nodes, [], st).get()?
+    assert head.valid != "true" && ex.text.contains("(>= ") && ex.text.contains("(sbv_to_int ")
+    set_slot(mut ex, mut st, 0, .Int { t: bv(0, 8), bits: 8, signed: true })
+    let step = measure_value(mut ex, measure, nodes, [], st).get()?
+    assert step.values != head.values
+    set_slot(mut ex, mut st, 0, .Int { t: bv(1, 8), bits: 8, signed: true })
+    let cleanup = measure_value(mut ex, measure, nodes, [], st).get()?
+    assert cleanup.values == head.values
+    assert validate(export_terms(ex)) is .Ok
+    st.slots[0].escaped = .Some("escaped")
+    assert measure_value(mut ex, measure, nodes, [], st) is .None
+    st.slots[0].escaped = .None
+    measure.components[0].end = 3
+    assert measure_value(mut ex, measure, nodes, [], st) is .None
+}
+
+test "measure safety selects each modular arithmetic site inside the verified cut including cleanup" {
+    let f = et_fn(2, 0, 2, [2, 2, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_bin(2, 2, .IntAddWrap, 0, 1)], .Jump { target: 1 })
+        et_block(1, [et_bin(2, 2, .IntSubWrap, 0, 1)], .Jump { target: 2 })
+        et_block(2, [et_bin(2, 2, .IntSubChecked, 2, 1), et_bin(2, 2, .IntAddWrap, 2, 1)], .Jump { target: 1 })
+    ])
+    f.blocks[1].loop_origin = .Some(4)
+    let entry = blood.cfg.LoopArc { from_block: 0, edge: 0, target: .Some(1), kind: .Enter, expr: .None }
+    let latch = blood.cfg.LoopArc { from_block: 2, kind: .Back, ..entry }
+    let cut = blood.cfg.LoopCut { head: 1, origin: 4, members: [1, 2], incoming: [entry], back: [latch] }
+    let m = descent_measure()
+    let sites = measure_no_wrap(f, [cut.clone()], [m.clone()]).get()?
+    assert sites == [(1u64, 0u64), (2u64, 1u64)]
+    assert measure_no_wrap(f, [cut.clone()], [m.clone(), m.clone()]) is .None
+    let wrong = m.clone()
+    wrong.origin = 5
+    assert measure_no_wrap(f, [cut.clone()], [wrong]) is .None
+    f.blocks[1].insts[0].op = et_bin(2, 2, .ShrWrap, 0, 1)
+    assert measure_no_wrap(f, [cut.clone()], [m.clone()]) is .None
+    f.blocks[1].insts[0].op = et_bin(2, 2, .IntSubWrap, 0, 1)
+    cut.back = []
+    assert measure_no_wrap(f, [cut], [m]) is .None
+}

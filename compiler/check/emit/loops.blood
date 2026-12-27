@@ -1,0 +1,55 @@
+/// Collect lexical evidence while the checker knows where a loop ends.
+/// A reverse walk from latches would miss an unconditional break or return.
+namespace blood.check;
+
+priv struct LoopMark {
+    priv origin: u32
+    priv head: blood.cfg.BlockId
+    priv exits: JoinId
+    priv parent: Option<u32>
+    priv state: Vec<blood.LocalId>
+    priv join: Option<blood.cfg.BlockId> = .None
+    priv exhausted: Option<blood.cfg.BlockId> = .None
+    priv step: Option<blood.cfg.BlockId> = .None
+    priv breaks: Vec<(blood.cfg.BlockId, u32, blood.cfg.TempId)> = []
+}
+
+priv struct LoopLog {
+    priv enabled: bool = false
+    priv heads: Vec<LoopMark> = []
+    /// Each block's innermost loop, indexed by allocation order.
+    priv owners: Vec<Option<u32>> = []
+    priv renamed: Vec<Option<blood.cfg.BlockId>> = []
+}
+
+priv fn loop_note_block(mut b: CfgBuilder) {
+    // The entry block was allocated before opting into the trace.
+    while b.loop_log.owners.len() < b.blocks.len() { b.loop_log.owners.push(.None) }
+    let owner: Option<u32> = .None
+    for k in 0..b.unwinds.len() {
+        let .Loop { frame } = b.unwinds[b.unwinds.len() - 1 - k] else { continue }
+        let .Some(i) = b.loop_log.owners[blood.Ordinal.index(frame.head)] else { continue }
+        // An exhausted for's else expression runs in the enclosing scope.
+        if b.loop_log.heads[i.to_u64()].exhausted is .None { owner = .Some(i); break }
+    }
+    b.loop_log.owners.push(owner)
+}
+
+priv fn loop_note_head(mut b: CfgBuilder, origin: u32, head: blood.cfg.BlockId, exits: JoinId, state: Vec<blood.LocalId>) {
+    let k = blood.Ordinal.index(head)
+    let parent = b.loop_log.owners[k]
+    b.loop_log.owners[k] = .Some(b.loop_log.heads.len().to_u32())
+    b.loop_log.heads.push(LoopMark { origin, head, exits, parent, state: state.clone() })
+}
+
+priv fn loop_note_range(mut b: CfgBuilder, head: blood.cfg.BlockId, step: Option<blood.cfg.BlockId>, exhausted: blood.cfg.BlockId) {
+    let .Some(i) = b.loop_log.owners[blood.Ordinal.index(head)] else { return }
+    b.loop_log.heads[i.to_u64()].step = step
+    b.loop_log.heads[i.to_u64()].exhausted = .Some(exhausted)
+    b.loop_log.owners[blood.Ordinal.index(exhausted)] = b.loop_log.heads[i.to_u64()].parent
+}
+
+priv fn loop_note_break(mut b: CfgBuilder, head: blood.cfg.BlockId, bb: blood.cfg.BlockId, expr: u32, temp: blood.cfg.TempId) {
+    let .Some(i) = b.loop_log.owners[blood.Ordinal.index(head)] else { return }
+    b.loop_log.heads[i.to_u64()].breaks.push((bb, expr, temp))
+}

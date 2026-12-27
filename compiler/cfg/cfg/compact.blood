@@ -434,7 +434,7 @@ pub fn compact(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead:
 
 /// Expansion also needs the block renaming for terminators. An empty block
 /// map denotes the fast path where every block and operation kept its id.
-priv fn compact_ids(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead: Set<OpId>, folds: Vec<BlockId>, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> (Vec<Option<OpId>>, Vec<Option<BlockId>>) fails { blood.Unsupported } {
+pub fn compact_ids(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead: Set<OpId>, folds: Vec<BlockId>, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> (Vec<Option<OpId>>, Vec<Option<BlockId>>) fails { blood.Unsupported } {
     let n = blocks.len()
     let nops = g.ops.rows.len()
     let has_dead = dead.len() != 0

@@ -1,0 +1,166 @@
+/// Exact expansion of quantified scalar headers into the validated integer
+/// fragment. No sampling is available on this path. Every tuple contributes
+/// its definedness predicate, including after another tuple gives a witness.
+namespace blood.smt;
+
+priv const QUANT_WORK: u64 = 16384
+
+priv struct ScalarRange {
+    priv count: u64
+    priv single: Option<str> = .None
+}
+
+priv struct ScalarBinding {
+    priv binding: blood.ProofUse
+    priv value: str
+}
+
+priv fn scalar_range(nodes: Vec<blood.codec.ProofNode>, start: u64, next: u64,
+                     ty: blood.check.LogicSort) -> Option<ScalarRange> {
+    if ty is .Bool { return .Some(ScalarRange { count: 2 }) }
+    if ty is .Machine { bits, .. } && bits <= 8 {
+        return .Some(ScalarRange { count: 1u64 << bits.to_u64() })
+    }
+    // In a single-binder natural prefix, the omitted tail contributes
+    // exactly the neutral element. Both operands of the guard are total.
+    // The same rule covers a singleton on either mathematical sort.
+    if !(ty is .Natural | .Integer | .Machine) || nodes[start].arity != 2 || next != start + 1 { return .None }
+    let universal = nodes[start].code is .Forall
+    let body = next + 1
+    if body >= nodes.len() || !(nodes[body].code is .Binary) { return .None }
+    let .Ok(op) = (try blood.codec.binop_from_wire(nodes[body].op.to_u64(), 0)) else { return .None }
+    let gate = if (universal && op is .Or) || (!universal && op is .And) { body + 1 }
+        else if !universal && op is .Eq { body } else { return .None }
+    let negative = universal
+    if gate < nodes.len() && nodes[gate].code is .Unary &&
+        nodes[gate].op.to_u64() == blood.codec.WireOrdinal_for_unop_tag(.Not) {
+        gate += 1
+        negative = !negative
+    }
+    if gate + 2 >= nodes.len() || !(nodes[gate].code is .Binary) || !(nodes[gate + 1].code is .Name) ||
+        nodes[gate + 1].resolved != nodes[next].resolved || !(nodes[gate + 2].code is .Literal) ||
+        nodes[gate + 2].resolved.ty != nodes[next].resolved.ty { return .None }
+    let .Ok(rel) = (try blood.codec.binop_from_wire(nodes[gate].op.to_u64(), 0)) else { return .None }
+    if (negative && rel is .Ne) || (!negative && rel is .Eq) {
+        let word = integer_literal(nodes[gate + 2], ty)?
+        return .Some(ScalarRange { count: 1, single: .Some(move word.value) })
+    }
+    // A signed equality has a single candidate too. A signed upper bound
+    // alone cannot describe a zero-based prefix, as it includes negatives.
+    if (ty is .Integer | .Machine { signed: true, .. }) ||
+        !((negative && rel is .Ge) || (!negative && rel is .Lt)) { return .None }
+    let .Exact { value } = blood.check.numeric_literal(nodes[gate + 2].literal, ty) else { return .None }
+    let count = (try value.to_u64_checked()).ok()?
+    .Some(ScalarRange { count })
+}
+
+priv fn scalar_quant_gap(nodes: Vec<blood.codec.ProofNode>) -> Option<str> {
+    if !nodes.any(|n| n.code is .Forall | .Exists) { return .None }
+    match scalar_quant_work(nodes, Map.new<blood.Hash, u64>()) {
+        .Ok(_) => .None
+        .Err(why) => .Some(move why)
+    }
+}
+
+/// Postorder cost on validated preorder bytes. Include the full definition
+/// at each call before multiplying by its enclosing quantifier ranges.
+/// Saturate before any addition or multiplication can overflow.
+priv fn scalar_quant_work(nodes: Vec<blood.codec.ProofNode>, definitions: Map<blood.Hash, u64>) -> Result<u64, str> {
+    let types = blood.check.logic_numeric_types()
+    let cost: Vec<u64> = []
+    let limit = "quantifier or specification expansion fuel exhausted ($QUANT_WORK units)"
+    for step in 0..nodes.len() {
+        let i = nodes.len() - step - 1
+        let n = nodes[i]
+        if n.arity > cost.len() { return .Err("invalid quantified clause") }
+        let work: u64 = 1
+        // The finite lemma consumer charges its own declaration. Walk all
+        // its actuals here, including any quantified expressions.
+        let apply = nodes[0].code is .Local && i > 0 && nodes[i - 1].code is .Apply && n.resolved.referent is .Lemma
+        if n.code is .Call && !apply {
+            let .Spec { id } = n.resolved.referent else { return .Err("unsupported quantified call") }
+            let count = definitions.lookup(id) ?? return .Err("missing scalar specification dependency")
+            if count >= QUANT_WORK { return .Err(limit) }
+            work += count
+        }
+        for _ in 0..n.arity {
+            let prior = cost.pop() ?? return .Err("invalid quantified subtree")
+            if work > QUANT_WORK - prior { return .Err(limit) }
+            work += prior
+        }
+        if n.code is .Forall | .Exists {
+            if n.arity < 2 || n.arity > 9 { return .Err("quantifier requires one to eight binders") }
+            // The call frame charges the copied nodes in addition to each
+            // binder instantiation, even for a one-element domain.
+            if nodes[0].code is .Spec {
+                if work > QUANT_WORK - (n.arity - 1) { return .Err(limit) }
+                work += n.arity - 1
+            }
+            for j in i + 1..i + n.arity {
+                let t = types.lookup(nodes[j].resolved.ty) ?? return .Err("unsupported quantified sort")
+                let range = scalar_range(nodes, i, j, t.sort) ?? return .Err("quantifier requires an exact finite domain")
+                let count = if range.count == 0 { 1u64 } else { range.count }
+                if count > QUANT_WORK / work { return .Err(limit) }
+                work *= count
+            }
+        }
+        cost.push(work)
+    }
+    if cost.len() != 1 { return .Err("invalid quantified root") }
+    .Ok(cost[0])
+}
+
+priv fn scalar_instance(range: ScalarRange, ty: blood.check.LogicSort, k: u64) -> Option<str> {
+    if range.single is .Some(word) { return .Some(word.clone()) }
+    if ty is .Bool { return .Some(if k == 0 { "false" } else { "true" }) }
+    if ty is .Natural { return .Some("$k") }
+    let .Machine { bits, signed } = ty else { return .None }
+    let v = blood.check.logic_lift_bits(k, bits, signed)?
+    let word = v.to_str()
+    .Some(if v.is_neg() { "(- 0 ${word[1..word.len()]})" } else { move word })
+}
+
+priv fn scalar_group(mut ex: Ex, mut frame: NumericFrame, nodes: Vec<blood.codec.ProofNode>, args: Vec<Val>, out: Outcome,
+                     entry: bool, depth: u64, start: u64, next: u64) -> Option<NumericTerm> {
+    if depth >= 128 || next >= nodes.len() || ex.exhausted { return .None }
+    let body = start + nodes[start].arity
+    if next == body {
+        frame.at = body
+        let answer = numeric_expr(mut ex, mut frame, nodes, args, out, entry, depth)?
+        if !(answer.ty is .Bool) { return .None }
+        return .Some(move answer)
+    }
+    if next > body || !(nodes[next].code is .Binder) { return .None }
+    let binding = nodes[next].resolved
+    let info = frame.types.lookup(binding.ty)?
+    let ty = info.sort
+    let range = scalar_range(nodes, start, next, ty)?
+    if range.count > QUANT_WORK { return .None }
+    let all = nodes[start].code is .Forall
+    let answer = if all { "true" } else { "false" }
+    let op = if all { "and" } else { "or" }
+    let valid = "true"
+    // Empty prefixes have a neutral answer. Skip the unreachable predicate
+    // by arity, so the next clause still begins at the exact checked node.
+    if range.count == 0 {
+        frame.at = body
+        let pending: u64 = 1
+        while pending != 0 {
+            if frame.at >= nodes.len() { return .None }
+            pending = pending - 1 + nodes[frame.at].arity
+            frame.at += 1
+        }
+    }
+    let mark = frame.bound.len()
+    for k in 0..range.count {
+        if frame.fuel == 0 { return .None }
+        frame.fuel -= 1
+        let value = scalar_instance(range, ty, k)?
+        frame.bound.push(ScalarBinding { binding, value })
+        let current = scalar_group(mut ex, mut frame, nodes, args, out, entry, depth + 1, start, next + 1)?
+        frame.bound.truncate(mark)
+        valid = both(mut ex, valid, current.valid)
+        answer = define_bool(mut ex, "($op $answer ${current.value})")
+    }
+    .Some(NumericTerm { ty: .Bool, value: move answer, valid })
+}

@@ -3,8 +3,9 @@
 /// An open module requires check_logical_module with the checked import catalog.
 namespace blood.check;
 
-priv fn logic_closed_host(tree: blood.Surface, index: u64, module: blood.Hash, names: blood.Names)
-    -> blood.ProofHostOwner fails { blood.Rejected, blood.Unsupported, LogicFault } {
+priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash, names: blood.Names,
+                            trace: bool, mut catalog: LogicCatalog, peers: LogicPeers = LogicPeers {}) -> (blood.ProofHostOwner, blood.Checked, blood.resolve.Presented)
+    fails { blood.Rejected, blood.Unsupported, LogicFault } {
     let item = tree.items[index]
     let .Fn { body, generics, .. } = item.kind else { fail logic_fault(item.span, "expected a proof host function") }
     for generic in generics {
@@ -14,27 +15,42 @@ priv fn logic_closed_host(tree: blood.Surface, index: u64, module: blood.Hash, n
     }
     let home = logic_path_name(item.ns, item.name)
     // A standalone source has no workspace authority, even when it writes a
-    // privileged namespace. The empty signature table admits no imported fact.
+    // privileged namespace. Only directly resolved local peers can appear
+    // in the body. Their signatures carry no external type dependencies.
     let p = blood.resolve.resolve_presented_at(tree, index.to_u32(), names, "")?
     let env = blood.Sigs.empty()
+    let namespaces: Vec<Option<str>> = []
+    for slot in p.draft.def.slots {
+        let peer = peers.declarations.get_view(slot.target) ?? fail logic_fault(item.span, "missing checked peer")
+        if !peers.ids.contains(index) || slot.iface || !slot.calls || peer.ns != item.ns {
+            fail logic_fault(item.span, "unsupported direct call")
+        }
+        let row = env.push_instance(slot.target, peer.sig, Vec.filled(peer.slots, Option<u32>.None))
+        env.slot.push(row)
+        namespaces.push(.Some(peer.ns.clone()))
+    }
     let sig = sig_of(p.draft.def, env)?
     let (checked, _) = check_subject_with_sig(move p.draft.clone(), move env, .None, sig, home, "", .None,
-        .None, .None, [], [], .Some(item.ns.clone()), [], item.vis)?
+        .None, .None, [], [], .Some(item.ns.clone()), move namespaces, item.vis, trace)?
     if checked.cfg.header.fails.len() != 0 || checked.cfg.header.needs.len() != 0 {
         fail logic_fault(item.span, "open proof host requires a checked effect catalog")
     }
-    let material: Vec<u8> = []
-    bind.Pack.pack(module, mut material.items)
-    bind.Pack.pack(home, mut material.items)
-    let seat = blood.ProofSeat { module, owner: blood.digest("blood.proof.host.v1", material.view_of()),
+    let seat = blood.ProofSeat { module, owner: logic_host_id(module, home),
         signature: sig.hash, body: checked.cfg.header.hash }
-    match blood.proof_checked_owner(tree, body, seat, checked, p) {
-        .Ok(host) => move host
+    let types = checked_sequence_types(checked.cfg, mut catalog, item.span)?
+    match blood.proof_checked_owner(tree, body, seat, checked, p, types) {
+        .Ok(host) => {
+            // The stage hash checked above includes compilation context. The
+            // executable comparison needs the actual graph, independent of
+            // its later subject, proof bytes and enclosing query.
+            host.seat.body = checked.cfg.compute_hash()
+            (move host, move checked, move p)
+        }
         .Err(why) => fail logic_fault(item.span, why)
     }
 }
 
-/// The input consists of annotated scalar functions and logical declarations.
+/// The input consists of annotated functions and logical declarations.
 /// There is no fixture resolver or synthetic checked host on this path.
 /// Reject every unsupported attachment, including on a second definition.
 pub fn check_closed_logic(text: str, module: blood.Hash, inherited: str = "", stored: Option<Vec<u8>> = .None)
@@ -57,11 +73,31 @@ priv fn logic_closed_tree(tree: blood.Surface, module: blood.Hash, stored: Optio
         fail logic_fault(blood.TextSpan { lo: 0, hi: 0 }, "no logical declarations or proof sections")
     }
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let group = names.clone()
+    let peers = logic_recursive_peers(tree, module, mut group)?
+    let helpers = names.clone()
+    let loops = logic_loop_peers(tree, module, mut helpers)
     let rows: Vec<blood.ProofHostOwner> = []
+    let env = LogicCatalog {}
     for i in 0..tree.items.len() {
-        if logic_annotated(tree, tree.items[i].span) { rows.push(logic_closed_host(tree, i, module, names)?) }
+        if !logic_annotated(tree, tree.items[i].span) { continue }
+        if peers.ids.contains(i) {
+            let (owner, _, _) = logic_host_evidence(tree, i, module, group, false, mut env, peers)?
+            rows.push(move owner)
+        } else if loops.ids.contains(i) {
+            let (owner, _, _) = logic_host_evidence(tree, i, module, helpers, false, mut env, loops)?
+            rows.push(move owner)
+        } else {
+            let (owner, _, _) = logic_host_evidence(tree, i, module, names, false, mut env)?
+            rows.push(move owner)
+        }
     }
-    check_logical_module(tree, module, rows, LogicCatalog {}, stored)?
+    let unit = check_logical_module(tree, module, rows, env.clone(), stored)?
+    if tree.proofs.items.len() == 0 { return unit }
+    // Even a matching stored record establishes only typing. Check declared
+    // functions and their dependency graph before exposing the unit.
+    let book = checked_specs(tree, move unit, env, [])?
+    move book.unit
 }
 
 /// Same checked bindings for ingestion and source tools. A second pass over
@@ -108,7 +144,7 @@ pub fn attach_logical_unit(mut tree: blood.Surface, path: str) fails { blood.Rej
             local.attachments.push(a.clone())
         }
         for row in d.scopes { if owners.contains(row.owner) { local.scopes.push(row.clone()) } }
-        let raw = (try blood.codec.encode_proofs(local)).ok() ?? fail blood.parse_gap_span(span, .Syntax, "cannot encode the checked proof inventory")
+        let raw = (try seal_erasure(move local)).ok() ?? fail blood.parse_gap_span(span, .Syntax, "cannot encode the checked proof inventory")
         total += raw.len()
         if total > 8388608 { fail blood.parse_gap_span(span, .Syntax, "proof definitions exceed the per-file size limit") }
         tree.items[i].logical = move raw

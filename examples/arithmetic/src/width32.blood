@@ -1,0 +1,59 @@
+namespace app;
+
+/// The distance of a half-open interval, including the empty interval.
+/// The machine contract recovers the endpoint without overflow. The
+/// logical clause checks the same subtraction in mathematical integers.
+pub fn distance32(lo: u32, hi: u32) -> u32
+    requires lo <= hi
+    ensures { d => d <= hi && lo + d == hi }
+    @proof {
+        ensures { d => math.narrow<u32>(math.int(d)) == d };
+        ensures { d => lo > hi || math.int(hi - lo) == math.int(hi) - math.int(lo) };
+    }
+{ hi - lo }
+
+/// Moving the second operand across the upper bound is exact.
+pub fn add32(x: u32, y: u32) -> u32
+    requires x <= 4294967295u32 - y
+    ensures { r => r >= x && r - x == y }
+    @proof {
+        ensures { r => (x <= 4294967295u32 - y) == (math.int(x) + math.int(y) <= 4294967295) };
+    }
+{ x + y }
+
+/// The largest input whose double still fits is the maximum divided by two.
+pub fn twice32(x: u32) -> u32
+    requires x <= 2147483647u32
+    ensures { r => r >= x && r - x == x }
+    @proof {
+        ensures { r => (x <= 2147483647u32) == (math.int(x) + math.int(x) <= 4294967295) };
+    }
+{ x + x }
+
+/// A valid bit position selects exactly one bit, including the top bit.
+pub fn power32(k: u32) -> u32
+    requires k < 32u32
+    ensures { p => p > 0 && (p & (p - 1)) == 0 && (p >> k) == 1 }
+{ 1u32 << k }
+
+/// A valid count prevents the trap. The headroom bound prevents lost bits.
+pub fn shift32(x: u32, k: u32) -> u32
+    requires k < 32u32 && x <= (4294967295u32 >> k)
+    ensures { r => (r >> k) == x }
+{ x << k }
+
+/// A client using only the published endpoint and doubling relations.
+pub fn reserve32(lo: u32, hi: u32) -> u32
+    requires lo <= hi && hi - lo <= 2147483647u32
+    ensures { r => r / 2 == hi - lo }
+{ twice32(distance32(lo, hi)) }
+
+test "u32 distance, doubling and the last usable bit" {
+    assert distance32(4294967295, 4294967295) == 0
+    assert distance32(0, 4294967295) == 4294967295
+    assert reserve32(2147483648, 4294967295) == 4294967294
+    assert twice32(2147483647) == 4294967294
+    assert add32(4294967294, 1) == 4294967295
+    assert power32(0) == 1 && power32(31) == 2147483648
+    assert shift32(0, 31) == 0 && shift32(1, 31) == 2147483648
+}

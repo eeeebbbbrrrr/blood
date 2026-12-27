@@ -1,0 +1,57 @@
+/// A resolved loop section in this source revision. The section index
+/// addresses the parsed clauses. The seat is the semantic proof identity.
+namespace blood.check;
+
+@derive(Eq, Copy)
+pub struct LoopAttachment {
+    pub head: blood.cfg.BlockId
+    pub origin: u32
+    pub section: u32
+    pub seat: blood.ProofSeat
+}
+
+/// Join the same presentation and proof inventory used to bind the
+/// function. Byte ranges only identify occurrences during this join.
+/// An annotation on a pruned or detached loop cannot silently disappear.
+pub fn loop_attachments(tree: blood.Surface, p: blood.resolve.Presented, host: blood.ProofSeat,
+                        bindings: blood.ProofBindings, trace: blood.cfg.LoopTrace) -> Option<Vec<LoopAttachment>> {
+    let n = p.draft.def.exprs.len()
+    if p.expr_offsets.len() != n || p.expr_ends.len() != n ||
+        tree.proofs.sections.len() != bindings.sections.len() { return .None }
+    let sites = Map.new<u64, u64>()
+    for i in 0..trace.sites.len() {
+        let e = trace.sites[i].origin.to_u64()
+        if e >= n || p.expr_offsets[e] >= p.expr_ends[e] { return .None }
+        if !(p.draft.def.exprs[e] is .TailLoop | .For) { return .None }
+        let key = (p.expr_offsets[e].to_u64() << 32u64) | p.expr_ends[e].to_u64()
+        if sites.contains(key) { return .None }
+        sites.insert(key, i)
+    }
+    let used = Set.new<u64>()
+    let out: Vec<LoopAttachment> = []
+    for i in 0..bindings.sections.len() {
+        let .Loop { owner, .. } = tree.proofs.sections[i] else { continue }
+        let seat = bindings.sections[i]
+        let k = blood.Ordinal.index(owner)
+        if k >= tree.exprs.len() { return .None }
+        let at = tree.exprs[k].span
+        let .Some(pos) = sites.lookup((at.lo.to_u64() << 32u64) | at.hi.to_u64()) else {
+            if seat.owner == host.owner { return .None }
+            continue
+        }
+        if seat.owner != host.owner || seat.module != host.module || seat.signature != host.signature ||
+            seat.body != host.body || seat.surface != .Some(owner) || seat.site == 0 { return .None }
+        if !used.insert(pos) { return .None }
+        let site = trace.sites[pos]
+        let valid = match tree.exprs[k].kind {
+            .While => site.form is .Conditional
+            .For { end: .Some, .. } => site.form is .Range
+            .For => site.form is .Sequence
+            .TailLoop { init, .. } => (site.form is .General | .Conditional) && init.len() == site.state.len()
+            _ => false
+        }
+        if !valid { return .None }
+        out.push(LoopAttachment { head: site.head, origin: site.origin, section: i.to_u32(), seat })
+    }
+    .Some(move out)
+}

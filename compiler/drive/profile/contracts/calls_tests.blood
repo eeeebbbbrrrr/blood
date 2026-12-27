@@ -60,6 +60,8 @@ test "a caller can use only its own checked scalar declaration and must distingu
     let publication = blood.query.ProofPublication { owner: id, result: .Declared(p.clone()) }
     let (declared, spec) = contract_call_relation(prog, content, row, pr, member, publication, false)
     assert declared == "declared" && spec is .Some
+    let stale = ContractMember { source: .Some(ContractSource { logical_interface: content.hex(), ..source.clone() }), ..member.clone() }
+    assert contract_call_relation(prog, content, row, pr, stale, publication, false).1 is .None
     let (hidden, imported) = contract_call_relation(prog, content, row, pr, member, publication, true)
     assert hidden == "inaccessible" && imported is .None
     let other = blood.query.ProofPublication { owner: blood_core.DefId { hi: 11, lo: 8 }, result: .Declared(p.clone()) }

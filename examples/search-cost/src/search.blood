@@ -1,0 +1,19 @@
+namespace app;
+
+/// First insertion position in an ascending slice. The search cost is
+/// independent of sortedness. The checked postcondition bounds the cut.
+pub fn lower(xs: [u8], n: u64, key: u8) -> u64
+    requires n == xs.len
+    @proof { ensures { cut => math.nat(cut) <= math.len(xs) }; }
+{
+    let lo = 0u64
+    let hi = n
+    while lo < hi @proof {
+        invariant lo <= hi && hi <= n;
+        decreases(math.nat(hi) - math.nat(lo));
+    } {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}

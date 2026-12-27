@@ -62,9 +62,23 @@ priv fn linked_providers(rep: ContractReport) -> Option<Set<str>> {
     .Some(move ids)
 }
 
-priv fn providers_current(rep: ContractReport) -> bool {
+priv fn providers_current(rep: ContractReport, members: Map<str, u64>) -> bool {
     let pending = linked_providers(rep) ?? return false
     for m in rep.scope {
+        // Start from each actual call as well. Dropping both the boundary
+        // and the provider must not turn an import into a local call.
+        for edge in m.calls {
+            let i = members.lookup(edge.target) ?? return false
+            let callee = rep.scope[i]
+            if callee.package == m.package { continue }
+            if edge.promise != callee.interface_digest || edge.witness_body != callee.body { return false }
+            if usable_promise(callee) {
+                if !m.models.any(|r| r.authority == "linked" && r.symbol == callee.name && r.dependencies.len() == 2 &&
+                    r.dependencies[0] == edge.target && r.dependencies[1] == edge.promise &&
+                    r.implementation == edge.witness_body) { return false }
+            } else if !m.models.any(|r| r.kind == "package" && r.authority == "unsupported" &&
+                r.symbol == callee.name) { return false }
+        }
         let .Some(row) = m.provider else { continue }
         if !pending.remove(m.id) || !provider_valid(m, rep.target, row) { return false }
     }

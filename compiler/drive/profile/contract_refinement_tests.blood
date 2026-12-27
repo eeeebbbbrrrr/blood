@@ -1,0 +1,45 @@
+/// A signed refinement is stored in rank order in the signature. A solver instead
+/// receives the two's complement bounds. An unread clause must survive as uncertainty.
+namespace blood.drive;
+
+test "signed refinement signatures preserve the interval and distinguish unread clauses" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-refinement")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 104)?
+        let disk = blood.drive_core.system_disk()
+        let lib = staged_open_std("refinement std", mut disk, dir, id)
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/window.blood", """
+            namespace app;
+            pub type Window = i8 where self >= -3 && self <= 2
+            pub type Even = i8 where self >= -3 && self % 2 == 0 && self <= 2
+            pub fn plain(x: Window) -> i8 ensures { r => r != -1 } { x }
+            pub fn even(x: Even) -> i8 ensures { r => r != -1 } { x }
+            pub fn main() -> u8 { if plain(Window(1)) == even(Even(0)) { 1 } else { 0 } }
+            """)
+        let prof = qv2_test_profile()
+        let inv = b2b_inv("$dir/db", .Profile { req: ProfileRequest { entry: "app.main", mode: .Prove {} } })
+        let read = match qv2_b2b_prepare_at(inv, "$dir/ws", mut lib, id, inv.cmd, .Named(["app.main"]), .None, [], mut prof)? {
+            .Ok(r) => r
+            .Err(why) => { let _ = dbg(why.text.clone()); assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.roots.len() == 1
+        let root = read.roots[0].product
+        let prog = read.cs.closed(root)?
+        let names = prof_k2_unit_names(read.cs.selected_link(root)?)
+        let found: Set<str> = []
+        for unit in prog.units {
+            let .Some(name) = names.get_view(unit.id) else { continue }
+            if name.pkg != "app" || (name.label != "plain" && name.label != "even") { continue }
+            assert found.insert(name.label.clone())
+            let rules = contract_rules(prog, unit.content, 1)
+            assert rules.len() == 1
+            assert rules[0] is .Span { lo, hi, exact } && lo == 253 && hi == 2 && exact == (name.label == "plain")
+        }
+        assert found.len() == 2
+    }
+}

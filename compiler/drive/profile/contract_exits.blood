@@ -1,0 +1,147 @@
+/// Bind a reviewed exit specification to the exact member and concrete
+/// payload layouts before the manifest is frozen or a report is looked up.
+namespace blood.drive;
+
+priv const EXIT_POLICY: str = "exit policy"
+
+priv struct ContractExits { stamp: blood.Hash, file: blood.drive_core.ExitFile }
+
+priv fn contract_read_exits(root: str, path: str) -> Result<ContractExits, str> needs { std.os.Libc } {
+    let bytes = match checkout_read_under(root, path, .Some(65536)) {
+        .Bytes { bytes } => bytes
+        .Missing => return .Err("no exit file '$path'")
+        .Refused { why } => return .Err("cannot read '$path' ($why)")
+    }
+    let stamp = blood.digest("blood.proof.exits.v1", bytes)
+    let text = try { std.text.from_utf8(bytes)? } catch { _ => return .Err("exit file must be UTF-8") }
+    let file = try { blood.drive_core.parse_exit_file(text)? } catch {
+        _ => return .Err("invalid exit policy in '$path', expected a nonempty list of Exits records with unique fields and failure variants")
+    }
+    .Ok(ContractExits { stamp, file })
+}
+
+/// Fn.fails is sorted by resolved definition identity. A source declaration
+/// can therefore have a different order from its lowered result tags.
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
+pub struct ContractFailureRow { pub variant: u32, pub owner: str, pub fields: Vec<str> }
+
+priv fn exit_payload(prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc, variant: u32) -> Option<(ContractFailureRow, Vec<blood.smt.ExitField>)> {
+    let .Some(decl) = pr.f.fails else { return .None }
+    let i = variant.to_u64()
+    if i == 0 || i >= decl.variants.len() || decl.variants[i].fields.len() != 1 { return .None }
+    let ty = decl.variants[i].fields[0].ty.to_u64()
+    if ty >= pr.types.len() { return .None }
+    let .Struct { def } = pr.types[ty] else { return .None }
+    if def.to_u64() >= pr.refs.len() { return .None }
+    let .Some(hash) = pr.refs[def.to_u64()] else { return .None }
+    let .Some(.Struct { fields, types, repr: .Default, linear: false, interior_mut: false, .. }) =
+        prog.nominals.get_view(blood.link.layout_id_content(hash)) else { return .None }
+    let owner = prog.def_rows.lookup(content) ?? return .None
+    if owner.to_u64() >= prog.sigs.sig_count() { return .None }
+    let .Fn { fails: rows, .. } = prog.sigs.sig_view(owner.to_u64()).node else { return .None }
+    if rows.len() + 1 != decl.variants.len() { return .None }
+    let row = blood.row_from(prog.sigs, owner, rows[i - 1]) ?? return .None
+    if row.to_u64() >= prog.sigs.sig_count() || prog.def_rows.lookup(hash) != .Some(row) { return .None }
+    let sig = prog.sigs.sig_view(row.to_u64())
+    let .Struct { fields: declared, .. } = sig.node else { return .None }
+    if sig.generics.len() != 0 || fields.len() != declared.len() { return .None }
+    let payload: Vec<blood.smt.ExitField> = []
+    for k in 0..fields.len() {
+        let f = fields[k]
+        let src = declared[k]
+        let t = blood.Ordinal.index(src.ty)
+        if f.ty.to_u64() >= types.len() || t >= sig.types.nodes.len() || src.private != f.private ||
+            (f.name != "" && f.name != src.name) { return .None }
+        let ty = types[f.ty.to_u64()]
+        match (sig.types.nodes[t], ty) {
+            (.Bool, .Bool) | (.Unit, .Unit) => ()
+            (.Int { bits, signed }, .Scalar { scalar }) if !compiler.is_float(scalar) &&
+                compiler.is_signed_int(scalar) == signed && compiler.bit_width(scalar) == bits.to_u64() => ()
+            _ => return .None
+        }
+        // Keep a private field's position but expose neither its name nor
+        // its value, including through a numeric projection.
+        payload.push(blood.smt.ExitField { name: if src.private { "" } else { src.name.clone() }, ty: ty.clone() })
+    }
+    let meta = ContractFailureRow { variant, owner: hash.hex(), fields: [x.name.clone() for x in payload] }
+    .Some((move meta, move payload))
+}
+
+priv fn contract_exit_policy(
+    prog: blood.query.ClosedBundle, content: blood.Hash, pr: blood.smt.Proc, names: Vec<blood.smt.Param>, source: ContractExits, spec: blood.drive_core.ExitSpec,
+) -> blood.smt.ExitPromises fails { blood.smt.InvalidExit } {
+    let params: Vec<blood.smt.ExitField> = []
+    for i in 0..pr.f.params.len() {
+        let ty = pr.f.params[i].ty.to_u64()
+        if i >= names.len() || ty >= pr.types.len() { fail blood.smt.InvalidExit { reason: "missing typed parameter" } }
+        params.push(blood.smt.ExitField { name: names[i].name.clone(), ty: pr.types[ty].clone() })
+    }
+    let policy = blood.smt.ExitPromises { stamp: source.stamp, only_errors: spec.only_errors }
+    let tree = source.file.tree
+    if spec.success is .Some(id) { policy.success = .Some(blood.smt.exit_predicate(tree, id, params, .None)?) }
+    if spec.errors is .Some(rows) {
+        if !blood.smt.failure_abi(pr) { fail blood.smt.InvalidExit { reason: "expected a concrete typed failure ABI" } }
+        let errors: Vec<blood.smt.FailurePromise> = []
+        for r in rows {
+            let .Some((_, payload)) = exit_payload(prog, content, pr, r.variant) else {
+                fail blood.smt.InvalidExit { reason: "unknown or unsupported failure variant ${r.variant}" }
+            }
+            let promise = blood.smt.FailurePromise { variant: r.variant }
+            if r.permitted is .Some(id) { promise.permitted = .Some(blood.smt.exit_predicate(tree, id, params, .None)?) }
+            if r.post is .Some(id) { promise.post = .Some(blood.smt.exit_predicate(tree, id, params, .Some(move payload))?) }
+            if r.writes is .Some(writes) {
+                let allow: Vec<u32> = []
+                for name in writes {
+                    let hits = [i for i in 0..params.len() if params[i].name == name]
+                    if hits.len() != 1 || !(pr.f.params[hits[0]].convention is .Inout) {
+                        fail blood.smt.InvalidExit { reason: "expected a unique mutable parameter '$name'" }
+                    }
+                    allow.push(hits[0].to_u32())
+                }
+                promise.writes = .Some(move allow)
+            }
+            errors.push(move promise)
+        }
+        policy.errors = .Some(move errors)
+    }
+    policy
+}
+
+priv fn contract_bind_exits(
+    prog: blood.query.ClosedBundle, units: Vec<ContractUnit>, mut bodies: ContractBodies, sites: ImportSites, rep: ContractReport, source: ContractExits,
+) -> Result<(), str> {
+    for spec in source.file.specs {
+        let found: Option<u64> = .None
+        for i in 0..rep.scope.len() {
+            let m = rep.scope[i]
+            if m.id == spec.member || m.name == spec.member {
+                if found is .Some { return .Err("ambiguous exit selector '${spec.member}', use the exact member ID") }
+                found = .Some(i)
+            }
+        }
+        let member = found ?? return .Err("unknown exit selector '${spec.member}'")
+        let m = rep.scope[member]
+        if m.source is .None || m.kind == "closure" || m.reason != "" || (spec.signature != "" && spec.signature != m.signature) {
+            return .Err("excluded member or stale signature for '${spec.member}'")
+        }
+        let unit = for i in 0..units.len() { if units[i].member == member { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        let at = unit ?? return .Err("no linked body for '${spec.member}'")
+        let pr = bodies.program.procs[at]
+        if pr.promises is .Some { return .Err("duplicate exit policy for '${spec.member}'") }
+        let plan = contract_plan(at, member, pr.laws.params, contract_context(sites, units[at].def, m))
+        let policy = try { contract_exit_policy(prog, prog.units[units[at].ui].content, pr, plan.params, source, spec)? } catch {
+            blood.smt.InvalidExit { reason } => return .Err("invalid exit policy for '${spec.member}' ($reason)")
+        }
+        bodies.program.procs[at].promises = .Some(move policy)
+    }
+    .Ok(())
+}
+
+priv fn contract_exit_checks(mut d: ContractDef, at: ContractPoint, member: ContractMember, pr: blood.smt.Proc, block: Option<u32>) {
+    for point in pr.exit_checks(block) {
+        let .Exit { claim, .. } = point.role else { continue }
+        let i = d.goals.len()
+        contract_expect(mut d, at, point.key(), .Safety, claim.description(), EXIT_POLICY)
+        if member.source is .Some(s) { d.goals[i].origin = contract_origin(s.key, point.key()) }
+    }
+}

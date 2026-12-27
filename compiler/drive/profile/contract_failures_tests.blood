@@ -1,0 +1,43 @@
+namespace blood.drive;
+
+test "inventory separates typed errors, success witnesses and unmodelled payloads" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "contract-failures")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 125)?
+        b2b_put("$dir/ws", "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put("$dir/ws", "src/failures.blood", """
+            namespace app;
+            pub struct Bad { code: u64 }
+            pub struct Nested { inner: Bad }
+            pub fn read(flag: bool) -> u64 fails { Bad } {
+                if flag { fail Bad { code: 3u64 } }
+                7u64
+            }
+            pub fn recover(flag: bool) -> u64 {
+                try { read(flag)? } catch { Bad { code } => code }
+            }
+            pub fn reject() -> u64 fails { Bad } { fail Bad { code: 3u64 } }
+            pub fn nested() -> u64 fails { Nested } { fail Nested { inner: Bad { code: 1u64 } } }
+            """)
+        let listed = contract_inventory_run(dir, id, ["proof", "--list", "app.read", "app.recover", "app.reject", "app.nested"])?
+        if listed.code != 0 { let _ = dbg(listed.text.clone()); assert false; return }
+        let rep = std.json.decode<ContractReport>(listed.text.trim())?
+        assert contract_reconciled(rep)
+        for name in ["app.read", "app.recover", "app.reject"] {
+            let m = for member in rep.scope { if member.name == name { break member.clone() } } else { assert false; return }
+            if m.limitation != "" || m.coverage == "unsupported" { let _ = dbg(m); assert false; return }
+            assert rep.defs.any(|d| d.id == m.id && d.goals.any(|g| g.clause == "exit" && g.origin != ""))
+            let .Some(src) = m.source else { assert false; return }
+            if name == "app.recover" {
+                assert src.failures.any(|site| site.kind == "fallible" && site.rows == [1])
+            } else {
+                assert m.premises.any(|line| line.contains("Return tag 0"))
+                assert src.failures.any(|site| site.kind == "raise" && site.rows == [1])
+            }
+        }
+        assert rep.defs.any(|d| d.name == "app.nested" && d.goals.any(|g| g.clause == "unsupported" && g.operation.contains("failure")))
+    }
+}

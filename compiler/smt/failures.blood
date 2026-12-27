@@ -1,0 +1,85 @@
+/// Failure lowering returns a synthetic enum. The callee must keep every
+/// return and its memory together until the caller switches on the tag.
+/// Only tag zero is a successful return of the source function itself.
+namespace blood.smt;
+
+/// Accept the direct wrapper emitted by lower_wrap. A plain user enum has
+/// no failure ABI, even if it happens to use exactly the same variant names.
+pub fn result_row(f: compiler.BirFunction, b: u64) -> Option<u32> {
+    if b >= f.blocks.len() { return .None }
+    let .Return { value, .. } = f.blocks[b].term else { return .None }
+    let .Some(decl) = f.fails else { return .Some(0) }
+    if value.to_u64() >= f.reg_types.len() || f.reg_types[value.to_u64()] != f.return_type { return .None }
+    for inst in f.blocks[b].insts {
+        if inst.op is .MakeEnum { dst, enum_hash, variant_idx, fields } && dst == value {
+            let i = variant_idx.to_u64()
+            if decl.def != enum_hash || i >= decl.variants.len() || fields.len() != 1 ||
+                decl.variants[i].fields.len() != 1 || fields[0].to_u64() >= f.reg_types.len() ||
+                f.reg_types[fields[0].to_u64()] != decl.variants[i].fields[0].ty { return .None }
+            return .Some(variant_idx)
+        }
+    }
+    .None
+}
+
+/// Check the complete lowered result layout and the exit mapping before
+/// using it in the inventory or in a symbolic reachability claim.
+pub fn failure_abi(pr: Proc) -> bool {
+    let f = pr.f
+    let .Some(decl) = f.fails else { return false }
+    let .Enum { def } = node(pr.types, f.return_type) else { return false }
+    if def != decl.def || decl.group.len() != 0 || decl.repr != .Default || decl.align != 0 ||
+        decl.linear || decl.copy || decl.variants.len() < 2 { return false }
+    for i in 0..decl.variants.len() {
+        let v = decl.variants[i]
+        if v.fields.len() != 1 || v.field_ranges.len() != 1 || v.field_ranges[0] is .Some ||
+            v.fields[0].ty.to_u64() >= pr.types.len() || v.fields[0].align != 0 || v.fields[0].private { return false }
+        if i == 0 {
+            if v.name != "Ok" || v.fields[0].name != "value" { return false }
+        } else if v.name != "Err_$i" || v.fields[0].name != "error" { return false }
+    }
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].term is .Return && result_row(f, b) is .None { return false }
+    }
+    true
+}
+
+/// Refinements describe the success payload of the source signature.
+/// The physical enum is never itself an integer.
+pub fn Proc.success_scalar(pr: Proc) -> Option<compiler.BirScalar> {
+    let .Some(decl) = pr.f.fails else { return pr.integer_type(pr.f.return_type) }
+    if decl.variants.len() < 2 || decl.variants[0].fields.len() != 1 { return .None }
+    pr.integer_type(decl.variants[0].fields[0].ty)
+}
+
+/// Restrict exact witnesses to locally constructed scalar values, such as
+/// an error record with an integer code. An opaque aggregate is not evidence.
+priv fn scalar_record(v: Val) -> bool {
+    v is .Rec { fields } && !fields.any(|x| !(x is .Unit | .Bool | .Int))
+}
+
+priv fn exact_variant(v: Val) -> bool {
+    let .Var { alts, .. } = v else { return false }
+    alts.len() != 0 && !alts.any(|a| a.fields.len() != 1 ||
+        (!(a.fields[0] is .Unit | .Bool | .Int) && !scalar_record(a.fields[0])))
+}
+
+/// The callee's final slot may be written back directly only for a unique
+/// scalar place. Other paths require alias or projection reasoning.
+pub fn scalar_inout(pr: Proc, args: Vec<compiler.BirCallArg>) -> bool {
+    if !args.any(|a| a is .ByValue { convention: .Inout, .. } | .ByPlace { convention: .Inout, .. }) { return true }
+    let writes = Set.new<u32>()
+    for arg in args {
+        if arg is .ByValue { convention: .Inout, .. } { return false }
+        let .ByPlace { place, convention: .Inout } = arg else { continue }
+        if place.projections.len() != 0 || place.root.to_u64() >= pr.f.slots.len() { return false }
+        let ty = pr.f.slots[place.root.to_u64()].ty.to_u64()
+        if ty >= pr.types.len() || !(pr.types[ty] is .Unit | .Bool ||
+            (pr.types[ty] is .Scalar { scalar } && !compiler.is_float(scalar))) { return false }
+        if !writes.insert(place.root) { return false }
+    }
+    for arg in args {
+        if arg is .ByPlace { place, convention } && !(convention is .Inout) && writes.contains(place.root) { return false }
+    }
+    true
+}

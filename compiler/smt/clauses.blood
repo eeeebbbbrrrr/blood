@@ -37,7 +37,12 @@ priv fn clause_walk(f: compiler.BirFunction, edges: Vec<Vec<u32>>) -> Option<Cla
         let passed = phase[b]
         let term = f.blocks[b].term
         out.entry[b] = passed < pre
-        if clause_trap(term) || (term is .Return && passed != total) { return .None }
+        if clause_trap(term) { return .None }
+        if term is .Return {
+            let row = result_row(f, b)?
+            // Typed errors leave after entry checks, bypassing success clauses.
+            if passed != (if row == 0 { total } else { pre }) { return .None }
+        }
         let stop: Option<u32> = .None
         if term is .Branch { then_bb, else_bb, .. } {
             let trap = else_bb.to_u64()

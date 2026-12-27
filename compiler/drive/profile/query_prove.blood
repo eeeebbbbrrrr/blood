@@ -418,6 +418,13 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     // Strict acceptance always needs a fresh inventory and fresh solver answers.
     let strict = contracts is .Some(o) && o.strict
     let listed = contracts is .Some(o) && o.list
+    let exit_source: Option<ContractExits> = .None
+    if contracts is .Some(o) && o.exits != "" {
+        match contract_read_exits(root, o.exits) {
+            .Ok(value) => exit_source = .Some(move value)
+            .Err(why) => return contract_error("invalid_exits", why, fmt)
+        }
+    }
     let observed_at = std.rt.monotonic_ns()
     let replaying = contracts is .Some(o) && o.replay != ""
     let kept = proof_cache(if strict || replaying { "" } else { inv.db.clone() }, inv.frozen, identity.image)
@@ -425,6 +432,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         ok: true, strict, listed, targets: targets.clone(), target: triple,
         snapshot: sources.hex(), instance: if contracts is .Some(o) { o.instance.clone() } else { "" },
         no_wrap: if contracts is .Some(o) { o.no_wrap.clone() } else { [] },
+    }
+    if exit_source is .Some(e) {
+        contract_rep.exit_digest = e.stamp.hex()
+        contract_rep.snapshot = blood.digest("blood.proof.exit-snapshot.v1", blood_core.packed((sources, e.stamp))).hex()
     }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
     // Reading every file's source costs as much as the rest of a small run, so read only what the
@@ -632,7 +643,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 .Ok(value) => value
                 .Err(why) => return contract_error("invalid_scope", why, fmt)
             }
-            let origins = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep)? } catch {
+            let source_names = try { contract_sources(mut cs, units, bodies, sites, mut contract_rep)? } catch {
+                fault => return qv2_b2b_qfault(fault, fmt)
+            }
+            if exit_source is .Some(source) &&
+                contract_bind_exits(prog, units, mut bodies, sites, contract_rep, source) is .Err(why) {
+                return contract_error("invalid_exits", why, fmt)
+            }
+            let origins = try { contract_manifest(mut cs, prog, units, bodies, sites, mut contract_rep, .Some(move source_names))? } catch {
                 fault => return qv2_b2b_qfault(fault, fmt)
             }
             if origins.len() != 0 {
@@ -660,7 +678,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let report_key = proof_report_key(kept, opts, solvers, report_facts)
             if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep)
                 && !rep.strict && rep.listed == opts.list && rep.snapshot == contract_rep.snapshot && rep.target == contract_rep.target
-                && rep.manifest == contract_rep.manifest && rep.instance == opts.instance && rep.targets == targets
+                && rep.exit_digest == contract_rep.exit_digest && rep.manifest == contract_rep.manifest && rep.instance == opts.instance && rep.targets == targets
                 && rep.unchecked == (if opts.list { rep.expected } else { 0 }) && contract_reconciled(rep) {
                 if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
                 let reused = rep.clone()
@@ -716,6 +734,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     if contracts is .Some(_) {
         if replaying { return contract_error("invalid_scope", "no replayable goal in the selected scope", fmt) }
         if contract_rep.instance != "" { return contract_error("invalid_scope", "no concrete instance in the selected scope", fmt) }
+        if exit_source is .Some { return contract_error("invalid_exits", "no linked body for the exit policy", fmt) }
         if contract_rep.no_wrap.len() != 0 { return contract_error("invalid_scope", "no wrapping operation in the selected scope", fmt) }
         contract_freeze(mut contract_rep)
         if !contract_reconciled(contract_rep) { return qv2_b2b_host_fault("proof: invalid obligation inventory", fmt) }

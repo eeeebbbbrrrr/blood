@@ -13,6 +13,7 @@ pub enum SafetyRole {
     TestCheck
     Trap { kind: compiler.BirTrapKind }
     Refinement { crossing: Crossing }
+    Exit { claim: ExitClaim, stamp: blood.Hash }
 }
 
 @derive(Copy, Eq, bind.Pack)
@@ -46,6 +47,18 @@ pub fn SafetyPoint.key(point: SafetyPoint) -> str {
             _ => ""
         }
     }
+    if point.role is .Exit { claim, stamp } {
+        if point.inst is .Some { return "" }
+        let scope = "exits/${stamp.hex()}"
+        return match claim {
+            .Total | .Conditional if point.block == 0 => "$scope/success"
+            .ErrorsOnly if point.block == 0 => "$scope/errors-only"
+            .Permit { variant } => "$scope/${point.block}/$variant/allowed"
+            .Post { variant } => "$scope/${point.block}/$variant/post"
+            .Writes { variant } => "$scope/${point.block}/$variant/writes"
+            _ => ""
+        }
+    }
     let i = point.inst ?? return ""
     let op = "op/${point.block}/$i"
     match point.role {
@@ -56,7 +69,7 @@ pub fn SafetyPoint.key(point: SafetyPoint) -> str {
         .Utf8 => "$op/utf8"
         .Runtime => "$op/trap"
         .TestCheck => "$op/test"
-        .Trap | .Refinement => ""
+        .Trap | .Refinement | .Exit => ""
     }
 }
 

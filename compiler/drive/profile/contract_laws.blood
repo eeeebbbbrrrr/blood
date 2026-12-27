@@ -99,7 +99,7 @@ priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, pr: 
         match sig.node {
             .Fn { params, ret, .. } if params.len() == count => {
                 let args = [contract_rule(prog.sigs, row, sig.types, params[i].ty, pr.integer_type(pr.f.params[i].ty)) for i in 0..count]
-                let result = contract_rule(prog.sigs, row, sig.types, ret, pr.integer_type(pr.f.return_type))
+                let result = contract_rule(prog.sigs, row, sig.types, ret, pr.success_scalar())
                 return blood.smt.Refinements { params: move args, result }
             }
             .Refined { base, .. } if count == 1 => {
@@ -145,7 +145,7 @@ priv fn contract_crossings(mut d: ContractDef, p: ContractPoint, pr: blood.smt.P
         contract_expect(mut d, p, c.point.key(), .Safety, what, mode)
         if crossing is .Argument { index } {
             d.goals[at].ordinal = .Some(index.to_u64())
-        } else if source is .Some(s) && refined_return_rank(s, origin) is .Some(rank) {
+        } else if source is .Some(s) && refined_return_rank(s, origin, blood.smt.result_row(pr.f, b)) is .Some(rank) {
             let role = blood.digest("blood.proof.refinement.v1", blood_core.packed(crossing)).hex()
             d.goals[at].ordinal = .Some(rank)
             d.goals[at].origin = contract_origin(s.key, role, "", .Some(rank))
@@ -155,7 +155,19 @@ priv fn contract_crossings(mut d: ContractDef, p: ContractPoint, pr: blood.smt.P
 
 /// The checked postcondition join has a single result binding. Without
 /// that join, match the returning expression to a unique checked exit.
-priv fn refined_return_rank(source: ContractSource, origin: Option<u32>) -> Option<u64> {
+priv fn refined_return_rank(source: ContractSource, origin: Option<u32>, row: Option<u32>) -> Option<u64> {
+    if row is .Some(error) && error != 0 {
+        let expr = origin ?? return .None
+        let rank: Option<u64> = .None
+        for i in 0..source.failures.len() {
+            let site = source.failures[i]
+            if site.kind == "raise" && site.expr == expr && site.rows == [error.to_u64()] {
+                if rank is .Some { return .None }
+                rank = .Some(source.returns.len() + 1 + i)
+            }
+        }
+        return rank
+    }
     if source.result is .Some { return .Some(0) }
     let expr = origin ?? return .None
     let rank: Option<u64> = .None

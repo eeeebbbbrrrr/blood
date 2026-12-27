@@ -18,6 +18,7 @@ pub struct ContractOptions {
     instance: str = ""
     /// Optional absence of overflow at specific wrapping operations.
     no_wrap: Vec<str> = []
+    exits: str = ""
 }
 
 /// One part of an input, such as `cents` or `xs.len()`, and its value.
@@ -89,6 +90,7 @@ pub struct ContractReport {
     listed: bool = false
     targets: Vec<str>
     target: str = ""
+    exit_digest: str = ""
     snapshot: str = ""
     no_wrap: Vec<str> = []
     instance: str = ""
@@ -164,7 +166,15 @@ priv fn contract_bodies(
         rep.scope[u.member].file = prof_k2_site_path(sites, u.def)
         // A lifted closure has no independent caller signature. Its parameters stay vague.
         if rep.scope[u.member].kind != "closure" {
-            body.laws = contract_rules(prog, prog.units[u.ui].content, body)
+            let content = prog.units[u.ui].content
+            body.laws = contract_rules(prog, content, body)
+            if body.f.fails is .Some(decl) && blood.smt.failure_abi(body) {
+                for i in 1..decl.variants.len() {
+                    if exit_payload(prog, content, body, i.to_u32()) is .Some((row, _)) {
+                        rep.scope[u.member].failure_rows.push(move row)
+                    }
+                }
+            }
         }
         bodies.program.procs.push(move body)
     }

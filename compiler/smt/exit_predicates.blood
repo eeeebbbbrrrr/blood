@@ -1,0 +1,159 @@
+/// Only pure, total comparisons may enter an exit policy. The decoder
+/// supplies one field table per concrete error, never a union of variants.
+namespace blood.smt;
+
+pub struct ExitField { name: str, ty: compiler.BirTypeNode }
+
+priv enum ExitOperand {
+    Initial { index: u64 }
+    Final { index: u64 }
+    Field { index: u64 }
+    Constant { value: Val }
+}
+
+priv struct ExitValue { sort: LogicalSort, operand: ExitOperand }
+
+priv enum ExitOp {
+    Condition { arg: ExitValue }
+    Compare { left: ExitValue, op: compiler.BirBinOp, right: ExitValue }
+    And, Or, Not
+}
+
+/// Constructor-private postfix code binds operands to checked indices.
+pub struct ExitPredicate { priv code: Vec<ExitOp> }
+
+pub struct InvalidExit { reason: str }
+priv fn invalid_exit(reason: str) -> InvalidExit { InvalidExit { reason: reason.clone() } }
+
+priv fn exit_var(fields: Vec<ExitField>, name: str, initial: bool, error: bool) -> ExitValue fails { InvalidExit } {
+    let at: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].name != "" && (fields[i].name == name || (error && name == "$i")) {
+            if at is .Some { fail invalid_exit("ambiguous exit operand '$name'") }
+            at = .Some(i)
+        }
+    }
+    let index = at ?? fail invalid_exit("unknown exit operand '$name'")
+    let sort: LogicalSort = match fields[index].ty {
+        .Bool => .Bool
+        .Scalar { scalar } => machine_sort(scalar)
+        _ => .Unsupported
+    }
+    if !(sort is .Machine | .Bool) { fail invalid_exit("exit operands must be Boolean or integer scalars") }
+    let operand: ExitOperand = if error { .Field { index } } else if initial { .Initial { index } } else { .Final { index } }
+    ExitValue { sort, operand }
+}
+
+priv fn exit_literal(spelling: str, negative: bool, sort: LogicalSort) -> ExitValue fails { InvalidExit } {
+    if !negative && (spelling == "true" || spelling == "false") {
+        return ExitValue { sort: .Bool, operand: .Constant { value: .Bool { t: spelling.clone() } } }
+    }
+    let .Machine { bits, signed } = sort else { fail invalid_exit("put the typed operand on the left of an integer comparison") }
+    let parsed: Option<u64> = try std.num.parse_u64(spelling)
+    let n = parsed ?? fail invalid_exit("expected a decimal integer literal")
+    let max = if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    let half = 1u64 << (bits - 1)
+    if (negative && (!signed || n > half)) || (!negative && ((signed && n >= half) || n > max)) {
+        fail invalid_exit("integer outside the exit operand's machine range")
+    }
+    let raw = if negative && n != 0 { max - (n - 1) } else { n }
+    ExitValue { sort, operand: .Constant { value: .Int { bits, signed, t: bv(raw, bits) } } }
+}
+
+priv fn exit_operand(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<ExitField>, fields: Option<Vec<ExitField>>, sort: LogicalSort) -> ExitValue fails { InvalidExit } {
+    match tree.exprs[id.index()].kind {
+        .Path { name } => return exit_var(params, name, fields is .None, false)?
+        .Lit { spelling } => {
+            if spelling.starts_with("-") { return exit_literal(spelling[1..spelling.len()].clone(), true, sort)? }
+            return exit_literal(spelling, false, sort)?
+        }
+        .Unary { op: .Neg, operand } => if tree.exprs[operand.index()].kind is .Lit { spelling } {
+            return exit_literal(spelling, true, sort)?
+        }
+        .Call { callee, args, type_args } => if args.len() == 1 && type_args.len() == 0 && args[0].binder is .View &&
+            tree.exprs[callee.index()].kind is .Path { name: "old" } && tree.exprs[args[0].value.index()].kind is .Path { name } {
+            return exit_var(params, name, true, false)?
+        }
+        .Field { base, name } => if fields is .Some(payload) && tree.exprs[base.index()].kind is .Path { name: "error" } {
+            return exit_var(payload, name, false, true)?
+        }
+        _ => ()
+    }
+    fail invalid_exit("expected a parameter, old(parameter), literal or field of this error")
+}
+
+priv fn exit_compile(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<ExitField>, fields: Option<Vec<ExitField>>,
+                     depth: u64, mut code: Vec<ExitOp>) fails { InvalidExit } {
+    if depth > 32 || code.len() >= 256 { fail invalid_exit("exit predicate is too large") }
+    match tree.exprs[id.index()].kind {
+        .Binary { op, lhs, rhs } if op is .And | .Or => {
+            exit_compile(tree, lhs, params, fields, depth + 1, mut code)?
+            exit_compile(tree, rhs, params, fields, depth + 1, mut code)?
+            code.push(if op is .And { .And } else { .Or })
+        }
+        .Unary { op: .Not, operand } => {
+            exit_compile(tree, operand, params, fields, depth + 1, mut code)?
+            code.push(.Not)
+        }
+        .Binary { op, lhs, rhs } => {
+            let left = exit_operand(tree, lhs, params, fields, .Unsupported)?
+            let right = exit_operand(tree, rhs, params, fields, left.sort)?
+            if left.sort != right.sort { fail invalid_exit("different types in exit comparison") }
+            let comparison: compiler.BirBinOp = match op {
+                .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, .Ge => .Ge
+                _ => fail invalid_exit("unsupported exit comparison")
+            }
+            if left.sort is .Bool && !(comparison is .Eq | .Ne) { fail invalid_exit("unordered Boolean operands") }
+            code.push(.Compare { left, op: comparison, right })
+        }
+        _ => {
+            let arg = exit_operand(tree, id, params, fields, .Bool)?
+            if !(arg.sort is .Bool) { fail invalid_exit("expected a Boolean exit predicate") }
+            code.push(.Condition { arg })
+        }
+    }
+}
+
+pub fn exit_predicate(tree: blood.Surface, id: blood.SurfaceExprId, params: Vec<ExitField>,
+                      fields: Option<Vec<ExitField>>) -> ExitPredicate fails { InvalidExit } {
+    let code: Vec<ExitOp> = []
+    exit_compile(tree, id, params, fields, 0, mut code)?
+    ExitPredicate { code: move code }
+}
+
+priv fn exit_value(v: ExitValue, f: compiler.BirFunction, args: Vec<Val>, st: State, payload: Vec<Val>) -> Option<str> {
+    let value = match v.operand {
+        .Constant { value } => value.clone()
+        .Initial { index } if index < args.len() => args[index].clone()
+        .Final { index } if index < f.params.len() && f.params[index].slot.to_u64() < st.slots.len() => st.slots[f.params[index].slot.to_u64()].value.clone()
+        .Field { index } if index < payload.len() => payload[index].clone()
+        _ => return .None
+    }
+    match value {
+        .Bool { t } if v.sort is .Bool => .Some(t.clone())
+        .Int { t, bits, signed } if v.sort == .Machine { bits, signed } => .Some(t.clone())
+        _ => .None
+    }
+}
+
+priv fn exit_test(mut ex: Ex, pred: ExitPredicate, f: compiler.BirFunction, args: Vec<Val>, st: State, payload: Vec<Val>) -> Option<str> {
+    let stack: Vec<str> = []
+    for inst in pred.code {
+        match inst {
+            .Condition { arg } => stack.push(exit_value(arg, f, args, st, payload) ?? return .None)
+            .Compare { left, op, right } => {
+                let a = exit_value(left, f, args, st, payload) ?? return .None
+                let b = exit_value(right, f, args, st, payload) ?? return .None
+                let .Bool { t } = compare(mut ex, op, a, b, left.sort is .Machine { signed: true, .. }) else { return .None }
+                stack.push(t)
+            }
+            .Not => { let a = stack.pop() ?? return .None; stack.push(negate(a)) }
+            .And | .Or => {
+                let b = stack.pop() ?? return .None
+                let a = stack.pop() ?? return .None
+                stack.push(if inst is .And { both(mut ex, a, b) } else { define_bool(mut ex, "(or $a $b)") })
+            }
+        }
+    }
+    if stack.len() == 1 { .Some(stack[0].clone()) } else { .None }
+}

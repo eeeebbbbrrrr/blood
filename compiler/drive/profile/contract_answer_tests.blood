@@ -101,3 +101,40 @@ test "static bits do not establish support for a floating point constant" {
     assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 2, def_hash: 0 }) is .Evidence { need: .Constant }
     assert blood.link.proof_op(pr.f, pr.types, .LoadConstDef { dst: 3, def_hash: 0 }) is .Unsupported
 }
+
+test "entry safety requires all and only the numbered guards from that call" {
+    let key = blood.smt.evaluation_key(0, 1)
+    let d = ContractDef { id: "caller", name: "app.caller", file: "calls.blood", goals: [] }
+    let point = ContractPoint { file: "calls.blood", line: 7, col: 5, located: true }
+    contract_expect(mut d, point, key, .RequiresSafety, "precondition evaluation")
+    let entry = blood.smt.Goal { key: key.clone(), site: .Some(3), known: 0, reach: "true", bad: "false",
+        kind: .CallEntry { callee: "callee", expected: 2 } }
+    let first = blood.smt.Goal { kind: .RequiresTrap { callee: "callee", ordinal: 0 }, ..entry.clone() }
+    let second = blood.smt.Goal { kind: .RequiresTrap { callee: "callee", ordinal: 1 }, ..entry.clone() }
+    let enc = blood.smt.Encoding { text: "", inputs: [], goals: [first.clone(), second.clone(), entry.clone()] }
+    let cases: Vec<(blood.smt.Verdict, str)> = [
+        (.Proved, "proved"), (.Unreachable, "proved"), (.Refuted { inputs: [] }, "refuted"),
+        (.Open, "unknown"), (.Unknown { why: "unsupported helper" }, "unknown")
+    ]
+    for (answer, expected) in cases {
+        let record = d.clone()
+        assert contract_record(mut record, enc, [.Proved, answer.clone(), .Proved], []) is .Ok(_)
+        let g = record.goals[0]
+        assert g.verdict == expected && contract_terminal(g) && g.line == 7 && g.col == 5
+        if expected == "refuted" { assert g.note.contains("traps") }
+    }
+    let record = d.clone()
+    assert contract_record(mut record, enc, [.Proved, .Proved, .Unreachable], []) is .Err(_)
+    enc.goals[0].blocked = .Some("incomplete entry")
+    assert contract_record(mut record, enc, [.Proved, .Proved, .Proved], []) is .Err(_)
+    enc.goals = [first.clone(), entry.clone()]
+    assert contract_record(mut record, enc, [.Proved, .Proved], []) is .Err(_)
+    enc.goals = [first.clone(), first.clone(), entry.clone()]
+    assert contract_record(mut record, enc, [.Proved, .Proved, .Proved], []) is .Err(_)
+    enc.goals = [first.clone(), second.clone()]
+    assert contract_record(mut record, enc, [.Proved, .Proved], []) is .Err(_)
+    enc.goals = [first, blood.smt.Goal { site: .Some(8), ..second }, entry.clone()]
+    assert contract_record(mut record, enc, [.Proved, .Proved, .Proved], []) is .Err(_)
+    enc.goals = [blood.smt.Goal { kind: .CallEntry { callee: "callee", expected: 0 }, ..entry }]
+    assert contract_record(mut d, enc, [.Proved], []) is .Ok(_) && d.goals[0].verdict == "proved"
+}

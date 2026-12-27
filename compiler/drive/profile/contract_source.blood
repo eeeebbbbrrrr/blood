@@ -181,24 +181,19 @@ priv fn contract_ordinal(sites: Vec<ContractClauseSite>, expr: Option<u32>) -> O
     at
 }
 
-/// Require a one-to-one correspondence with the checked declaration. Counting
-/// lowered traps alone would accept a duplicate in place of a missing clause.
+/// Compare the order on successful paths, independent of block numbering.
+/// Counting traps misses reordered clauses and returns bypassing a check.
 priv fn contract_corresponds(source: ContractSource, f: compiler.BirFunction) -> bool {
     if source.params.len() != f.params.len() { return false }
-    let pre: Set<u64> = []
-    let post: Set<u64> = []
-    for b in f.blocks {
-        match b.term {
-            .Trap { kind: .RequiresViolation, origin } => {
-                let .Some(i) = contract_ordinal(source.pre, origin) else { return false }
-                if !pre.insert(i) { return false }
-            }
-            .Trap { kind: .EnsuresViolation, origin } => {
-                let .Some(i) = contract_ordinal(source.post, origin) else { return false }
-                if !post.insert(i) { return false }
-            }
-            _ => ()
-        }
+    let .Some((pre, post)) = blood.smt.clause_order(f) else { return false }
+    if pre.len() != source.pre.len() || post.len() != source.post.len() { return false }
+    for i in 0..pre.len() {
+        let .Trap { origin, .. } = f.blocks[pre[i].to_u64()].term else { return false }
+        if contract_ordinal(source.pre, origin) != .Some(i) { return false }
     }
-    pre.len() == source.pre.len() && post.len() == source.post.len()
+    for i in 0..post.len() {
+        let .Trap { origin, .. } = f.blocks[post[i].to_u64()].term else { return false }
+        if contract_ordinal(source.post, origin) != .Some(i) { return false }
+    }
+    true
 }

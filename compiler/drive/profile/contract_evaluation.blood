@@ -1,0 +1,51 @@
+/// A direct call contributes one entry probe and an ordered set of partial
+/// operations, including faults inside predicate helpers. Only a complete
+/// group can certify evaluation. Keep each question for precise diagnostics.
+namespace blood.drive;
+
+priv fn evaluation_rank(v: blood.smt.Verdict) -> u8 {
+    match v { .Refuted => 3, .Unknown => 2, .Open => 1, .Proved | .Unreachable => 0 }
+}
+
+/// Return an index into the original answer and route vectors. A refutation
+/// takes priority over an unanswered question. Ties keep the first witness.
+priv fn evaluation_answer(enc: blood.smt.Encoding, answers: Vec<blood.smt.Verdict>, rows: Vec<u64>) -> Option<u64> {
+    let first = enc.goals[rows[0]]
+    let name = match first.kind {
+        .RequiresTrap { callee, .. } | .CallEntry { callee, .. } => callee.clone()
+        _ => return .None
+    }
+    let entry: Option<u64> = .None
+    let count = 0u64
+    let reached = false
+    for i in rows {
+        let g = enc.goals[i]
+        if g.site != first.site || g.clause != first.clause || g.prior != first.prior { return .None }
+        match g.kind {
+            .CallEntry { callee, .. } => {
+                if entry is .Some || callee != name || answers[i] is .Refuted { return .None }
+                entry = .Some(i)
+            }
+            .RequiresTrap { callee, ordinal } => {
+                if callee != name || ordinal != count { return .None }
+                count += 1
+                if answers[i] is .Refuted | .Proved { reached = true }
+            }
+            _ => return .None
+        }
+    }
+    let at = entry?
+    let .CallEntry { expected, .. } = enc.goals[at].kind else { return .None }
+    if count != expected { return .None }
+    if answers[at] is .Unreachable {
+        // A dead call cannot have a reached guard. An unanswered guard
+        // on such a path does not require independent reachability.
+        if reached { return .None }
+        return .Some(at)
+    }
+    let selected = at
+    for i in rows {
+        if evaluation_rank(answers[i]) > evaluation_rank(answers[selected]) { selected = i }
+    }
+    .Some(selected)
+}

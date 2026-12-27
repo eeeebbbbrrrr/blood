@@ -1,0 +1,24 @@
+/// Opt-in, late replay. The original still owns its checked body if
+/// either reconstruction or the ordinary post-edit verifier refuses.
+namespace blood.prove;
+
+/// Accept evidence for exactly one U32 division in this concrete unit.
+/// No argument, predicate, memory operation or control-flow edge is
+/// folded. A failed proof changes neither diagnostics nor the unit.
+pub fn replay_division(move original: VerifiedUnit, evidence: Vec<u8>) -> VerifiedUnit {
+    if evidence.is_empty() { return move original }
+    let .Some((block, step)) = replay_guard(original.input, evidence) else { return move original }
+    let b = block.to_u64()
+    let i = step.to_u64()
+    let f = original.input.function
+    if b >= f.blocks.len() || i >= f.blocks[b].insts.len() { return move original }
+    let .Binary { op: .IntDivChecked, operand_ty, dst, lhs, rhs } = f.blocks[b].insts[i].op
+        else { return move original }
+    if operand_ty.to_u64() >= original.input.types.len() ||
+        !(original.input.types[operand_ty.to_u64()] is .Scalar { scalar: .U32 }) { return move original }
+    let candidate = original.input.clone()
+    candidate.function.blocks[b].insts[i].op = .Binary { op: .IntDivNonZero, operand_ty, dst, lhs, rhs }
+    try { verify_direct_unit(move candidate)? } catch {
+        BirFault { .. } => move original
+    }
+}

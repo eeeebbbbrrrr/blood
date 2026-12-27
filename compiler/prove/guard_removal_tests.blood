@@ -1,0 +1,33 @@
+namespace blood.prove;
+
+priv fn division_rewrite(move unit: compiler.UnitInput, evidence: Vec<u8>) -> compiler.UnitInput fails { BirFault } {
+    let original = verify_direct_unit(move unit)?
+    replay_division(move original, evidence).into_input()
+}
+
+test "the only permitted change is one local nonzero opcode after all checks" {
+    let unit = guard_replay_unit()?
+    let .Some(w) = guard_evidence(unit, 0, 2) else { assert false; return }
+    let checked = division_rewrite(unit.clone(), [])?
+    let edited = division_rewrite(unit.clone(), w)?
+    assert edited.function.blocks[0].insts[2].op is .Binary { op: .IntDivNonZero, .. }
+    edited.function.blocks[0].insts[2].op = checked.function.blocks[0].insts[2].op.clone()
+    assert blood_core.packed(edited) == blood_core.packed(checked)
+    assert blood_core.packed(unit) == blood_core.packed(checked)
+}
+
+test "post-specialization evidence must be regenerated from the actual final unit" {
+    let unit = guard_replay_unit()?
+    let .Some(w) = guard_evidence(unit, 0, 2) else { assert false; return }
+    for changed in [
+        compiler.UnitInput { internal_call_sites: 2, ..unit.clone() }
+        compiler.UnitInput { internal_call_sites: 0, ..unit.clone() }
+        compiler.UnitInput { target: "x86_64-unknown-linux-gnu", ..unit.clone() }
+        guard_replay_unit(7)?
+        guard_replay_unit(0)?
+    ] {
+        let original = division_rewrite(changed.clone(), w)?
+        assert blood_core.packed(changed) == blood_core.packed(original)
+        assert original.function.blocks[0].insts[2].op is .Binary { op: .IntDivChecked, .. }
+    }
+}

@@ -97,17 +97,24 @@ Arithmetic guards have no independent solver discharge yet. No mode removes a ru
 
 ## Choosing a solver
 
-Blood ships no solver. `blood proof` searches `PATH` in the order below and skips missing
-programs. On macOS the host tool lookup can also try `xcrun --find` after a `PATH` miss.
-Pass `--solver A,B` to use only those programs, in that order. Each entry must
-resolve for a solve. A name containing a path separator selects that executable directly.
-`--list` needs no solver. Ordinary checks, tests and builds also run without one.
+Blood ships no solver. On macOS and Linux, `blood proof` searches absolute host
+`PATH` entries in the order below. Discovery skips paths through the project, relative
+directories, files with multiple links, and untrusted owners or writable components.
+A sticky shared ancestor may contain a private directory. Blood checks permissions
+and file identity during discovery. It does not lock a binary against replacement.
+
+Pass `--solver A,B` to select only those programs. Every selection must resolve.
+A path containing a directory separator explicitly trusts the named program,
+including a file inside the project. Use an absolute path to a trusted installation.
+Windows requires such an explicit native executable selection. A solver gets the
+privileges of the user running Blood. Process limits do not sandbox malicious code.
+`--list`, ordinary checks, tests and builds need no solver.
 
 | Executable name | Flags before the temporary `.smt2` file | Tested version for this protocol |
 |---|---|---|
 | `yices-smt2` | `--incremental` | Unverified |
 | `bitwuzla` | `--produce-models` | Unverified |
-| `z3` | None | 4.16.0, macOS arm64 |
+| `z3` | `-memory:512` | 4.16.0, macOS arm64 |
 | `cvc5` | `--incremental --produce-models` | Unverified |
 
 The [driver](../drive/profile/solvers.blood) selects flags by executable basename.
@@ -116,8 +123,28 @@ protocol on each optional backend release before relying on it.
 
 The first solver gets a one-second deadline per function and another second for a
 reachability follow-up if needed. The second gets four seconds per remaining batch.
-For each still-open goal all selected solvers race for up to five seconds. The first
-definite answer wins. A single incorrect backend can therefore change a verdict.
+Each remaining goal gets a race with up to five seconds per attempt. The first
+definite answer wins, so a single incorrect backend can change a verdict. At most
+eight workers run at once, further limited by the requested Blood job count. A free
+slot admits the next solver. A completed race cancels its outstanding processes.
+
+Solvers run with a private working directory, null stdin, a small replacement
+environment, and separate 4 MiB limits for stdout and stderr. A truncated reply
+cannot settle a goal. Blood checks the estimated size before building queries,
+allowing 16 MiB per script, 64 MiB per batch and 65,536 goals. Each pass can
+retain up to 64 MiB of reply text. The final retries share a 64 MiB script budget
+and a maximum of 65,536 launch attempts. Deadlines still apply to every process.
+
+The Z3 command sets its own memory limit. The driver also requests a 512 MiB
+child budget. On macOS and Linux this uses resident memory samples of the solver
+process. Brief spikes and memory used by other processes can escape sampling.
+On Windows a job limits committed memory before the child starts running.
+The proof driver watches for interrupt and termination signals while solving.
+A cancellation stops new launches and reaps active children. An interrupted
+batch does not publish a proof report or solver answers.
+
+Keep experimental wrappers simple. They receive no inherited application secrets
+or custom tool locations and must use absolute paths to any supporting programs.
 
 ### Reproducing the Z3 reference
 

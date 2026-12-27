@@ -1,0 +1,73 @@
+namespace blood.drive;
+
+test "query budgets and a zero worker count prevent dispatch" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-limit")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let s = sv_solver(dir, "solver", SV_PROVED)
+        assert solver_answers([s.clone()], dir, [sv_enc()], 0) is .Err(_)
+        let enc = sv_enc()
+        enc.text = std.text.repeat("a", SOLVER_SCRIPT_BYTES)
+        assert solver_answers([s], dir, [enc], 1) is .Err(why) && why.contains("limit")
+        assert !std.sys.Fs.exists("$dir/pids")?
+    }
+}
+
+test "task cancellation prevents a proof cache hit or process launch" {
+    if std.os.target() is .Windows | .Wasm || std.rt.fibers_active() { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-cancel")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let s = sv_solver(dir, "good", SV_PROVED)
+        assert pc_runs(dir, cache, s, sv_enc()) == 1
+        let interrupted: bool = scope {
+            std.tasks.scope_token().cancel()
+            let hit = proof_answers(cache, [s.clone()], dir, [sv_enc()], 1)
+            let fresh = solver_answers([s.clone()], dir, [sv_enc()], 1)
+            hit is .Err(msg) && msg.contains("cancelled") && fresh is .Err(reason) && reason.contains("cancelled")
+        }
+        assert interrupted && proof_cache_rows(cache).len() == 1
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len() == 1
+    }
+}
+
+test "oversized solver replies are never cached even after a plausible final marker" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-output")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        let flood = "dd if=/dev/zero bs=65536 count=65 2>/dev/null"
+        for stream in ["out", "err"] {
+            let body = if stream == "out" { "$SV_PROVED; $flood" } else { "$SV_PROVED; ( $flood ) >&2" }
+            let s = sv_solver(dir, stream, body)
+            let got = proof_answers(cache, [s], dir, [sv_enc()], 1)
+            assert got is .Err(why) && why.contains("output limit")
+            assert proof_cache_rows(cache).len() == 0
+        }
+    }
+}
+
+test "one slot serializes the retry group and a solver inherits no checkout secrets" {
+    if std.os.target() is .Windows { return }
+    provide { NoProofSignals, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-workers")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_TEST_SOLVER_SECRET"])
+        defer { bp_restore_env(env) }
+        blood.drive_core.host_setenv("BLOOD_TEST_SOLVER_SECRET", "not-for-solver")
+        let check = "test -z \"$$BLOOD_TEST_SOLVER_SECRET\" && test \"$$PWD\" = \"$dir\" && test \"$$HOME\" = \"$dir\" || exit 2"
+        let lock = "mkdir busy 2>/dev/null || { touch overlap; exit 2; }; sleep 0.05; rmdir busy"
+        let a = sv_solver(dir, "solver-a", "$check; $lock; $SV_UNKNOWN")
+        let b = sv_solver(dir, "solver-b", "$check; $lock; $SV_UNKNOWN")
+        let good = sv_solver(dir, "solver-c", "$check; $lock; $SV_PROVED")
+        let result = solver_answers([a, b, good], dir, [sv_enc()], 1)
+        assert result is .Ok(all) && all[0][0] is .Proved
+        assert !std.sys.Fs.exists("$dir/overlap")?
+        // First pass, separate reachability, fallback, then three retry lanes.
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of()).lines().len() == 6
+        assert !std.sys.Fs.exists("$dir/goal0-0.smt2")?
+    }
+}

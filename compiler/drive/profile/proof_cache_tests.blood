@@ -3,7 +3,7 @@ namespace blood.drive;
 
 priv fn proof_answers(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process } {
     let run = ProofMetrics {}
-    proof_run(cache, solvers, dir, encs, width, mut run)
+    proof_run(cache, solvers, dir, encs.clone(), width, mut run)
 }
 
 /// How often the solvers in `dir` have started once `e` is proved.

@@ -21,10 +21,15 @@ pub enum ParamRule {
 /// A parameter of the function being proved, as its source declares it.
 pub struct Param { name: str, rule: ParamRule }
 
+/// Audit records equivalence claims. Raw bypasses the term rewriter.
+@derive(Copy)
+pub enum Rewrites { Fold, Audit, Raw }
+
 /// Additional questions about which executions exist. Normal exits include
 /// separate reachability checks at calls with preconditions.
 @derive(Copy)
 pub struct Feasibility {
+    pub rewrites: Rewrites = .Fold
     pub domain: bool = false
     pub normal_exit: bool = false
     pub safety: bool = false
@@ -168,6 +173,9 @@ pub struct Goal {
 
 /// Everything one function needs from a solver run.
 pub struct Encoding {
+    /// The root tests whether any recorded replacement changes its value.
+    pub difference: Option<str> = .None
+    pub replacements: u64 = 0
     text: str
     inputs: Vec<Input>
     goals: Vec<Goal>

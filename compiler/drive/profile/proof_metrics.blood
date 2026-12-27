@@ -22,6 +22,8 @@ pub struct ProofMetrics {
     pub report_hit: bool = false
     pub answer_hits: u64 = 0
     pub batches: u64 = 0
+    pub replacement_checks: u64 = 0
+    pub replacement_batches: u64 = 0
     pub elapsed_ns: u64 = 0
     pub solve_ns: u64 = 0
     pub workers: u64 = 0

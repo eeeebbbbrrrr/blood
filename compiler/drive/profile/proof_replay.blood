@@ -1,0 +1,119 @@
+/// Reconstruct one question from checked compiler products. The result
+/// is a local diagnostic and never an acceptance record for the scope.
+namespace blood.drive;
+
+@derive(std.Json)
+priv struct ReplayQuery {
+    variant: str
+    verdict: str
+    request: str
+    script: str
+}
+
+@derive(std.Json)
+priv struct ReplayReport {
+    replay_version: u64 = 1
+    manifest: str
+    goal: str
+    target: str
+    compiler_id: str
+    tool_digests: Vec<str>
+    tools: Vec<SolverUsage>
+    theory: str = "QF_BV"
+    deadline_ms: u64 = SOLVER_RETRY_MS
+    memory_bytes: u64 = SOLVER_MEMORY_BYTES
+    stream_bytes: u64 = SOLVER_STREAM_BYTES
+    script_bytes: u64 = SOLVER_SCRIPT_BYTES
+    seed_policy: str = "explicit Z3 seeds in flags, backend defaults otherwise"
+    queries: Vec<ReplayQuery>
+    agrees: bool
+}
+
+/// Keep every declaration and assumption needed by the selected predicates.
+/// The source association with an earlier guard is local report metadata.
+/// Its actual branch constraint is already included in the predicates.
+priv fn replay_one(id: str, rep: ContractReport, jobs: Vec<ContractJob>) -> Option<blood.smt.Encoding> {
+    if jobs.len() != 1 || jobs[0].member >= rep.scope.len() { return .None }
+    let owner = rep.scope[jobs[0].member].id
+    let enc = jobs[0].enc
+    if !blood.smt.request_fits(enc) { return .None }
+    let picks = [g.clone() for g in enc.goals if "$owner/${g.key}" == id]
+    if picks.len() != 1 || picks[0].blocked is .Some { return .None }
+    picks[0].prior = .None
+    let selected = blood.smt.Encoding { goals: move picks, ..enc.clone() }
+    .Some(blood.smt.require_evidence(move selected))
+}
+
+priv fn replay_tools(solvers: Vec<Solver>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let scratch = std.bytes.Bytes.with_capacity(STD_HASH_CHUNK)
+    for s in solvers {
+        let digest = digest_bounded(s.path, 512 * 1024 * 1024, "blood.proof.tool.v1", mut scratch) ?? return .None
+        ids.push(qv2_hex(digest))
+    }
+    .Some(move ids)
+}
+
+priv fn replay_status(v: blood.smt.Verdict, g: blood.smt.Goal) -> str {
+    match v {
+        .Proved => "proved"
+        .Refuted => "refuted"
+        .Unreachable => if g.kind is .Domain { "empty-domain" } else if g.kind is .NormalExit { "no-exit" } else { "unreachable" }
+        .Unknown | .Open => "unknown"
+    }
+}
+
+priv fn replay_run(id: str, rep: ContractReport, solvers: Vec<Solver>, move encs: Vec<blood.smt.Encoding>,
+                   compiler_id: blood.Hash) -> Result<ReplayReport, str> needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if encs[0].difference is .Some {
+        let audit = blood.smt.replacement_query(encs[0])
+        encs.push(move audit)
+    }
+    if solver_budget(encs) is .Some(why) { return .Err(why) }
+    let queries: Vec<ReplayQuery> = []
+    for i in 0..encs.len() {
+        let script = blood.smt.script(encs[i], [0])
+        let request = blood.smt.end_marker(script) ?? return .Err("unavailable single-goal request")
+        let variant = match i { 0 => "folded", 1 => "unfolded", _ => "equivalence" }
+        queries.push(ReplayQuery { variant, script, request, verdict: "unknown" })
+    }
+    let tools = replay_tools(solvers) ?? return .Err("unavailable solver identity")
+    let metrics = ProofMetrics {}
+    let scratch = try { blood.drive_core.scratch_work_dir("blood-replay")? } catch {
+        blood.drive_core.IoFailed { .. } => return .Err("cannot create replay scratch directory")
+    }
+    let result = if (try std.sys.Fs.resolve(scratch)).ok() is .Some(dir) {
+        solver_run(solvers, dir, encs, 1, mut metrics, true)
+    } else { Result<Vec<Vec<blood.smt.Verdict>>, str>.Err("cannot resolve replay directory") }
+    if (try std.os.remove_all(scratch)) is .Err { return .Err("cannot remove replay scratch directory") }
+    let answers = match result { .Ok(a) => move a, .Err(why) => return .Err(why) }
+    if replay_tools(solvers) != .Some(tools.clone()) { return .Err("solver changed during replay") }
+    if solver_cancelled() { return .Err("proof cancelled") }
+    if answers.len() != queries.len() { return .Err("missing replay response") }
+    for i in 0..answers.len() {
+        if answers[i].len() != 1 { return .Err("unexpected replay answer count") }
+        queries[i].verdict = replay_status(answers[i][0], encs[i].goals[0])
+    }
+    let agrees = queries[0].verdict != "unknown" && queries[0].verdict == queries[1].verdict &&
+                 (queries.len() == 2 || queries[2].verdict == "proved")
+    .Ok(ReplayReport {
+        manifest: rep.manifest.clone(), goal: id.clone(), target: rep.target.clone(),
+        compiler_id: compiler_id.hex(), tool_digests: move tools, tools: metrics.solvers.clone(),
+        queries: move queries, agrees,
+    })
+}
+
+priv fn render_proof_replay(id: str, rep: ContractReport, folded: Vec<ContractJob>, raw: Vec<ContractJob>,
+                            selected: Result<Vec<Solver>, str>, compiler_id: blood.Hash) -> blood.diag.Rendered
+    needs { ProofInterrupt, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Ok(solvers) = selected else { return contract_error("solver_unavailable", "select a solver for replay", .Json) }
+    let a = replay_one(id, rep, folded) ?? return contract_error("invalid_scope", "unique replayable goal required", .Json)
+    let b = replay_one(id, rep, raw) ?? return contract_error("invalid_scope", "unfolded goal unavailable", .Json)
+    match replay_run(id, rep, solvers, [a, b], compiler_id) {
+        .Err(why) => contract_error("replay_failed", why, .Json)
+        .Ok(row) => {
+            let passed = row.agrees && (row.queries[0].verdict == "proved" || row.queries[0].verdict == "unreachable")
+            blood.diag.Rendered.json(row, if passed { 0 } else { 1 })
+        }
+    }
+}

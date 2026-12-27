@@ -188,6 +188,8 @@ priv fn missing_model(line: str, code: u8, at: u64, column: u64) -> bool {
 /// same bytes have the same verdicts.
 pub fn question(enc: Encoding, mut out: Vec<u8>) {
     bind.Pack.pack(enc.term_error, mut out.items)
+    bind.Pack.pack(enc.replacements, mut out.items)
+    bind.Pack.pack(enc.difference, mut out.items)
     bind.Pack.pack(enc.text, mut out.items)
     bind.Pack.pack(enc.inputs, mut out.items)
     bind.Pack.pack(enc.goals.len(), mut out.items)

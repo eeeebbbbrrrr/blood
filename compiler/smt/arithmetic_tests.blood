@@ -307,8 +307,8 @@ test "integer casts preserve, extend or truncate the specified bits" {
         let bits: u64 = if src >= 4 { 16 } else { 8 }
         for n in 0u64..(1u64 << bits) {
             let want = Expected.Bits(if kind is .IntExtendSigned && n >= 128 { 65280 + n } else { n % 256 })
-            let vm = blood.eval.scalar_fold_cast(types[src.to_u64() - 2], types[dst.to_u64() - 2], kind, .Bits(n))
-            assert vm_agrees(vm, want)
+            let vm = blood.eval.scalar_test_cast(types[src.to_u64() - 2], types[dst.to_u64() - 2], kind, n)?
+            assert want is .Bits(vm_bits) && vm == vm_bits
             assert terms_agree(mut e, .N { n, bits }, byte_bits(0), want, if dst >= 4 { 16 } else { 8 })
         }
     }

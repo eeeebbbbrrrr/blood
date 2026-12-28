@@ -1,7 +1,6 @@
 # Working on the Blood compiler
 
-How to change `compiler/`, `std/` or `pkg/`. [`AGENTS.md`](../AGENTS.md) has the rules and wins where
-the two differ. [`SKILL.md`](../skills/blood/SKILL.md) teaches the language.
+Follow [AGENTS.md](../AGENTS.md) and the [Blood skill](../skills/blood/SKILL.md).
 
 ## Set up a checkout
 
@@ -48,12 +47,9 @@ blood load --stage-only .
 
 - **New files need a batch.** `compiler/package.blood` lists every file in batches, in the order they
   load. Add a new file to its area's batch in the same commit.
-- **New syntax waits for a seed.** Keep [proof syntax](../editors/README.md#proof-clauses) in test
-  strings until the release in `.github/release/seed.json` can compile it in `compiler/` and `std/`.
-- **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS arm64 and Windows
-  x86-64, `BLOOD_COMPTIME_NATIVE=1` runs supported code natively (reusing or building a cached
-  library), `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) interprets, and
-  `BLOOD_COMPTIME_DIFF=1` (which wins) runs supported code both ways and rejects mismatched outcomes.
+- Keep new syntax out of `std/` and `compiler/` until the seed in `.github/release/seed.json`
+  supports it. Use test strings for [proof clauses](../editors/README.md#proof-clauses).
+- **Compile-time code** runs on the BIR VM (both `const` initializers and `@derive` expansion).
 - **Numbers need context.** Give the compiler version and the machine with every measurement.
 - **Something annoyed you?** File a GitHub issue labelled `pain` before you work around it.
 
@@ -99,8 +95,10 @@ tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
   opens the store again.
 - `blood lint --dead` lists definitions nothing reaches. `--entry NAME` sets what counts as a start.
 
-See the [compiler map](../compiler/README.md), [prover](../compiler/prove/README.md),
-[proof maintenance procedure](proof-maintenance.md) and [style guide](blood-style.md).
+[`compiler/README.md`](../compiler/README.md) maps each compiler stage to its directory, and
+[`compiler/prove/README.md`](../compiler/prove/README.md) covers the prover.
+[`style.md`](style.md) covers naming, folders and house style.
+See the [proof maintenance procedure](proof-maintenance.md) for verifier changes.
 
 ## Measure
 

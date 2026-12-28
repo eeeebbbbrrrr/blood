@@ -2,7 +2,7 @@ namespace blood.check;
 
 /// Exercise ingestion's module identity and attached executable stem.
 priv fn checked_invariant_graph(src: str) -> (blood.Checked, Vec<u8>)
-    fails { blood.Rejected, blood.Unsupported, LogicFault } {
+    fails { blood.Rejected, blood.Unsupported } {
     let tree = blood.parse_proof_source(src)?
     attach_logical_unit(mut tree, "loops.blood")?
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
@@ -10,7 +10,7 @@ priv fn checked_invariant_graph(src: str) -> (blood.Checked, Vec<u8>)
     let env = blood.Sigs.empty()
     let sig = sig_of(p.draft.def, env)?
     let (checked, _) = check_subject_with_sig(move p.draft, move env, .None, sig, "f", "", .None,
-        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, true)?
+        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, .None, 0, true)?
     (move checked, tree.items[0].logical.clone())
 }
 

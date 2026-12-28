@@ -5,19 +5,17 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
-The default store is `.blood/store` or `.blood/store-main`. Override with `--db DIR` or `$BLOOD_DB`. Verdicts sync default-branch edits unless `--frozen`.
+Blood caches the store (`--db DIR` or `$BLOOD_DB`). Edits sync unless `--read-only-store`.
 
-- Loop with `blood test`. It checks selected tests and dependencies, possibly skipping `main()`.
-- Finish with `blood check`, `blood lint` and for binaries `blood build`.
-- See `AGENTS.md` and `docs/{compiler-workflow,blood-style,lexicon}.md`.
+- Iterate with `blood test`. It can skip untested code.
+- Finish with `blood check`, `blood lint` and `blood build` for binaries.
+- Read `AGENTS.md` and `docs/{compiler-workflow,style,invariants}.md`.
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
 The `v0.0.23` snapshot matches the syntax below.
 
-## Verifying contracts
-
-See `blood guide proof` and the [reference](../../docs/proof-reference.md). Inspect target and assumptions with `blood --json proof --list ROOT`, then use `--strict`. Poll or cancel `blood/proof` tickets and discard stale replies.
+See `blood guide proof` and the [reference](../../docs/proof-reference.md). Check scope with `blood --json proof --list ROOT` before `--strict`. Discard stale `blood/proof` replies.
 
 ## Write this
 
@@ -102,7 +100,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Find a `Dep` with `blood guide packages`.
+Add a `Dep` instead of reimplementing (`blood guide packages`):
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
 - **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
@@ -141,8 +139,8 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 | Question | Command (`blood [--db DIR] [--store-branch NAME] ...`) |
 |---|---|
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
-| Bind the checkout | `load DIR` (checks all of it) |
-| Check, lint, prove | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite --pass NAME` / `proof [--list\|--strict] [--solver NAMES] [--target TRIPLE] [--instance ID] [ROOT...]` |
+| Bind the checkout | `load DIR` (a plain load checks the whole checkout) |
+| Check, lint, prove | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER\|--pass NAME\|RULES.blood)` / `proof [--list\|--strict] [--solver NAMES] [--target TRIPLE] [--instance ID] [ROOT...]` |
 | Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
@@ -207,18 +205,17 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is a cross-compilation target only. `blood guide` shows a
-sample package, the workflow and the core laws.
+Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
-| Offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|proof\|ui\|perf` |
-| A `std` function | In a project, `blood map --sig 'std.text.*'` or `blood map --sig 'std.*gzip*'` |
-| Definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; `blood show` lists fields or variants |
-| Package API | `pkg/` README or `blood map --sig 'csv.*'` |
-| Examples | `examples/` |
+| One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|proof\|ui\|perf` |
+| A `std` function | Signatures above; in a project, `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
+| One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; plain `blood show` adds fields/variants |
+| A package | `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once added |
+| A whole program | `examples/` |
 | Language rules, errors, surprises | `references/{language,errors,traps}.md` |
 | Style and naming | `blood guide style\|naming` |
 | Upgrading Blood | `blood guide upgrading` (`UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `blood pkg update`) |

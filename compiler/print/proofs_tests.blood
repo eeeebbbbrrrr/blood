@@ -12,7 +12,7 @@ test "proof layout keeps executable bytes, docs and checked identities across a 
     assert before.proof.definition == after.proof.definition && before.obligations == after.obligations
     let t = blood.parse_proof_source(text)?
     assert proof_snippet(t, text, t.proofs.items[0]) == "namespace app;\n/// A positive byte.\r\nspec fn valid(x: u8) -> bool { x > 0 }"
-    let host = item_snippet(t, text, t.items[0])
+    let host = text[item_doc_lo(t, t.items[0])..t.items[0].span.hi.to_u64()]
     assert host.contains("requires valid(n)") && host.contains("apply bound")
     assert proof_signature_end(host) == .Some(std.text.find_from(host, " { let", 0)?)
 }

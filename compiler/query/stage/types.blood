@@ -727,7 +727,7 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
         let (checked, cand) = blood.check.check_subject_with_sig(
             move draft, move env, .Some(subject), own_sig, names.home, names.own_path, .Some(trust),
             move check_meta, .Some(own_pkg_id), names.row_pkgs.clone(), names.row_trusts.clone(),
-            own_ns, names.row_ns.clone(), visibility, trace_loops,
+            own_ns, names.row_ns.clone(), visibility, target, writer_test_caps, trace_loops,
         )?
         .Checked { checked, cand, impl_written_ops }
     } catch {

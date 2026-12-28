@@ -54,6 +54,97 @@ priv fn docs_at(docs: Vec<SurfaceDoc>, mut pos: u64, offset: u32) fails { Reject
     }
 }
 
+/// Start of a member's head (visibility marker or name/keyword) right after its attributes,
+/// falling back to `span_lo` when no parsed `vis_span` was recorded.
+@inline
+priv fn member_doc_head(span_lo: u32, vis_span: Option<TextSpan>) -> u32 {
+    match vis_span {
+        .Some(sp) => sp.lo
+        .None => span_lo
+    }
+}
+
+/// Starting offset of a stripped `extern service` binding attribute, if the member carries one.
+@inline
+priv fn member_extra_attr_lo(mem: SurfaceItem) -> Option<u32> {
+    match mem.extern_binding {
+        .Some(sym) => sym.attr_lo
+        .None => .None
+    }
+}
+
+/// Zero-allocation cursor yielding a declaration's strictly ascending doc target offsets:
+/// `span.lo`, each in-bounds attribute from source-ordered `attrs` (with an optional stripped
+/// extern binding attribute interleaved in order), and `head`. Empty or inverted spans
+/// (`span.hi <= span.lo`) admit only `span.lo` so synthetic offsets stay inside the declaration.
+@derive(Copy)
+priv struct DeclDocTargets {
+    priv started: bool
+    priv last: u32
+    priv limit: u32
+    priv eff_head: u32
+    priv attr_idx: u64
+    priv pending: Option<u32>
+}
+
+priv fn DeclDocTargets.new(span: TextSpan, extra: Option<u32>, head: u32) -> DeclDocTargets {
+    let hi = if span.hi > span.lo { span.hi } else { span.lo }
+    let eff_head = if head > span.lo && head <= hi { head } else { span.lo }
+    let limit = if eff_head > span.lo { eff_head } else { hi }
+    DeclDocTargets { started: false, last: span.lo, limit, eff_head, attr_idx: 0, pending: extra }
+}
+
+priv fn DeclDocTargets.next(mut t: DeclDocTargets, attrs: Vec<SurfaceAttr>) -> Option<u32> {
+    if !t.started {
+        t.started = true
+        return .Some(t.last)
+    }
+    while t.attr_idx < attrs.len() {
+        let off = attrs[t.attr_idx].span.lo
+        if off > t.last && off <= t.limit {
+            if t.pending is .Some(ex) {
+                if ex > t.last && ex < off {
+                    t.last = ex
+                    t.pending = .None
+                    return .Some(ex)
+                }
+            }
+            t.attr_idx += 1
+            t.last = off
+            return .Some(off)
+        }
+        t.attr_idx += 1
+    }
+    if t.pending is .Some(ex) {
+        if ex > t.last && ex <= t.limit {
+            t.last = ex
+            t.pending = .None
+            return .Some(ex)
+        }
+    }
+    if t.eff_head > t.last {
+        t.last = t.eff_head
+        return .Some(t.eff_head)
+    }
+    .None
+}
+
+/// Consume doc lines before `span.lo`, before each attribute (including an optional stripped
+/// extern binding attribute `extra` interleaved in ascending order), and before `head`.
+priv fn docs_at_decl(
+    docs: Vec<SurfaceDoc>,
+    mut pos: u64,
+    span: TextSpan,
+    attrs: Vec<SurfaceAttr>,
+    extra: Option<u32>,
+    head: u32,
+) fails { Rejected } {
+    let targets = DeclDocTargets.new(span, extra, head)
+    while targets.next(attrs) is .Some(off) {
+        docs_at(docs, mut pos, off)?
+    }
+}
+
 /// Merge namespace and proof declaration locations between ordinary items.
 priv fn docs_between(tree: Surface, mut pos: u64, mut scope: u64, mut decl: u64, until: u32) fails { Rejected } {
     while pos < tree.docs.len() {
@@ -81,9 +172,7 @@ pub fn validate_docs(tree: Surface, namespace_offset: Option<u32>) fails { Rejec
         for item in tree.items {
             if pos == tree.docs.len() { break }
             docs_between(tree, mut pos, mut scope, mut decl, item.span.lo)?
-            docs_at(tree.docs, mut pos, item.span.lo)?
-            for a in item.attrs { docs_at(tree.docs, mut pos, a.span.lo)? }
-            if item.head > item.span.lo { docs_at(tree.docs, mut pos, item.head)? }
+            docs_at_decl(tree.docs, mut pos, item.span, item.attrs, .None, item.head)?
             match item.kind {
                 SurfaceItemKind.Struct { fields } => for field in fields {
                     let head = member_doc_head(field.span.lo, field.vis_span)

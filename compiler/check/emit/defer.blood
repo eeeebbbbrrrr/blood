@@ -299,9 +299,12 @@ pub fn CfgBuilder.expand_defers(mut b: CfgBuilder, env: blood.Sigs) fails { bloo
         if i == 0 { break () }
         if b.defers[i - 1].expansions.len() == 0 { continue(i - 1) }
         let tpl = b.defers[i - 1].clone()
+        let order = b.reach_from(tpl.entry)
+        for bb in order { if b.blocks[blood.Ordinal.index(bb)].term is blood.cfg.Term.Open { fail emit_malformed() } }
+        let mask = !b.g.header.signal_safe && b.defer_needs_mask(env, order, mut plain_q)
         for e in tpl.expansions {
             let start = b.blocks.len()
-            b.splice_defer(env, tpl, e)?
+            b.splice_defer(env, tpl, order, e, mask)?
             // Expansion runs after lexical scopes close. The copy and its
             // unwind adapters execute on the exit that requested them.
             if b.loop_log.enabled {

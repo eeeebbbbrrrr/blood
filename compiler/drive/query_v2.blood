@@ -941,7 +941,7 @@ priv fn qv2_load_std(mut disk: blood.drive_core.Disk, inv: CliInvocation, checko
         .Some(dir) => query_std(mut disk, dir, image)?
         .None => QueryStd {}
     }
-    if inv.frozen { lib.frozen = true }
+    if inv.read_only_store { lib.frozen = true }
     if inv.cmd is .Profile { req } && req.mode is .Contracts { .. } { lib.proof_db = .Some(inv.db.clone()) }
     lib
 }

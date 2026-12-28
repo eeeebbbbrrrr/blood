@@ -112,7 +112,7 @@ priv fn proof_deliver(move rep: ContractReport, root: str, r: ProofReviewRequest
     }
     let rendered = proof_render(rep, fmt, opts.explain)
     if !proof_policy_current(root, r) { return qv2_b2b_host_fault("proof policy changed before reporting", fmt) }
-    if !proof_sdk_current(lib) { return qv2_b2b_host_fault("proof standard library changed before reporting", fmt) }
+    if !proof_sdk_current(lib, root) { return qv2_b2b_host_fault("proof standard library changed before reporting", fmt) }
     rendered
 }
 

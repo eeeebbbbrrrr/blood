@@ -3,7 +3,7 @@
 /// the obligation identities and the compiler that reads their answers. A changed goal key,
 /// kind or source site invalidates the row. Timeouts and unknown replies are tried again.
 /// Finished reports are kept too, so an unchanged run can skip encoding and solver calls.
-/// `--frozen` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
+/// `--frozen` or `--read-only-store` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
 /// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 

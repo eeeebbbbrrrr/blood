@@ -142,7 +142,7 @@ test "all integer cast pairs preserve the source value modulo the destination wi
         let e = scalar_instruction(src, dst, .Cast { dst: 2, src_ty: src, dst_ty: dst, kind, src: 0 })
         for n in edge_values(from) {
             let want = low_bits(integer(n, from, signed), bits)
-            assert vm_agrees(blood.eval.scalar_fold_cast(scalar_type(src), scalar_type(dst), kind, .Bits(n)), want)
+            assert want is .Bits(vm_bits) && blood.eval.scalar_test_cast(scalar_type(src), scalar_type(dst), kind, n)? == vm_bits
             assert terms_agree(mut e, .N { n, bits: from }, byte_bits(0), want, bits)
         }
     } }
@@ -171,8 +171,7 @@ test "mixed unsigned shifts widen counts before checking or reducing them" {
             for y in [0u64, 1, bits - 1, bits, bits + 1, high - 1, high, max_word(from)] {
                 let arg = Sv.N { n: y, bits: from }
                 assert terms_agree(mut widened, .N { n: 0, bits }, arg, .Bits(y), bits)
-                let cast = blood.eval.scalar_fold_cast(scalar_type(src), scalar_type(id), .IntExtendUnsigned, .Bits(y))
-                let .Some(.Bits(amount)) = cast else { assert false; continue }
+                let amount = blood.eval.scalar_test_cast(scalar_type(src), scalar_type(id), .IntExtendUnsigned, y)?
                 assert amount == y
                 for x in [0u64, 1, sign - 1, sign, sign + 1, max_word(bits)] {
                     let want = exact_binary(op, bits, false, x, y)

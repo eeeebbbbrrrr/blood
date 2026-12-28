@@ -35,7 +35,7 @@ priv fn logic_host_evidence(tree: blood.Surface, index: u64, module: blood.Hash,
     }
     let sig = sig_of(p.draft.def, env)?
     let (checked, _) = check_subject_with_sig(move p.draft.clone(), move env, .None, sig, home, "", .None,
-        .None, .None, [], [], .Some(item.ns.clone()), move namespaces, item.vis, trace)?
+        .None, .None, [], [], .Some(item.ns.clone()), move namespaces, item.vis, .None, 0, trace)?
     let errors = checked.cfg.header.fails
     let closed = if framed_error { errors.len() == 1 && !errors[0].forwarded && errors[0].slots.eq([0u16]) }
                  else { errors.len() == 0 }

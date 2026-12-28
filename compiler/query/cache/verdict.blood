@@ -287,7 +287,7 @@ priv struct SealQuestion {
 /// `options_changed = true`, never a direct answer from a different question.
 priv fn shared_question(request: QueryRequest) -> blood_core.ContentDigest {
     let key = close_target_key()
-    let params = strip_group_parameters(request.parameters)
+    let params = strip_pinned_parameters(request.parameters)
     if request.parameters.get_view(key) is .Some(raw) {
         let target = blood_core.unpacked<CloseTarget>(raw.view_of())
             ?? return seal_coverage(request)
@@ -313,7 +313,7 @@ pub fn seal_coverage(request: QueryRequest) -> blood_core.ContentDigest {
 
 /// Question identity shared across root selections (normalizing `scope` and stripping verified
 /// content-addressed cohort rosters and proof observations). Two seals that agree here share
-/// the durable tier, upstream digest, ordinary parameters and comptime mode. Their cached
+/// the durable tier, upstream digest, and ordinary parameters. Their cached
 /// product sets and exact verdicts may still differ, so each memo replays only when its own reads
 /// hold.
 priv fn facts_coverage(request: QueryRequest) -> blood_core.ContentDigest {
@@ -363,19 +363,20 @@ priv fn workspace_borrow_match(
     request: QueryRequest,
     target: WorkspaceTargetMatch,
 ) -> WorkspaceAccessCoverage {
-    let base_params = strip_group_parameters(request.parameters)
+    let base_params = strip_pinned_parameters(request.parameters)
     let exact = workspace_scope_match(prior_cov, request, base_params)
     if !(exact is .None) || target is .Exact { return exact }
     let .Some((bare_params, _)) = bare_close_target_params(base_params) else { return .None }
     workspace_scope_match(prior_cov, request, bare_params)
 }
 
-priv fn is_workspace_borrow_coverage(prior_cov: blood_core.ContentDigest, request: QueryRequest, options_changed: bool) -> bool {
-    let base_params = strip_pinned_parameters(request.parameters)
-    if scope_matches_workspace(prior_cov, request, base_params) { return true }
-    if !options_changed { return false }
-    let .Some((bare_params, _)) = bare_close_target_params(base_params) else { return false }
-    scope_matches_workspace(prior_cov, request, bare_params)
+priv fn is_workspace_borrow_coverage(
+    prior_cov: blood_core.ContentDigest,
+    request: QueryRequest,
+    options_changed: bool,
+) -> bool {
+    let target: WorkspaceTargetMatch = if options_changed { .AllowBare } else { .Exact }
+    !(workspace_borrow_match(prior_cov, request, target) is .None)
 }
 
 priv fn question_coverage(request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> blood_core.ContentDigest {

@@ -279,8 +279,6 @@ priv fn io_wait_within_posix(
         proc_exit_waiter_close(mut exit_waiter)
         return std.Option.Some { value }
     }
-    let exit_waiter: ProcExitWaitState = .Unopened
-    defer proc_exit_waiter_close(mut exit_waiter)
     let sample_at = 0u64
     loop {
         let now: u64 = std.rt.monotonic_ns()

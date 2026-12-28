@@ -34,7 +34,7 @@ priv fn proof_sources(sources: Vec<OriginSource>, params: u64) -> bool {
         match src {
             .Storage { input, .. } | .Held { input, .. } | .CallableEnv { input, .. } =>
                 if input.to_u64() >= params { return false }
-            .TypeSlot | .ScopedService => return false
+            .TypeSlot | .ScopedService | .CopiedReadOnly => return false
         }
     }
     true

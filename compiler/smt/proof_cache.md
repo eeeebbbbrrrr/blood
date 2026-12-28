@@ -8,9 +8,9 @@ An ordinary proof run can reuse checked solver answers and completed reports in 
 | `--cache off` | None | None |
 | `--cache read` | Matching records | None |
 | `--cache refresh` | None | Replace the corresponding cache with the newly established rows |
-| Global `--frozen` | Matching records | None |
+| Global `--frozen` or `--read-only-store` | Matching records | None |
 
-These options control proof results only. To keep the whole workspace frozen, use the global flag. A refresh of a frozen database is rejected. A global cache bypass such as `BLOOD_NO_VERDICT_CACHE=1` takes priority over a local mode. A list-only refresh affects reports only. Refresh never walks the workspace or removes unrelated data.
+These options control proof results only. Use `--read-only-store` to prevent workspace store updates. Neither global flag allows a proof cache refresh. A global cache bypass such as `BLOOD_NO_VERDICT_CACHE=1` takes priority over a local mode. A list-only refresh affects reports only. Refresh never walks the workspace or removes unrelated data.
 
 ## Inspect a run
 

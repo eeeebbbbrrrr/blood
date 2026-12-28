@@ -112,7 +112,7 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
         | .TryCryptoSha1Blocks | .F32Floor | .F32Ceil | .F32Trunc | .F64Floor | .F64Ceil | .F64Trunc
         | .RtBindBorrow | .VolatileZeroSlice | .SimdUsdot
         | .UnwindBegin | .UnwindEnd | .CpuHas | .InterruptTake | .BufPushWithinCap
-        | .SliceSplitAtMut => return .Unsupported
+        | .SliceSplitAtMut | .VolatileLoadAt | .VolatileStoreAt | .OffsetOf => return .Unsupported
     }
     let length = r.id is .BufLen | .SliceLen | .StrLen
     let slice = r.id is .BufSlice | .BufSliceMut | .SliceSub | .StrSlice

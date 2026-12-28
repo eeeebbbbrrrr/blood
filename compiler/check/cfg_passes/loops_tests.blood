@@ -9,7 +9,7 @@ priv fn observed_loop_source(src: str) -> (blood.Surface, blood.resolve.Presente
     let env = blood.Sigs.empty()
     let sig = sig_of(p.draft.def, env)?
     let (checked, _) = check_subject_with_sig(move p.draft.clone(), move env, .None, sig, "f", "", .None,
-        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, true)?
+        .None, .None, [], [], .Some(tree.items[0].ns.clone()), [], tree.items[0].vis, .None, 0, true)?
     (tree, p, checked)
 }
 
@@ -101,12 +101,17 @@ test "nested exit-only loops still own their breaks and contribute their writes 
 }
 
 test "cleanup writes on both continue and break stay in the iteration" {
-    let src = "fn f(mut n: u64) { for i in 0u64..4u64 { defer { n = n + 1u64 }; if i == 2u64 { continue }; break } }"
-    let (_, _, checked) = observed_loop_source(src)?
-    let .Some(trace) = checked.loop_trace else { assert false; return }
-    let site = trace.sites[0]
-    assert site.steps.len() == 1 && site.back.len() == 1
-    assert site.exits.len() == 2 && site.exits.any(|e| e.kind is .Break)
-    assert site.exits.any(|e| e.kind is .Exhausted)
-    assert site.writes.contains(blood.Ordinal.of<blood.LocalId>(0)) && site.opaque_writes
+    // Plain scalar cleanup needs no unwind intrinsics. Assigning a string
+    // retains the mask, so its operations still count as opaque effects.
+    for (ty, action, masked) in [("u64", "n = n + 1u64", false), ("str", "n = \"hi\"", true)] {
+        let src = "fn f(mut n: $ty) { for i in 0u64..4u64 { defer { $action }; if i == 2u64 { continue }; break } }"
+        let (_, _, checked) = observed_loop_source(src)?
+        let .Some(trace) = checked.loop_trace else { assert false; return }
+        let site = trace.sites[0]
+        assert site.steps.len() == 1 && site.back.len() == 1
+        assert site.exits.len() == 2 && site.exits.any(|e| e.kind is .Break)
+        assert site.exits.any(|e| e.kind is .Exhausted)
+        assert site.writes.contains(blood.Ordinal.of<blood.LocalId>(0))
+        assert site.opaque_writes == masked
+    }
 }

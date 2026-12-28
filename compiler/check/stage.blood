@@ -254,6 +254,8 @@ pub fn check_subject_with_sig(
     own_ns: Option<str>,
     move row_ns: Vec<Option<str>>,
     visibility: blood.Vis,
+    derive_target: Option<blood.SlotPath> = .None,
+    writer_test_caps: u32 = 0,
     trace_loops: bool = false,
 ) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
     let out = CheckOut {}
@@ -517,9 +519,10 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
     let (g, clauses): (blood.cfg.Cfg, Vec<blood.cfg.OpId>) = if bodied {
         state_observed(ctx, move s, mut loop_trace)?
     } else { (state_bodyless(ctx, move s)?, []) }
+    checked_witness_rows_into(ctx.sigs, lookups.view_of(), g, ops, mut witness_seen, mut witness_rows)?
     let closing: Vec<u16> = compact_closing_cfg(ctx, mut g, mut lookups, mut ops.cfgs, mut ops.lookups, mut provides, mut ops.step_cfg, mut ops.step_lookups)?
     out.lookups = CheckLookups { main: lookups, ops: ops.lookups, step: ops.step_lookups }
-    (blood.Checked { def: ctx.d, cfg: g, ops: ops.cfgs, closing, bare, clauses, provides, step_cfg: ops.step_cfg, loop_trace }, ctx.sigs)
+    (blood.Checked { def: ctx.d, cfg: g, ops: ops.cfgs, closing, bare, clauses, provides, step_cfg: ops.step_cfg, witness_rows, loop_trace }, ctx.sigs)
 }
 
 pub fn stage_bundle(d: blood.Def, items: Vec<std.meta.ProvideItem>, mut seen: Vec<bool>) fails { blood.Unsupported } {

@@ -183,7 +183,7 @@ test "proof follows a missing unit's dependencies and withholds encoding when th
     let name = blood_core.DefName { pkg: "app", ns: "app", label: "callee" }
     let row = blood.query.DevRow {
         id: callee.id, key: blood.query.DevKey { id: blood.query.as_id(child) }, name: name.clone(),
-        owner: "app", memo: h, stamp: h, signature: h, process: false, counted: false,
+        owner: "app", memo: h, stamp: h, signature: h, process: false, counted: false, step_impure: false,
     }
     let summary = blood.query.UnitSummary {
         id: caller.id, bucket: 0, unit_digest: blood.zero_hash(), abi: .None, failure: .None,

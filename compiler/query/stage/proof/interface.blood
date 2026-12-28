@@ -68,7 +68,7 @@ priv fn proof_valid_refs(p: ProofInterface, d: blood.Def) -> bool {
 /// references before a consumer can substitute actuals into a clause.
 pub fn ProofInterface.header(p: ProofInterface) -> Option<blood.Def> {
     let d = try { blood.codec.decode_order_with_uses(p.declaration.view_of(), .RelaxPatched)?.def }
-        catch { _ => return .None }
+        catch { blood.codec.Unsupported { .. } | std.Malformed { .. } => return .None }
     let .Fn { func } = d.kind else { return .None }
     if d.group is .Some || func.body.id >= d.exprs.len() || !(d.exprs[func.body.id] is .Lit { lit: .Unit }) ||
         func.pre.len() != p.requires_count || func.post.len() != p.ensures_count ||

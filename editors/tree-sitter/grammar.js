@@ -1091,7 +1091,7 @@ module.exports = grammar({
       'while',
       field('condition', $._expr),
       optional($.proof_block),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
     ),
 
     for_expr: $ => prec.right(seq(
@@ -1099,7 +1099,7 @@ module.exports = grammar({
       $._in_kw,
       field('iterable', $._expr),
       optional($.proof_block),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
       optional(seq('else', field('else', $.block))),
     )),
 

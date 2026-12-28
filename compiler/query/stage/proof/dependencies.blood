@@ -136,7 +136,7 @@ priv fn proof_resolve<R: blood_core.Reads>(mut ctx: R, core: CheckCore, input: M
     -> ProofExport fails { blood_core.ReadFault }
 {
     let d = try { blood.codec.decode_order_with_uses(p.declaration.view_of(), .RelaxPatched)?.def }
-        catch { _ => return .Unavailable(.Incompatible) }
+        catch { blood.codec.Unsupported { .. } | std.Malformed { .. } => return .Unavailable(.Incompatible) }
     let .Fn { func } = d.kind else { return .Unavailable(.Incompatible) }
     // read_fn_at allocates header and clause expressions before its final
     // unit expression. Re-encoding the same canonical header preserves that

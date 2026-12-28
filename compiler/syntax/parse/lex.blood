@@ -159,13 +159,12 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
             out.push(LexToken { text: "", kind: Tok.End, newline, span: TextSpan { lo: n.to_u32(), hi: n.to_u32() } })
             break
         }
-        let sign = if after_minus { SignContext.AfterMinus } else { SignContext.Unsigned }
-        let (kind, hi): (Tok, u64) = try { lex_one(src, bytes, lo, sign)? } catch {
+        let (kind, hi): (Tok, u64) = try { lex_one(src, bytes, lo, num_ctx)? } catch {
             Rejected { diags } => {
                 if !allow_proofs || bytes[lo] < '0' || bytes[lo] > '9' { fail Rejected { diags } }
                 // Retry only a bare integer's magnitude. The parser still
                 // owes a precise proof-literal site for every deferred token.
-                let end = lex_number(src, bytes, lo, sign, true)?
+                let end = lex_number(src, bytes, lo, num_ctx, true)?
                 wide.push(TextSpan { lo: lo.to_u32(), hi: end.to_u32() })
                 (Tok.Number, end)
             }
@@ -276,7 +275,7 @@ priv fn lex_fraction(bytes: [u8], lo: u64, point_end: u64) -> u64 fails { Reject
 
 /// Keep the exact lexical spelling; values and IEEE rounding belong to resolve.
 @overflow(wrap)
-priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: SignContext, defer_width: bool = false) -> u64 fails { Rejected } {
+priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: NumberContext, defer_width: bool = false) -> u64 fails { Rejected } {
     if lo + 1u64 < bytes.len && bytes[lo] == '0' {
         let radix = blood.codec.integer_radix(bytes[lo + 1u64])
         if radix != 0u8 {
@@ -327,7 +326,9 @@ priv fn lex_magnitude_step(n: u64, d: u64, radix: u64, at: u32, msg: str) -> u64
 /// `0x`/`0o`/`0b` (or uppercase prefix) then radix digits, an optional integer suffix, and a
 /// value its type holds. `radix` is `2`, `8`, or `16` from `blood.codec.integer_radix`.
 @overflow(wrap)
-priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: SignContext, defer_width: bool) fails { Rejected } {
+priv fn lex_radix(
+    src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: NumberContext, defer_width: bool,
+) fails { Rejected } {
     let start = lo + 2u64
     let split: u64 = start
     while split < hi {
@@ -371,12 +372,9 @@ priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: Sign
 }
 
 @overflow(wrap)
-priv fn after_member_dot(bytes: [u8], lo: u64) -> bool {
-    lo > 0u64 && bytes[lo - 1u64] == '.' && !(lo > 1u64 && bytes[lo - 2u64] == '.')
-}
-
-@overflow(wrap)
-priv fn lex_decimal(src: str, bytes: [u8], lo: u64, sign: SignContext, defer_width: bool) -> u64 fails { Rejected } {
+priv fn lex_decimal(
+    src: str, bytes: [u8], lo: u64, sign: NumberContext, defer_width: bool,
+) -> u64 fails { Rejected } {
     let n = bytes.len
     if lo >= n || bytes[lo] < '0' || bytes[lo] > '9' { fail parse_gap(lo.to_u32(), "expected decimal integer") }
     let integral = lex_decimal_end(bytes, lo)

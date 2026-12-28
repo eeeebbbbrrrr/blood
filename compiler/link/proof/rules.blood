@@ -177,7 +177,7 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         .AtomicRmw { op: rmw, .. } => match rmw { .Xchg | .Add | .Sub | .And | .Or | .Xor => .Unsupported }
         .AtomicLoad { width, .. } | .AtomicStore { width, .. } | .AtomicCmpXchg { width, .. } =>
             match width { .U8 | .U16 | .U32 | .U64 => .Unsupported }
-        .TypeSize { query, .. } => match query { .Size | .Align => .Unsupported }
+        .TypeSize { query, .. } => match query { .Size | .Align | .FieldOffset => .Unsupported }
         .RtCellAddr { cell, .. } => match cell { .Root | .Tls => .Unsupported }
         .QuoteDef | .MonotonicNs
         | .WallNs | .TargetLinux | .SiteHere | .ConstructRec | .TakeRec
@@ -190,7 +190,8 @@ pub fn proof_op(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, op: c
         | .CellStore | .SwapPlaces | .LendPlace | .BufIntoStr | .VolatileZero | .RtSliceFromParts
         | .CryptoSha256Blocks | .RtJobParts | .RtBufFromParts | .CurrentTid | .TargetOs | .RtSlicePtr
         | .Crc32Ieee | .CryptoAesCtrXor | .CryptoGhashBlocks | .CryptoSha512Blocks | .RtFreeGuarded
-        | .CryptoSha1Blocks | .RtBindBorrow | .InterruptTake | .CpuHas | .BufPushWithinCap => .Unsupported
+        | .CryptoSha1Blocks | .RtBindBorrow | .InterruptTake | .CpuHas | .BufPushWithinCap
+        | .VolatileLoad | .VolatileStore => .Unsupported
     }
 }
 

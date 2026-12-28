@@ -360,7 +360,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             options.minimize || options.reproduce != "") {
             return contract_error("bad_operand", "use --explain MANIFEST/ID without replay, minimization or reproduction", fmt)
         }
-        if inv.frozen && options.cache_mode == "refresh" {
+        if (inv.frozen || inv.read_only_store) && options.cache_mode == "refresh" {
             return contract_error("bad_operand", "--cache refresh cannot update a frozen store", fmt)
         }
         if options.replay != "" && (options.list || options.strict || !(fmt is .Json)) {
@@ -455,7 +455,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
     let observed_at = std.rt.monotonic_ns()
     let replaying = contracts is .Some(o) && (o.replay != "" || o.reproduce != "")
     let mode = if contracts is .Some(o) { o.cache_mode.clone() } else { "" }
-    let kept = proof_cache(if strict || replaying || mode == "off" { "" } else { inv.db.clone() }, inv.frozen || mode == "read", identity.image)
+    let kept = proof_cache(if strict || replaying || mode == "off" { "" } else { inv.db.clone() }, inv.frozen || inv.read_only_store || mode == "read", identity.image)
     kept.refresh = mode == "refresh"
     kept.resources = review.resources.clone()
     let contract_rep = ContractReport {
@@ -736,7 +736,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                     }
                 }
                 if proof_review_response(review, contract_rep, move policy, fmt) is .Some(out) {
-                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) {
                         return qv2_b2b_host_fault("proof inputs changed during policy review", fmt)
                     }
                     return out
@@ -751,7 +751,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
             bind.Pack.pack(contract_rep.manifest, mut report_facts.items)
             if opts.reproduce != "" {
                 let rendered = reproduce_witness(root, opts.reproduce, contract_rep, prog, units, bodies, sites, identity.image)
-                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }
                 return rendered
@@ -780,7 +780,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                     let enc = replay_one(id, contract_rep, jobs) ?? return contract_error("invalid_scope", "unique counterexample goal required", fmt)
                     let sig = witness_signature(prog, units, jobs[0].member)
                     let rendered = render_minimized(id, contract_rep, move enc, sig, units, bodies, jobs[0], solvers, identity.image)
-                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                    if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) {
                         return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                     }
                     return rendered
@@ -789,7 +789,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 let raw = contract_jobs(units, bodies, sites, contract_rep, .Raw, id)
                 let limit = if opts.timeout_ms == 0 { SOLVER_RETRY_MS } else { opts.timeout_ms }
                 let rendered = render_proof_replay(id, contract_rep, folded, raw, solvers, identity.image, limit)
-                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+                if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) {
                     return qv2_b2b_host_fault("proof inputs changed during replay", fmt)
                 }
                 return rendered
@@ -810,7 +810,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                     }
                     if valid {
                         if solver_cancelled() { return qv2_b2b_host_fault("proof cancelled", fmt) }
-                        if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) ||
+                        if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) ||
                             proof_report_key(kept, opts, solvers, report_facts) != report_key {
                             return qv2_b2b_host_fault("proof inputs changed during cache lookup", fmt)
                         }
@@ -836,7 +836,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
                 proof_receipt(cs, owner, request, units, evidence, components, contract_rep, key, pending.claims)
             } else { Option<ProofReceipt>.None }
             contract_rep.metrics.query_receipt = receipt is .Some
-            if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) ||
+            if !proof_inputs_current(cs, root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) ||
                 proof_report_key(kept, opts, solvers, report_facts) != report_key {
                 return qv2_b2b_host_fault("proof inputs changed during verification", fmt)
             }
@@ -898,7 +898,7 @@ priv fn profile_prove_dispatch(inv: CliInvocation, root: str, mut lib: QueryStd,
         review.width = compiler.target_ptr_width(destination)
         if review.active || fmt is .Json {
             let out: Option<blood.diag.Rendered> = if review.active { proof_review_response(review, contract_rep, [], fmt) } else { .None }
-            if !proof_files_current(root, sources, qv2_wants_tests(inv.cmd, inv.frozen), lib, opts, exit_source, review) {
+            if !proof_files_current(root, sources, qv2_wants_tests(inv.cmd, inv.read_only_store), lib, opts, exit_source, review) {
                 return qv2_b2b_host_fault("proof inputs changed during policy review", fmt)
             }
             if out is .Some(result) { return result }

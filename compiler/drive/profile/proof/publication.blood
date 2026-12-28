@@ -34,10 +34,10 @@ priv fn proof_publication_lock(file: CheckoutFile) -> Option<std.os.Fd> needs { 
 /// The CLI can follow a different store pointer during a long solve. The
 /// bounded K2 reader verifies the current seal against the compiler image.
 /// Compare immutable manifest fields, excluding file caches and path aliases.
-priv fn proof_sdk_current(lib: QueryStd) -> bool needs { std.os.Libc } {
+priv fn proof_sdk_current(lib: QueryStd, root: str) -> bool needs { std.os.Libc } {
     let disk = blood.drive_core.system_disk()
     let selected: Option<str> = if lib.proof_db is .Some(db) {
-        (try resolve_std_store(mut disk, db)).ok() ?? return false
+        (try resolve_std_store(mut disk, db, root)).ok() ?? return false
     } else if lib.dir == "" { .None } else { .Some(lib.dir.clone()) }
     let .Some(dir) = move selected else {
         return !lib.k2 && lib.paths.len() == 0 && lib.packages.len() == 0 && lib.key.is_zero()
@@ -67,7 +67,7 @@ priv fn proof_files_current(root: str, sources: blood.Hash, tests: bool, lib: Qu
         let .Ok(now) = contract_read_exits(root, opts.exits) else { return false }
         if now.stamp != old.stamp { return false }
     } else if opts.exits != "" { return false }
-    proof_review_current(root, review) && proof_sdk_current(lib)
+    proof_review_current(root, review) && proof_sdk_current(lib, root)
 }
 
 priv fn proof_inputs_current(cs: blood.query.QuerySession, root: str, sources: blood.Hash, tests: bool,

@@ -494,7 +494,10 @@ test "cli_parse: build --cdylib --emit-header, --emit-ir, --std-store and profil
     assert sb.cmd is Command.Build { host_trap: false }
     let bads: Vec<Vec<str>> = [["build", "--cdylib", "--host-trap", "hex_dsp", "-o", "libhex_dsp.so"], ["build", "--host-trap", "hex_dsp", "-o", "hex_dsp"]]
     for bad in bads {
-        assert try { let _ = pa(bad)?; false } catch { CliError.BadOperand { arg, refusal, .. } => arg == "--host-trap" && refusal, _ => false }
+        assert try { let _ = pa(bad)?; false } catch {
+            CliError.BadOperand { arg, refusal, .. } => arg == "--host-trap" && refusal
+            _ => ?
+        }
     }
     assert try { let _ = pa(["build", "--cdylib", "--staticlib", "hex_dsp", "-o", "libhex_dsp.a"])?; false } catch {
         CliError.UnknownFlag { flag } => flag.contains("--cdylib") && flag.contains("--staticlib")

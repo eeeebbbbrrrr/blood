@@ -699,8 +699,9 @@ when available. The ordinary queries retain their own verdicts.
 
 ## Values and views
 
-A [finite input](finite_sequences.blood) with a logical sequence observation
-materializes at most 64 primitive elements of a fixed array. The logical
+A [finite input](finite_sequences.blood) materializes at most 64 primitive
+elements of a fixed array for logical sequence observations, direct indexed
+reads of a read-only parameter, or portable byte vector loads. The logical
 view includes length and ordered elements. A half-open slice permits both
 endpoints at its length. Indexing there fails. For example, an update to
 one position can be checked against an immutable functional update.

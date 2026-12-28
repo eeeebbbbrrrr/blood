@@ -22,10 +22,8 @@ priv struct SequenceBinding {
     priv local: Option<blood.ProofUse> = .None
 }
 
-/// A fixed input needs a complete witness of every element. Only the
-/// logical sequence path or a portable vector load requests this expansion
-/// at entry. The latter uses ordinary runtime contracts since checked logic
-/// in a standalone source cannot reference an imported std intrinsic.
+/// A fixed input needs a complete witness of every element. Logical sequence
+/// claims, direct indexed reads and portable byte loads request this expansion.
 pub fn fixed_model_input(pr: Proc, ty: u32) -> bool {
     if ty.to_u64() >= pr.types.len() { return false }
     let .Array { elem, len } = pr.types[ty.to_u64()] else { return false }
@@ -33,11 +31,14 @@ pub fn fixed_model_input(pr: Proc, ty: u32) -> bool {
         return false
     }
     if pr.logical.any(|n| n.code is .Call | .Index | .Len | .Frame) { return true }
-    if !(pr.types[elem.to_u64()] is .Scalar { scalar: .U8 }) ||
-        pr.f.params.any(|p| p.ty == ty && !(p.convention is .Read)) { return false }
+    if pr.f.params.any(|p| p.ty == ty && !(p.convention is .Read)) { return false }
+    let bytes = pr.types[elem.to_u64()] is .Scalar { scalar: .U8 }
     for block in pr.f.blocks {
         for inst in block.insts {
-            if inst.op is .LaneOp { kind: .Load, ty: vector, .. } && vector.to_u64() < pr.types.len() &&
+            if inst.op is .LoadPlace { place, .. } && place.projections.len() == 1 &&
+                place.projections[0] is .Index { elem_ty, .. } && elem_ty == elem &&
+                pr.f.params.any(|p| p.ty == ty && p.slot == place.root) { return true }
+            if bytes && inst.op is .LaneOp { kind: .Load, ty: vector, .. } && vector.to_u64() < pr.types.len() &&
                 pr.types[vector.to_u64()] is .Simd { lane: .U8, width: 16 } { return true }
         }
     }

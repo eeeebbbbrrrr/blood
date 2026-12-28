@@ -111,7 +111,8 @@ priv fn scalar_pairs() -> Vec<ProofPair> {
         scalar_pair("parity", "(x: Small) -> Small { x }", "(x: Even) -> Even { x }", .Absent("inexact input refinement"))
         scalar_pair("payload", "(x: u8) -> u8 fails { Bad } { x }", "(x: u8) -> u8 fails { Nested } { if x == 0 { fail Nested { inner: Bad { code: 2 } } }; x }", .Absent("failure"))
         scalar_pair("dead_break", "() -> u8 ensures { r => r == 0 } { 0 }", "() -> u8 { loop { if false { break 1u8 } } }", .Absent("control-flow loop"))
-        scalar_pair("projected", "(x: u8) -> u8 ensures { r => r == x } { let n = 0u8; put(x, mut n); n }", "(x: u8) -> u8 ensures { r => r == x } { let b = Bad { code: 0 }; put(x, mut b.code); b.code }", .Absent("unresolved mutable call argument"))
+        scalar_pair("projected", "(x: u8) -> u8 ensures { r => r == x } { let b = Bad { code: 0 }; put(x, mut b.code); b.code }",
+            "(x: u8) -> u8 ensures { r => r == x } { let a = [0u8, 0u8]; put(x, mut a[0]); a[0] }", .Absent("unresolved mutable call argument"))
         scalar_pair("generic", "(x: u8) -> u8 ensures { r => r == x } { let _ = echo(x); x }", "<T>(move x: T) -> T { x }", .Absent("requires a concrete specialization"))
         scalar_pair("closure", "(x: u8) -> u8 ensures { r => r == x } { plain(x) }", "(x: u8) -> u8 { apply(x, |n: u8| -> u8 { n }) }", .Absent("MakeStackFn"))
         scalar_pair("effect", "(x: u8) -> u8 ensures { r => r == x } { x }", "(x: u8) -> u8 needs { Clock } { Clock.now() }", .Absent("service"))

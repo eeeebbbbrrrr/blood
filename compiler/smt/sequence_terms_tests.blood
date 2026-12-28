@@ -24,6 +24,28 @@ priv fn sequence_encoding(pr: Proc) -> Encoding {
     encode(Program { procs: [pr.clone()] }, 0, et_params(), Feasibility { safety: true, domain: true, normal_exit: true })
 }
 
+test "direct indexed reads request exact bounded array inputs without a logical header" {
+    let f = et_fn(1, 1, 4, [2, 2], [
+        et_block(0, [edge_const(0, 1), window_read(1, 0, 0)], .Return { value: 1, origin: .None })
+    ])
+    f.slots[0].kind = .ParamBorrow
+    f.return_type = 2
+    let pr = et_proc("indexed", f, [])
+    pr.types.push(.Array { elem: 2, len: 2 })
+    assert fixed_model_input(pr, 4)
+    let enc = sequence_encoding(pr)
+    assert validate(enc) is .Ok && enc.inputs.len() == 2 && enc.goals.all(|g| g.blocked is .None && g.inexact is .None)
+    pr.types[4] = .Array { elem: 2, len: 65 }
+    assert !fixed_model_input(pr, 4)
+    pr.types[4] = .Array { elem: 2, len: 64 }
+    assert fixed_model_input(pr, 4)
+    pr.f.params[0].convention = .Inout
+    assert !fixed_model_input(pr, 4)
+    pr.f.params[0].convention = .Read
+    pr.f.blocks[0].insts[1].op = window_read(1, 1, 0)
+    assert !fixed_model_input(pr, 4)
+}
+
 test "the checked header follows old inputs and exact extensional model operations" {
     for expr in [
         "seq_u8.equals(r, seq_u8.store(old(xs), 1, b))",

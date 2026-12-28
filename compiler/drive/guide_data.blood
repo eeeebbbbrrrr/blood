@@ -803,10 +803,10 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
 
-- `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. `@ptr x: [T]`, `@ptr mut x: [T]` and `@ptr x: Option<[T]>`: flat `T *` (`.None` is `NULL`).
-- Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
-- Buffers free after last use, even if C holds the address. Keep it to block end: `defer keep(v)` (`priv fn keep<T>(_v: T) {}`).
-- `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
+- `[T]`/`mut [T]` pass `(ptr, size_t)`. `@ptr` passes `T *` for both and `Option<[T]>` (`.None` = `NULL`).
+- Flat `@repr(C)` structs/tagged enums pass as `const S *`, `mut` as `S *`, `move` by value. `@repr(transparent)` passes by value unless `mut`. Returns by value, including `@export`.
+- Buffers free after last use, even in C. Extend to block end with `defer keep(v)` (`priv fn keep<T>(_v: T) {}`).
+- `std.ffi.CStr` (NUL-terminated `const char *`): static `c"..."`. `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: negative result fails with errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
 - Handles (C ptrs/`@objc`/`@objc_super`; `@objc_class` no `Option`): `@repr(transparent) struct H { priv raw: u64 }` (`priv` required; `pkg/objc`, 1-`priv`-variant `u64` enum). `NULL`/`nil` traps `assertion_failed`; use `Option<H>`.
@@ -818,7 +818,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers need `@c_fn` with `signal_safe: true`.
-- `NULL` for a `CStr`, `std.ffi.Ptr`, `std.ffi.MutPtr` or struct traps on entry, including wasm32. If C may pass `NULL`, write `p: Option<std.ffi.Ptr<T>>` (`MutPtr` and `CStr` too). Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
+- `NULL` for `CStr`, `std.ffi.{Ptr,MutPtr}` or a struct traps even on wasm32. Use `Option` for nullable pointers and `CStr`. Native libraries default to zero on trap (except `signal_safe`). Check `blood_last_trap_code()` immediately on that thread (0 = success).
 
 ## `abi.C`, `bind.Pack`
 
@@ -832,18 +832,19 @@ pub struct Quad {
 }
 ```
 
-- `abi.C.c_decl(Option<Quad>.None)` -> C11; `abi.c_header("TYPES_H", [d1, d2])` joins them.
+- `abi.C.c_decl(Option<Quad>.None)` -> C11. `abi.c_header("TYPES_H", [d1, d2])` joins declarations.
 - `@derive(abi.C)` on non-generic `fn`/`extern service` -> `C_for_<name>() -> str` (`@export` name).
 - `@derive(bind.Pack)`: `v.pack(mut out)`, `bind.reader(b)?`, `bind.Pack.unpack(b, mut r)?`, `bind.finished(b, r)?`.
 
 ## Builds
 
 `blood build`:
-- `PKG --emit cdylib --emit-header out.h -o libfoo.so`: shared lib, hidden runtime.
-- `PKG --emit staticlib --target ios-arm64 -o libfoo.a`: Apple arm64 per slice, Linux x86-64/arm64 (glibc/musl; not Android).
-- `app.tick --dev --emit dylib --state-type app.State -o tick.dylib`: hot-reload for `--export-rt` host.
+- `PKG --emit cdylib --emit-header out.h -o libfoo.so` hides its runtime.
+- `PKG --emit staticlib -o libfoo.a` for Apple arm64 or Linux x86-64/arm64 (glibc/musl, excludes Android).
+- `app.tick --dev --emit dylib --state-type app.State -o tick.dylib` hot-reloads via `--export-rt`.
 - Apple: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`; `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`, etc.
-- `--emit-header` roots `@export`s; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`. `--rt-prefix NAME` renames; non-`blood` hides `staticlib` internals (unique to link 2+).
+- `--emit-header` roots `@export`s and declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`. Use distinct non-`blood` `--rt-prefix` names to hide `staticlib` internals.
+- `--emit staticlib --host-trap` needs one thread and `void blood_host_trap(int32_t code, const char *msg)`. Use `longjmp` without skipping live Blood calls. Closure traps exit 101.
 
 ## WebAssembly
 
@@ -851,10 +852,10 @@ pub struct Quad {
 
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` needs own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; refresh views on `memory.grow`.
-- Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
+- `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`. Call `__wasm_call_ctors()` once if exported.
 - Host `bool`: pass `0`/`1` (`@export`/`@c_fn` & by-value unpadded 1-leaf record: bit 0; import/callback/`mut`: low byte != 0); narrow ints/enum tags cut to width.
 
-See also: `blood guide std`, `blood map --sig 'abi.*'`.
+`blood guide std`, `blood map --sig 'abi.*'`.
 "#
 
 priv const GUIDE_DOC_STYLE: str = r#"# Style and Idioms

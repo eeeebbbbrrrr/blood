@@ -25,7 +25,7 @@ priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, d
 }
 
 priv fn rt_singleton_tls_word(mode: RtMode, target: LlvmTarget, tls: bool) -> str {
-    if !tls { "" } else { "${rt_tls_model(mode, target)} " }
+    if !tls || cdylib_host_trap(mode) { "" } else { "${rt_tls_model(mode, target)} " }
 }
 
 /// A unit's own declaration for the singleton `s` it reads, at `mode` on `target`. The runtime
@@ -73,7 +73,14 @@ pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) ->
     for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
         let row = rt_singleton(s)
         let tl: str = rt_singleton_tls_word(mode, target, row.tls)
-        out.push("${row.sym} = ${vis}${tl}global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n")
+        if s is RtSingleton.Tls && cdylib_host_trap(mode) {
+            // An outer entry skips export_enter, so stamp the hot-lease ABI at initialization.
+            let at = std.hot.TLS_HOT_LEASE_UNWIND_ABI / 8
+            let tail = row.bytes / 8 - at - 1
+            out.push("${row.sym} = ${vis}global { [$at x i64], i64, [$tail x i64] } { [$at x i64] zeroinitializer, i64 ${std.hot.HOT_LEASE_UNWIND_ABI}, [$tail x i64] zeroinitializer }, align ${row.align}\n")
+        } else {
+            out.push("${row.sym} = ${vis}${tl}global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n")
+        }
     }
     out
 }

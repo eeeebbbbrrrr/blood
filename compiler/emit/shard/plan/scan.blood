@@ -588,6 +588,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags.view_of(),
             alloc_facts,
         )
+        let (arena_seed, frame_seed) = blood.link.unit_cone_seeds(local, prog.rt_mode)
         let rw: u64 = 0u64
         let ric = ScanInlineClass.Plain
         let rcalls: Vec<(blood.link.UnitId, u64)> = []
@@ -613,8 +614,8 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             uses_arena: dec.function.uses_arena,
             arena_pre_adopt: emit_arena_pre_adopt(dec.function),
             process: dec.process is blood.link.ProcessUse.Used,
-            local_arena: local.arena,
-            local_frame: local.frame,
+            local_arena: arena_seed,
+            local_frame: frame_seed,
             local_may_alloc: alloc_facts.local_may_alloc,
             has_heap_budget: alloc_facts.has_heap_budget,
             wops: rw,

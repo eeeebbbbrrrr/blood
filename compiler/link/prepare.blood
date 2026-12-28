@@ -366,13 +366,26 @@ priv fn cone_type_owns_frame(
 
 /// Local arena and export-frame cone seeds for a single decoded unit.
 @derive(Copy)
-pub struct UnitCones { pub arena: bool, pub frame: bool }
+pub struct UnitCones {
+    pub arena: bool, pub frame: bool,
+    /// The unit calls C, apart from its other seeds: [[unit_cone_seeds]] decides what that means.
+    pub calls_c: bool = false,
+}
+
+/// The `(arena, frame)` seeds of a unit in `mode`. A C call can run a `@c_fn` callback. In most
+/// libraries a trap there unwinds to the entry that made the call, which then needs its frame.
+/// Under `--host-trap` it cannot: a nested entry unwinds to itself, a trap in a callback ends the
+/// process, and either one hands the arena and every runtime cell back as it found them.
+pub fn unit_cone_seeds(local: UnitCones, mode: compiler.RtMode) -> (bool, bool) {
+    let c = local.calls_c && !compiler.cdylib_host_trap(mode)
+    (local.arena || c, local.frame || c)
+}
 
 /// What a single decoded unit's own ops and types say about the export frame and the arena:
 /// `arena` is the transitive arena cone seed (arena alloc/enter/exit/state), and `frame` is the
 /// transitive export-frame cone seed (arena, budgets, owning/interior-mutable/unknown
 /// return/param/slot/register storage, non-plain drops, scopes/mutexes, atomic/TLS state,
-/// recursive/string const, any indirect/extern/unknown call, and any heap-allocating or mutable
+/// recursive/string const, any indirect/unknown call (C calls are recorded separately), and any heap-allocating or mutable
 /// `Buf` static-guard op reported via `alloc.local_may_alloc` from
 /// `compiler/codegen/heap_alloc.blood`). Plain struct/enum values, whole-slot drops of non-owning
 /// slots, plain `CellLoad`/`CellStore` accesses, fails-returning enum construction, and arithmetic
@@ -389,7 +402,8 @@ pub fn unit_local_cones(
     alloc: UnitAllocFacts,
 ) -> UnitCones {
     let arena = f.uses_arena
-    let frame = arena || alloc.local_may_alloc || (f.budget is .Some)
+    let frame = arena || (f.budget is .Some)
+    let calls_c = false
     let clean: Vec<bool> = []
     let work: Vec<u32> = []
     if !frame
@@ -436,9 +450,10 @@ pub fn unit_local_cones(
                 compiler.BirOp.ArenaSave { .. } | compiler.BirOp.ArenaRestore { .. }
                 | compiler.BirOp.ArenaAllocSlice { .. } | compiler.BirOp.ArenaEmptySlice { .. }
                 | compiler.BirOp.RtStateGet { .. } | compiler.BirOp.RtStateSet { .. }
-                | compiler.BirOp.CallFn { .. } | compiler.BirOp.CCall { .. }
+                | compiler.BirOp.CallFn { .. }
                 | compiler.BirOp.HostIo { .. } | compiler.BirOp.MakeFn { .. }
                 | compiler.BirOp.MakeStackFn { .. } => { arena = true; frame = true }
+                .CCall { .. } => calls_c = true
                 .DropSlot { slot } => {
                     if !frame && !cone_drop_slot_is_plain(f, inst, slot) { frame = true }
                 }
@@ -523,7 +538,12 @@ pub fn unit_local_cones(
             if !frame && cone_inst_own_needs_frame(f, inst) { frame = true }
         }
     }
-    UnitCones { arena, frame }
+    // Only a C call with no other allocation can avoid a frame. Keep the original
+    // heap-budget facts intact even when the host handles traps itself.
+    if !frame && alloc.local_may_alloc {
+        frame = !calls_c || unit_local_alloc_cause(f, types, refs, alloc_tags, .Separate) is .Some
+    }
+    UnitCones { arena, frame, calls_c }
 }
 
 @inline

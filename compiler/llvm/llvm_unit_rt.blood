@@ -357,13 +357,15 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let mode = rt.mode
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
+    let host_trap = cdylib_host_trap(mode)
+    if host_trap && (rt.apple_objc || target_is_windows(target) || target_is_wasm(target) || target_is_freestanding(target)) { fail BodyGap { reason: "--host-trap does not support Objective-C exceptions, Windows, WebAssembly or freestanding targets" } }
     if target_is_freestanding(target) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
-    let exports = mode is RtMode.Library || mode is RtMode.HostExport
+    let exports = mode is RtMode.Library || host_trap || mode is RtMode.HostExport
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
     out.push("target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${rt.target}\"\n")
@@ -443,38 +445,39 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
-    push_state_helpers(mut out, link, state_cells(), state_opts, target)
-    push_fail_report(mut out, link, pal)
+    push_state_helpers(mut out, link, state_cells(), state_opts, target, mode)
+    push_fail_report(mut out, link, pal, mode)
     let names = trap_names()
-    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
-    push_among_handler_for(mut out, link, exports, pal, target)
-    push_bounds_trap_handler_for(mut out, link, exports, target)
+    for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target, mode) }
+    push_among_handler_for(mut out, link, exports, pal, target, mode)
+    push_bounds_trap_handler_for(mut out, link, exports, target, mode)
     write_cell_runtime(mut out, link, mode, target, pal)
     write_arena_drop_runtime(mut out, link, mode, target, pal)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
-    write_arena_scratch_reset(mut out, link, arena_release)
+    write_arena_scratch_reset(mut out, link, arena_release, mode)
     let buf_flush: Option<UnitSym> = if exit_hook && rt.buf_flush_sym is .Some(bf) {
         ensure_rt_decl(mut out, bf.raw, "declare hidden fastcc i8 ${bf.raw}() #0")
         .Some(bf.clone())
     } else {
         .None
     }
-    write_arena_foreign_exit(mut out, link, pal, target)
-    write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
+    write_arena_foreign_exit(mut out, link, pal, target, mode)
+    write_export_frame_runtime(mut out, link, mode, target)
     // Every native runtime-owning image registers the thread-exit hook so C-started threads drain
     // their arena and buffer cache on exit; only `--cdylib` adds the trap-guard and host C API.
     if firewall {
-        write_cdylib_embed_runtime(mut out, link, target, buf_flush)
+        write_cdylib_embed_runtime(mut out, link, target, buf_flush, mode)
     } else if exit_hook {
-        write_thread_exit_runtime(mut out, link, target, buf_flush)
+        write_thread_exit_runtime(mut out, link, target, buf_flush, mode)
     }
+    if host_trap { write_host_trap_runtime(mut out) }
     // A job runs on whichever thread took it, over that thread's arena: what the job allocated
     // there is its own scratch, so the watermark goes back to where the job found it. Under native
     // `RtMode.Library`, guard each job invocation with its own firewall ([[write_cdylib_run_job]]).
-    if firewall {
+    if firewall && !host_trap {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = ${cell_addr(mode, "@__blood_arena_wm")}\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = ${cell_addr(mode, "@__blood_arena_drops")}\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
     if target is LlvmTarget.Wasm32Wasi {

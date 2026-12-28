@@ -837,6 +837,11 @@ pub fn inst_own_alloc_reason(
 
 
 
+/// Heap accounting includes foreign calls. The export-frame scan records them separately
+/// because a host that unwinds its own errors can enter without saving a frame.
+@derive(Copy)
+pub enum ForeignCalls { Include, Separate }
+
 /// First instruction in `f` that may charge the heap counter, or `None` when the body is clean.
 pub fn body_first_alloc_cause(
     types: [BirTypeNode],
@@ -848,6 +853,7 @@ pub fn body_first_alloc_cause(
     static_text_defs: [u32],
     clean: [u32],
     defer_direct_calls: bool,
+    foreign: ForeignCalls = .Include,
 ) -> Option<AllocCause> {
     let cache = AllocScanCache {}
     for bi in 0..f.blocks.len() {
@@ -886,6 +892,7 @@ pub fn body_first_alloc_cause(
                 return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
             }
             let (kind, reason) = ha_op_alloc_kind(types, f, reg_owns, reg_incomplete, ty_owns, static_text_defs, clean, defer_direct_calls, site, true, mut cache, inst.op)
+            if foreign is .Separate && inst.op is .CCall && reason is .IndirectOrForeign { continue }
             if !(kind is AllocKind.Never) {
                 return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
             }

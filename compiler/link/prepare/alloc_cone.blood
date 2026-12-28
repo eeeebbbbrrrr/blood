@@ -467,6 +467,7 @@ pub fn unit_local_alloc_cause(
     types: [compiler.BirTypeNode],
     refs: [Option<DefRef>],
     alloc_tags: [(u32, u8)],
+    foreign: compiler.ForeignCalls = .Include,
 ) -> Option<compiler.AllocCause> {
     let (ty_owns, ty_unk) = types_owns_buf_tables(types, refs, alloc_tags)
     let nt = types.len
@@ -494,7 +495,7 @@ pub fn unit_local_alloc_cause(
         }
     }
     let empty_clean: Vec<u32> = []
-    if compiler.body_first_alloc_cause(types, f, reg_owns.view_of(), reg_inc.view_of(), ty_may_own.view_of(), ty_im.view_of(), static_text.view_of(), empty_clean.view_of(), true) is Option.Some(cause) {
+    if compiler.body_first_alloc_cause(types, f, reg_owns.view_of(), reg_inc.view_of(), ty_may_own.view_of(), ty_im.view_of(), static_text.view_of(), empty_clean.view_of(), true, foreign) is Option.Some(cause) {
         return Option.Some(cause)
     }
     for bi in 0..f.blocks.len() {

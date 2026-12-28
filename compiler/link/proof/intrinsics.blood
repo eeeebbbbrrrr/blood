@@ -116,9 +116,9 @@ pub fn proof_intrinsic(r: blood.intrinsics.Row) -> ProofRule {
     }
     let length = r.id is .BufLen | .SliceLen | .StrLen
     let slice = r.id is .BufSlice | .BufSliceMut | .SliceSub | .StrSlice
-    let transient = length || r.id is .BufCopyBytes | .LoadU32Le | .LoadU64Le | .StrSliceCopy | .StrByte | .SimdLoad | .SimdStore
+    let transient = length || r.id is .LoadU32Le | .LoadU64Le | .StrSliceCopy | .StrByte | .SimdLoad | .SimdStore
     let guarded = slice || store || (transient && !length) ||
-        r.id is .RtTrap | .BufPop | .BufGet | .BufSet | .BufPush | .BufTruncate | .BufGrowU8 | .BufFilled | .SimdLane
+        r.id is .RtTrap | .BufCopyBytes | .BufPop | .BufGet | .BufSet | .BufPush | .BufTruncate | .BufGrowU8 | .BufFilled | .SimdLane
     let result = match r.id {
         .BufNew | .BufFilled => r.result is .Buffer
         .BufGet | .BufPop => r.result is .Elem

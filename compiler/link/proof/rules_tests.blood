@@ -157,6 +157,7 @@ test "intrinsic decisions cover the registry and reject changed semantics and ma
         assert proof_intrinsic(blood.intrinsics.Row { caps: 1, ..row.clone() }) is .Unsupported
         assert proof_intrinsic(blood.intrinsics.Row { views_first: !row.views_first, ..row.clone() }) is .Unsupported
         assert proof_intrinsic(blood.intrinsics.Row { writes_elements: !row.writes_elements, ..row.clone() }) is .Unsupported
+        assert proof_intrinsic(blood.intrinsics.Row { transient: !row.transient, ..row.clone() }) is .Unsupported
         if row.args.len() == 0 {
             assert proof_intrinsic(blood.intrinsics.Row { args: [.AnyView], ..row.clone() }) is .Unsupported
             assert proof_intrinsic(blood.intrinsics.Row { result: .Unit, ..row.clone() }) is .Unsupported

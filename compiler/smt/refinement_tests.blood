@@ -41,13 +41,14 @@ test "signed bounds crossing zero survive slicing and an unread parity clause pr
         assert text.contains("(declare-const i0 (_ BitVec 8))")
         assert text.contains("(get-value ") == exact
         let claims = refinement_assertions(text)
-        assert claims.len() == 3 && claims[1] == enc.goals[0].bad && claims[2] == enc.goals[0].reach
+        // The batch query checks feasibility without emitting a redundant (assert true).
+        assert enc.goals[0].reach == "true" && text.contains("(echo \"@all\")\n(push 1)\n(check-sat)")
+        assert claims.len() == 2 && claims[1] == enc.goals[0].bad
         let sent = Encoding { text: text.clone(), ..enc.clone() }
         for raw in 0u64..256 {
             let x = if raw < 128 { raw.to_i64() } else { raw.to_i64() - 256 }
             assert ev_holds(sent, [raw], claims[0]) == (x >= -3 && x <= 2)
             assert ev_holds(sent, [raw], claims[1]) == (x == -1)
-            assert ev_holds(sent, [raw], claims[2])
         }
         // Both intervals admit -1. The even-only source type rejects it.
         let pair = if exact { "((i0 #xff))\n" } else { "" }
@@ -64,7 +65,8 @@ test "an impossible signed input domain survives even when the postcondition fol
     let text = script(enc, [])
     assert !text.contains("@bad") && text.contains("(declare-const i0 (_ BitVec 8))")
     let claims = refinement_assertions(text)
-    assert claims.len() == 2 && claims[1] == "true"
+    assert claims.len() == 1 && enc.goals[0].reach == "true"
+    assert text.contains("(echo \"@all\")\n(push 1)\n(check-sat)")
     for raw in 0u64..256 { assert !ev_holds(enc, [raw], claims[0]) }
     let first = st_answer(text, "@all\nunknown\n@end\n")
     let .Some(r) = checked_response(enc, [], first, 0) else { assert false; return }
@@ -72,7 +74,7 @@ test "an impossible signed input domain survives even when the postcondition fol
     let pending = r.pending()
     assert pending == [0]
     let follow = reaches(enc, pending)
-    assert follow.contains("(declare-const i0 (_ BitVec 8))") && refinement_assertions(follow) == claims
+    assert follow.contains("(declare-const i0 (_ BitVec 8))") && refinement_assertions(follow) == [claims[0].clone(), "true"]
     let second = st_answer(follow, "@reach 0\nunsat\n@end\n")
     assert checked_reaches(enc, r, second, 0) is .Some(v) && v.evidence(0).verdict is .Unreachable
     assert st_verdicts(enc, "@all\nunsat\n@end\n") == [.Unreachable]

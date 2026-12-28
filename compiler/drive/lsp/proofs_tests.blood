@@ -24,7 +24,7 @@ test "an open proof document exposes signatures and reports a missing binder at 
         let file = "$root/src/main.blood"
         lt_put(file, text)?
         let uri = blood.lsp.path_to_uri(file)?
-        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()?, std_store: .Some("0") })
         defer lsp_backend_close(mut be)
         let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(blood.lsp.path_to_uri(root)?), root_path: .None, encoding: .Utf16 })
         let doc = lt_doc(uri.clone(), 1, text.clone())

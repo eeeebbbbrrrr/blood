@@ -322,7 +322,7 @@ test "cli_parse: retired test flags are rejected, absent from help, and --engine
     let help = verb_help("test")
     assert help.contains("--dev") && help.contains("--release") && help.contains("--guard[=underflow]")
     assert help.contains("--seed") && help.contains("--fuzz") && help.contains("--replay")
-    assert !help.contains("--search") && !all.contains("--search")
+    assert !has_flag_token(help, "--search") && !has_flag_token(all, "--search")
     assert !help.contains("--engine vm|native|release|guarded") && !all.contains("--engine vm|native|release|guarded")
     assert try { pa(["test", "--search", "10", "app.t"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--search" } }
     for dead in ["--allow-empty", "--publish-gate", "--break", "--shuttle"] {
@@ -3191,7 +3191,7 @@ test "cli_parse: NoStore verbs refuse and hide globals they do not honor" {
     assert rw_ok.db == "x" && rw_ok.db_explicit && rw_ok.db_from_flag && !rw_ok.frozen && !rw_ok.read_only_store
 }
 
-test "cli_parse: --read-only-store is accepted on the 11 store verbs and independent of --frozen" {
+test "cli_parse: --read-only-store is accepted on the store verbs and independent of --frozen" {
     let accepted: Vec<(str, Vec<str>)> = [
         ("cache", ["cache", "prune"]),
         ("load", ["load", "."]),
@@ -3203,6 +3203,7 @@ test "cli_parse: --read-only-store is accepted on the 11 store verbs and indepen
         ("build", ["build", "app.main"]),
         ("run", ["run", "app.main"]),
         ("profile", ["profile", "app.main"]),
+        ("proof", ["proof", "app.main"]),
         ("map", ["map"]),
     ]
     let count: u64 = 0
@@ -3231,12 +3232,12 @@ test "cli_parse: --read-only-store is accepted on the 11 store verbs and indepen
     assert scan_disables_toolchain_install(["--frozen", "check"])
     let pkg_err = try { let _ = pa(["--read-only-store", "pkg", "lock"])?; "" } catch {
         CliError.BadOperand { want, .. } => want
-        _ => ""
+        _ => ?
     }
     assert pkg_err == "--read-only-store cannot be used with `pkg` because it does not support a read-only store"
     let new_err = try { let _ = pa(["--frozen", "new", "."])?; "" } catch {
         CliError.BadOperand { want, .. } => want
-        _ => ""
+        _ => ?
     }
     assert new_err == "--frozen cannot be used with `new` because it does not support frozen mode"
 }

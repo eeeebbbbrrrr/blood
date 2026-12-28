@@ -49,6 +49,21 @@ test "checked contract origins distinguish normal exits and share the saved resu
     assert c.cfg.op_view(x.trapping[0].op) is .Pure { scalar: .Binary { op: .Div }, traps: true }
 }
 
+test "contract origins distinguish scalar defers from masked cleanup calls" {
+    let src = """
+namespace app;
+fn record(mut log: u8) { log = 2 }
+fn mixed(mut log: u8) {
+    defer { record(mut log) }
+    defer { log = 1 }
+}
+"""
+    let c = blood.check.ct_check_program_at(src, "app.mixed", "mixed.blood")?
+    let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }
+    assert x.cleanups.len() == 1 && x.calls.len() == 1
+    assert x.calls[0].cleanup == .Some(x.cleanups[0].begin)
+}
+
 test "checked contract origins retain each cleanup copy and typed call" {
     let c = origin_example()?
     let .Ok(x) = contract_origins(c.cfg, c.def) else { assert false; return }

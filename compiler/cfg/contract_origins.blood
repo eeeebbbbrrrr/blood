@@ -158,17 +158,17 @@ priv fn origin_calls(g: Cfg, d: blood.Def, active: Map<OpId, OpId>, mut out: Con
         }
     }
     let ordinal = 0u64
-    let defers = 0u64
-    let has_errdefer = false
+    let has_cleanup = false
     for i in 0..d.exprs.len() {
-        if d.exprs[i] is .Defer { defers += 1 }
-        if d.exprs[i] is .Errdefer { has_errdefer = true }
+        if d.exprs[i] is .Defer | .Errdefer { has_cleanup = true }
         if sites.contains(i.to_u32()) {
             sites.insert(i.to_u32(), ordinal)
             ordinal += 1
         }
     }
-    if out.cleanups.len() < defers || (out.cleanups.len() != 0 && defers == 0 && !has_errdefer) { fail .Cleanup }
+    // Plain scalar defers lower to ordinary operations. Only masked copies
+    // have unwind tokens, each checked by origin_cleanup on the actual path.
+    if out.cleanups.len() != 0 && !has_cleanup { fail .Cleanup }
     for c in mut out.calls { c.ordinal = sites.lookup(c.expr) ?? fail ContractOriginGap.Call }
 }
 

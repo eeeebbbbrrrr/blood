@@ -38,3 +38,27 @@ test "proof replay resolves actual callee headers and requires complete checked 
     replay_hash(mut caller)?
     assert replay_proof_units([callee, caller], osk_noms(), Map.new()) is .Err
 }
+
+test "proof replay relocates a named constant's own layout and rejects missing definitions" {
+    let value = osk_h(2)
+    let id = layout_id_content(osk_h(3))
+    let nominals = osk_noms()
+    nominals.insert(id, osk_im_struct(id, [1], [.Scalar { scalar: .U64 }, .Array { elem: 0, len: 2 }], []))
+    let load = osk_op(.LoadConstDef { dst: 0, def_hash: 1 })
+    let f = osk_fn([], 0, [6], 6, [osk_block(0, [load], osk_ret(0))])
+    let lu = osk_lu(osk_h(1), "app.zero", f, [value, id.hash])?
+    // The function names the struct at ref 2, the constant at local ref 0.
+    lu.unit.types.push(.Struct { def: 2 })
+    replay_hash(mut lu)?
+    let constant = UnitConstSlice {
+        id: unit_id_name(compiler.public_symbol("app.ZERO")), ty: 0,
+        types: [.Struct { def: 0 }], defs: [id], static_text: .None, baked_bufs: [],
+    }
+    let constants = Map.new<blood.Hash, UnitConstSlice>()
+    constants.insert(value, constant.clone())
+    assert replay_proof_units([lu.clone()], nominals, constants.clone()) is .Ok
+    assert replay_proof_units([lu.clone()], osk_noms(), constants.clone()) is .Err
+    constant.defs.clear()
+    constants.insert(value, move constant)
+    assert replay_proof_units([lu], nominals, move constants) is .Err
+}

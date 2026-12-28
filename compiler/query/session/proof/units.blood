@@ -290,9 +290,9 @@ pub fn QuerySession.validate_proof_units(
         members.push(blood_core.digest("blood.proof.unit-facts.v1", evidence.view_of()[start..evidence.len()]))
         bindings.push(move binding)
     }
-    let scalars = Map.new<blood.Hash, blood.link.UnitConstSlice>()
+    let constants = Map.new<blood.Hash, blood.link.UnitConstSlice>()
     for c in prog.consts {
-        if c.row >= prog.sigs.sig_count() || c.id != c.slice.id || scalars.contains(c.baked.def) {
+        if c.row >= prog.sigs.sig_count() || c.id != c.slice.id || constants.contains(c.baked.def) {
             return .Err("invalid closed constant")
         }
         let .Definition { hi, lo } = env.lineages[c.row] else { return .Err("unresolved constant declaration") }
@@ -306,14 +306,14 @@ pub fn QuerySession.validate_proof_units(
         if blood_core.packed(value) != blood_core.packed(c.slice) { return .Err("stale constant layout") }
         bind.Pack.pack(c.baked.def, mut evidence.items)
         bind.Pack.pack(value, mut evidence.items)
-        scalars.insert(c.baked.def, move value)
+        constants.insert(c.baked.def, move value)
     }
     if !proof_nominals(mut cs, prog)? { return .Err("inconsistent nominal layouts") }
     for id in prog.nominal_order {
         let n = prog.nominals.get_view(id) ?? return .Err("missing nominal layout")
         bind.Pack.pack(n, mut evidence.items)
     }
-    let bodies = match blood.link.replay_proof_units(units, prog.nominals, move scalars) {
+    let bodies = match blood.link.replay_proof_units(units, prog.nominals, move constants) {
         .Ok(fs) => move fs
         .Err(why) => return .Err(why.clone())
     }

@@ -218,3 +218,34 @@ test "proof follows a missing unit's dependencies and withholds encoding when th
     contract_exclude(mut conflict, name, .Some(blood.query.as_id(child)), ImportSites {}, "unavailable", "unresolved service requirements")
     assert contract_scope(inputs, prog, ImportSites {}, mut conflict) is .Err(why) && why.contains("excluded proof member")
 }
+
+test "proof lists shifts returning a named array constant and a nested enum constant" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-constants")?)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let env = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(env) }
+        let id = contract_inventory_seed(dir, 219)?
+        b2b_put("$dir/ws", "package.blood", r#"Package { name: "app" }"#)
+        b2b_put("$dir/ws", "src/lib.blood", """
+            namespace app;
+            @derive(Copy)
+            pub struct Pair { pub limbs: [u64; 2] }
+            pub const Pair.ZERO: Pair = Pair { limbs: [0, 0] }
+            pub fn Pair.shr(x: Pair, shift: u64) -> Pair {
+                if shift >= 64 { return Pair.ZERO }
+                Pair { limbs: [x.limbs[0] >> shift, x.limbs[1] >> shift] }
+            }
+            pub enum State { Empty, Full { value: Pair } }
+            pub const INITIAL: State = .Full { value: Pair.ZERO }
+            pub fn initial() -> State { INITIAL }
+            """)
+        for target in ["app.Pair.shr", "app.initial"] {
+            let out = contract_inventory_run(dir, id, ["proof", "--list", target.clone()])?
+            assert out.code == 0
+            let report = std.json.decode<ContractReport>(out.text.trim())?
+            assert report.scope.any(|m| m.root && m.name == target && m.reason == "")
+            assert report.defs.any(|d| d.name == target && d.goals.len() != 0)
+        }
+    }
+}

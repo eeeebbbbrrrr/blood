@@ -273,7 +273,7 @@ priv struct SinkInputs {
     priv deep_im: view Set<LayoutId>
     priv by_id: Map<blood.Hash, u64> = Map.new()
     priv twin_by_id: Map<blood.Hash, u64> = Map.new()
-    priv scalars: Map<blood.Hash, UnitConstSlice> = Map.new()
+    priv constants: Map<blood.Hash, UnitConstSlice> = Map.new()
 }
 
 /// Twins of `cands[lo..hi]` through one reused probe row; a candidate whose id or symbol a unit
@@ -343,6 +343,12 @@ priv fn sink_header(inputs: SinkInputs, h: blood.Hash, mut m: compiler.BirModule
     }
 }
 
+/// Relocate each compact type table through its own ordered layout references.
+/// The same nominal can have different local indices in a body and a constant.
+priv fn sink_layout_refs(defs: Vec<LayoutId>, mut hashes: HashTable) -> Vec<Option<u32>> {
+    [.Some(intern_hash(mut hashes, d.hash)) for d in defs]
+}
+
 priv fn sink_header_of(lu: LinkUnit, h: blood.Hash, mut m: compiler.BirModule, mut hashes: HashTable) -> compiler.UnitCallee fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
     let f = decode_unit_body(lu)?
     // Both projections below read only the nominal refs named by header types.
@@ -352,7 +358,7 @@ priv fn sink_header_of(lu: LinkUnit, h: blood.Hash, mut m: compiler.BirModule, m
     } for r in lu.refs]
     let id = unit_id_of(lu)
     let abi = callee_abi_of(id, f, refs, lu.unit.types)?
-    let dm: Vec<Option<u32>> = [.Some(intern_hash(mut hashes, d.hash)) for d in abi.defs]
+    let dm = sink_layout_refs(abi.defs, mut hashes)
     let tm = intern_types(abi.types, dm, mut m.types, mut hashes.type_index)?
     let params = [compiler.BirFnParam { ty: child(tm, p.ty)?, convention: p.convention } for p in abi.params]
     let result: Option<LayoutId> = .None
@@ -360,7 +366,7 @@ priv fn sink_header_of(lu: LinkUnit, h: blood.Hash, mut m: compiler.BirModule, m
     if failure_set_of(f, refs, lu.unit.types)? is .Some(row) {
         result = .Some(row.result_layout)
         let def = intern_hash(mut hashes, row.result_layout.hash)
-        let defs: Vec<Option<u32>> = [.Some(intern_hash(mut hashes, d.hash)) for d in row.defs]
+        let defs = sink_layout_refs(row.defs, mut hashes)
         let types: Vec<Option<u32>> = [.Some(t) for t in intern_types(row.types, defs, mut m.types, mut hashes.type_index)?]
         fails_row = .Some(compiler.BirEnumDef { def, variants: nominal_remap_variants(types, failure_set_variants(row))?, group: [intern_hash(mut hashes, g.hash) for g in row.group] })
     }
@@ -423,7 +429,7 @@ priv fn sink_layouts(lu: LinkUnit, f: compiler.BirFunction, r: Reloc, inputs: Si
         if !seen.insert(def) { continue }
         let id = layout_id_content(hashes.hashes[def.to_u64()])
         let nom = inputs.nominals.get_view(id) ?? fail link_stop(.UnknownDef)
-        let dm: Vec<Option<u32>> = [.Some(intern_hash(mut hashes, d.hash)) for d in nominal_layout_defs(nom)]
+        let dm = sink_layout_refs(nominal_layout_defs(nom), mut hashes)
         nominal_push_into_module(nom, def, dm, mut m, mut hashes.type_index)?
     }
     let n = hashes.hashes.len()
@@ -437,16 +443,17 @@ priv fn sink_layouts(lu: LinkUnit, f: compiler.BirFunction, r: Reloc, inputs: Si
     callees
 }
 
-/// Populate headers only for scalars this unit names. Quotes have their own def
+/// Populate headers only for constants this unit names. Quotes have their own def
 /// space and cannot inherit a baked value from a definition with the same hash.
 priv fn sink_check_body(lu: LinkUnit, body: compiler.BirFunction, r: Reloc, inputs: SinkInputs, mut m: compiler.BirModule, mut hashes: HashTable) fails { blood.Unsupported, std.Malformed, compiler.BodyGap, blood.prove.BirFault } {
     let consts: Vec<compiler.UnitConstRef> = []
-    if inputs.scalars.len() > 0 {
+    if inputs.constants.len() > 0 {
         for i in 0..hashes.hashes.len() {
             let h = hashes.hashes[i]
-            let .Some(c) = inputs.scalars.get_view(h) else { continue }
+            let .Some(c) = inputs.constants.get_view(h) else { continue }
             if hashes.index.lookup(h) != .Some(i.to_u32()) { continue }
-            let ty = child(intern_types(c.types, [], mut m.types, mut hashes.type_index)?, c.ty)?
+            let defs = sink_layout_refs(c.defs, mut hashes)
+            let ty = child(intern_types(c.types, defs, mut m.types, mut hashes.type_index)?, c.ty)?
             consts.push(compiler.UnitConstRef { def: i.to_u32(), const_sym: unit_const_sym(c.id)?, ty, static_text: c.static_text.clone(), baked_bufs: [], static_scalar: c.static_scalar, backing: c.backing })
         }
     }

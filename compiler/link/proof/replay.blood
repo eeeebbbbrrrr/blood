@@ -6,10 +6,10 @@ namespace blood.link;
 /// consumer. Use the same concrete layout and ownership checks as a rewritten
 /// link unit, with no additional references and no attached optimization leaves.
 pub fn replay_proof_units(
-    units: Vec<LinkUnit>, nominals: Map<LayoutId, NominalLayout>, move scalars: Map<blood.Hash, UnitConstSlice>,
+    units: Vec<LinkUnit>, nominals: Map<LayoutId, NominalLayout>, move constants: Map<blood.Hash, UnitConstSlice>,
 ) -> Result<Vec<compiler.BirFunction>, str> {
     let deep_im = Set.new<LayoutId>()
-    let inputs = SinkInputs { units, nominals, deep_im, scalars }
+    let inputs = SinkInputs { units, nominals, deep_im, constants }
     let bodies = Vec.with_capacity<compiler.BirFunction>(units.len())
     for i in 0..units.len() {
         let lu = units[i]
